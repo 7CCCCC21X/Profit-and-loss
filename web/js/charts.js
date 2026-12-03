@@ -1,0 +1,307 @@
+// 图表: 手写的 SVG。折线(带十字准线)、柱状、迷你图, 以及共用的提示框。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, s = PB.s;
+  var charts = PB.charts = {};
+
+  // ---------- 提示框 ----------
+  var tipNode = null;
+  var tip = PB.tip = {
+    // rows: [{ label, value, cls }], cls 是色块的类名(可省)
+    show: function (x, y, head, rows) {
+      if (!tipNode) { tipNode = h('div', { class: 'tip', role: 'tooltip' }); document.body.appendChild(tipNode); }
+      PB.clear(tipNode);
+      if (head) tipNode.appendChild(h('div', { class: 'tip-head' }, head));
+      (rows || []).forEach(function (row) {
+        tipNode.appendChild(h('div', { class: 'tip-row' },
+          h('span', { class: 'tip-key' }, row.cls ? h('i', { class: row.cls }) : null, row.label),
+          h('b', { class: row.tone || '' }, row.value)));
+      });
+      tipNode.classList.remove('hidden');
+      var box = tipNode.getBoundingClientRect(), left = x + 14, top = y + 14;
+      if (left + box.width > window.innerWidth - 8) left = x - box.width - 14;
+      if (top + box.height > window.innerHeight - 8) top = y - box.height - 14;
+      tipNode.style.left = Math.max(8, left) + 'px';
+      tipNode.style.top = Math.max(8, top) + 'px';
+    },
+    hide: function () { if (tipNode) tipNode.classList.add('hidden'); }
+  };
+  // 给任意元素挂一个提示: make() 返回 { head, rows }
+  PB.hint = function (node, make) {
+    function show(event) {
+      var info = make();
+      if (!info) return;
+      var x = event.clientX, y = event.clientY;
+      if (x == null || (x === 0 && y === 0)) { var box = node.getBoundingClientRect(); x = box.left + box.width / 2; y = box.bottom; }
+      tip.show(x, y, info.head, info.rows);
+    }
+    node.addEventListener('pointerenter', show);
+    node.addEventListener('pointermove', show);
+    node.addEventListener('pointerleave', tip.hide);
+    node.addEventListener('focus', show);
+    node.addEventListener('blur', tip.hide);
+    return node;
+  };
+  window.addEventListener('scroll', function () { tip.hide(); }, true);
+
+  // ---------- 挂载: 图表要知道容器宽度, 所以等进了页面再画; 窗口变宽变窄时重画 ----------
+  var mounted = [];
+  charts.mount = function (node, draw) {
+    node.classList.add('chart');
+    mounted.push({ node: node, draw: draw, created: Date.now() });
+    return node;
+  };
+  charts.flush = function () {
+    var now = Date.now();   // 已经从页面上拿掉的图不再管; 刚建好还没放进页面的先留着
+    mounted = mounted.filter(function (item) { return item.node.isConnected || (!item.done && now - item.created < 30000); });
+    mounted.forEach(function (item) {
+      var width = item.node.clientWidth;
+      if (!width) return;
+      if (item.width === width && item.done) return;
+      item.width = width;
+      item.done = true;
+      PB.clear(item.node);
+      try { item.draw(item.node, width); } catch (error) { item.node.appendChild(h('p', { class: 'note' }, '这张图画不出来: ' + error.message)); }
+    });
+  };
+  window.addEventListener('resize', PB.debounce(function () { charts.flush(); }, 150));
+
+  // ---------- 坐标轴刻度 ----------
+  function niceStep(span, count) {
+    var raw = span / Math.max(count, 1), power = Math.pow(10, Math.floor(Math.log10(raw))), unit = raw / power;
+    return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
+  }
+  function ticks(low, high, count) {
+    if (!(high > low)) { high = low + 1; }
+    var step = niceStep(high - low, count), first = Math.ceil(low / step - 1e-9) * step, out = [];
+    for (var value = first; value <= high + step * 1e-9; value += step) out.push(Math.abs(value) < step * 1e-9 ? 0 : value);
+    return out;
+  }
+  function padRange(low, high, zero) {
+    if (zero) { low = Math.min(low, 0); high = Math.max(high, 0); }
+    if (low === high) { low -= 1; high += 1; }
+    var pad = (high - low) * 0.08;
+    return [low === 0 && zero ? 0 : low - pad, high === 0 && zero ? 0 : high + pad];
+  }
+  // 时间轴刻度: 整点或整天
+  function timeTicks(low, high, offset, maxCount) {
+    var span = high - low, steps = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800], step = steps[steps.length - 1];
+    for (var i = 0; i < steps.length; i++) if (span / steps[i] <= maxCount) { step = steps[i]; break; }
+    var out = [], first = Math.ceil((low + offset) / step) * step - offset;
+    for (var value = first; value <= high; value += step) out.push(value);
+    return { values: out, step: step };
+  }
+  charts.axisMoney = function (value) {      // 纵轴上的金额(单位 USDT, 传进来的是百万分之一)
+    var usd = value / PB.MICRO, size = Math.abs(usd);
+    if (size >= 1e8) return PB.fmt.num(usd / 1e8, 1) + '亿';
+    if (size >= 1e4) return PB.fmt.num(usd / 1e4, size >= 1e5 ? 0 : 1) + '万';
+    return PB.fmt.num(usd, size < 10 && size > 0 ? 1 : 0);
+  };
+
+  // ---------- 折线 ----------
+  // options: { series: [{ name, cls, points: [[x, y], ...] }], height, zero, area, yFormat, xFormat, time: { offset },
+  //            yDomain: [low, high], yTicks, head(x) -> 提示框标题, extra(index, x) -> 提示框里追加的行 }
+  charts.line = function (node, options) {
+    return charts.mount(node, function (root, width) {
+      var series = options.series.filter(function (item) { return item.points.length; });
+      var height = options.height || 220, left = 52, right = 14, top = 10, bottom = 24;
+      var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '折线图' });
+      root.appendChild(svg);
+      if (!series.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有数据')); return; }
+      var xs = [], ys = [];
+      series.forEach(function (item) { item.points.forEach(function (point) { xs.push(point[0]); ys.push(point[1]); }); });
+      var xLow = Math.min.apply(null, xs), xHigh = Math.max.apply(null, xs);
+      if (options.xDomain) { xLow = options.xDomain[0]; xHigh = options.xDomain[1]; }
+      if (xLow === xHigh) { xLow -= 1; xHigh += 1; }
+      var domain = options.yDomain || padRange(Math.min.apply(null, ys), Math.max.apply(null, ys), options.zero);
+      var yTicks = options.yTicks || ticks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
+      if (!options.yDomain) { domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])]; }
+      var plotW = width - left - right, plotH = height - top - bottom;
+      function px(x) { return left + (x - xLow) / (xHigh - xLow) * plotW; }
+      function py(y) { return top + (1 - (y - domain[0]) / (domain[1] - domain[0])) * plotH; }
+      var yFormat = options.yFormat || String;
+
+      yTicks.forEach(function (value) {
+        var y = Math.round(py(value)) + 0.5;
+        svg.appendChild(s('line', { class: value === 0 && options.zero ? 'axisline' : 'gridline', x1: left, x2: width - right, y1: y, y2: y }));
+        svg.appendChild(s('text', { x: left - 8, y: y + 4, 'text-anchor': 'end' }, yFormat(value)));
+      });
+      var xLabels;
+      if (options.time) {
+        var tt = timeTicks(xLow, xHigh, options.time.offset || 0, Math.max(2, Math.floor(plotW / 70)));
+        xLabels = tt.values.map(function (value) {
+          return { x: value, text: tt.step >= 86400 ? PB.fmt.monthDay(value, options.time.offset) : PB.fmt.clock(value, options.time.offset) };
+        });
+      } else {
+        xLabels = ticks(xLow, xHigh, Math.max(2, Math.floor(plotW / 70))).map(function (value) {
+          return { x: value, text: (options.xFormat || String)(value) };
+        });
+      }
+      xLabels.forEach(function (item) {
+        if (item.x < xLow || item.x > xHigh) return;
+        svg.appendChild(s('text', { x: px(item.x), y: height - 6, 'text-anchor': 'middle' }, item.text));
+      });
+
+      series.forEach(function (item) {
+        var path = item.points.map(function (point, index) { return (index ? 'L' : 'M') + px(point[0]).toFixed(1) + ' ' + py(point[1]).toFixed(1); }).join('');
+        if (options.area && series.length === 1) {
+          var base = py(Math.max(domain[0], Math.min(domain[1], 0)));
+          var first = item.points[0], last = item.points[item.points.length - 1];
+          svg.appendChild(s('path', {
+            class: 'fill-' + item.cls, 'fill-opacity': 0.1, stroke: 'none',
+            d: path + 'L' + px(last[0]).toFixed(1) + ' ' + base.toFixed(1) + 'L' + px(first[0]).toFixed(1) + ' ' + base.toFixed(1) + 'Z'
+          }));
+        }
+        svg.appendChild(s('path', { class: 'stroke-' + item.cls, d: path, fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+        var end = item.points[item.points.length - 1];
+        svg.appendChild(s('circle', { class: 'fill-' + item.cls + ' dot-ring', cx: px(end[0]), cy: py(end[1]), r: 4 }));
+        if (options.endLabels) {
+          svg.appendChild(s('text', { class: 'label-strong', x: Math.min(px(end[0]) + 8, width - 2), y: py(end[1]) - 8, 'text-anchor': 'end' }, item.name));
+        }
+      });
+
+      // 十字准线: 鼠标只需要对准某个时间, 不用对准线
+      var cross = s('line', { class: 'crosshair hidden', y1: top, y2: top + plotH });
+      var dots = series.map(function (item) { return s('circle', { class: 'fill-' + item.cls + ' dot-ring hidden', r: 4 }); });
+      svg.appendChild(cross);
+      dots.forEach(function (dot) { svg.appendChild(dot); });
+      function nearest(points, x) {
+        var low = 0, high = points.length - 1;
+        while (high - low > 1) { var middle = (low + high) >> 1; if (points[middle][0] < x) low = middle; else high = middle; }
+        return Math.abs(points[low][0] - x) <= Math.abs(points[high][0] - x) ? low : high;
+      }
+      function move(event) {
+        var box = svg.getBoundingClientRect();
+        var x = xLow + (PB.clamp(event.clientX - box.left, left, left + plotW) - left) / plotW * (xHigh - xLow);
+        var rows = [], anchor = null, anchorIndex = 0;
+        series.forEach(function (item, position) {
+          var index = nearest(item.points, x), point = item.points[index];
+          if (anchor == null) { anchor = point[0]; anchorIndex = index; }
+          dots[position].setAttribute('cx', px(point[0]));
+          dots[position].setAttribute('cy', py(point[1]));
+          dots[position].classList.remove('hidden');
+          rows.push({ label: item.name, value: (options.valueFormat || yFormat)(point[1]), cls: 'bg-' + item.cls });
+        });
+        var cx = Math.round(px(anchor)) + 0.5;
+        cross.setAttribute('x1', cx);
+        cross.setAttribute('x2', cx);
+        cross.classList.remove('hidden');
+        if (options.extra) rows = rows.concat(options.extra(anchorIndex, anchor) || []);
+        tip.show(event.clientX, event.clientY, options.head ? options.head(anchor, anchorIndex) : '', rows);
+      }
+      function leave() {
+        cross.classList.add('hidden');
+        dots.forEach(function (dot) { dot.classList.add('hidden'); });
+        tip.hide();
+      }
+      var hit = s('rect', { class: 'hit', x: left, y: top, width: plotW, height: plotH });
+      hit.addEventListener('pointermove', move);
+      hit.addEventListener('pointerdown', move);
+      hit.addEventListener('pointerleave', leave);
+      svg.appendChild(hit);
+    });
+  };
+
+  // ---------- 柱状(以 0 为基线, 正的朝上负的朝下) ----------
+  // options: { items: [{ label, value, cls, head, rows }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
+  //            xLabels: 'all' | 'sparse' | 'none', onClick(item) }
+  function barPath(x, y0, y1, width) {
+    var radius = Math.min(4, width / 2, Math.abs(y1 - y0)), up = y1 < y0, r = up ? -radius : radius;
+    return 'M' + x + ' ' + y0 + 'V' + (y1 - r) + 'Q' + x + ' ' + y1 + ' ' + (x + radius) + ' ' + y1 +
+      'H' + (x + width - radius) + 'Q' + (x + width) + ' ' + y1 + ' ' + (x + width) + ' ' + (y1 - r) + 'V' + y0 + 'Z';
+  }
+  charts.bars = function (node, options) {
+    return charts.mount(node, function (root, width) {
+      var items = options.items, height = options.height || 180;
+      var left = options.left == null ? 52 : options.left, right = 10, top = options.labels ? 20 : 10;
+      var bottom = options.xLabels === 'none' ? 8 : 24;
+      var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '柱状图' });
+      root.appendChild(svg);
+      if (!items.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有数据')); return; }
+      var values = items.map(function (item) { return item.value; });
+      var domain = padRange(Math.min.apply(null, values), Math.max.apply(null, values), true);
+      var yTicks = ticks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
+      domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
+      var plotW = width - left - right, plotH = height - top - bottom;
+      var band = plotW / items.length, barW = Math.max(1, Math.min(24, band - (band > 6 ? 2 : band > 3 ? 1 : 0)));
+      function py(y) { return top + (1 - (y - domain[0]) / (domain[1] - domain[0])) * plotH; }
+      var yFormat = options.yFormat || String, zero = Math.round(py(0)) + 0.5;
+      yTicks.forEach(function (value) {
+        var y = Math.round(py(value)) + 0.5;
+        if (value !== 0) svg.appendChild(s('line', { class: 'gridline', x1: left, x2: width - right, y1: y, y2: y }));
+        if (left > 0) svg.appendChild(s('text', { x: left - 8, y: y + 4, 'text-anchor': 'end' }, yFormat(value)));
+      });
+      var every = options.xLabels === 'all' ? 1 : Math.max(1, Math.ceil(items.length / Math.max(1, Math.floor(plotW / 64))));
+      items.forEach(function (item, index) {
+        var x = left + band * index + (band - barW) / 2, y = py(item.value);
+        var cls = item.cls || (options.tone === 'sign' || !options.tone ? (item.value >= 0 ? 'fill-gain' : 'fill-loss') : options.tone);
+        var bar = null;
+        if (item.value !== 0) {
+          bar = s('path', { class: cls, d: barPath(+x.toFixed(2), zero, +y.toFixed(2), +barW.toFixed(2)) });
+          svg.appendChild(bar);
+        }
+        if (options.labels && item.text) {
+          svg.appendChild(s('text', { class: 'label-strong', x: x + barW / 2, y: (item.value >= 0 ? y - 5 : y + 13), 'text-anchor': 'middle' }, item.text));
+        }
+        if (options.xLabels !== 'none' && item.label && index % every === 0) {
+          // 柱位太窄放不下完整的名字时, 用短名
+          svg.appendChild(s('text', { x: x + barW / 2, y: height - 6, 'text-anchor': 'middle' }, band < 72 && item.short ? item.short : item.label));
+        }
+        // 命中区比柱子大: 整个柱位都算
+        var hit = s('rect', { class: 'hit', x: left + band * index, y: top, width: band, height: plotH, tabindex: options.onClick ? 0 : null });
+        function show(event) {
+          if (bar) bar.classList.add('bar-hover');
+          var cx = event.clientX, cy = event.clientY;
+          if (cx == null) { var box = hit.getBoundingClientRect(); cx = box.left; cy = box.top; }
+          tip.show(cx, cy, item.head || item.label, item.rows || [{ label: options.name || '数值', value: (options.valueFormat || yFormat)(item.value) }]);
+        }
+        function hide() { if (bar) bar.classList.remove('bar-hover'); tip.hide(); }
+        hit.addEventListener('pointermove', show);
+        hit.addEventListener('pointerleave', hide);
+        if (options.onClick) {
+          hit.style.cursor = 'pointer';
+          hit.addEventListener('click', function () { options.onClick(item); });
+          hit.addEventListener('keydown', function (event) { if (event.key === 'Enter') options.onClick(item); });
+        }
+        svg.appendChild(hit);
+      });
+      svg.appendChild(s('line', { class: 'axisline', x1: left, x2: width - right, y1: zero, y2: zero }));
+    });
+  };
+
+  // ---------- 迷你图(表格里用, 固定尺寸, 不用挂载) ----------
+  // values 里的 null 表示这一格没有数据
+  charts.spark = function (values, options) {
+    options = options || {};
+    var width = options.width || 84, height = options.height || 22;
+    var svg = s('svg', { class: 'spark', width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, 'aria-hidden': 'true' });
+    var numbers = values.filter(function (value) { return value != null; });
+    if (!numbers.length) return svg;
+    var low = Math.min.apply(null, numbers.concat([0])), high = Math.max.apply(null, numbers.concat([0]));
+    if (low === high) high = low + 1;
+    function py(value) { return 1 + (1 - (value - low) / (high - low)) * (height - 2); }
+    if (options.kind === 'line') {
+      var step = values.length > 1 ? (width - 2) / (values.length - 1) : 0, path = '', started = false;
+      values.forEach(function (value, index) {
+        if (value == null) return;
+        path += (started ? 'L' : 'M') + (1 + step * index).toFixed(1) + ' ' + py(value).toFixed(1);
+        started = true;
+      });
+      svg.appendChild(s('line', { class: 'gridline', x1: 0, x2: width, y1: py(0), y2: py(0) }));
+      var tone = options.cls ? 'stroke-' + options.cls : (numbers[numbers.length - 1] >= 0 ? 'stroke-gain' : 'stroke-loss');
+      svg.appendChild(s('path', { class: tone, d: path, fill: 'none', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    } else {
+      var band = width / values.length, barW = Math.max(1, Math.min(10, band - 1)), zero = py(0);
+      values.forEach(function (value, index) {
+        if (value == null || value === 0) return;
+        var y = py(value);
+        svg.appendChild(s('rect', {
+          class: value > 0 ? 'fill-gain' : 'fill-loss', x: (band * index + (band - barW) / 2).toFixed(1), width: barW.toFixed(1),
+          y: Math.min(y, zero).toFixed(1), height: Math.max(1, Math.abs(zero - y)).toFixed(1), rx: Math.min(1.5, barW / 2)
+        }));
+      });
+      svg.appendChild(s('line', { class: 'gridline', x1: 0, x2: width, y1: zero, y2: zero }));
+    }
+    return svg;
+  };
+})();

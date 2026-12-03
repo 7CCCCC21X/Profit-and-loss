@@ -1,0 +1,283 @@
+// 实时监控: 正在进行的这一轮 —— 价格、钱往哪边走、观察的地址和"聪明钱"在做什么。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
+  PB.views = PB.views || {};
+
+  var parts = null;          // 页面上各块的容器; 视图换掉以后就不再更新
+  var latest = null;         // 最近一次拿到的数据
+  var timer = null;
+  var state = { fills: 'all', chartKey: '', smartKey: '', nudged: 0 };
+
+  function moment(seconds) {     // 距开盘的秒数 -> "2:31" / "盘前"
+    if (seconds < 0) return '盘前';
+    return Math.floor(seconds / 60) + ':' + PB.pad(Math.floor(seconds % 60));
+  }
+  function groupChip(group, big) {
+    if (group === 'watch') return h('span', { class: 'chip ok', title: '在观察列表里' }, '观察');
+    if (group === 'smart') return h('span', { class: 'chip busy', title: '昨天和今天合计盈利最多的地址之一' }, '聪明钱');
+    return big ? h('span', { class: 'chip', title: '单笔 ' + fmt.int(PB.meta.bigFill) + ' USDT 以上' }, '大单') : null;
+  }
+  function splitBar(a, b, labelA, labelB) {
+    var total = a + b, bar = h('div', { class: 'segbar tall', role: 'img', 'aria-label': labelA + ' ' + fmt.pct(total ? a / total : 0, 0) + ', ' + labelB + ' ' + fmt.pct(total ? b / total : 0, 0) });
+    if (!(total > 0)) { bar.appendChild(h('span', { class: 'none' })); return bar; }
+    if (a > 0) bar.appendChild(h('span', { class: 'a', style: { width: (a / total * 100).toFixed(1) + '%' } }, a / total > 0.2 ? labelA : ''));
+    if (b > 0) bar.appendChild(h('span', { class: 'b', style: { width: (b / total * 100).toFixed(1) + '%' } }, b / total > 0.2 ? labelB : ''));
+    return bar;
+  }
+
+  // ---------- 倒计时(每秒走一下, 不用等数据) ----------
+  function tick() {
+    if (!parts || !parts.box.isConnected) { clearInterval(timer); timer = null; return; }
+    var round = latest && latest.round;
+    if (!round) return;
+    var left = round.end - PB.now(), interval = latest.interval || PB.meta.interval;
+    if (left > 0) {
+      parts.clock.textContent = '还剩 ' + Math.floor(left / 60) + ':' + PB.pad(Math.floor(left % 60));
+      parts.bar.style.width = PB.clamp((1 - left / interval) * 100, 0, 100).toFixed(1) + '%';
+    } else {
+      parts.clock.textContent = '已收盘, 等下一轮…';
+      parts.bar.style.width = '100%';
+      if (Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
+    }
+    if (latest.now) parts.stamp.textContent = '更新于 ' + fmt.ago(PB.now() - latest.now);
+  }
+
+  // ---------- 各块 ----------
+  function drawHero(data) {
+    var round = data.round, offset = PB.meta.utcOffset || 0, hero = PB.clear(parts.hero);
+    var price = round.price, has = price != null;
+    hero.appendChild(h('div', { class: 'card-head' },
+      h('h2', null, fmt.clock(round.start, offset) + '–' + fmt.clock(round.end, offset) + ' 这一轮'),
+      h('span', { class: 'sub' }, round.title || '')));
+    parts.clock = h('b', { class: 'num' }, '');
+    parts.bar = h('i');
+    hero.appendChild(h('div', { class: 'hero' },
+      h('div', null,
+        h('div', { class: 'muted' }, 'Up 的最新成交价'),
+        h('div', { class: 'figure num' }, has ? price.toFixed(3) : '–', h('small', null, has ? '市场给收涨的概率 ≈ ' + fmt.pct(price, 0) : '还没有成交'))),
+      h('div', { class: 'facts' },
+        h('span', null, 'BTC 开盘价 ', h('b', { class: 'num' }, round.startPrice == null ? '–' : fmt.num(round.startPrice, 2))),
+        h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round.volume || 0))),
+        h('span', null, '地址 ', h('b', { class: 'num' }, fmt.int(round.accounts))),
+        h('span', null, '笔数 ', h('b', { class: 'num' }, fmt.int(round.events))),
+        h('span', null, parts.clock))));
+    hero.appendChild(h('div', { style: { 'margin-top': '12px' } }, splitBar(has ? price : 0, has ? 1 - price : 0, 'Up ' + (has ? price.toFixed(2) : ''), 'Down ' + (has ? (1 - price).toFixed(2) : ''))));
+    hero.appendChild(h('div', { class: 'countdown', style: { 'margin-top': '10px' }, title: '这一轮已经过去了多少' }, parts.bar));
+  }
+
+  function drawChart(round, interval) {
+    var key = round.start + ':' + JSON.stringify(round.path || []);
+    if (key === state.chartKey && parts.chart.firstChild) return;
+    state.chartKey = key;
+    var node = h('div'), points = round.path || [];
+    PB.clear(parts.chart).appendChild(node);
+    if (!points.length) { node.appendChild(ui.empty('这一轮还没有成交', '开盘后有成交了这里会画出价格走势。')); return; }
+    PB.charts.line(node, {
+      label: 'Up 的价格走势', height: 240, series: [{ name: 'Up 价格', cls: 'up', points: points }],
+      xDomain: [0, interval], yDomain: [0, 1], yTicks: [0, 0.25, 0.5, 0.75, 1],
+      yFormat: function (value) { return value.toFixed(2); }, valueFormat: function (value) { return value.toFixed(3); },
+      xFormat: moment, head: function (x) { return '开盘后 ' + moment(x); },
+      extra: function (index) { return [{ label: 'Down 价格', value: (1 - points[index][1]).toFixed(3) }]; }
+    });
+  }
+
+  function drawFlows(round, data) {
+    var box = PB.clear(parts.flows), taker = round.taker || [0, 0, 0, 0], flow = round.flow || {};
+    var upPush = taker[0] + taker[3], downPush = taker[1] + taker[2];
+    function block(title, hint, a, b, labelA, labelB, note) {
+      return h('div', { style: { 'margin-bottom': '14px' } },
+        h('div', { class: 'card-head', style: { 'margin-bottom': '6px' } }, h('span', { title: hint }, title), h('span', { class: 'sub num' }, note)),
+        splitBar(a, b, labelA, labelB));
+    }
+    box.appendChild(block('全场主动成交', '吃单的人在推哪一边: 主动买 Up 或主动卖 Down 算看涨, 反过来算看跌', upPush, downPush,
+      '看涨 ' + fmt.compact(upPush), '看跌 ' + fmt.compact(downPush), upPush + downPush ? '看涨占 ' + fmt.pct(upPush / (upPush + downPush), 0) : '还没有成交'));
+    [['smart', '聪明钱', '昨天和今天合计盈利最多的 ' + (data.smart || []).length + ' 个地址'], ['watch', '观察列表', '你关注的地址']].forEach(function (group) {
+      var amounts = flow[group[0]] || [0, 0, 0, 0], inRound = (round.positions || []).filter(function (position) { return position.group === group[0]; }).length;
+      box.appendChild(block(group[1] + '买入', group[2], amounts[0], amounts[1], 'Up ' + fmt.compact(amounts[0]), 'Down ' + fmt.compact(amounts[1]),
+        inRound ? inRound + ' 个在场' + (amounts[2] + amounts[3] ? ' · 卖出 ' + fmt.compact(amounts[2] + amounts[3]) : '') : '这一轮还没出手'));
+    });
+    box.appendChild(ui.legend([{ cls: 'bg-up', label: 'Up / 看涨' }, { cls: 'bg-down', label: 'Down / 看跌' }]));
+  }
+
+  function positionColumns(win) {
+    function bought(amount, shares) {
+      return amount ? h('span', null, fmt.usd(amount), shares > 0 ? h('small', { class: 'muted' }, ' @' + fmt.price(amount / shares, 3)) : null) : h('span', { class: 'muted' }, '–');
+    }
+    var list = [
+      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (p) { return h('span', { class: 'addr-row' }, ui.address(p.address), groupChip(p.group)); } },
+      { key: 'net', title: '净持仓', align: 'left', cls: 'left', tip: '手里 Up 和 Down 的份额相抵以后', cell: function (p) {
+        var net = p.sharesA - p.sharesB;
+        return Math.abs(net) < PB.MICRO ? h('span', { class: 'muted' }, '两边持平') : ui.side(net > 0 ? 0 : 1, (net > 0 ? 'Up ' : 'Down ') + fmt.usd(Math.abs(net), 0) + ' 份');
+      } },
+      { key: 'buyA', title: '买入 Up', tip: '金额 @ 平均价格', cell: function (p) { return bought(p.buyA, p.buySharesA); } },
+      { key: 'buyB', title: '买入 Down', tip: '金额 @ 平均价格', cell: function (p) { return bought(p.buyB, p.buySharesB); } },
+      { key: 'sell', title: '卖出', cell: function (p) { return p.sellA + p.sellB ? fmt.usd(p.sellA + p.sellB) : h('span', { class: 'muted' }, '–'); } }
+    ];
+    if (win == null) {
+      list.push({ key: 'ifUp', title: '若 Up 赢', tip: '按现在的持仓, 如果这一轮收涨, 这一轮的盈亏', cell: function (p) { return ui.pnl(p.cash + p.sharesA); } });
+      list.push({ key: 'ifDown', title: '若 Down 赢', tip: '按现在的持仓, 如果这一轮收跌, 这一轮的盈亏', cell: function (p) { return ui.pnl(p.cash + p.sharesB); } });
+    } else {
+      list.push({ key: 'pnl', title: '这一轮盈亏', cell: function (p) {
+        return ui.pnl(p.cash + (win === 0 ? p.sharesA : win === 1 ? p.sharesB : (p.sharesA + p.sharesB) / 2));
+      } });
+    }
+    list.push({ key: 'fills', title: '笔数', cell: function (p) { return fmt.int(p.fills); } });
+    list.push({ key: 'last', title: '最近一笔', tip: '最后一笔成交在开盘后多久', cell: function (p) { return moment(p.last); } });
+    return list;
+  }
+
+  function drawPositions(round) {
+    var box = PB.clear(parts.positions), positions = round.positions || [];
+    PB.data.wantNames(positions.map(function (position) { return position.address; }));
+    if (!positions.length) {
+      box.appendChild(ui.empty('观察的地址和聪明钱这一轮都还没出手', PB.watch.items.length ? '' : '观察列表还是空的: 到排行榜里点地址前面的 ☆ 加几个进来。'));
+      return;
+    }
+    box.appendChild(ui.table({ columns: positionColumns(round.win), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));
+  }
+
+  function drawFills(round) {
+    var box = PB.clear(parts.fills), big = PB.meta.bigFill * PB.MICRO;
+    var fills = (round.fills || []).filter(function (fill) {
+      if (state.fills === 'watch') return fill.group === 'watch';
+      if (state.fills === 'smart') return fill.group === 'smart';
+      if (state.fills === 'big') return fill.usd >= big;
+      return true;
+    });
+    if (!fills.length) { box.appendChild(ui.empty('还没有成交', '这里只列观察的地址、聪明钱, 以及单笔 ' + fmt.int(PB.meta.bigFill) + ' USDT 以上的大单。')); return; }
+    var list = h('div', { class: 'fills' });
+    fills.slice(0, 80).forEach(function (fill) {
+      var name = PB.nameOf(fill.address) || fmt.short(fill.address);
+      list.appendChild(h('div', { class: 'fill-row' },
+        h('span', { class: 'num muted' }, moment(fill.t)),
+        h('span', { class: 'what' },
+          groupChip(fill.group, fill.usd >= big), ' ',
+          PB.link('/address/' + fill.address, { class: 'link', title: fill.address }, name), ' ',
+          h('span', { class: fill.buy ? '' : 'muted' }, fill.buy ? '买入 ' : '卖出 '), ui.side(fill.side), ' ',
+          h('span', { class: 'num' }, fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 3)),
+          fill.maker ? h('span', { class: 'muted', title: '挂单成交' }, ' · 挂单') : null),
+        h('b', { class: 'num' }, fmt.usd(fill.usd))));
+    });
+    box.appendChild(list);
+  }
+
+  function drawPrev(data) {
+    var box = PB.clear(parts.prev), prev = data.prev, offset = PB.meta.utcOffset || 0;
+    if (!prev) {
+      var before = data.round ? data.round.start - (data.interval || PB.meta.interval) : null;
+      box.appendChild(h('p', { class: 'note' }, '这个页面开着的时候, 上一轮里观察的地址和聪明钱的结果会列在这里。',
+        before ? PB.link('/round/' + before, { class: 'link' }, '去看 ' + fmt.clock(before, offset) + ' 那一轮(结算后约一分钟可看)→') : null));
+      return;
+    }
+    var title = fmt.clock(prev.start, offset) + '–' + fmt.clock(prev.end, offset);
+    box.appendChild(h('div', { class: 'card-head' },
+      h('span', null, title + ' ', prev.win == null ? h('span', { class: 'muted' }, '等待结算') : ui.side(prev.win, (prev.win === 0 ? 'Up' : prev.win === 1 ? 'Down' : '平局') + (prev.win === 2 ? '' : ' 赢'))),
+      PB.link('/round/' + prev.start, { class: 'link' }, '看这一轮的全部地址 →')));
+    var positions = prev.positions || [];
+    if (!positions.length) { box.appendChild(h('p', { class: 'note' }, '观察的地址和聪明钱上一轮没有参与。')); return; }
+    box.appendChild(ui.table({ columns: positionColumns(prev.win == null ? null : prev.win), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));
+  }
+
+  function drawSmart(data) {
+    var smart = data.smart || [], key = smart.map(function (item) { return item.address + item.pnl; }).join('|');
+    if (key === state.smartKey && parts.smart.firstChild) return;
+    state.smartKey = key;
+    var box = PB.clear(parts.smart);
+    if (!smart.length) { box.appendChild(h('p', { class: 'note' }, '昨天和今天还没有足够的已结算数据, 暂时选不出聪明钱。')); return; }
+    PB.data.wantNames(smart.map(function (item) { return item.address; }));
+    box.appendChild(ui.table({
+      columns: [
+        { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
+        { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
+        { key: 'pnl', title: '两天合计盈利', cell: function (item) { return ui.pnl(item.pnl); } },
+        { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } }
+      ],
+      rows: smart, onRow: function (item) { PB.go('/address/' + item.address); }
+    }));
+  }
+
+  function fill(data) {
+    latest = data;
+    var chip = parts.chip;
+    if (!data) { chip.className = 'chip bad'; parts.stamp.textContent = '连不上看板服务, 正在重试…'; return; }
+    chip.className = 'chip ' + (data.error ? 'bad' : 'ok');
+    parts.stamp.textContent = data.error || '正在更新';
+    var round = data.round;
+    if (!round || !round.primed) {
+      if (!parts.hero.firstChild || !round) PB.clear(parts.hero).appendChild(ui.empty('正在连接实时数据…', data.error || '第一次要把这一轮已有的成交都拉下来, 稍等几秒。'));
+      if (!round) return;
+    }
+    var interval = data.interval || PB.meta.interval;
+    if (round.primed) drawHero(data);
+    drawChart(round, interval);
+    drawFlows(round, data);
+    drawPositions(round);
+    drawFills(round);
+    drawPrev(data);
+    drawSmart(data);
+    PB.charts.flush();
+    tick();
+  }
+
+  PB.on('live', function (data) {
+    if (!parts || !parts.box.isConnected) return;
+    if (document.querySelector('.popover, .modal-back')) { latest = data || latest; return; }    // 开着浮层时先不重画
+    fill(data);
+  });
+  PB.on('names', function () { if (parts && parts.box.isConnected && latest) { state.smartKey = ''; fill(latest); } });
+
+  PB.views.live = {
+    title: '实时监控',
+    wantsLive: true,
+    ownsRefresh: true,
+    load: function () {
+      if (!PB.meta.online) return Promise.resolve(null);
+      return PB.source.live().then(function (data) { PB.liveData = data; return data; });
+    },
+    draw: function (root, data) {
+      if (!PB.meta.online || !data || data.enabled === false) {
+        parts = null;
+        root.appendChild(h('div', { class: 'card' }, ui.empty('这里没有实时监控',
+          PB.meta.snapshot ? '快照是离线文件。要盯正在进行的轮次, 请在电脑上运行 predict_web.py。' : '需要 API Key 才能盯正在进行的轮次: 设置 PREDICT_API_KEY 后重新启动看板。')));
+        return;
+      }
+      state.chartKey = '';
+      state.smartKey = '';
+      parts = {
+        box: h('div', { class: 'stack' }),
+        chip: h('span', { class: 'chip ok' }), stamp: h('span', null, '正在更新'),
+        hero: h('section', { class: 'card' }), chart: h('div'), flows: h('div'), positions: h('div'), fills: h('div'), prev: h('div'), smart: h('div'),
+        clock: h('b'), bar: h('i')
+      };
+      parts.chip.appendChild(h('span', { class: 'pulse' }));
+      parts.chip.appendChild(parts.stamp);
+      root.appendChild(h('div', { class: 'page-head' },
+        h('div', null, h('h1', null, '实时监控'),
+          h('div', { class: 'sub' }, '盯着正在进行的这一轮, 每几秒更新一次 · 观察列表里的地址和聪明钱会单独列出来')),
+        h('div', { class: 'addr-row' }, parts.chip,
+          h('span', { class: 'note' }, PB.settings.alerts ? '下单提醒: 已开启' : '想在观察的地址下单时收到提示, 到右上角"设置"里打开'))));
+      root.appendChild(parts.box);
+      parts.box.appendChild(parts.hero);
+      parts.box.appendChild(h('div', { class: 'cols-main' },
+        ui.card('Up 的价格走势', '每 5 秒一个点, 是这段时间里的成交均价; 可以当成"市场认为收涨的概率"', parts.chart),
+        ui.card('钱往哪边走', '这一轮到现在为止(USDT)', parts.flows)));
+      var tabs = h('div');
+      function drawTabs() {
+        PB.clear(tabs).appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '观察' }, { value: 'smart', label: '聪明钱' }, { value: 'big', label: '大单' }],
+          state.fills, function (value) { state.fills = value; drawTabs(); if (latest && latest.round) drawFills(latest.round); }, '筛选成交'));
+      }
+      drawTabs();
+      parts.box.appendChild(ui.card('它们这一轮的持仓', '观察的地址和聪明钱 · "若 Up 赢 / 若 Down 赢"是按现在的持仓算的这一轮盈亏 · 点一行看这个地址', parts.positions));
+      parts.box.appendChild(h('div', { class: 'cols-2' },
+        h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, '成交动态'), tabs), parts.fills),
+        ui.card('上一轮', '', parts.prev)));
+      parts.box.appendChild(h('section', { class: 'card' }, h('details', { class: 'help' },
+        h('summary', null, '聪明钱名单'),
+        h('p', { class: 'note', style: { margin: '8px 0' } }, '昨天和今天合计盈利最多的地址(至少参与 3 轮), 每结算一轮自动更新。它们只是最近赚得多, 不代表之后还会赚。'),
+        parts.smart)));
+      fill(data);
+      if (!timer) timer = setInterval(tick, 1000);
+    }
+  };
+})();

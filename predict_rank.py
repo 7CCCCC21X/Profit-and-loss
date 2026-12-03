@@ -44,7 +44,7 @@ import predict_pnl as pp
 
 DEFAULT_TOP = 20
 DEFAULT_WORKERS = 8
-CACHE_VERSION = 2          # 计算方法或存储格式变了就加 1, 旧缓存会自动重算
+CACHE_VERSION = 3          # 计算方法或存储格式变了就加 1, 旧缓存会自动重算
 SETTLE_MARGIN = 120        # 一轮结束后至少过这么多秒才去拉, 等结算和接口入库
 MISSING_AFTER = 3600       # 结束这么久之后还查不到的轮次, 认定为不存在并记入缓存
 SERIES_INFO_TTL = 86400    # 系列信息(轮长、返佣比例)缓存多久
@@ -55,16 +55,107 @@ SETTLED = "settled"        # 已结算, 结果已定, 可以缓存
 OPEN = "open"              # 已结束但还没结算, 下次再拉
 MISSING = "missing"        # 这个时间点没有这一轮
 
-# 缓存里每个地址在一轮中的数据, 顺序即存储顺序。buy + sell = volume
-FIELDS = ("pnl", "volume", "maker_volume", "fees", "rebates", "fills", "buy", "sell")
+# 买入金额按入场时间分成几段: 开盘前 + 把一轮均分成 5 段(5 分钟市场就是每分钟一段)
+PHASES = 6
+# 每一轮的价格走势分成几格: 开盘前 + 把一轮均分成 10 格(5 分钟市场就是每 30 秒一格)
+PATH_BUCKETS = 11
+
+# 缓存里每个地址在一轮中的数据, 顺序即存储顺序。金额、份额都是百万分之一的整数。
+# a / b 是这一轮的两个方向(按 indexSet 从小到大, 涨跌市场里 a = Up, b = Down)。
+FIELDS = (
+    "pnl", "maker_volume", "fees", "rebates", "fills",
+    "buy_a", "buy_shares_a", "sell_a", "sell_shares_a",       # 方向 a: 买入金额/份额, 卖出金额/份额
+    "buy_b", "buy_shares_b", "sell_b", "sell_shares_b",       # 方向 b
+    "t_first", "t_last",                                      # 首笔、末笔成交距开盘的秒数(开盘前为负)
+    "buy_pre", "buy_p1", "buy_p2", "buy_p3", "buy_p4", "buy_p5",   # 各时间段的买入金额
+)
+F = {name: index for index, name in enumerate(FIELDS)}
+
+# 一个地址在若干轮里的合计(排行榜的一行)。前 7 个是按轮次数出来的, 后面的直接把 FIELDS 里
+# 同名的两段(挂单成交额 ~ 各方向买卖, 各时间段买入金额)逐项相加。
+_SUM_HEAD = (
+    "pnl", "rounds", "wins", "losses",
+    "gain",                      # 盈利轮次的盈利合计(亏损合计 = gain - pnl), 用来算盈亏比
+    "dir_rounds", "dir_wins",    # 有净方向且分出涨跌的轮数, 其中净方向押对的轮数
+)
+_BODY = (F["maker_volume"], F["sell_shares_b"] + 1)    # FIELDS 里要逐项相加的第一段
+_TAIL = (F["buy_pre"], F["buy_p5"] + 1)                # 第二段
+SUM_FIELDS = _SUM_HEAD + FIELDS[_BODY[0]:_BODY[1]] + FIELDS[_TAIL[0]:_TAIL[1]]
+S = {name: index for index, name in enumerate(SUM_FIELDS)}
+_SUM_BODY = (len(_SUM_HEAD), len(_SUM_HEAD) + _BODY[1] - _BODY[0])
+_SUM_TAIL = (_SUM_BODY[1], len(SUM_FIELDS))
 
 
 def micro(value: Decimal) -> int:
     return int((value * MICRO).to_integral_value(rounding=ROUND_HALF_EVEN))
 
 
+def record_buy(values: Sequence[int]) -> int:
+    """一条 FIELDS 记录里的买入额。"""
+    return values[F["buy_a"]] + values[F["buy_b"]]
+
+
+def record_sell(values: Sequence[int]) -> int:
+    return values[F["sell_a"]] + values[F["sell_b"]]
+
+
+def record_volume(values: Sequence[int]) -> int:
+    """成交额 = 买入额 + 卖出额。"""
+    return record_buy(values) + record_sell(values)
+
+
 def from_micro(value: int) -> Decimal:
     return Decimal(value) / MICRO
+
+
+_BSA, _SSA, _BSB, _SSB = F["buy_shares_a"], F["sell_shares_a"], F["buy_shares_b"], F["sell_shares_b"]
+
+
+def exposure(values: Sequence[int]) -> int:
+    """一条 FIELDS 记录的净方向: 正数 = 净买入方向 a(Up), 负数 = 方向 b(Down), 0 = 两边一样多。
+
+    拆分得到的份额不在成交里, 所以拆分后卖出 Up 的做市地址这里是负数 —— 实际上也确实相当于看跌。
+    """
+    return (values[_BSA] - values[_SSA]) - (values[_BSB] - values[_SSB])
+
+
+def add_record(total: List[int], values: Sequence[int], win: Optional[int] = None) -> None:
+    """把一个地址一轮的 FIELDS 记录累加进它的 SUM_FIELDS 合计。win 是这一轮的结果(0 = a 胜, 1 = b 胜)。
+
+    total 可以比 SUM_FIELDS 长, 多出来的位置留给调用方自己用。一天有二三十万条记录, 所以写得比较紧凑。
+    """
+    pnl = values[0]
+    total[0] += pnl
+    total[1] += 1
+    if pnl > 0:
+        total[2] += 1
+        total[4] += pnl
+    elif pnl < 0:
+        total[3] += 1
+    if win == 0 or win == 1:
+        lean = (values[_BSA] - values[_SSA]) - (values[_BSB] - values[_SSB])
+        if lean:
+            total[5] += 1
+            if (lean > 0) == (win == 0):
+                total[6] += 1
+    begin, end = _SUM_BODY
+    total[begin:end] = map(int.__add__, total[begin:end], values[_BODY[0]:_BODY[1]])
+    begin, end = _SUM_TAIL
+    total[begin:end] = map(int.__add__, total[begin:end], values[_TAIL[0]:_TAIL[1]])
+
+
+def merge_totals(total: List[int], other: Sequence[int]) -> None:
+    """把另一份 SUM_FIELDS 合计(比如另一天的)加进来。"""
+    width = len(SUM_FIELDS)
+    total[:width] = map(int.__add__, total[:width], other[:width])
+
+
+def total_buy(total: Sequence[int]) -> int:
+    return total[S["buy_a"]] + total[S["buy_b"]]
+
+
+def total_sell(total: Sequence[int]) -> int:
+    return total[S["sell_a"]] + total[S["sell_b"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -79,10 +170,196 @@ class RoundResult:
     result: str = ""                             # Up / Down / 平局
     events: int = 0                              # 成交事件数
     stats: Dict[str, List[int]] = dataclasses.field(default_factory=dict)  # 地址 -> FIELDS 对应的数值
+    # 这一轮本身的信息: outcomes(两个方向的名字)、win(0 = a 胜, 1 = b 胜, 2 = 平局)、
+    # startPrice / endPrice(标的开盘、收盘价)、volume / fees(全场成交额、手续费)、
+    # buy / shares(两个方向各买入的金额、份额)、path / flow(各时间格里方向 a 的成交均价、成交额)、
+    # best / worst(盈亏最多的地址)
+    meta: Dict[str, Any] = dataclasses.field(default_factory=dict)
 
     @property
     def slug(self) -> str:
         return f"{self.series}-{self.start}"
+
+
+_EPOCH = dt.datetime(1970, 1, 1)
+
+
+def event_seconds(value: Any) -> float:
+    """成交时间串(2026-12-03T02:14:52.000Z) -> Unix 秒。每笔成交都要算, 所以先走快的写法。"""
+    text = str(value)
+    try:
+        if text.endswith("Z"):
+            return (dt.datetime.fromisoformat(text[:-1]) - _EPOCH).total_seconds()
+    except ValueError:
+        pass
+    return pp.parse_time(text).timestamp()
+
+
+class Activity:
+    """一个地址在一轮里怎么交易的: 分方向的买卖金额和份额、首末成交时间、买入金额的时间分布。"""
+
+    __slots__ = ("usd", "shares", "first", "last", "phases")
+
+    def __init__(self) -> None:
+        self.usd: Dict[Tuple[int, bool], Decimal] = {}      # (方向 indexSet, 是否买入) -> USDT
+        self.shares: Dict[Tuple[int, bool], Decimal] = {}   # (方向 indexSet, 是否买入) -> 份额
+        self.first: Optional[float] = None                  # 首笔、末笔成交距开盘的秒数
+        self.last: Optional[float] = None
+        self.phases: List[Decimal] = [pp.ZERO] * PHASES
+
+    def add(self, index: int, buying: bool, usd: Decimal, shares: Decimal, offset: float, interval: int) -> None:
+        key = (index, buying)
+        self.usd[key] = self.usd.get(key, pp.ZERO) + usd
+        self.shares[key] = self.shares.get(key, pp.ZERO) + shares
+        if self.first is None or offset < self.first:
+            self.first = offset
+        if self.last is None or offset > self.last:
+            self.last = offset
+        if buying:
+            self.phases[phase_of(offset, interval)] += usd
+
+
+def phase_of(offset: float, interval: int, phases: int = PHASES) -> int:
+    """成交距开盘 offset 秒, 落在第几个时间段: 0 = 开盘前, 1..5 = 一轮的五等分(收盘后入账的算最后一段)。"""
+    if offset < 0:
+        return 0
+    return min(phases - 1, 1 + int(offset * (phases - 1) // max(interval, 1)))
+
+
+class RoundBook:
+    """一轮的账: 把成交事件逐条记到每个签名地址头上。
+
+    可以一次喂完(统计已结束的轮次), 也可以边拉边喂(实时监控正在进行的轮次)。
+    记账逻辑与 predict_pnl.py 完全相同, 只是这里对事件里的每一个地址都记。
+    """
+
+    def __init__(self, start: int, rebate_rate: Decimal, interval: int = 300) -> None:
+        self.start = start
+        self.rebate_rate = rebate_rate
+        self.interval = interval
+        self.market: Optional[Dict[str, Any]] = None        # 第一条事件带的市场快照
+        self.books: Dict[str, pp.RoundPnl] = {}             # 小写地址 -> 账本
+        self.activity: Dict[str, Activity] = {}
+        self.maker_volume: Dict[str, Decimal] = {}
+        self.spelling: Dict[str, str] = {}                  # 小写地址 -> 原始写法
+        self.seen: set = set()
+        # 价格走势: 每一格里成交了多少份、折合方向 a 的价格 × 份额、吃单一侧的成交额
+        self.path_shares: List[Decimal] = [pp.ZERO] * PATH_BUCKETS
+        self.path_value: List[Decimal] = [pp.ZERO] * PATH_BUCKETS
+        self.path_volume: List[Decimal] = [pp.ZERO] * PATH_BUCKETS
+        self._side_a: Optional[int] = None
+        self._when = dt.datetime.fromtimestamp(0, dt.timezone.utc)  # RoundPnl 要的时间参数, 这里用不到
+
+    @property
+    def count(self) -> int:
+        return len(self.seen)
+
+    def sides(self) -> Tuple[int, int]:
+        """两个方向的 indexSet, 从小到大(涨跌市场里是 Up、Down)。"""
+        outcomes = sorted(int(o["indexSet"]) for o in (self.market or {}).get("outcomes") or []
+                          if o.get("indexSet") is not None)
+        if len(outcomes) != 2:
+            raise ValueError(f"{(self.market or {}).get('categorySlug') or '这一轮'} 不是两个方向的市场, 排行榜不支持")
+        return outcomes[0], outcomes[1]
+
+    def add(self, event: Mapping[str, Any]) -> bool:
+        """记一条成交事件; 重复的事件返回 False。"""
+        taker = event.get("taker") or {}
+        key = (
+            event.get("transactionHash"),
+            event.get("settlementId"),
+            taker.get("hash"),
+            event.get("executedAt"),
+            event.get("amountFilled"),
+        )
+        if key in self.seen:
+            return False
+        self.seen.add(key)
+        if self.market is None:
+            self.market = pp.slim_market(event.get("market") or {})
+        elif (event.get("market") or {}).get("id") != self.market["id"]:
+            # 涨跌系列每一轮只有一个市场; 万一不是, 宁可报错也不要把两个市场的份额混在一起算
+            raise ValueError(f"{self.market.get('categorySlug') or '这一轮'} 里有不止一个市场, 排行榜不支持这种系列")
+        makers = list(event.get("makers") or [])
+        fee_rate_bps = (event.get("market") or {}).get("feeRateBps")
+        rebates = pp.maker_rebates(taker, makers, fee_rate_bps, self.rebate_rate) if self.rebate_rate > 0 else []
+        offset = event_seconds(event.get("executedAt")) - self.start
+
+        notional = pp.taker_notional(taker, makers)
+        self._leg("taker", taker, offset, notional)
+        self._trace(taker, offset, notional)
+        for position, maker in enumerate(makers):
+            current = self._leg("maker", maker, offset, None)
+            if current is None:
+                continue
+            signer = str(maker["signer"]).lower()
+            notional = pp.from_wei(maker.get("amount")) * pp.from_wei(maker.get("price"))
+            self.maker_volume[signer] = self.maker_volume.get(signer, pp.ZERO) + notional
+            if rebates:
+                amount, taker_price = rebates[position]
+                if amount:
+                    current.apply_rebate(pp.fee_token(taker), int(taker["outcome"]["indexSet"]), amount, taker_price)
+        return True
+
+    def _leg(self, role: str, leg: Mapping[str, Any], offset: float, notional: Optional[Decimal]) -> Optional[pp.RoundPnl]:
+        signer = str(leg.get("signer") or "")
+        if not signer:
+            return None
+        key = signer.lower()
+        current = self.books.get(key)
+        if current is None:
+            current = self.books[key] = pp.RoundPnl(self.market)  # type: ignore[arg-type]
+            self.activity[key] = Activity()
+            self.spelling[key] = signer
+        current.apply_fill(role, leg, self._when, notional)
+        shares = pp.from_wei(leg.get("amount"))
+        if notional is None:
+            notional = shares * pp.from_wei(leg.get("price"))
+        buying = str(leg.get("quoteType") or "").lower() == "bid"
+        self.activity[key].add(int(leg["outcome"]["indexSet"]), buying, notional, shares, offset, self.interval)
+        return current
+
+    def _trace(self, taker: Mapping[str, Any], offset: float, notional: Decimal) -> None:
+        """把这笔成交记进价格走势。买卖方向 b 的成交价是 p, 就相当于方向 a 的价格是 1 - p。"""
+        shares = pp.from_wei(taker.get("amount"))
+        index = (taker.get("outcome") or {}).get("indexSet")
+        if shares <= 0 or index is None:
+            return
+        if self._side_a is None:
+            try:
+                self._side_a = self.sides()[0]
+            except ValueError:
+                return
+        price = notional / shares
+        bucket = phase_of(offset, self.interval, PATH_BUCKETS)
+        self.path_shares[bucket] += shares
+        self.path_value[bucket] += (price if int(index) == self._side_a else 1 - price) * shares
+        self.path_volume[bucket] += notional
+
+    def price_path(self) -> List[Optional[float]]:
+        """每一格里方向 a(Up) 的成交均价; 没有成交的格子是 None。"""
+        return [round(float(value / shares), 4) if shares > 0 else None
+                for value, shares in zip(self.path_value, self.path_shares)]
+
+    def record(self, address: str, sides: Tuple[int, int]) -> List[int]:
+        """某个地址(小写)在这一轮的数据, 顺序见 FIELDS; sides 是 self.sides() 的结果。"""
+        book = self.books[address]
+        act = self.activity[address]
+        values = [
+            micro(book.pnl or pp.ZERO),
+            micro(self.maker_volume.get(address, pp.ZERO)),
+            micro(book.fees),
+            micro(book.rebates),
+            book.fills,
+        ]
+        for index in sides:
+            for buying in (True, False):
+                values.append(micro(act.usd.get((index, buying), pp.ZERO)))
+                values.append(micro(act.shares.get((index, buying), pp.ZERO)))
+        values.append(int(round(act.first or 0)))
+        values.append(int(round(act.last or 0)))
+        values.extend(micro(amount) for amount in act.phases)
+        return values
 
 
 def settle_events(
@@ -93,67 +370,22 @@ def settle_events(
 
     返回 (市场快照, 地址 -> 账本, 地址 -> 挂单成交额, 小写地址 -> 原始写法, 事件数)。
     成交按时间倒序返回, 所以第一条事件带的市场快照最新, 只用它来判断是否已结算。
-    记账逻辑与 predict_pnl.py 完全相同, 只是这里对事件里的每一个地址都记。
     """
-    market: Optional[Dict[str, Any]] = None
-    books: Dict[str, pp.RoundPnl] = {}
-    maker_volume: Dict[str, Decimal] = {}
-    spelling: Dict[str, str] = {}
-    seen = set()
-    when = dt.datetime.fromtimestamp(0, dt.timezone.utc)  # 这里用不到成交时间
-
-    def book_for(leg: Mapping[str, Any]) -> Optional[pp.RoundPnl]:
-        signer = str(leg.get("signer") or "")
-        if not signer:
-            return None
-        key = signer.lower()
-        current = books.get(key)
-        if current is None:
-            current = books[key] = pp.RoundPnl(market)  # type: ignore[arg-type]
-            spelling[key] = signer
-        return current
-
+    book = RoundBook(0, rebate_rate)
     for event in events:
-        taker = event.get("taker") or {}
-        key = (
-            event.get("transactionHash"),
-            event.get("settlementId"),
-            taker.get("hash"),
-            event.get("executedAt"),
-            event.get("amountFilled"),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        if market is None:
-            market = pp.slim_market(event.get("market") or {})
-        elif (event.get("market") or {}).get("id") != market["id"]:
-            # 涨跌系列每一轮只有一个市场; 万一不是, 宁可报错也不要把两个市场的份额混在一起算
-            raise ValueError(f"{market.get('categorySlug') or '这一轮'} 里有不止一个市场, 排行榜不支持这种系列")
-        makers = list(event.get("makers") or [])
-        fee_rate_bps = (event.get("market") or {}).get("feeRateBps")
-        rebates = pp.maker_rebates(taker, makers, fee_rate_bps, rebate_rate) if rebate_rate > 0 else []
-
-        current = book_for(taker)
-        if current is not None:
-            current.apply_fill("taker", taker, when, pp.taker_notional(taker, makers))
-        for position, maker in enumerate(makers):
-            current = book_for(maker)
-            if current is None:
-                continue
-            current.apply_fill("maker", maker, when)
-            signer = str(maker["signer"]).lower()
-            notional = pp.from_wei(maker.get("amount")) * pp.from_wei(maker.get("price"))
-            maker_volume[signer] = maker_volume.get(signer, pp.ZERO) + notional
-            if rebates:
-                amount, taker_price = rebates[position]
-                if amount:
-                    current.apply_rebate(pp.fee_token(taker), int(taker["outcome"]["indexSet"]), amount, taker_price)
-    return market, books, maker_volume, spelling, len(seen)
+        book.add(event)
+    return book.market, book.books, book.maker_volume, book.spelling, book.count
 
 
 class Cancelled(Exception):
     """拉取被中止(用户中断或其他轮次出了无法继续的错误)。"""
+
+
+def _price(value: Any) -> Optional[float]:
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def fetch_round(
@@ -162,6 +394,7 @@ def fetch_round(
     start: int,
     rebate_rate: Decimal,
     stop: Optional[threading.Event] = None,
+    interval: int = 300,
 ) -> RoundResult:
     """拉取一轮的全部成交并算出每个地址的盈亏。
 
@@ -169,14 +402,13 @@ def fetch_round(
     正好兑回 1 USDT), 所以不需要逐个地址去查。
     """
     slug = f"{series}-{start}"
+    book = RoundBook(start, rebate_rate, interval)
+    for event in client.paginate("/orders/matches", {"categoryId": slug}):
+        if stop is not None and stop.is_set():
+            raise Cancelled(slug)
+        book.add(event)
 
-    def events() -> Iterable[Mapping[str, Any]]:
-        for event in client.paginate("/orders/matches", {"categoryId": slug}):
-            if stop is not None and stop.is_set():
-                raise Cancelled(slug)
-            yield event
-
-    market, books, maker_volume, spelling, count = settle_events(events(), rebate_rate)
+    market = book.market
     if market is None:  # 没有任何成交: 可能是这一轮不存在, 也可能只是没人交易
         try:
             category = client.get(f"/categories/{slug}").get("data") or {}
@@ -187,39 +419,61 @@ def fetch_round(
         markets = category.get("markets") or []
         if not markets:
             return RoundResult(series, start, MISSING)
-        market = pp.slim_market(markets[0])
+        market = book.market = pp.slim_market(markets[0])
 
     market_id = int(market["id"]) if market.get("id") is not None else None
-    if pp.outcome_payouts(market) is None:
-        return RoundResult(series, start, OPEN, market_id, events=count)
+    payouts = pp.outcome_payouts(market)
+    if payouts is None:
+        return RoundResult(series, start, OPEN, market_id, events=book.count)
 
-    stats: Dict[str, List[int]] = {}
-    for address, book in books.items():
-        stats[spelling[address]] = [
-            micro(book.pnl or pp.ZERO),
-            micro(book.volume),
-            micro(maker_volume.get(address, pp.ZERO)),
-            micro(book.fees),
-            micro(book.rebates),
-            book.fills,
-            micro(book.buy_cost),
-            micro(book.sell_proceeds),
-        ]
+    sides = side_a, side_b = book.sides()
+    names = {int(o["indexSet"]): str(o.get("name") or "") for o in market.get("outcomes") or []
+             if o.get("indexSet") is not None}
+    stats = {book.spelling[address]: book.record(address, sides) for address in book.books}
+    won_a, won_b = payouts.get(side_a, pp.ZERO) > 0, payouts.get(side_b, pp.ZERO) > 0
+    meta: Dict[str, Any] = {
+        "outcomes": [names.get(side_a, ""), names.get(side_b, "")],
+        "win": 2 if won_a == won_b else (0 if won_a else 1),
+        "startPrice": _price(market.get("startPrice")),
+        "endPrice": _price(market.get("endPrice")),
+        "volume": sum(record_volume(values) - values[F["maker_volume"]] for values in stats.values()),
+        "fees": sum(values[F["fees"]] for values in stats.values()),
+        # 全场在两个方向上各买了多少钱、多少份: 能看出资金往哪边押, 以及这一轮的平均成交价
+        "buy": [sum(values[F["buy_a"]] for values in stats.values()),
+                sum(values[F["buy_b"]] for values in stats.values())],
+        "shares": [sum(values[F["buy_shares_a"]] for values in stats.values()),
+                   sum(values[F["buy_shares_b"]] for values in stats.values())],
+        # 价格走势: 开盘前 + 十等分, 每格里方向 a 的成交均价和成交额
+        "path": book.price_path(),
+        "flow": [micro(amount) for amount in book.path_volume],
+    }
+    if stats:
+        best = max(stats.items(), key=lambda item: (item[1][0], item[0]))
+        worst = min(stats.items(), key=lambda item: (item[1][0], item[0]))
+        meta["best"] = [best[0], best[1][0]]
+        meta["worst"] = [worst[0], worst[1][0]]
     result = pp.RoundPnl(market).result
-    return RoundResult(series, start, SETTLED, market_id, result, count, stats)
+    return RoundResult(series, start, SETTLED, market_id, result, book.count, stats, meta)
 
 
 # --------------------------------------------------------------------------- #
 # 本地缓存
 # --------------------------------------------------------------------------- #
 class Cache:
-    """SQLite 缓存: 每一轮的结果存一行, 地址明细压缩后放在 data 里。只在主线程里使用。"""
+    """SQLite 缓存: 每一轮的结果存一行, 地址明细压缩后放在 data 里。
+
+    所有方法都加了锁, 网页服务的多个线程可以共用同一个实例。
+    """
 
     def __init__(self, path: str) -> None:
         self.path = path
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(rounds)")}
+        if columns and "meta" not in columns:
+            self.db.execute("DROP TABLE rounds")     # 早期版本的表, 里面的数据新代码都用不了
         self.db.executescript(
             """
             CREATE TABLE IF NOT EXISTS rounds (
@@ -233,6 +487,7 @@ class Cache:
                 accounts INTEGER NOT NULL,
                 fetched_at INTEGER NOT NULL,
                 data BLOB NOT NULL,
+                meta TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY (series, start)
             );
             CREATE TABLE IF NOT EXISTS series_info (
@@ -247,6 +502,14 @@ class Cache:
                 name TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS days (
+                series TEXT NOT NULL,
+                first INTEGER NOT NULL,
+                last INTEGER NOT NULL,
+                signature TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                PRIMARY KEY (series, first, last)
+            );
             """
         )
         # 旧版本算出来的轮次缺少现在要用的字段, 读不了, 留着只占地方; 用到时会重新拉取
@@ -254,84 +517,188 @@ class Cache:
         self.db.commit()
 
     def close(self) -> None:
-        self.db.close()
+        with self.lock:
+            self.db.close()
 
     # -- 轮次 --------------------------------------------------------------- #
     def save_round(self, result: RoundResult, now: float) -> None:
         blob = zlib.compress(json.dumps(result.stats, separators=(",", ":")).encode("utf-8"), 6)
-        self.db.execute(
-            "INSERT OR REPLACE INTO rounds VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (result.series, result.start, CACHE_VERSION, result.state, result.market_id, result.result,
-             result.events, len(result.stats), int(now), blob),
-        )
-        self.db.commit()
+        meta = json.dumps(result.meta, separators=(",", ":"), ensure_ascii=False)
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO rounds (series, start, version, state, market_id, result, events, accounts,"
+                " fetched_at, data, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (result.series, result.start, CACHE_VERSION, result.state, result.market_id, result.result,
+                 result.events, len(result.stats), int(now), blob, meta),
+            )
+            self.db.commit()
 
-    def iter_rounds(self, series: str, starts: Sequence[int]) -> Iterable[RoundResult]:
-        """逐个读出这些开始时间里已缓存的轮次(版本不符的当作没有), 按时间先后。
+    def raw_rounds(self, series: str, starts: Sequence[int], with_data: bool = True) -> List[Tuple[Any, ...]]:
+        """这些开始时间里已缓存的轮次(版本不符的当作没有), 按时间先后。
 
-        一轮有上千个地址, 多天合计时轮次很多, 所以逐个读、读完即汇总, 不一次全放进内存。
+        每行是 (start, state, market_id, result, events, accounts, meta 文本, 压缩的地址明细或 None)。
         """
         if not starts:
-            return
+            return []
         wanted = set(starts)
-        rows = self.db.execute(
-            "SELECT start, state, market_id, result, events, data FROM rounds "
-            "WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start",
-            (series, CACHE_VERSION, min(starts), max(starts)),
-        )
-        for start, state, market_id, result, events, blob in rows:
-            if start in wanted:
-                stats = json.loads(zlib.decompress(blob).decode("utf-8"))
-                yield RoundResult(series, start, state, market_id, result, events, stats)
+        column = "data" if with_data else "NULL"
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT start, state, market_id, result, events, accounts, meta, {column} FROM rounds "
+                "WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start",
+                (series, CACHE_VERSION, min(starts), max(starts)),
+            ).fetchall()
+        return [row for row in rows if row[0] in wanted]
+
+    def iter_rounds(self, series: str, starts: Sequence[int]) -> Iterable[RoundResult]:
+        """逐个读出这些开始时间里已缓存的轮次, 按时间先后。
+
+        一轮有上千个地址, 多天合计时轮次很多, 所以分批读、读完即汇总, 不一次全放进内存。
+        """
+        ordered = sorted(starts)
+        for position in range(0, len(ordered), 300):
+            for start, state, market_id, result, events, _, meta, blob in self.raw_rounds(
+                    series, ordered[position:position + 300]):
+                yield RoundResult(series, start, state, market_id, result, events,
+                                  decode_stats(blob), json.loads(meta))
 
     def load_rounds(self, series: str, starts: Sequence[int]) -> Dict[int, RoundResult]:
         return {result.start: result for result in self.iter_rounds(series, starts)}
 
     def cached_starts(self, series: str, starts: Sequence[int]) -> set:
-        if not starts:
-            return set()
-        rows = self.db.execute(
-            "SELECT start FROM rounds WHERE series = ? AND version = ? AND start BETWEEN ? AND ?",
-            (series, CACHE_VERSION, min(starts), max(starts)),
-        )
-        wanted = set(starts)
-        return {start for (start,) in rows if start in wanted}
+        return {row[0] for row in self.raw_rounds(series, starts, with_data=False)}
 
     def delete_rounds(self, series: str, starts: Sequence[int]) -> None:
-        self.db.executemany("DELETE FROM rounds WHERE series = ? AND start = ?", [(series, s) for s in starts])
-        self.db.commit()
+        with self.lock:
+            self.db.executemany("DELETE FROM rounds WHERE series = ? AND start = ?", [(series, s) for s in starts])
+            self.db.commit()
+
+    def span_stats(self, series: str, first: int, last: int) -> Tuple[int, int, int, int]:
+        """开始时间在 [first, last] 里的轮次: (已结算几轮, 确认不存在几轮, 最近一次写入的时间, 最大的写入序号)。
+
+        不读明细, 很快。写入序号见 round_stamps: 这四个数都没变, 就说明这一段缓存没有变过。
+        """
+        counts = {SETTLED: 0, MISSING: 0}
+        newest = serial = 0
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT state, COUNT(*), MAX(fetched_at), MAX(rowid) FROM rounds "
+                "WHERE series = ? AND version = ? AND start BETWEEN ? AND ? GROUP BY state",
+                (series, CACHE_VERSION, first, last),
+            ).fetchall()
+        for state, count, fetched, rowid in rows:
+            counts[state] = count
+            newest = max(newest, fetched or 0)
+            serial = max(serial, rowid or 0)
+        return counts[SETTLED], counts[MISSING], newest, serial
+
+    def round_stamps(self, series: str, first: int, last: int) -> Dict[int, Tuple[int, str, int]]:
+        """开始时间在 [first, last] 里已缓存的轮次: 开始时间 -> (写入序号, 状态, 写入时间)。
+
+        同一轮每重新写入一次, 写入序号都会变大(SQLite 的 rowid), 所以拿它判断"这一轮是不是被重拉过"。
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT start, rowid, state, fetched_at FROM rounds "
+                "WHERE series = ? AND version = ? AND start BETWEEN ? AND ?",
+                (series, CACHE_VERSION, first, last),
+            ).fetchall()
+        return {start: (rowid, state, fetched) for start, rowid, state, fetched in rows}
+
+    def settled_span(self, series: str) -> Optional[Tuple[int, int]]:
+        """缓存里最早和最晚一轮已结算轮次的开始时间; 一轮都没有时返回 None。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT MIN(start), MAX(start) FROM rounds WHERE series = ? AND version = ? AND state = ?",
+                (series, CACHE_VERSION, SETTLED),
+            ).fetchone()
+        return (row[0], row[1]) if row and row[0] is not None else None
+
+    # -- 整天的汇总(网页看板用) --------------------------------------------- #
+    def get_day(self, series: str, first: int, last: int) -> Optional[Tuple[str, bytes]]:
+        """某一天(第一轮和最后一轮的开始时间)存下来的汇总: (当时的数据签名, 内容)。"""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT signature, payload FROM days WHERE series = ? AND first = ? AND last = ?",
+                (series, first, last),
+            ).fetchone()
+        return (row[0], bytes(row[1])) if row else None
+
+    def save_day(self, series: str, first: int, last: int, signature: str, payload: bytes) -> None:
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO days VALUES (?, ?, ?, ?, ?)", (series, first, last, signature, payload)
+            )
+            self.db.commit()
 
     # -- 系列信息 ----------------------------------------------------------- #
     def get_series_info(self, series: str) -> Optional[Tuple[int, int, int, int]]:
         """返回 (轮长秒数, 对齐偏移, 返佣万分比, 保存时间)。"""
-        row = self.db.execute(
-            "SELECT interval, offset, rebate_bps, fetched_at FROM series_info WHERE series = ?", (series,)
-        ).fetchone()
+        with self.lock:
+            row = self.db.execute(
+                "SELECT interval, offset, rebate_bps, fetched_at FROM series_info WHERE series = ?", (series,)
+            ).fetchone()
         return tuple(row) if row else None  # type: ignore[return-value]
 
     def save_series_info(self, series: str, interval: int, offset: int, rebate_bps: int, now: float) -> None:
-        self.db.execute(
-            "INSERT OR REPLACE INTO series_info VALUES (?, ?, ?, ?, ?)", (series, interval, offset, rebate_bps, int(now))
-        )
-        self.db.commit()
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO series_info VALUES (?, ?, ?, ?, ?)",
+                (series, interval, offset, rebate_bps, int(now)),
+            )
+            self.db.commit()
 
     # -- 昵称 --------------------------------------------------------------- #
     def get_names(self, addresses: Sequence[str], now: float) -> Dict[str, str]:
         names: Dict[str, str] = {}
-        for address in addresses:
-            row = self.db.execute(
-                "SELECT name, fetched_at FROM names WHERE address = ?", (address.lower(),)
-            ).fetchone()
-            if row and now - row[1] < NAME_TTL:
-                names[address.lower()] = row[0]
+        with self.lock:
+            for address in addresses:
+                row = self.db.execute(
+                    "SELECT name, fetched_at FROM names WHERE address = ?", (address.lower(),)
+                ).fetchone()
+                if row and now - row[1] < NAME_TTL:
+                    names[address.lower()] = row[0]
         return names
 
+    def all_names(self) -> Dict[str, str]:
+        """缓存里所有查到过昵称的地址(小写) -> 昵称; 不管是否过期, 给看板显示用。"""
+        with self.lock:
+            return {address: name for address, name in self.db.execute("SELECT address, name FROM names") if name}
+
     def save_names(self, names: Mapping[str, str], now: float) -> None:
-        self.db.executemany(
-            "INSERT OR REPLACE INTO names VALUES (?, ?, ?)",
-            [(address.lower(), name, int(now)) for address, name in names.items()],
-        )
-        self.db.commit()
+        with self.lock:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO names VALUES (?, ?, ?)",
+                [(address.lower(), name, int(now)) for address, name in names.items()],
+            )
+            self.db.commit()
+
+
+def decode_stats(blob: Optional[bytes]) -> Dict[str, List[int]]:
+    return json.loads(zlib.decompress(blob).decode("utf-8")) if blob else {}
+
+
+def find_records(blob: bytes, addresses: Iterable[str]) -> Dict[str, List[int]]:
+    """从一轮的压缩明细里只取这些地址的记录, 返回 小写地址 -> 记录(这一轮没有成交的地址不在结果里)。
+
+    比整轮解析快得多: 解压后直接在字节串里找每个地址的键。
+    """
+    raw = zlib.decompress(blob)
+    lowered = raw.lower()
+    found: Dict[str, List[int]] = {}
+    for address in addresses:
+        key = address.lower()
+        needle = b'"' + key.encode("ascii", "ignore") + b'":['
+        position = lowered.find(needle)
+        if position >= 0:
+            begin = position + len(needle) - 1
+            found[key] = json.loads(raw[begin:raw.index(b"]", begin) + 1])
+    return found
+
+
+def find_record(blob: bytes, address: str) -> Optional[List[int]]:
+    """从一轮的压缩明细里只取某个地址的那条记录(不区分大小写), 没有则返回 None。"""
+    return find_records(blob, [address]).get(address.lower())
 
 
 # --------------------------------------------------------------------------- #
@@ -427,32 +794,55 @@ class Trader:
         return Decimal(self.maker_volume) / self.volume if self.volume else None
 
 
-def aggregate(results: Iterable[RoundResult]) -> Dict[str, Trader]:
-    """把若干轮的结果按地址(不区分大小写)加总。"""
-    traders: Dict[str, Trader] = {}
+def sum_rounds(
+    results: Iterable[RoundResult],
+    totals: Optional[Dict[str, List[int]]] = None,
+    spelling: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, List[int]], Dict[str, str]]:
+    """把若干轮的结果按地址(不区分大小写)加总。
+
+    返回 (小写地址 -> SUM_FIELDS 合计, 小写地址 -> 原始写法)。可以传入已有的合计接着加,
+    网页看板就是这样在新的一轮结算后只加这一轮, 而不用把当天重算一遍。
+    """
+    totals = {} if totals is None else totals
+    spelling = {} if spelling is None else spelling
+    width = len(SUM_FIELDS)
     for result in results:
         if result.state != SETTLED:
             continue
+        win = result.meta.get("win")
         for address, values in result.stats.items():
             key = address.lower()
-            trader = traders.get(key)
-            if trader is None:
-                trader = traders[key] = Trader(address)
-            pnl, volume, maker_volume, fees, rebates, fills, buy, sell = values
-            trader.pnl += pnl
-            trader.volume += volume
-            trader.buy += buy
-            trader.sell += sell
-            trader.maker_volume += maker_volume
-            trader.fees += fees
-            trader.rebates += rebates
-            trader.fills += fills
-            trader.rounds += 1
-            if pnl > 0:
-                trader.wins += 1
-            elif pnl < 0:
-                trader.losses += 1
-    return traders
+            total = totals.get(key)
+            if total is None:
+                total = totals[key] = [0] * width
+                spelling[key] = address
+            add_record(total, values, win)
+    return totals, spelling
+
+
+def trader_from_total(address: str, total: Sequence[int]) -> Trader:
+    buy, sell = total_buy(total), total_sell(total)
+    return Trader(
+        address=address,
+        pnl=total[S["pnl"]],
+        volume=buy + sell,
+        buy=buy,
+        sell=sell,
+        maker_volume=total[S["maker_volume"]],
+        fees=total[S["fees"]],
+        rebates=total[S["rebates"]],
+        fills=total[S["fills"]],
+        rounds=total[S["rounds"]],
+        wins=total[S["wins"]],
+        losses=total[S["losses"]],
+    )
+
+
+def aggregate(results: Iterable[RoundResult]) -> Dict[str, Trader]:
+    """把若干轮的结果按地址(不区分大小写)加总成排行榜的一行。"""
+    totals, spelling = sum_rounds(results)
+    return {key: trader_from_total(spelling[key], total) for key, total in totals.items()}
 
 
 def rank_traders(traders: Mapping[str, Trader]) -> List[Trader]:
@@ -718,6 +1108,110 @@ def load_series_info(client: Any, series: str) -> Tuple[int, int, int]:
     return interval, offset, rebate_bps
 
 
+@dataclasses.dataclass
+class SyncReport:
+    fetched: int = 0     # 新算出并存进缓存的轮数
+    failed: int = 0      # 拉取失败的轮数(下次再试)
+    open: int = 0        # 已结束但平台还没结算的轮数
+    absent: int = 0      # 查不到、但还没到认定"不存在"时限的轮数
+
+
+def sync_rounds(
+    cache: Cache,
+    api: Any,
+    series: str,
+    starts: Sequence[int],
+    interval: int,
+    rebate_rate: Decimal,
+    now_ts: float,
+    workers: int = DEFAULT_WORKERS,
+    log: Optional[Callable[[str], None]] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
+    stop: Optional[threading.Event] = None,
+) -> SyncReport:
+    """拉取这些轮次并存进缓存, 算完一轮存一轮(中途中断也不会白拉)。
+
+    stop 被置位时尽快停下并抛出 Cancelled; 401/403 说明 Key 有问题, 直接抛出。
+    """
+    report = SyncReport()
+    if not starts:
+        return report
+    began = time.monotonic()
+    halt = threading.Event()   # 让还在跑的线程停下: 出错、中断或外面要求停止时置位
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = {
+            pool.submit(fetch_round, api, series, start, rebate_rate, halt, interval): start
+            for start in starts
+        }
+        for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            start = futures[future]
+            try:
+                result = future.result()
+            except pp.ApiError as exc:
+                if exc.status in (401, 403):
+                    raise
+                report.failed += 1
+                if log:
+                    log(f"[注意] {series}-{start} 拉取失败: {exc}")
+                result = None
+            if result is None:
+                pass
+            elif result.state == SETTLED:
+                cache.save_round(result, now_ts)
+                report.fetched += 1
+            elif result.state == OPEN:
+                report.open += 1
+            elif start + interval + MISSING_AFTER <= now_ts:
+                cache.save_round(result, now_ts)   # 确定不存在, 记下来以后不用再查
+            else:
+                report.absent += 1
+            if progress:
+                progress(done, len(futures))
+            if log and (done % 10 == 0 or done == len(futures)):
+                elapsed = time.monotonic() - began
+                remaining = elapsed / done * (len(futures) - done)
+                log(f"  已完成 {done}/{len(futures)} 轮, 用时 {elapsed:.0f} 秒, 预计还需 {remaining:.0f} 秒")
+            if stop is not None and stop.is_set():
+                raise Cancelled(series)
+    finally:
+        halt.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+    return report
+
+
+def build_client(args: argparse.Namespace, workers: int) -> pp.PredictClient:
+    """按命令行参数建一个带限流的接口客户端; 主网没有 API Key 时报错。"""
+    base_url = args.base_url or (pp.TESTNET_URL if args.testnet else pp.MAINNET_URL)
+    api_key = args.api_key or os.environ.get("PREDICT_API_KEY")
+    if not api_key and base_url == pp.MAINNET_URL:
+        raise ValueError(
+            "缺少 API Key: 请设置环境变量 PREDICT_API_KEY(在 https://developers.predict.fun 申请); "
+            "只看已缓存的日期可以加 --offline"
+        )
+    throttle = Throttle(reserve=workers + 2)
+    return pp.PredictClient(base_url, api_key, transport=throttle.wrap(pp.urllib_transport))
+
+
+def series_settings(
+    cache: Cache,
+    series: str,
+    now_ts: float,
+    get_client: Optional[Callable[[], Any]],
+    refresh: bool = False,
+) -> Tuple[int, int, int]:
+    """(每轮秒数, 对齐偏移, 返佣万分比)。一天内用缓存; get_client 为 None 表示只用缓存(离线)。"""
+    info = cache.get_series_info(series)
+    if get_client is None:
+        if info is None:
+            raise ValueError(f"缓存里没有系列 {series} 的信息, 请先联网运行一次")
+    elif info is None or now_ts - info[3] > SERIES_INFO_TTL or refresh:
+        interval, offset, rebate_bps = load_series_info(get_client(), series)
+        cache.save_series_info(series, interval, offset, rebate_bps, now_ts)
+        info = (interval, offset, rebate_bps, int(now_ts))
+    return info[0], info[1], info[2]
+
+
 def run(
     args: argparse.Namespace,
     client: Any = None,
@@ -752,27 +1246,12 @@ def run(
         def need_client() -> Any:
             nonlocal client
             if client is None:
-                base_url = args.base_url or (pp.TESTNET_URL if args.testnet else pp.MAINNET_URL)
-                api_key = args.api_key or os.environ.get("PREDICT_API_KEY")
-                if not api_key and base_url == pp.MAINNET_URL:
-                    raise ValueError(
-                        "缺少 API Key: 请设置环境变量 PREDICT_API_KEY(在 https://developers.predict.fun 申请); "
-                        "只看已缓存的日期可以加 --offline"
-                    )
-                throttle = Throttle(reserve=args.workers + 2)
-                client = pp.PredictClient(base_url, api_key, transport=throttle.wrap(pp.urllib_transport))
+                client = build_client(args, args.workers)
             return client
 
         # 1. 系列信息: 每轮多长、返佣比例。一天内用缓存, 这样看已缓存的日期不用发任何请求。
-        info = cache.get_series_info(series)
-        if args.offline:
-            if info is None:
-                raise ValueError(f"缓存里没有系列 {series} 的信息, 请先联网运行一次")
-        elif info is None or now_ts - info[3] > SERIES_INFO_TTL or args.refresh:
-            interval, offset, rebate_bps = load_series_info(need_client(), series)
-            cache.save_series_info(series, interval, offset, rebate_bps, now_ts)
-            info = (interval, offset, rebate_bps, int(now_ts))
-        interval, offset, rebate_bps = info[0], info[1], info[2]
+        interval, offset, rebate_bps = series_settings(
+            cache, series, now_ts, None if args.offline else need_client, args.refresh)
         if args.maker_rebate_bps is not None:
             rebate_bps = args.maker_rebate_bps
         rebate_rate = Decimal(max(rebate_bps, 0)) / pp.BPS
@@ -796,37 +1275,9 @@ def run(
         elif todo:
             api = need_client()
             log(f"需要拉取 {len(todo)} 轮(已缓存 {len(cached)} 轮), {args.workers} 路并行…")
-            began = time.monotonic()
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.workers)
-            stop = threading.Event()
-            try:
-                futures = {pool.submit(fetch_round, api, series, start, rebate_rate, stop): start for start in todo}
-                for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
-                    start = futures[future]
-                    try:
-                        result = future.result()
-                    except pp.ApiError as exc:
-                        if exc.status in (401, 403):
-                            raise
-                        failed += 1
-                        log(f"[注意] {series}-{start} 拉取失败: {exc}")
-                        continue
-                    if result.state == SETTLED:
-                        cache.save_round(result, now_ts)
-                        fetched += 1
-                    elif result.state == OPEN:
-                        waiting += 1
-                    elif start + interval + MISSING_AFTER <= now_ts:
-                        cache.save_round(result, now_ts)   # 确定不存在, 记下来以后不用再查
-                    else:
-                        absent += 1
-                    if done % 10 == 0 or done == len(futures):
-                        elapsed = time.monotonic() - began
-                        remaining = elapsed / done * (len(futures) - done)
-                        log(f"  已完成 {done}/{len(futures)} 轮, 用时 {elapsed:.0f} 秒, 预计还需 {remaining:.0f} 秒")
-            finally:
-                stop.set()   # 出错或中断时, 让还在跑的线程尽快停下
-                pool.shutdown(wait=False, cancel_futures=True)
+            report = sync_rounds(cache, api, series, todo, interval, rebate_rate, now_ts, args.workers, log)
+            fetched, failed, absent = report.fetched, report.failed, report.absent
+            waiting += report.open
 
         # 4. 从缓存读出所选日期的结果并排名
         settled_starts: List[int] = []

@@ -1,0 +1,227 @@
+// 工具: 拼 DOM、格式化数字和时间、本地设置、提示条。
+(function () {
+  'use strict';
+  var PB = window.PB = window.PB || {};
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var MICRO = 1e6;
+
+  // ---------- DOM ----------
+  // 文字一律走 textContent / createTextNode: 昵称、备注都是别人能随便填的内容, 不能当成 HTML。
+  function append(node, child) {
+    if (child == null || child === false || child === true) return;
+    if (Array.isArray(child)) { for (var i = 0; i < child.length; i++) append(node, child[i]); return; }
+    node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  function setAttrs(node, attrs, svg) {
+    for (var key in attrs) {
+      var value = attrs[key];
+      if (value == null || value === false) continue;
+      if (key === 'class') { if (svg) node.setAttribute('class', value); else node.className = value; }
+      else if (key === 'style') { for (var name in value) node.style.setProperty(name, value[name]); }
+      else if (key === 'dataset') { for (var item in value) node.dataset[item] = value[item]; }
+      else if (key.slice(0, 2) === 'on' && typeof value === 'function') node.addEventListener(key.slice(2), value);
+      else if (key === 'text') node.textContent = value;
+      else if (key === 'value' && !svg) node.value = value;
+      else if (value === true) node.setAttribute(key, '');
+      else node.setAttribute(key, value);
+    }
+  }
+  PB.h = function (tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) setAttrs(node, attrs, false);
+    for (var i = 2; i < arguments.length; i++) append(node, arguments[i]);
+    return node;
+  };
+  PB.s = function (tag, attrs) {
+    var node = document.createElementNS(SVG_NS, tag);
+    if (attrs) setAttrs(node, attrs, true);
+    for (var i = 2; i < arguments.length; i++) append(node, arguments[i]);
+    return node;
+  };
+  PB.clear = function (node) { while (node.firstChild) node.removeChild(node.firstChild); return node; };
+
+  // ---------- 数字 ----------
+  function group(text) { return text.replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function num(value, digits) {
+    if (value == null || !isFinite(value)) return '–';
+    if (digits == null) digits = 2;
+    var fixed = Math.abs(value).toFixed(digits);
+    var parts = fixed.split('.');
+    var negative = value < 0 && Number(fixed) !== 0;
+    return (negative ? '-' : '') + group(parts[0]) + (parts[1] ? '.' + parts[1] : '');
+  }
+  var fmt = PB.fmt = {
+    num: num,
+    int: function (value) { return value == null ? '–' : group(String(Math.round(value))); },
+    // 金额在数据里都是百万分之一 USDT 的整数
+    usd: function (micro, digits) { return micro == null ? '–' : num(micro / MICRO, digits); },
+    signed: function (micro, digits) {
+      if (micro == null) return '–';
+      var text = num(micro / MICRO, digits);
+      return micro > 0 && !/^0(\.0+)?$/.test(text) ? '+' + text : text;
+    },
+    // 大数用"万 / 亿"缩写, 给指标卡用
+    compact: function (micro, signed) {
+      if (micro == null) return '–';
+      var value = micro / MICRO, size = Math.abs(value), text;
+      if (size >= 1e8) text = num(value / 1e8, 2) + ' 亿';
+      else if (size >= 1e4) text = num(value / 1e4, 2) + ' 万';
+      else text = num(value, 2);
+      return signed && value > 0 ? '+' + text : text;
+    },
+    pct: function (ratio, digits) {
+      if (ratio == null || !isFinite(ratio)) return '–';
+      return (ratio * 100).toFixed(digits == null ? 1 : digits) + '%';
+    },
+    signedPct: function (ratio, digits) {
+      if (ratio == null || !isFinite(ratio)) return '–';
+      return (ratio > 0 ? '+' : '') + (ratio * 100).toFixed(digits == null ? 1 : digits) + '%';
+    },
+    price: function (value, digits) { return value == null || !isFinite(value) ? '–' : value.toFixed(digits == null ? 3 : digits); },
+    ratio: function (value) { return value == null ? '–' : !isFinite(value) ? '∞' : value >= 100 ? '>100' : value.toFixed(2); },
+    short: function (address) { return address ? address.slice(0, 6) + '…' + address.slice(-4) : ''; },
+    // 时间: 数据里是 Unix 秒, offset 是这一天的时区偏移(秒)
+    clock: function (seconds, offset) {
+      var date = new Date((seconds + (offset || 0)) * 1000);
+      return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes());
+    },
+    clockSeconds: function (seconds, offset) {
+      var date = new Date((seconds + (offset || 0)) * 1000);
+      return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes()) + ':' + pad(date.getUTCSeconds());
+    },
+    monthDay: function (seconds, offset) {
+      var date = new Date((seconds + (offset || 0)) * 1000);
+      return pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
+    },
+    dateTime: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clock(seconds, offset); },
+    // 距开盘的秒数 -> "第 42 秒" / "开盘前 3 分"
+    offset: function (seconds) {
+      if (seconds == null) return '–';
+      if (seconds < 0) return seconds > -90 ? '开盘前 ' + (-seconds) + ' 秒' : '开盘前 ' + Math.round(-seconds / 60) + ' 分';
+      return '第 ' + seconds + ' 秒';
+    },
+    ago: function (seconds) {
+      if (seconds == null || !isFinite(seconds)) return '–';
+      if (seconds < 90) return Math.max(0, Math.round(seconds)) + ' 秒前';
+      if (seconds < 5400) return Math.round(seconds / 60) + ' 分钟前';
+      if (seconds < 129600) return Math.round(seconds / 3600) + ' 小时前';
+      return Math.round(seconds / 86400) + ' 天前';
+    }
+  };
+  function pad(value) { return value < 10 ? '0' + value : String(value); }
+  PB.pad = pad;
+  PB.MICRO = MICRO;
+
+  // ---------- 日期(YYYY-MM-DD 字符串) ----------
+  PB.dates = {
+    add: function (iso, days) {
+      var parts = iso.split('-');
+      var date = new Date(Date.UTC(+parts[0], +parts[1] - 1, +parts[2] + days));
+      return date.getUTCFullYear() + '-' + pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
+    },
+    valid: function (iso) { return /^\d{4}-\d{2}-\d{2}$/.test(iso || '') && !isNaN(Date.parse(iso + 'T00:00:00Z')); },
+    list: function (end, count) {
+      var out = [];
+      for (var back = count - 1; back >= 0; back--) out.push(PB.dates.add(end, -back));
+      return out;
+    },
+    short: function (iso) { return iso.slice(5); }
+  };
+
+  // ---------- 本地设置(浏览器不让存的时候就只留在内存里) ----------
+  var memory = {};
+  PB.store = {
+    get: function (key, fallback) {
+      try {
+        var raw = window.localStorage.getItem('predict-board.' + key);
+        if (raw != null) return JSON.parse(raw);
+      } catch (error) { /* 存不了就用内存里的 */ }
+      return Object.prototype.hasOwnProperty.call(memory, key) ? memory[key] : fallback;
+    },
+    set: function (key, value) {
+      memory[key] = value;
+      try { window.localStorage.setItem('predict-board.' + key, JSON.stringify(value)); } catch (error) { /* 忽略 */ }
+    }
+  };
+
+  // ---------- 杂项 ----------
+  PB.isAddress = function (text) { return /^0x[0-9a-fA-F]{40}$/.test(text || ''); };
+  PB.debounce = function (fn, wait) {
+    var timer = null;
+    return function () {
+      var args = arguments, self = this;
+      clearTimeout(timer);
+      timer = setTimeout(function () { fn.apply(self, args); }, wait);
+    };
+  };
+  PB.clamp = function (value, low, high) { return Math.max(low, Math.min(high, value)); };
+  PB.sum = function (list, pick) {
+    var total = 0;
+    for (var i = 0; i < list.length; i++) total += pick ? pick(list[i]) : list[i];
+    return total;
+  };
+  PB.median = function (values) {
+    if (!values.length) return null;
+    var sorted = values.slice().sort(function (a, b) { return a - b; });
+    var middle = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  };
+
+  PB.copy = function (text) {
+    function fallback() {
+      var area = PB.h('textarea', { class: 'sr-only' });
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (error) { ok = false; }
+      area.remove();
+      return ok;
+    }
+    var done = function (ok) { PB.toast(ok ? '已复制' : '复制失败, 请手动选中复制', ok ? '' : 'bad'); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallback()); });
+    } else done(fallback());
+  };
+
+  PB.download = function (filename, text, type) {
+    try {
+      var blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var link = PB.h('a', { href: url, download: filename, class: 'sr-only' });
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+      return true;
+    } catch (error) {
+      PB.toast('这个环境不能保存文件', 'bad');
+      return false;
+    }
+  };
+  // 表格导出成 CSV(带 BOM, Excel 打开中文不乱码)
+  PB.csv = function (filename, header, rows) {
+    function cell(value) {
+      var text = value == null ? '' : String(value);
+      if (/^[=+\-@\t\r]/.test(text) && isNaN(Number(text))) text = "'" + text;   // 防止被表格软件当成公式
+      return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+    }
+    var lines = [header.map(cell).join(',')];
+    for (var i = 0; i < rows.length; i++) lines.push(rows[i].map(cell).join(','));
+    return PB.download(filename, '﻿' + lines.join('\r\n') + '\r\n', 'text/csv;charset=utf-8');
+  };
+
+  var toastBox = null;
+  PB.toast = function (message, kind, keep) {
+    if (!toastBox) { toastBox = PB.h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.appendChild(toastBox); }
+    var node = PB.h('div', { class: 'toast' + (kind ? ' ' + kind : '') }, message);
+    toastBox.appendChild(node);
+    while (toastBox.children.length > 4) toastBox.removeChild(toastBox.firstChild);
+    setTimeout(function () { node.remove(); }, keep || 3200);
+  };
+
+  // 简单的事件: 数据变了通知界面
+  var listeners = {};
+  PB.on = function (name, fn) { (listeners[name] = listeners[name] || []).push(fn); };
+  PB.emit = function (name, detail) { (listeners[name] || []).slice().forEach(function (fn) { fn(detail); }); };
+})();

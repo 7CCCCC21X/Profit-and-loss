@@ -1,0 +1,492 @@
+// 应用外壳: 导航、日期范围、设置、数据刷新、实时提醒。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
+  PB.views = PB.views || {};
+
+  var NAV = [
+    { view: 'board', label: '排行榜' },
+    { view: 'watch', label: '观察列表' },
+    { view: 'rounds', label: '轮次复盘' },
+    { view: 'live', label: '实时监控' }
+  ];
+  var SPANS = [1, 3, 7, 14, 30];
+
+  var route = { view: 'board', arg: '' };
+  var span = { end: null, days: 1 };        // end 为 null 表示"今天", 跨过零点会自动跟着走
+  var settings = PB.settings = PB.store.get('settings', { theme: 'auto', pnl: 'green', alerts: false });
+  var nodes = {};
+  var renderToken = 0;
+  var current = null;                        // 当前视图已经取到的数据, 重画时不用再取
+  var pendingRefresh = false;
+  var lastHash = null;
+
+  // ---------- 外观 ----------
+  function applyLook() {
+    var root = document.documentElement;
+    if (settings.theme === 'auto') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', settings.theme);
+    if (settings.pnl === 'red') root.setAttribute('data-pnl', 'red'); else root.removeAttribute('data-pnl');
+  }
+  function saveSettings() {
+    PB.store.set('settings', settings);
+    applyLook();
+    if (nodes.themeButton) nodes.themeButton.textContent = nodes.isDark() ? '浅色' : '深色';
+  }
+
+  // ---------- 路由 ----------
+  function endDate() { return span.end || PB.today(); }
+  function parseHash(hash) {
+    var text = (hash || '').replace(/^#\/?/, ''), query = '';
+    var mark = text.indexOf('?');
+    if (mark >= 0) { query = text.slice(mark + 1); text = text.slice(0, mark); }
+    var parts = text.split('/').filter(Boolean);
+    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1 };
+    query.split('&').forEach(function (pair) {
+      var bits = pair.split('=');
+      if (bits[0] === 'end' && PB.dates.valid(bits[1])) parsed.end = bits[1];
+      if (bits[0] === 'days' && SPANS.indexOf(+bits[1]) >= 0) parsed.days = +bits[1];
+    });
+    return parsed;
+  }
+  function buildHash() {
+    var text = '#/' + route.view + (route.arg ? '/' + route.arg : ''), query = [];
+    if (span.end) query.push('end=' + span.end);
+    if (span.days !== 1) query.push('days=' + span.days);
+    return text + (query.length ? '?' + query.join('&') : '');
+  }
+  function syncHash() {
+    lastHash = buildHash();
+    try { if (window.location.hash !== lastHash) window.location.hash = lastHash; } catch (error) { /* 有的环境不让改, 不影响使用 */ }
+  }
+  // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }
+  PB.go = function (path, patch) {
+    var parsed = parseHash('#' + path);
+    route = { view: parsed.view, arg: parsed.arg };
+    if (patch) applySpan(patch);
+    syncHash();
+    render({ top: true });
+  };
+  function applySpan(patch) {
+    if ('end' in patch) span.end = patch.end && patch.end < PB.today() ? patch.end : null;
+    if ('days' in patch) span.days = patch.days;
+  }
+  PB.setSpan = function (patch) {
+    applySpan(patch);
+    syncHash();
+    render({});
+  };
+  PB.span = function () { return { end: endDate(), days: span.days }; };
+  window.addEventListener('hashchange', function () {
+    if (window.location.hash === lastHash) return;
+    var parsed = parseHash(window.location.hash);
+    route = { view: parsed.view, arg: parsed.arg };
+    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
+    lastHash = window.location.hash;
+    render({ top: true });
+  });
+
+  // ---------- 外壳 ----------
+  function buildShell() {
+    var app = PB.clear(document.getElementById('app'));
+    nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: '粘贴地址, 或搜昵称 / 标签  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
+    nodes.searchBox = h('div', { class: 'search' }, nodes.search);
+    wireSearch();
+    function isDark() {
+      return settings.theme === 'dark' || (settings.theme === 'auto' && !!window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
+    var themeButton = h('button', { class: 'btn ghost', type: 'button', title: '切换浅色 / 深色' }, isDark() ? '浅色' : '深色');
+    themeButton.addEventListener('click', function () {
+      settings.theme = isDark() ? 'light' : 'dark';
+      saveSettings();
+      themeButton.textContent = isDark() ? '浅色' : '深色';
+    });
+    nodes.themeButton = themeButton;
+    nodes.isDark = isDark;
+    var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、导出快照' }, '设置');
+    app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
+      PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'BTC 5 分钟', h('small', null, '盈亏看板')),
+      nodes.nav,
+      h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings)))));
+    nodes.banner = h('div');
+    nodes.rangebar = h('div', { class: 'rangebar' });
+    nodes.view = h('main', { class: 'view', id: 'view' });
+    app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view));
+  }
+
+  function drawNav() {
+    PB.clear(nodes.nav);
+    NAV.forEach(function (item) {
+      if (item.view === 'live' && !PB.meta.online) return;
+      var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
+      nodes.nav.appendChild(PB.link('/' + item.view, { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
+        item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));
+    });
+  }
+
+  function drawBanner() {
+    PB.clear(nodes.banner);
+    var meta = PB.meta, sync = PB.status.sync || {};
+    if (meta.snapshot) {
+      var days = (PB.status.days || []).map(function (info) { return info.date; });
+      nodes.banner.appendChild(h('div', { class: 'banner' },
+        h('strong', null, '离线快照'),
+        '生成于 ' + fmt.dateTime(meta.generatedAt, meta.utcOffset) + ' · 包含 ' + (days.length > 1 ? days[0] + ' ~ ' + days[days.length - 1] : days[0] || '') +
+        ' · 排行榜是完整的; 逐轮明细只带了观察列表和盈亏靠前的地址 · 想看任意地址和实时监控, 请运行 predict_web.py'));
+    } else if (!meta.online) {
+      nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', null, '只读模式'),
+        '没有 API Key 或用了 --offline: 只能看已经缓存的日期, 不能拉取新数据, 也没有实时监控。'));
+    }
+    if (sync.blocked) {
+      nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: 'loss' }, '数据同步停了'), sync.blocked));
+    }
+  }
+
+  // ---------- 日期范围 ----------
+  function activeJob(date) {
+    var jobs = (PB.status.sync && PB.status.sync.jobs) || [];
+    for (var i = jobs.length - 1; i >= 0; i--) {
+      if (jobs[i].date === date && (jobs[i].state === 'queued' || jobs[i].state === 'running')) return jobs[i];
+    }
+    return null;
+  }
+  function drawRangebar() {
+    var view = PB.views[route.view], bar = PB.clear(nodes.rangebar);
+    if (!view || !view.usesRange) { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    var today = PB.today(), end = endDate(), known = (PB.status.days || []).map(function (info) { return info.date; });
+    var earliest = known.length ? known[0] : today, latest = PB.meta.snapshot && known.length ? known[known.length - 1] : today;
+    if (end > latest) end = latest;
+
+    function button(text, title, disabled, onClick, cls) {
+      var node = h('button', { class: 'btn ' + (cls || ''), type: 'button', title: title, disabled: disabled ? true : null }, text);
+      node.addEventListener('click', onClick);
+      return node;
+    }
+    var picker = h('input', { class: 'input num', type: 'date', value: end, max: latest, min: PB.meta.snapshot ? earliest : null, 'aria-label': '选择日期' });
+    picker.addEventListener('change', function () { if (PB.dates.valid(picker.value) && picker.value <= latest) PB.setSpan({ end: picker.value }); });
+    var single = view.singleDay;
+    var options = SPANS.filter(function (count) { return !PB.meta.snapshot || count <= Math.max(1, known.length); });
+    bar.appendChild(h('div', { class: 'group' },
+      button('‹', '前一天', PB.meta.snapshot && end <= earliest, function () { PB.setSpan({ end: PB.dates.add(end, -1) }); }, 'icon'),
+      picker,
+      button('›', '后一天', end >= latest, function () { PB.setSpan({ end: PB.dates.add(end, 1) }); }, 'icon'),
+      PB.meta.snapshot ? null : button('今天', '回到今天', end === today, function () { PB.setSpan({ end: null }); }),
+      PB.meta.snapshot ? null : button('昨天', '看昨天', end === PB.dates.add(today, -1), function () { PB.setSpan({ end: PB.dates.add(today, -1) }); })));
+    if (!single && options.length > 1) {
+      bar.appendChild(ui.seg(options.map(function (count) {
+        return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天', title: count === 1 ? '只看这一天' : '以所选日期为最后一天, 往前共 ' + count + ' 天合计' };
+      }), span.days, function (count) { PB.setSpan({ days: +count }); }, '统计几天'));
+    }
+    bar.appendChild(h('span', { class: 'spacer' }));
+
+    // 数据状态
+    var dates = PB.dates.list(end, single ? 1 : span.days), behind = [], running = null, settled = 0, total = 0;
+    dates.forEach(function (date) {
+      var info = PB.dayInfo(date), job = activeJob(date);
+      if (job && !running) running = job;
+      if (!info) { if (date <= today) behind.push(date); return; }
+      settled += info.settled;
+      total += info.total - info.missing;
+      if (info.ended > info.settled + info.missing) behind.push(date);
+    });
+    if (running) {
+      bar.appendChild(h('span', { class: 'chip busy' }, h('span', { class: 'dot' }),
+        '正在拉取 ' + PB.dates.short(running.date) + (running.total ? ' · ' + running.done + ' / ' + running.total + ' 轮' : ' · 排队中')));
+    }
+    bar.appendChild(h('span', { class: 'chip ' + (behind.length ? '' : 'ok'), title: '所选日期里已经结算并统计进来的轮数' },
+      h('span', { class: 'dot' }), '已结算 ' + fmt.int(settled) + ' / ' + fmt.int(total) + ' 轮'));
+    if (behind.length && PB.meta.online && !running) {
+      // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮
+      var lag = 0;
+      behind.forEach(function (date) { var info = PB.dayInfo(date); lag += info ? info.ended - info.settled - info.missing : 288; });
+      if (lag > 3) {
+        bar.appendChild(button('拉取数据', '把所选日期里还没缓存的轮次拉下来(一整天大约需要几分钟)', false, function () {
+          behind.reduce(function (chain, date) {
+            return chain.then(function () { return PB.source.sync(date); });
+          }, Promise.resolve()).then(function () {
+            PB.toast('已开始拉取, 进度会显示在这里');
+            PB.data.refreshStatus();
+          }, function (error) { PB.toast(error.message, 'bad'); });
+        }, 'primary'));
+      }
+    } else if (behind.length && !PB.meta.online && !PB.meta.snapshot) {
+      bar.appendChild(h('span', { class: 'chip' }, '有 ' + behind.length + ' 天的数据不全'));
+    }
+  }
+
+  // ---------- 顶栏搜索 ----------
+  function wireSearch() {
+    var list = null, picks = [], active = 0;
+    function close() { if (list) { list.remove(); list = null; } }
+    function choose(item) { close(); nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }
+    function suggest() {
+      var text = nodes.search.value.trim(), lower = text.toLowerCase();
+      picks = [];
+      close();
+      if (!text) return;
+      var seen = {};
+      function push(address, why) {
+        var key = address.toLowerCase();
+        if (seen[key] || picks.length >= 8) return;
+        seen[key] = true;
+        picks.push({ address: address, why: why });
+      }
+      if (PB.isAddress(text)) push(text, '打开这个地址');
+      PB.watch.items.forEach(function (item) {
+        if (item.address.toLowerCase().indexOf(lower) >= 0 || (item.label || '').toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
+      });
+      var range = PB.currentRange;
+      if (range && picks.length < 8) {
+        if (lower.length >= 2) {
+          PB.names.forEach(function (name, key) {
+            if (picks.length < 8 && name && name.toLowerCase().indexOf(lower) >= 0 && range.index.has(key)) push(range.index.get(key)[0], '昵称');
+          });
+        }
+        if (/^0x[0-9a-f]{3,}$/.test(lower) || /^[0-9a-f]{4,}$/.test(lower)) {
+          for (var i = 0; i < range.rows.length && picks.length < 8; i++) {
+            if (range.rows[i][0].toLowerCase().indexOf(lower) >= 0) push(range.rows[i][0], '第 ' + (i + 1) + ' 名');
+          }
+        }
+      }
+      list = h('div', { class: 'search-results', role: 'listbox' });
+      if (!picks.length) list.appendChild(h('div', { class: 'empty' }, '没找到。可以直接粘贴完整的 0x 地址。'));
+      active = 0;
+      picks.forEach(function (item, index) {
+        var row = h('button', { type: 'button', class: index === 0 ? 'active' : '', role: 'option' }, ui.address(item.address, { star: false, link: false }), h('span', { class: 'muted' }, item.why));
+        row.addEventListener('mousedown', function (event) { event.preventDefault(); choose(item); });
+        list.appendChild(row);
+      });
+      nodes.searchBox.appendChild(list);
+    }
+    nodes.search.addEventListener('input', PB.debounce(suggest, 120));
+    nodes.search.addEventListener('focus', suggest);
+    nodes.search.addEventListener('blur', function () { setTimeout(close, 120); });
+    nodes.search.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') {
+        var text = nodes.search.value.trim();
+        if (picks.length) choose(picks[active]);
+        else if (PB.isAddress(text)) choose({ address: text });
+      } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && list && picks.length) {
+        event.preventDefault();
+        active = (active + (event.key === 'ArrowDown' ? 1 : picks.length - 1)) % picks.length;
+        Array.prototype.forEach.call(list.children, function (row, index) { row.classList.toggle('active', index === active); });
+      } else if (event.key === 'Escape') { close(); nodes.search.blur(); }
+    });
+  }
+
+  // ---------- 设置 ----------
+  function buildSettings(panel, close) {
+    panel.style.width = '300px';
+    panel.appendChild(h('h3', null, '主题'));
+    panel.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'auto', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }],
+      settings.theme, function (value) { settings.theme = value; saveSettings(); close(); }, '主题')));
+    panel.appendChild(h('h3', null, '盈亏配色'));
+    panel.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'green', label: '绿盈红亏' }, { value: 'red', label: '红盈绿亏' }],
+      settings.pnl, function (value) { settings.pnl = value; saveSettings(); close(); }, '盈亏配色')));
+    if (PB.meta.online) {
+      panel.appendChild(h('h3', null, '提醒'));
+      var box = h('input', { type: 'checkbox' });
+      box.checked = !!settings.alerts;
+      box.addEventListener('change', function () {
+        settings.alerts = box.checked;
+        saveSettings();
+        if (settings.alerts && window.Notification && Notification.permission === 'default') {
+          try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
+        }
+        schedulePoll();
+        PB.toast(settings.alerts ? '已开启: 观察列表里的地址下单时会提示' : '已关闭下单提示');
+      });
+      panel.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
+    }
+    if (!PB.meta.snapshot) {
+      panel.appendChild(h('h3', null, '导出'));
+      var current = PB.span();
+      panel.appendChild(h('div', { class: 'row' },
+        h('a', { class: 'btn', href: '/api/snapshot?end=' + current.end + '&days=' + Math.min(current.days, 14), download: '' }, '导出离线快照'),
+        h('span', { class: 'note' }, '当前日期范围, 单个网页文件')));
+    }
+    panel.appendChild(h('p', { class: 'note', style: { margin: '10px 4px 2px' } },
+      '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · v' + PB.meta.version));
+  }
+
+  // ---------- 渲染 ----------
+  function context() {
+    var view = PB.views[route.view];
+    return {
+      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days,
+      redraw: function () { redraw(); }, reload: function () { render({}); }
+    };
+  }
+  function place(view, data, ctx) {
+    var fresh = document.createDocumentFragment(), holder = h('div');
+    view.draw(holder, data, ctx);
+    while (holder.firstChild) fresh.appendChild(holder.firstChild);
+    PB.clear(nodes.view).appendChild(fresh);
+    nodes.view.classList.remove('is-loading');
+    PB.charts.flush();
+  }
+  function showError(error, token) {
+    if (token !== renderToken) return;
+    var retry = h('button', { class: 'btn', type: 'button' }, '重试');
+    retry.addEventListener('click', function () { render({}); });
+    PB.clear(nodes.view).appendChild(h('div', { class: 'card' }, ui.empty('没能加载出来', error && error.message ? error.message : String(error), retry)));
+    nodes.view.classList.remove('is-loading');
+    if (window.console) console.error(error);
+  }
+  function render(options) {
+    var view = PB.views[route.view] || PB.views.board, token = ++renderToken, ctx = context();
+    PB.tip.hide();
+    ui.closePopover();
+    drawNav();
+    drawRangebar();
+    document.title = (view.title ? view.title + ' · ' : '') + 'BTC 5 分钟盈亏看板';
+    nodes.view.classList.add('is-loading');
+    pendingRefresh = false;
+    Promise.resolve().then(function () { return view.load(ctx); }).then(function (data) {
+      if (token !== renderToken) return;
+      current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg };
+      place(view, data, ctx);
+      drawRangebar();
+      if (options.top) window.scrollTo(0, 0);
+      schedulePoll();
+    }).catch(function (error) { showError(error, token); });
+  }
+  function redraw() {
+    if (!current || current.route !== route.view + '/' + route.arg) return;
+    try { place(current.view, current.data, current.ctx); } catch (error) { showError(error, renderToken); }
+  }
+  function typing() {
+    var element = document.activeElement;
+    return !!(element && nodes.view.contains(element) && /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName));
+  }
+  // 数据更新后静悄悄地重画; 用户正在输入时先不动
+  function softRefresh() {
+    if (typing()) { pendingRefresh = true; return; }
+    render({});
+  }
+
+  PB.on('status', function (changed) {
+    drawBanner();
+    drawRangebar();
+    var view = PB.views[route.view];
+    if (!view || !view.usesRange || !changed.length) return;
+    var dates = PB.dates.list(endDate(), view.singleDay ? 1 : span.days);
+    if (changed.some(function (date) { return dates.indexOf(date) >= 0; })) softRefresh();
+  });
+  PB.on('names', PB.debounce(function () {
+    var view = PB.views[route.view];
+    if (view && view.ownsRefresh) return;        // 这个视图自己会更新
+    if (!typing()) redraw();
+  }, 400));
+  // 观察列表变了: 等输入框的焦点落定再重画, 免得把正在填的输入框换掉
+  PB.on('watch', function () {
+    if (route.view !== 'watch') return;
+    setTimeout(function () { if (route.view === 'watch') softRefresh(); }, 60);
+  });
+  document.addEventListener('focusout', function () { if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300); });
+
+  // ---------- 定时: 数据状态、实时数据 ----------
+  var statusTimer = null, liveTimer = null, liveBusy = false, seenFills = { start: 0, seq: -1 };
+  function pollStatus() {
+    clearTimeout(statusTimer);
+    if (PB.meta.snapshot) return;
+    var busy = ((PB.status.sync && PB.status.sync.jobs) || []).some(function (job) { return job.state === 'queued' || job.state === 'running'; });
+    statusTimer = setTimeout(function () {
+      if (document.hidden) { pollStatus(); return; }
+      PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);
+    }, busy ? 4000 : 12000);
+  }
+  function liveWanted() {
+    var view = PB.views[route.view];
+    return PB.meta.online && ((view && view.wantsLive) || settings.alerts);
+  }
+  var liveAt = 0;
+  function schedulePoll() {
+    clearTimeout(liveTimer);
+    if (!liveWanted()) return;
+    var view = PB.views[route.view], wants = !!(view && view.wantsLive);
+    var wait = route.view === 'live' ? 3000 : wants ? 5000 : 7000;
+    if (wants && Date.now() - liveAt > wait) wait = 150;       // 刚切到要看实时数据的页面: 马上问一次
+    liveTimer = setTimeout(pollLive, wait);
+  }
+  function pollLive() {
+    if (liveBusy || !liveWanted()) { schedulePoll(); return; }
+    liveBusy = true;
+    liveAt = Date.now();
+    PB.source.live().then(function (data) {
+      PB.liveData = data;
+      notifyFills(data);
+      PB.emit('live', data);
+    }, function () { PB.emit('live', null); }).then(function () { liveBusy = false; schedulePoll(); });
+  }
+  PB.pollLiveNow = function () { clearTimeout(liveTimer); pollLive(); };
+
+  // 观察列表里的地址有新成交时提示
+  function notifyFills(data) {
+    var round = data && data.round;
+    if (!round || !round.primed) return;
+    var fills = (round.fills || []).filter(function (fill) { return fill.group === 'watch'; });
+    var top = fills.reduce(function (most, fill) { return Math.max(most, fill.seq); }, 0);
+    if (seenFills.start !== round.start) {
+      var first = seenFills.start === 0;          // 刚打开页面: 之前的成交不算新的
+      seenFills = { start: round.start, seq: first ? top : 0 };
+      if (first) return;
+    }
+    var fresh = fills.filter(function (fill) { return fill.seq > seenFills.seq; });
+    seenFills.seq = Math.max(seenFills.seq, top);
+    if (!settings.alerts || !fresh.length) return;
+    fresh.slice(-3).forEach(function (fill) {
+      var name = PB.nameOf(fill.address) || fmt.short(fill.address);
+      var text = name + ' ' + (fill.buy ? '买入' : '卖出') + ' ' + (fill.side === 0 ? 'Up' : 'Down') + ' ' +
+        fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 2) + '(' + fmt.usd(fill.usd) + ' USDT)';
+      PB.toast(text, '', 8000);
+      try {
+        if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification('观察的地址下单了', { body: text });
+      } catch (error) { /* 通知发不出去就只在页面里提示 */ }
+    });
+  }
+
+  // 快捷键: / 搜地址, ← → 换日期
+  document.addEventListener('keydown', function (event) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    var target = event.target;
+    if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+    if (document.querySelector('.modal-back')) return;
+    if (event.key === '/') { event.preventDefault(); nodes.search.focus(); return; }
+    var view = PB.views[route.view];
+    if (!view || !view.usesRange || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+    var known = (PB.status.days || []).map(function (info) { return info.date; });
+    var latest = PB.meta.snapshot && known.length ? known[known.length - 1] : PB.today();
+    var next = PB.dates.add(endDate(), event.key === 'ArrowLeft' ? -1 : 1);
+    if (next > latest || (PB.meta.snapshot && known.length && next < known[0])) return;
+    PB.setSpan({ end: next });
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && !PB.meta.snapshot) PB.data.refreshStatus().catch(function () {});
+  });
+
+  // ---------- 启动 ----------
+  applyLook();
+  PB.data.init().then(function () {
+    buildShell();
+    var parsed = parseHash(window.location.hash);
+    route = { view: parsed.view, arg: parsed.arg };
+    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
+    if (PB.meta.snapshot) {     // 快照: 默认停在快照里最后一天
+      var days = (PB.status.days || []).map(function (info) { return info.date; });
+      if (days.length && (!span.end || days.indexOf(span.end) < 0)) span.end = days[days.length - 1] < PB.today() ? days[days.length - 1] : null;
+      if (span.days > days.length) span.days = 1;
+    }
+    lastHash = window.location.hash;
+    drawBanner();
+    render({});
+    pollStatus();
+  }).catch(function (error) {
+    var app = PB.clear(document.getElementById('app'));
+    app.appendChild(h('div', { class: 'shell' }, h('div', { class: 'card' },
+      ui.empty('看板没能启动', (error && error.message) || String(error)))));
+    if (window.console) console.error(error);
+  });
+})();

@@ -1,0 +1,282 @@
+// 通用界面组件: 指标卡、表格、分页、地址、方向标记、浮层等。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, fmt = PB.fmt;
+  var ui = PB.ui = {};
+
+  // 站内链接: 点了直接切换视图(有些环境里改地址栏的 # 不管用, 所以不依赖它)
+  PB.link = function (path, attrs) {
+    var node = h('a', Object.assign({ href: '#' + path }, attrs || {}));
+    node.addEventListener('click', function (event) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      event.preventDefault();
+      PB.go(path);
+    });
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child != null) node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  };
+
+  ui.pnl = function (micro, options) {
+    options = options || {};
+    var text = options.compact ? fmt.compact(micro, true) : fmt.signed(micro, options.digits);
+    return h('span', { class: 'num ' + (micro > 0 ? 'gain' : micro < 0 ? 'loss' : 'muted') }, text);
+  };
+  ui.tone = function (value) { return value > 0 ? 'gain' : value < 0 ? 'loss' : ''; };
+
+  // 方向 / 结果: 0 = Up, 1 = Down, 2 = 平局
+  ui.side = function (value, text) {
+    if (value === 0) return h('span', { class: 'side up' }, text || 'Up');
+    if (value === 1) return h('span', { class: 'side down' }, text || 'Down');
+    if (value === 2) return h('span', { class: 'side' }, text || '平局');
+    return h('span', { class: 'muted' }, text || '–');
+  };
+
+  ui.star = function (address) {
+    var on = PB.watch.has(address);
+    var button = h('button', {
+      class: 'star' + (on ? ' on' : ''), type: 'button',
+      title: on ? '已在观察列表里, 点一下移除' : '加入观察列表', 'aria-pressed': on ? 'true' : 'false'
+    }, on ? '★' : '☆');
+    button.addEventListener('click', function (event) {
+      event.stopPropagation();
+      var now = !PB.watch.has(address);
+      PB.watch.toggle(address);
+      button.className = 'star' + (now ? ' on' : '');
+      button.textContent = now ? '★' : '☆';
+      button.setAttribute('aria-pressed', now ? 'true' : 'false');
+      PB.toast(now ? '已加入观察列表' : '已从观察列表移除');
+    });
+    return button;
+  };
+
+  // 地址: 有标签/昵称时显示名字 + 缩写地址, 没有就只显示缩写地址
+  ui.address = function (address, options) {
+    options = options || {};
+    var name = PB.nameOf(address);
+    var body = h('span', { class: 'addr' + (name ? '' : ' plain'), title: address },
+      name ? h('span', { class: 'name' }, name) : null,
+      h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
+    var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
+    return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link);
+  };
+
+  ui.kpi = function (label, value, note, options) {
+    options = options || {};
+    return h('div', { class: 'kpi', title: options.title || null },
+      h('div', { class: 'label' }, label),
+      h('div', { class: 'value ' + (options.tone || '') }, value),
+      note ? h('div', { class: 'note' }, note) : null);
+  };
+
+  ui.card = function (title, sub) {
+    var card = h('section', { class: 'card' });
+    if (title) card.appendChild(h('div', { class: 'card-head' }, h('h2', null, title), sub ? h('span', { class: 'sub' }, sub) : null));
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child == null || child === false) continue;
+      if (Array.isArray(child)) child.forEach(function (item) { if (item) card.appendChild(item); });
+      else card.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return card;
+  };
+
+  ui.seg = function (options, current, onChange, label) {
+    var box = h('div', { class: 'seg', role: 'group', 'aria-label': label || null });
+    options.forEach(function (option) {
+      var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null }, option.label);
+      button.addEventListener('click', function () { onChange(option.value); });
+      box.appendChild(button);
+    });
+    return box;
+  };
+
+  ui.select = function (options, current, onChange, label) {
+    var select = h('select', { class: 'input', 'aria-label': label || null, title: label || null });
+    options.forEach(function (option) {
+      var node = h('option', { value: String(option.value) }, option.label);
+      if (String(option.value) === String(current)) node.selected = true;
+      select.appendChild(node);
+    });
+    select.addEventListener('change', function () { onChange(select.value); });
+    return select;
+  };
+
+  ui.empty = function (title, text, action) {
+    return h('div', { class: 'empty' }, h('h3', null, title), text ? h('p', null, text) : null, action || null);
+  };
+
+  ui.legend = function (items) {
+    return h('div', { class: 'legend' }, items.map(function (item) {
+      return h('span', null, h('i', { class: item.cls + (item.line ? ' line' : '') }), item.label);
+    }));
+  };
+
+  ui.help = function (title, items) {
+    return h('details', { class: 'help' }, h('summary', null, title),
+      h('dl', null, items.map(function (item) { return [h('dt', null, item[0]), h('dd', null, item[1])]; })));
+  };
+
+  // Up / Down 两边的金额对比: 细的分段条 + 文字
+  ui.leanBar = function (a, b, options) {
+    options = options || {};
+    var total = a + b, bar = h('span', { class: 'segbar', role: 'img', 'aria-label': total ? 'Up ' + fmt.pct(a / total, 0) + ', Down ' + fmt.pct(b / total, 0) : '没有买入' });
+    if (!total) bar.appendChild(h('span', { class: 'none' }));
+    else {
+      if (a > 0) bar.appendChild(h('span', { class: 'a', style: { width: (a / total * 100).toFixed(1) + '%' } }));
+      if (b > 0) bar.appendChild(h('span', { class: 'b', style: { width: (b / total * 100).toFixed(1) + '%' } }));
+    }
+    if (options.bare) return bar;
+    var text = !total ? '–' : a >= b ? 'Up ' + fmt.pct(a / total, 0) : 'Down ' + fmt.pct(b / total, 0);
+    return h('span', { class: 'lean', title: total ? '买入 Up ' + fmt.usd(a) + ' / Down ' + fmt.usd(b) : null }, bar, h('span', { class: 'num' }, text));
+  };
+
+  // 买入金额在一轮里的时间分布: 开盘前 + 五段
+  ui.phaseBars = function (phases) {
+    var top = Math.max.apply(null, phases), box = h('span', { class: 'phases', role: 'img' });
+    var total = PB.sum(phases), names = ['开盘前', '第 1 段', '第 2 段', '第 3 段', '第 4 段', '第 5 段'];
+    box.title = total ? phases.map(function (value, index) { return names[index] + ' ' + fmt.pct(value / total, 0); }).join(' · ') : '没有买入';
+    box.setAttribute('aria-label', box.title);
+    phases.forEach(function (value, index) {
+      box.appendChild(h('i', { class: index === 0 ? 'pre' : '', style: { height: (top ? Math.max(1, value / top * 18) : 1).toFixed(1) + 'px' } }));
+    });
+    return box;
+  };
+
+  // 每行一个比例: 名称 + 条 + 数值
+  ui.meters = function (rows, options) {
+    options = options || {};
+    var top = Math.max.apply(null, rows.map(function (row) { return row.value; }).concat([0]));
+    return h('div', { class: 'meters' }, rows.map(function (row) {
+      var width = top > 0 ? Math.max(0, row.value / top * 100) : 0;
+      var line = h('div', { class: 'meter' },
+        h('span', null, row.label),
+        h('span', { class: 'track' }, h('span', { class: 'fill ' + (row.cls || ''), style: { width: width.toFixed(1) + '%' } })),
+        h('span', { class: 'figure' }, row.text, row.note ? h('small', { class: row.tone || '' }, row.note) : null));
+      if (row.title) line.title = row.title;
+      return line;
+    }));
+  };
+
+  // ---------- 表格 ----------
+  // columns: [{ key, title, tip, align: 'left' | 'center', sort: true, sticky, cls, cell(row, index) }]
+  // config: { columns, rows, sort: { key, dir }, onSort(key), onRow(row), rowClass(row), offset, foot }
+  ui.table = function (config) {
+    var head = h('tr');
+    config.columns.forEach(function (column) {
+      var th = h('th', { class: (column.align || '') + (column.sticky ? ' sticky' : ''), title: column.tip || null, scope: 'col' });
+      if (column.sort && config.onSort) {
+        var active = config.sort && config.sort.key === column.key;
+        if (active) th.setAttribute('aria-sort', config.sort.dir === 'asc' ? 'ascending' : 'descending');
+        var button = h('button', { type: 'button' }, column.title, h('span', { class: 'arrow' }, active ? (config.sort.dir === 'asc' ? '▲' : '▼') : ''));
+        button.addEventListener('click', function () { config.onSort(column.key); });
+        th.appendChild(button);
+      } else th.appendChild(document.createTextNode(column.title));
+      head.appendChild(th);
+    });
+    var body = h('tbody');
+    config.rows.forEach(function (row, index) {
+      var tr = h('tr', { class: (config.onRow ? 'clickable ' : '') + (config.rowClass ? config.rowClass(row) || '' : '') });
+      config.columns.forEach(function (column) {
+        var td = h('td', { class: (column.align || '') + (column.sticky ? ' sticky' : '') + (column.cls ? ' ' + column.cls : ' num') });
+        var content = column.cell(row, (config.offset || 0) + index);
+        if (content != null) td.appendChild(content instanceof Node ? content : document.createTextNode(String(content)));
+        tr.appendChild(td);
+      });
+      if (config.onRow) {
+        tr.addEventListener('click', function (event) {
+          if (event.target.closest('button, a, input, select, textarea')) return;
+          config.onRow(row);
+        });
+      }
+      body.appendChild(tr);
+    });
+    var table = h('table', { class: 'tbl' }, h('thead', null, head), body);
+    if (config.foot) table.appendChild(h('tfoot', null, config.foot));
+    return h('div', { class: 'table-wrap' }, table);
+  };
+
+  // state: { page, size }; total 行数
+  ui.pager = function (total, state, onChange, extra) {
+    var pages = Math.max(1, Math.ceil(total / state.size));
+    if (state.page > pages) state.page = pages;
+    var from = total ? (state.page - 1) * state.size + 1 : 0, to = Math.min(total, state.page * state.size);
+    function go(page) { state.page = PB.clamp(page, 1, pages); onChange(); }
+    function button(text, page, disabled, title) {
+      var node = h('button', { class: 'btn small', type: 'button', title: title, disabled: disabled ? true : null }, text);
+      node.addEventListener('click', function () { go(page); });
+      return node;
+    }
+    var jump = h('input', { class: 'input', type: 'number', min: 1, max: pages, value: state.page, 'aria-label': '跳到第几页', style: { width: '64px', height: '26px' } });
+    jump.addEventListener('change', function () { go(parseInt(jump.value, 10) || 1); });
+    return h('div', { class: 'pager' },
+      h('span', null, '第 ' + fmt.int(from) + '–' + fmt.int(to) + ' 条, 共 ' + fmt.int(total) + ' 条'),
+      extra || null,
+      h('span', { class: 'spacer' }),
+      ui.select([25, 50, 100, 200].map(function (size) { return { value: size, label: '每页 ' + size }; }), state.size, function (value) {
+        state.size = parseInt(value, 10); state.page = 1; onChange(true);
+      }, '每页行数'),
+      button('«', 1, state.page <= 1, '第一页'),
+      button('‹', state.page - 1, state.page <= 1, '上一页'),
+      jump, h('span', null, '/ ' + fmt.int(pages)),
+      button('›', state.page + 1, state.page >= pages, '下一页'),
+      button('»', pages, state.page >= pages, '最后一页'));
+  };
+
+  // ---------- 浮层 ----------
+  var openPopover = null;
+  function closePopover() {
+    if (openPopover) { openPopover.node.remove(); openPopover.button.setAttribute('aria-expanded', 'false'); openPopover = null; }
+  }
+  document.addEventListener('click', function (event) {
+    if (openPopover && !openPopover.node.contains(event.target) && !openPopover.button.contains(event.target)) closePopover();
+  });
+  document.addEventListener('keydown', function (event) { if (event.key === 'Escape') { closePopover(); ui.closeModal(); } });
+  // 点按钮弹出一个小面板; build(panel, close) 往里面填内容
+  ui.popover = function (button, build, align) {
+    var anchor = h('span', { class: 'anchor' }, button);
+    button.setAttribute('aria-haspopup', 'true');
+    button.setAttribute('aria-expanded', 'false');
+    button.addEventListener('click', function () {
+      if (openPopover && openPopover.button === button) { closePopover(); return; }
+      closePopover();
+      var panel = h('div', { class: 'popover' });
+      panel.style.top = 'calc(100% + 6px)';
+      build(panel, closePopover);
+      anchor.appendChild(panel);
+      // 默认和按钮的右边对齐(align 为 left 时和左边对齐); 会伸出屏幕就往回挪
+      var edge = anchor.getBoundingClientRect(), width = panel.offsetWidth, room = document.documentElement.clientWidth;
+      var left = align === 'left' ? edge.left : edge.right - width;
+      if (left < 8) left = edge.left;
+      left = Math.max(8, Math.min(left, room - 8 - width));
+      panel.style.left = Math.round(left - edge.left) + 'px';
+      button.setAttribute('aria-expanded', 'true');
+      openPopover = { node: panel, button: button };
+    });
+    return anchor;
+  };
+  ui.closePopover = closePopover;
+
+  var openModal = null;
+  ui.closeModal = function () { if (openModal) { openModal.remove(); openModal = null; } };
+  ui.modal = function (title, body, actions) {
+    ui.closeModal();
+    var box = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+      h('h2', null, title), body, h('div', { class: 'actions' }, actions));
+    openModal = h('div', { class: 'modal-back' }, box);
+    openModal.addEventListener('click', function (event) { if (event.target === openModal) ui.closeModal(); });
+    document.body.appendChild(openModal);
+    var first = box.querySelector('input, textarea, select, button');
+    if (first) first.focus();
+    return box;
+  };
+
+  // 没有逐轮明细时的说明(快照里只带了重点地址)
+  ui.noDetail = function () {
+    return ui.empty('这个地址没有逐轮明细', PB.meta.snapshot
+      ? '快照文件里只带了观察列表和每天盈亏靠前的地址的明细。运行 predict_web.py 可以查看任意地址。'
+      : '暂时取不到这个地址的明细, 请稍后再试。');
+  };
+})();
