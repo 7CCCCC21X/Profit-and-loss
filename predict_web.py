@@ -27,9 +27,11 @@ if sys.version_info < (3, 9):
 import argparse
 import base64
 import collections
+import concurrent.futures
 import datetime as dt
 import errno
 import gzip
+import http.client
 import http.server
 import ipaddress
 import json
@@ -40,14 +42,16 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 from decimal import Decimal
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import predict_pnl as pp
 import predict_rank as pr
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DAY_VERSION = 1            # 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算
@@ -56,14 +60,42 @@ RETRY_SOON = 30            # 没拿到结果的轮次过多久再试
 RETRY_LATER = 300          # 结束很久还拿不到结果的轮次过多久再试
 LIVE_POLL = 4.0            # 实时监控每隔几秒拉一次正在进行的这一轮
 LIVE_LINGER = 30.0         # 页面多久没来问实时数据就停止轮询
+LIVE_AHEAD = 20            # 一轮还剩这么多秒时, 开始预先拉下一轮盘前的成交(换轮时页面不用等)
 MAX_ADDRESSES = 60         # 一次请求最多查多少个地址
 MAX_WATCH = 300            # 观察列表最多多少个地址
 MAX_BODY = 256 * 1024      # 请求体上限
 BIG_FILL = 500             # 实时成交里, 单笔金额达到多少 USDT 算大单
 SMART_COUNT = 30           # "聪明钱"取最近盈利最多的多少个地址
+BOOK_POLL = 1.0            # 订单簿每隔几秒拉一次
+BOOK_LINGER = 10.0         # 页面多久没来问订单簿就停止轮询
+BOOK_LEVELS = 200          # 订单簿每一边最多留多少档
+BOOK_FIRST_WAIT = 1.5      # 页面第一次来问盘口时, 最多等这么久让第一份盘口拉回来
+VERSUS_BATCH = 24          # 查对手方时, 一次请求最多同时拉多少轮
+VERSUS_WAIT = 2.5          # 查对手方的一次请求最多等几秒(没拉完的下次请求接着拿)
+VERSUS_RETRY = 20          # 某一轮没拉下来, 过多少秒再试
+MAX_FLAGS = 400            # 一次请求最多问多少个地址是不是 API 用户
+MAX_FLAG_ITEMS = 5000      # 一次最多导入多少条 API 用户查询结果
+
+# "是不是 API 用户"查的是 predict.fun 网站自己用的接口(不是官方开放接口, 也不需要 API Key)。
+# 查法和节奏照着网站页面自己的请求来: 先取账户, 再问这个账户是不是 API 用户; 一次只问一个地址。
+GRAPHQL_URL = "https://graphql.predict.fun/graphql"
+GRAPHQL_ORIGIN = "https://graphql.predict.fun"
+ACCOUNT_QUERY = "query GetPredictAccount($address: Address!) { account(address: $address) { address name } }"
+API_USER_QUERY = "query GetIsApiUser($address: Address!) { isApiUser(address: $address) }"
+FLAG_YES, FLAG_NO, FLAG_NONE = 1, 0, 2     # 是 API 用户 / 不是 / 平台上查不到这个账户
+FLAG_TTL = {FLAG_YES: 30 * 86400, FLAG_NO: 3 * 86400, FLAG_NONE: 3 * 86400}   # 查到的结果多久之后重新查
+FLAG_PAUSE = 0.3           # 每次请求之前先歇多久
+FLAG_TIMEOUT = 15.0
+FLAG_ATTEMPTS = 3          # 限流或服务端出错时, 一个请求最多试几次
+FLAG_WORKERS = 2           # 同时最多几个请求
+FLAG_QUEUE = 600           # 最多排多少个地址, 再多就把最早排的挤掉
+FLAG_REST = 1800           # 网站拒绝查询以后, 歇多少秒再试
+FLAG_COOL = 120            # 一直被限流时歇多少秒
+FLAG_SKIP = 300            # 某个地址查失败了, 过多少秒再试
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+RATE_LIMIT_RE = re.compile(r"RATE[\s_-]*LIMIT|TOO[\s_-]*MANY[\s_-]*REQUESTS", re.IGNORECASE)
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # 一轮的概况, 顺序即按天汇总里 rounds 每一行的顺序
@@ -108,6 +140,8 @@ def parse_iso_day(text: Any) -> dt.date:
 
 def clean_addresses(values: Iterable[Any], limit: int = MAX_ADDRESSES) -> List[str]:
     """校验一组地址, 去重(不区分大小写)后返回。"""
+    if not isinstance(values, (list, tuple)):
+        raise BadRequest("地址应当放在一个列表里")
     seen: Dict[str, str] = {}
     for value in values:
         text = str(value or "").strip()
@@ -681,6 +715,12 @@ class Syncer(threading.Thread):
 # --------------------------------------------------------------------------- #
 # 实时监控: 盯住正在进行的这一轮
 # --------------------------------------------------------------------------- #
+def outcome_names(market: Optional[Mapping[str, Any]]) -> List[str]:
+    """市场的各个方向的名字, 按 indexSet 从小到大(涨跌市场里是 Up、Down)。"""
+    outcomes = [o for o in (market or {}).get("outcomes") or [] if o.get("indexSet") is not None]
+    return [str(o.get("name") or "") for o in sorted(outcomes, key=lambda o: int(o["indexSet"]))]
+
+
 class LiveRound:
     """正在进行(或刚结束)的一轮: 边拉边记账。"""
 
@@ -688,8 +728,9 @@ class LiveRound:
         self.start = start
         self.interval = interval
         self.book = pr.RoundBook(start, rebate_rate, interval)
-        # 逐笔成交: (序号, 距开盘秒数, 小写地址, 方向 0/1, 是否买入, 价格, 份额, 金额, 是否挂单)
-        self.fills: List[Tuple[int, float, str, int, bool, float, int, int, bool]] = []
+        # 逐笔成交: (序号, 距开盘秒数, 小写地址, 方向 0/1, 是否买入, 价格, 份额, 金额, 是否挂单,
+        #            对手的小写地址, 对手有几个) —— 挂单的对手是吃单方; 吃单的对手是被吃到的挂单里最大的那个
+        self.fills: List[Tuple[int, float, str, int, bool, float, int, int, bool, str, int]] = []
         self.ticks: List[Tuple[float, float, float]] = []   # (距开盘秒数, 方向 a 的价格, 份额)
         self.last_ms = 0
         self.primed = False        # 第一次已经把之前的成交全部拉过了
@@ -710,6 +751,10 @@ class LiveRound:
         makers = list(event.get("makers") or [])
         legs = [(taker, pp.taker_notional(taker, makers), False)]
         legs += [(maker, None, True) for maker in makers]
+        taker_key = str(taker.get("signer") or "").lower()
+        maker_keys = {str(maker.get("signer") or "").lower() for maker in makers} - {""}
+        biggest = max(makers, key=lambda maker: pp.from_wei(maker.get("amount")), default=None)
+        taker_peer = (str((biggest or {}).get("signer") or "").lower(), len(maker_keys))
         for leg, notional, is_maker in legs:
             signer = str(leg.get("signer") or "").lower()
             index = (leg.get("outcome") or {}).get("indexSet")
@@ -721,8 +766,9 @@ class LiveRound:
             price = notional / shares
             side = 0 if int(index) == side_a else 1
             buying = str(leg.get("quoteType") or "").lower() == "bid"
+            peer, peers = (taker_key, 1) if is_maker else taker_peer
             self.fills.append((len(self.fills) + 1, offset, signer, side, buying, round(float(price), 4),
-                               pr.micro(shares), pr.micro(notional), is_maker))
+                               pr.micro(shares), pr.micro(notional), is_maker, peer, peers))
             if not is_maker:
                 self.ticks.append((offset, float(price if side == 0 else 1 - price), float(shares)))
         return True
@@ -738,6 +784,10 @@ class LiveRound:
             value[bucket] = value.get(bucket, 0.0) + price * shares
             weight[bucket] = weight.get(bucket, 0.0) + shares
         return [[bucket, round(value[bucket] / weight[bucket], 4)] for bucket in sorted(value)]
+
+    def last_at(self) -> Optional[float]:
+        """最新一笔成交的时间(Unix 秒); 还没有成交时是 None。"""
+        return round(self.start + max(tick[0] for tick in self.ticks), 1) if self.ticks else None
 
     def last_price(self) -> Optional[float]:
         if not self.ticks:
@@ -768,6 +818,7 @@ class LiveTracker(threading.Thread):
         self.wanted_until = 0.0
         self.round: Optional[LiveRound] = None
         self.prev: Optional[LiveRound] = None
+        self.upcoming: Optional[LiveRound] = None     # 快收盘时预先拉着的下一轮
         self.error: Optional[str] = None
 
     def touch(self) -> None:
@@ -797,12 +848,24 @@ class LiveTracker(threading.Thread):
             if self.round is None or self.round.start != start:
                 previous = self.round
                 self.prev = previous if previous is not None and previous.start == start - engine.interval else None
-                self.round = LiveRound(start, engine.interval, self.rebate_rate)
+                ready = self.upcoming if self.upcoming is not None and self.upcoming.start == start else None
+                self.round = ready or LiveRound(start, engine.interval, self.rebate_rate)
+                self.upcoming = None
             current, previous = self.round, self.prev
+            upcoming = None
+            if now >= start + engine.interval - LIVE_AHEAD:
+                if self.upcoming is None or self.upcoming.start != start + engine.interval:
+                    self.upcoming = LiveRound(start + engine.interval, engine.interval, self.rebate_rate)
+                upcoming = self.upcoming
         if previous is not None and not previous.final and now >= previous.start + engine.interval + 8:
             self._fetch(previous)   # 上一轮收盘后再补拉一次, 把最后几秒的成交补齐
             previous.final = True
         self._fetch(current)
+        if upcoming is not None:
+            try:
+                self._fetch(upcoming)   # 下一轮开盘前就有成交了: 先拉好, 换轮的那一刻页面上马上有数据
+            except pp.ApiError:
+                pass                    # 没拉成不要紧, 换轮以后照常拉
 
     def run(self) -> None:
         while not self.halt.is_set():
@@ -851,15 +914,14 @@ class LiveTracker(threading.Thread):
             "marketId": market.get("id"),
             "startPrice": pr._price(market.get("startPrice")),
             "endPrice": pr._price(market.get("endPrice")) if payouts is not None else None,
-            "outcomes": [str(o.get("name") or "") for o in sorted(
-                (o for o in market.get("outcomes") or [] if o.get("indexSet") is not None),
-                key=lambda o: int(o["indexSet"]))],
+            "outcomes": outcome_names(market),
             "events": book.count,
             "accounts": len(book.books),
             "primed": target.primed,
             "polledAt": target.polled_at,
             "win": None,
             "price": target.last_price(),
+            "priceAt": target.last_at(),     # 上面这个价格是哪一刻的成交(成交数据比盘口慢几秒, 页面会标出来)
             "positions": [],
             "flow": {},
             "taker": [0, 0, 0, 0],
@@ -919,12 +981,582 @@ class LiveTracker(threading.Thread):
         tracked = [fill for fill in target.fills if fill[2] in groups][-80:]
         large = [fill for fill in target.fills if fill[7] >= BIG_FILL * 1000000 and fill[2] not in groups][-40:]
         for fill in sorted(tracked + large, key=lambda item: -item[0]):
-            seq, offset, key, side, buying, price, shares, usd, is_maker = fill
+            seq, offset, key, side, buying, price, shares, usd, is_maker, peer, peers = fill
             info["fills"].append({
                 "seq": seq, "t": offset, "address": book.spelling.get(key, key), "group": groups.get(key),
                 "side": side, "buy": buying, "price": price, "shares": shares, "usd": usd, "maker": is_maker,
+                "peer": book.spelling.get(peer, peer) or None, "peers": peers,
             })
         return info
+
+
+# --------------------------------------------------------------------------- #
+# 订单簿
+# --------------------------------------------------------------------------- #
+def book_levels(raw: Any, best_high: bool) -> List[List[float]]:
+    """接口给的一边盘口 -> [[价格, 份数], ...], 最优的一档在前; 看不懂的档位丢掉。"""
+    levels: List[List[float]] = []
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            price, size = float(item[0]), round(float(item[1]), 2)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if 0 < price < 1 and 0 < size < 1e15:
+            levels.append([round(price, 4), size])
+    levels.sort(key=lambda level: level[0], reverse=best_high)
+    return levels[:BOOK_LEVELS]
+
+
+class BookTracker(threading.Thread):
+    """订单簿: 页面在看的时候, 每秒拉一次这一轮(或下一轮)市场的盘口。
+
+    接口里的盘口按第一个方向(Up)报价: bids 是想买 Up 的挂单, asks 是想卖 Up 的挂单。另一个方向不用
+    另外拉 —— 想卖 Up 的挂单同时也就是想买 Down 的(价格是 1 - p), 由页面去换算。
+    盘口只有每个价位的总量, 看不到是谁挂的。
+    """
+
+    def __init__(self, engine: Engine, client: Any, pause: float = BOOK_POLL, linger: float = BOOK_LINGER) -> None:
+        super().__init__(name="predict-book", daemon=True)
+        self.engine = engine
+        self.client = client
+        self.pause = pause
+        self.linger = linger
+        self.lock = threading.Lock()
+        self.halt = threading.Event()
+        self.wake = threading.Event()
+        self.wanted: Dict[int, float] = {}        # 0 = 这一轮, 1 = 下一轮 -> 页面要看到什么时候
+        self.markets: Dict[int, Tuple[float, Optional[Dict[str, Any]]]] = {}   # 开始时间 -> (查的时间, 市场)
+        self.books: Dict[int, Dict[str, Any]] = {}                             # 开始时间 -> 最近一次的盘口
+        self.errors: Dict[int, str] = {}
+        self.error: Optional[str] = None
+
+    def touch(self, ahead: int) -> None:
+        """页面来问盘口了: 接下来一段时间保持轮询; 之前没在拉的话马上拉一次。"""
+        now = self.engine.clock()
+        with self.lock:
+            fresh = self.wanted.get(ahead, 0.0) <= now
+            self.wanted[ahead] = now + self.linger
+        if fresh:
+            self.wake.set()
+
+    def _market(self, start: int) -> Optional[Dict[str, Any]]:
+        """这一轮的市场(只要 id 和方向名); 还没建出来返回 None, 过几秒再查。"""
+        now = self.engine.clock()
+        with self.lock:
+            known = self.markets.get(start)
+        if known is not None and (known[1] is not None or now - known[0] < 5):
+            return known[1]
+        try:
+            category = self.client.get(f"/categories/{self.engine.series}-{start}").get("data") or {}
+        except pp.ApiError as exc:
+            if exc.status != 404:
+                raise
+            category = {}
+        markets = category.get("markets") or []
+        market = pp.slim_market(markets[0]) if markets and markets[0].get("id") is not None else None
+        with self.lock:
+            self.markets[start] = (now, market)
+        return market
+
+    def poll(self) -> None:
+        engine = self.engine
+        now = engine.clock()
+        current = engine.round_start(now)
+        with self.lock:
+            wanted = sorted(ahead for ahead, until in self.wanted.items() if until > now)
+        for ahead in wanted:
+            start = current + ahead * engine.interval
+            try:
+                market = self._market(start)
+                if market is None:
+                    raise LookupError("这一轮的市场还没有建出来")
+                data = self.client.get(f"/markets/{market['id']}/orderbook").get("data") or {}
+                try:
+                    updated: Optional[float] = float(data.get("updateTimestampMs")) / 1000
+                except (TypeError, ValueError):
+                    updated = None
+                book = {
+                    "bids": book_levels(data.get("bids"), True),
+                    "asks": book_levels(data.get("asks"), False),
+                    "updatedAt": updated,
+                    "fetchedAt": engine.clock(),
+                }
+                with self.lock:
+                    self.books[start] = book
+                    self.errors.pop(start, None)
+            except (pp.ApiError, LookupError) as exc:
+                with self.lock:
+                    self.errors[start] = str(exc)
+        with self.lock:   # 过去的轮次不用留着
+            for table in (self.markets, self.books, self.errors):
+                for start in [key for key in table if key < current]:
+                    del table[start]
+
+    def run(self) -> None:
+        while not self.halt.is_set():
+            began = time.monotonic()
+            self.wake.clear()
+            try:
+                self.poll()
+                self.error = None
+            except Exception as exc:  # noqa: BLE001
+                self.error = f"订单簿出错: {exc}"
+            self.wake.wait(max(0.2, self.pause - (time.monotonic() - began)))
+
+    def stop(self) -> None:
+        self.halt.set()
+        self.wake.set()
+
+    def view(self, ahead: int, wait: float = 0.0) -> Dict[str, Any]:
+        """这一轮(ahead = 0)或下一轮(1)的盘口。还没拉到第一份时最多等 wait 秒, 免得页面先看到一片空白。"""
+        engine = self.engine
+        deadline = time.monotonic() + wait
+        while True:
+            now = engine.clock()
+            start = engine.round_start(now) + ahead * engine.interval
+            with self.lock:
+                book = self.books.get(start)
+                market = (self.markets.get(start) or (0.0, None))[1]
+                error = self.errors.get(start) or self.error
+            if book is not None or error or time.monotonic() >= deadline or self.halt.wait(0.05):
+                break
+        return {
+            "enabled": True,
+            "now": now,
+            "ahead": ahead,
+            "start": start,
+            "end": start + engine.interval,
+            "marketId": market.get("id") if market else None,
+            "title": (market.get("title") or "") if market else "",
+            "outcomes": outcome_names(market),
+            "book": book,
+            "error": error,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 对手方
+# --------------------------------------------------------------------------- #
+_PAIR_SUMS = pr.P["edge"] + 1      # PAIR_FIELDS 里前这么多项可以逐项相加
+# 一个对手在一天里的合计: 地址、遇到的轮数、可相加的几项、最近一笔成交的时间(Unix 秒)
+VERSUS_FIELDS = ("address", "rounds") + pr.PAIR_FIELDS[:_PAIR_SUMS] + ("last",)
+# 和某一个对手在一轮里的往来
+MEETING_FIELDS = ("start",) + pr.PAIR_FIELDS
+
+
+class Versus:
+    """对手方: 一个地址的每一笔成交是和谁做的。
+
+    排行榜的缓存里只有每个地址自己的账, 没有"和谁成交"。所以这里按需去拉: 只拉这个地址参与过的
+    轮次里它自己的成交, 算好以后存进缓存, 以后直接读。页面一次次来问, 每次最多同时拉 batch 轮、
+    最多等 wait 秒; 页面不问了, 也就不再拉了。
+    """
+
+    def __init__(self, engine: Engine, client: Any = None, workers: int = 4,
+                 log: Optional[Callable[[str], None]] = None,
+                 batch: int = VERSUS_BATCH, wait: float = VERSUS_WAIT) -> None:
+        self.engine = engine
+        self.client = client
+        self.log = log or (lambda message: None)
+        self.batch = batch
+        self.wait = wait
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.flying: Dict[Tuple[str, int], "concurrent.futures.Future[None]"] = {}
+        self.failed: Dict[Tuple[str, int], Tuple[float, str]] = {}    # -> (什么时候可以再试, 原因)
+        self.blocked: Optional[str] = None                             # 接口不认 API Key: 不再尝试
+        self.pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, min(workers, 6)), thread_name_prefix="predict-versus") if client is not None else None
+
+    def stop(self) -> None:
+        self.closed.set()
+        if self.pool is not None:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _fetch(self, address: str, start: int, cached: Sequence[int]) -> None:
+        engine = self.engine
+        slot = (address.lower(), start)
+        try:
+            result = pr.fetch_pairs(self.client, engine.series, start, address, engine.interval, self.closed)
+            if not result.events:      # 排行榜的缓存里它这一轮明明有成交: 没拿到就是没拉成, 不能当成"没有对手"存下来
+                raise pp.ApiError(0, "接口没有返回这个地址在这一轮的成交")
+            if not result.settled:
+                raise pp.ApiError(0, "接口里这一轮还没有结算结果")
+            engine.cache.save_pairs(engine.series, address, start, result.pairs,
+                                    pr.same_trades(result.record, cached), result.events, engine.clock())
+            with self.lock:
+                self.failed.pop(slot, None)
+        except pr.Cancelled:
+            pass
+        except pp.ApiError as exc:
+            with self.lock:
+                if exc.status in (401, 403):
+                    self.blocked = str(exc)
+                self.failed[slot] = (engine.clock() + VERSUS_RETRY, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self.log("[注意] 拉取对手方数据时出错:\n" + traceback.format_exc())
+            with self.lock:
+                self.failed[slot] = (engine.clock() + VERSUS_RETRY, f"处理出错: {exc}")
+        finally:
+            with self.lock:
+                self.flying.pop(slot, None)
+
+    def day(self, day: dt.date, address: str, peer: Optional[str] = None, brief: bool = False) -> Dict[str, Any]:
+        """某个地址在某一天的对手方。
+
+        peer 给了的话, 改为返回它和这一个对手逐轮的往来。brief 为真时, 还没拉完就先不带明细(页面只要进度)。
+        """
+        engine = self.engine
+        cache = engine.cache
+        key = address.lower()
+        cached = {record[0]: record[1:] for record in engine.address_days(day, [address]).get(key) or []}
+        starts = sorted(cached)
+        have = cache.get_pairs(engine.series, key, starts)
+        missing = [start for start in starts if start not in have]
+        if missing and self.pool is not None:
+            now = engine.clock()
+            waiting: List["concurrent.futures.Future[None]"] = []
+            with self.lock:
+                for start in missing if self.blocked is None and not self.closed.is_set() else []:
+                    slot = (key, start)
+                    future = self.flying.get(slot)
+                    if future is None:
+                        if len(waiting) >= self.batch or self.failed.get(slot, (0.0, ""))[0] > now:
+                            continue
+                        future = self.flying[slot] = self.pool.submit(self._fetch, address, start, cached[start])
+                    waiting.append(future)
+            if waiting:
+                concurrent.futures.wait(waiting, timeout=self.wait)
+                have = cache.get_pairs(engine.series, key, starts)
+                missing = [start for start in starts if start not in have]
+
+        now = engine.clock()
+        with self.lock:
+            blocked = self.blocked
+            cooling = [start for start in missing
+                       if (key, start) not in self.flying and self.failed.get((key, start), (0.0, ""))[0] > now]
+            error = blocked or next((self.failed[(key, start)][1] for start in cooling), None)
+        pending = len(missing) - len(cooling) if self.pool is not None and blocked is None else 0
+        covered = {"volume": 0, "pnl": 0, "fees": 0, "rebates": 0}
+        for start in have:
+            record = cached[start]
+            covered["volume"] += pr.record_volume(record)
+            covered["pnl"] += record[pr.F["pnl"]]
+            covered["fees"] += record[pr.F["fees"]]
+            covered["rebates"] += record[pr.F["rebates"]]
+        info: Dict[str, Any] = {
+            "date": day.isoformat(),
+            "address": address,
+            "online": self.pool is not None,
+            "rounds": len(starts),            # 这一天它参与过的已结算轮数
+            "done": len(have),                # 其中对手方数据已经有了的
+            "pending": pending,               # 还在拉 / 马上会拉的
+            "failed": len(missing) - pending,  # 暂时拉不了的(出错了在等重试, 或者没有 API Key)
+            "mismatch": sum(1 for ok, _ in have.values() if not ok),   # 明细和缓存里的记录对不上的轮数
+            "error": error if missing else None,
+            "covered": covered,               # 已经有对手方数据的这些轮次里, 这个地址自己的合计
+        }
+        if peer is not None:
+            peer_key = peer.lower()
+            info["peer"] = peer
+            info["fields"] = MEETING_FIELDS
+            info["rows"] = [[start] + list(values) for start, (_, pairs) in sorted(have.items())
+                            for other, values in pairs.items() if other.lower() == peer_key]
+            return info
+        info["fields"] = VERSUS_FIELDS
+        if brief and pending:
+            info["rows"] = None
+            return info
+        last_at = pr.P["t_last"]
+        totals: Dict[str, List[Any]] = {}
+        for start, (_, pairs) in have.items():
+            for other, values in pairs.items():
+                row = totals.get(other.lower())
+                if row is None:
+                    row = totals[other.lower()] = [other, 0] + [0] * _PAIR_SUMS + [0]
+                row[1] += 1
+                for index in range(_PAIR_SUMS):
+                    row[2 + index] += values[index]
+                row[-1] = max(row[-1], start + values[last_at])
+        taker_at, maker_at = 2 + pr.P["taker_usd"], 2 + pr.P["maker_usd"]
+        info["rows"] = sorted(totals.values(), key=lambda row: (-(row[taker_at] + row[maker_at]), row[0].lower()))
+        return info
+
+
+# --------------------------------------------------------------------------- #
+# 是不是 API 用户
+# --------------------------------------------------------------------------- #
+class Refused(Exception):
+    """网站不让查(防护页、401/403)。和限流不是一回事: 限流歇一会儿就好, 这个不是等一等能解决的。"""
+
+
+class Stopped(Exception):
+    """看板正在退出。"""
+
+
+def graphql_transport(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, str], bytes]:
+    """发一个 POST, 返回 (状态码, 小写响应头, 响应体)。HTTP 错误不抛异常。"""
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read(1 << 20)
+    except urllib.error.HTTPError as err:
+        try:
+            payload = err.read(1 << 20)
+        except Exception:  # noqa: BLE001  响应体读不到不影响错误处理
+            payload = b""
+        return err.code, {k.lower(): v for k, v in (err.headers or {}).items()}, payload
+
+
+class ApiUsers:
+    """查地址是不是"API 用户"(在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序)。
+
+    这个标记只有 predict.fun 网站自己用的接口能查, 那不是官方开放接口: 网站可能限流, 也可能干脆
+    不让网页以外的程序查。所以这里查得很慢(同时最多两个请求, 每个请求前都先歇一下), 查到的存进缓存,
+    很久才重新查一次; 一旦被拒绝就停手, 歇上半小时再试, 不会换着花样硬闯。被拒绝期间页面会改由
+    浏览器自己去查, 再不行就请用户把在 predict.fun 页面上查到的结果导入进来(见 store)。
+    """
+
+    def __init__(
+        self,
+        cache: pr.Cache,
+        clock: Callable[[], float] = time.time,
+        enabled: bool = True,
+        transport: Callable[[str, bytes, Dict[str, str], float], Tuple[int, Dict[str, str], bytes]] = graphql_transport,
+        pause: float = FLAG_PAUSE,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.cache = cache
+        self.clock = clock
+        self.enabled = enabled
+        self.transport = transport
+        self.pause = pause
+        self.log = log or (lambda message: None)
+        self.ready = threading.Condition()
+        self.halt = threading.Event()
+        self.queue: "collections.deque[str]" = collections.deque()    # 排着队的小写地址, 最新问的在最前面
+        self.queued: Set[str] = set()
+        self.active: Set[str] = set()
+        self.spelling: Dict[str, str] = {}
+        self.skip: Dict[str, float] = {}                 # 查失败了的地址 -> 什么时候可以再试
+        self.resting: Tuple[float, str] = (0.0, "")      # 歇到什么时候、为什么
+        self.strikes = 0                                 # 连续几个地址没查成
+        self.threads: List[threading.Thread] = []
+
+    # -- 状态 --------------------------------------------------------------- #
+    def state(self) -> Tuple[str, str]:
+        """("ok" 正常 / "blocked" 网站不让查或正在限流 / "off" 没开, 说明)。"""
+        if not self.enabled:
+            return "off", "没有联网或者关掉了自动查询"
+        until, reason = self.resting
+        if until > self.clock():
+            return "blocked", reason
+        return "ok", ""
+
+    def summary(self) -> Dict[str, Any]:
+        known = self.cache.get_flags()
+        state, reason = self.state()
+        return {
+            "state": state,
+            "reason": reason,
+            "known": len(known),
+            "api": sorted(address for address, entry in known.items() if entry[0] == FLAG_YES),
+        }
+
+    def start(self) -> None:
+        if not self.enabled or self.threads:
+            return
+        for number in range(FLAG_WORKERS):
+            thread = threading.Thread(target=self._work, name=f"predict-flags-{number + 1}", daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def stop(self) -> None:
+        self.halt.set()
+        with self.ready:
+            self.ready.notify_all()
+
+    # -- 页面来问 ----------------------------------------------------------- #
+    def lookup(self, addresses: Sequence[str]) -> Dict[str, Any]:
+        """这些地址里已经知道的标记(小写地址 -> 1 / 0 / 2); 不知道的和该重新查的排进队里慢慢查。"""
+        now = self.clock()
+        known = self.cache.get_flags(addresses)
+        flags: Dict[str, int] = {}
+        todo: List[str] = []
+        for address in addresses:
+            entry = known.get(address.lower())
+            if entry is not None:
+                flags[address.lower()] = entry[0]
+                if now - entry[2] < FLAG_TTL.get(entry[0], 0):
+                    continue
+            todo.append(address)
+        state, reason = self.state()
+        pending = 0
+        if todo and state == "ok":
+            with self.ready:
+                for address in reversed(todo):          # 倒着往队首放, 这样排在前面的地址先查
+                    key = address.lower()
+                    if self.skip.get(key, 0.0) > now:
+                        continue
+                    pending += 1
+                    if key in self.queued or key in self.active:
+                        continue
+                    self.spelling[key] = address
+                    self.queue.appendleft(key)
+                    self.queued.add(key)
+                while len(self.queue) > FLAG_QUEUE:
+                    dropped = self.queue.pop()
+                    self.queued.discard(dropped)
+                    self.spelling.pop(dropped, None)
+                self.ready.notify_all()
+        return {"flags": flags, "pending": pending, "state": state, "reason": reason}
+
+    def store(self, results: Any, source: str) -> int:
+        """存一批别处查来的结果(浏览器直接查的、用户导入的): 地址 -> true / false / null(平台上查不到这个账户)。"""
+        if not isinstance(results, dict):
+            raise BadRequest("results 应当是 地址 -> true / false 的对象")
+        if len(results) > MAX_FLAG_ITEMS:
+            raise BadRequest(f"一次最多 {MAX_FLAG_ITEMS} 条")
+        flags: Dict[str, int] = {}
+        for address, value in results.items():
+            if not isinstance(address, str) or not ADDRESS_RE.match(address):
+                raise BadRequest(f"不是合法的地址: {str(address)[:60]}")
+            if value is True:
+                flags[address.lower()] = FLAG_YES
+            elif value is False:
+                flags[address.lower()] = FLAG_NO
+            elif value is None:
+                flags[address.lower()] = FLAG_NONE
+            else:
+                raise BadRequest("每个地址的结果只能是 true、false 或 null")
+        if flags:
+            self.cache.save_flags(flags, source, self.clock())
+            with self.ready:                          # 已经知道了的就不用再排队去查
+                for key in flags:
+                    if key in self.queued:
+                        self.queued.discard(key)
+                        self.queue.remove(key)
+                        self.spelling.pop(key, None)
+        return len(flags)
+
+    # -- 去网站查 ----------------------------------------------------------- #
+    def _nap(self, seconds: float) -> None:
+        if seconds > 0 and self.halt.wait(seconds):
+            raise Stopped()
+
+    def _rest(self, seconds: float, reason: str) -> None:
+        """停手: 清空队列, 过 seconds 秒再试。"""
+        with self.ready:
+            fresh = self.resting[0] <= self.clock()
+            self.resting = (self.clock() + seconds, reason)
+            self.queue.clear()
+            self.queued.clear()
+            self.spelling.clear()
+        if fresh:
+            self.log(f"[注意] 查不了 API 用户标记: {reason}; {int(seconds // 60)} 分钟后再试")
+
+    def _query(self, query: str, address: str, operation: str) -> Dict[str, Any]:
+        """发一个查询, 返回响应里的 data。限流和服务端出错会重试几次; 被拒绝抛 Refused, 其余失败抛 ApiError。"""
+        body = json.dumps({"query": query, "variables": {"address": address}, "operationName": operation}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": pp.USER_AGENT}
+        status, message = 0, "请求失败"
+        for attempt in range(FLAG_ATTEMPTS):
+            self._nap(self.pause)
+            wait = float(2 ** attempt)
+            try:
+                status, response_headers, raw = self.transport(GRAPHQL_URL, body, headers, FLAG_TIMEOUT)
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                status, retry, message = 0, True, f"网络请求失败: {exc}"
+            else:
+                retry = status == 429 or 500 <= status < 600
+                try:
+                    wait = max(wait, min(float(response_headers.get("retry-after") or 0), 60.0))
+                except ValueError:
+                    pass
+                try:
+                    payload = json.loads(raw)
+                except ValueError:
+                    payload = None
+                if status in (401, 403):
+                    raise Refused(f"HTTP {status}")
+                if not isinstance(payload, dict):
+                    if not retry:       # 没报错却不是 JSON: 多半是网站的防护页
+                        raise Refused(f"HTTP {status}, 返回的不是 JSON")
+                    message = f"HTTP {status}"
+                else:
+                    errors = payload.get("errors") if isinstance(payload.get("errors"), list) else []
+                    texts = [f"{(item or {}).get('message') or ''} {((item or {}).get('extensions') or {}).get('code') or ''}"
+                             for item in errors if isinstance(item, dict)]
+                    if any(RATE_LIMIT_RE.search(text) for text in texts):
+                        status, retry = status if status != 200 else 429, True
+                    if status == 200 and not errors and isinstance(payload.get("data"), dict):
+                        return payload["data"]
+                    message = f"HTTP {status}: " + ("; ".join(text.strip() for text in texts)[:200] or "请求失败")
+            if not retry or attempt == FLAG_ATTEMPTS - 1:
+                raise pp.ApiError(status, message, GRAPHQL_URL)
+            self._nap(wait)
+        raise pp.ApiError(status, message, GRAPHQL_URL)   # 理论上走不到这里
+
+    def ask(self, address: str) -> int:
+        """问网站这个地址是不是 API 用户, 返回 FLAG_YES / FLAG_NO / FLAG_NONE。"""
+        account = self._query(ACCOUNT_QUERY, address, "GetPredictAccount").get("account")
+        canonical = account.get("address") if isinstance(account, dict) else None
+        if not isinstance(canonical, str) or not ADDRESS_RE.match(canonical):
+            return FLAG_NONE
+        answer = self._query(API_USER_QUERY, canonical, "GetIsApiUser").get("isApiUser")
+        if answer is True:
+            return FLAG_YES
+        if answer is False:
+            return FLAG_NO
+        raise pp.ApiError(0, "接口没有返回明确的 true / false", GRAPHQL_URL)
+
+    def resolve(self, address: str) -> Optional[int]:
+        """查一个地址并存下结果; 查不了(被拒绝、限流、出错)返回 None。"""
+        key = address.lower()
+        if self.state()[0] != "ok":
+            return None
+        try:
+            flag = self.ask(address)
+        except Refused as exc:
+            self._rest(FLAG_REST, f"predict.fun 拒绝了看板服务的查询({exc})")
+            return None
+        except pp.ApiError as exc:
+            with self.ready:
+                self.strikes += 1
+                strikes = self.strikes
+                self.skip[key] = self.clock() + FLAG_SKIP
+                if len(self.skip) > 5000:
+                    self.skip.clear()
+            if exc.status == 429:
+                self._rest(FLAG_COOL, "predict.fun 在限流")
+            elif strikes >= 5:          # 一个接一个地失败: 多半是接口变了或者网络不通, 别再一个个去试
+                self._rest(FLAG_REST, f"查询接连失败({exc})")
+            return None
+        with self.ready:
+            self.strikes = 0
+        self.cache.save_flags({key: flag}, "auto", self.clock())
+        return flag
+
+    def _work(self) -> None:
+        while not self.halt.is_set():
+            with self.ready:
+                while not self.queue and not self.halt.is_set():
+                    self.ready.wait(1.0)
+                if self.halt.is_set():
+                    return
+                key = self.queue.popleft()
+                self.queued.discard(key)
+                address = self.spelling.pop(key, key)
+                self.active.add(key)
+            try:
+                self.resolve(address)
+            except Stopped:
+                return
+            except Exception:  # noqa: BLE001
+                self.log("[注意] 查 API 用户标记时出错:\n" + traceback.format_exc())
+            finally:
+                with self.ready:
+                    self.active.discard(key)
 
 
 # --------------------------------------------------------------------------- #
@@ -942,6 +1574,8 @@ class App:
         web_dir: str = WEB_DIR,
         log: Optional[Callable[[str], None]] = None,
         verbose: bool = False,
+        api_check: bool = True,
+        flag_transport: Any = graphql_transport,
     ) -> None:
         self.engine = engine
         self.watchlist = watchlist
@@ -952,16 +1586,21 @@ class App:
         self.verbose = verbose
         self.syncer = Syncer(engine, client, rebate_rate, workers, auto_days, log=self.log) if client else None
         self.live = LiveTracker(engine, client, rebate_rate) if client else None
+        self.book = BookTracker(engine, client) if client else None
+        self.versus = Versus(engine, client, workers, log=self.log)
+        # 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
+        self.flags = ApiUsers(engine.cache, engine.clock, enabled=bool(client) and api_check,
+                              transport=flag_transport, log=self.log)
         self.status_cache: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
         self.lock = threading.Lock()
 
     def start(self) -> None:
-        for worker in (self.syncer, self.live):
+        for worker in (self.syncer, self.live, self.book, self.flags):
             if worker is not None:
                 worker.start()
 
     def stop(self) -> None:
-        for worker in (self.syncer, self.live):
+        for worker in (self.syncer, self.live, self.book, self.flags, self.versus):
             if worker is not None:
                 worker.stop()
 
@@ -982,6 +1621,8 @@ class App:
             "roundFields": ROUND_FIELDS,
             "online": self.client is not None,      # 能不能请求接口(拉取新数据、查昵称、实时监控)
             "bigFill": BIG_FILL,
+            "apiCheck": self.flags.enabled,         # 会不会自动去查"是不是 API 用户"
+            "graphql": GRAPHQL_URL,
         }
 
     def status(self) -> Dict[str, Any]:
@@ -1023,6 +1664,12 @@ class App:
                     "round": None, "prev": None, "smart": [], "error": None}
         self.live.touch()
         return self.live.view(self.watchlist.addresses(), self.smart())
+
+    def book_view(self, ahead: int) -> Dict[str, Any]:
+        if self.book is None:
+            return {"enabled": False, "now": self.engine.clock(), "book": None, "error": None}
+        self.book.touch(ahead)
+        return self.book.view(ahead, BOOK_FIRST_WAIT)
 
     def sync(self, day: dt.date) -> Dict[str, Any]:
         if self.syncer is None:
@@ -1099,8 +1746,9 @@ def build_snapshot(app: App, days: Sequence[dt.date], detail_top: int = 20, with
 
     present = {row[0].lower() for day in days for row in payloads[day]["rows"]}
     names = {key: name for key, name in engine.cache.all_names().items() if key in present}
+    flags = {key: entry[0] for key, entry in engine.cache.get_flags().items() if key in present}
     meta = app.meta()
-    meta.update(snapshot=True, online=False, generatedAt=engine.clock())
+    meta.update(snapshot=True, online=False, apiCheck=False, generatedAt=engine.clock())
     data = {
         "meta": meta,
         "status": {
@@ -1113,6 +1761,7 @@ def build_snapshot(app: App, days: Sequence[dt.date], detail_top: int = 20, with
         "details": pack(details),
         "detailAddresses": sorted(chosen),
         "names": names,
+        "flags": flags,
         "watchlist": watch_items,
     }
     blob = json.dumps(data, separators=(",", ":"), ensure_ascii=False).replace("<", "\\u003c")
@@ -1147,7 +1796,9 @@ CONTENT_TYPES = {
     ".svg": "image/svg+xml",
     ".json": "application/json; charset=utf-8",
 }
-PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+# connect-src 里多出来的那个地址: 看板服务查不了"是不是 API 用户"时, 页面会自己去问 predict.fun(见 ApiUsers)
+PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            f"connect-src 'self' {GRAPHQL_ORIGIN}; "
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 STATIC_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+\.(?:html|css|js|svg)$")
 
@@ -1349,6 +2000,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def api_get_live(self, query: Mapping[str, str]) -> None:
         self.reply_json(self.app.live_view())
 
+    def api_get_book(self, query: Mapping[str, str]) -> None:
+        self.reply_json(self.app.book_view(1 if query.get("round") == "next" else 0))
+
+    def api_get_versus(self, query: Mapping[str, str]) -> None:
+        day = parse_iso_day(query.get("date"))
+        address, peer = query.get("address") or "", query.get("peer")
+        if not ADDRESS_RE.match(address) or (peer is not None and not ADDRESS_RE.match(peer)):
+            raise BadRequest("地址应当是 0x 开头、后面 40 位十六进制字符")
+        if day > self.app.engine.today() + dt.timedelta(days=1):
+            raise BadRequest("这一天还没到")
+        self.reply_json(self.app.versus.day(day, address, peer, brief=query.get("brief") == "1"))
+
+    def api_get_flags(self, query: Mapping[str, str]) -> None:
+        self.reply_json(self.app.flags.summary())
+
+    def api_post_flags(self, query: Mapping[str, str]) -> None:
+        """addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果。"""
+        body = self.read_json()
+        if not isinstance(body, dict):
+            raise BadRequest("请求体应当是一个对象")
+        reply: Dict[str, Any] = {}
+        if "results" in body:
+            if body.get("source") not in ("browser", "import"):
+                raise BadRequest("source 应当是 browser 或 import")
+            reply["saved"] = self.app.flags.store(body.get("results"), body["source"])
+        if "addresses" in body:
+            reply.update(self.app.flags.lookup(clean_addresses(body.get("addresses"), MAX_FLAGS)))
+        self.reply_json(reply)
+
     def api_get_snapshot(self, query: Mapping[str, str]) -> None:
         end = parse_iso_day(query.get("end") or self.app.engine.today().isoformat())
         try:
@@ -1409,6 +2089,8 @@ def build_parser() -> argparse.ArgumentParser:
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "watchlist.json"),
                         help="观察列表保存在哪个文件, 默认是脚本旁边的 watchlist.json")
     parser.add_argument("--offline", action="store_true", help="只用缓存, 不请求接口(没有实时监控)")
+    parser.add_argument("--no-api-check", action="store_true",
+                        help="不自动查\"是不是 API 用户\"(这个标记查的是 predict.fun 网站自己的接口); 仍然可以手动导入")
     parser.add_argument("--backfill", type=int, default=1, metavar="N",
                         help="自动补拉今天往前 N 天还没缓存的轮次, 默认 1(今天和昨天); 0 只拉今天, -1 不自动拉")
     parser.add_argument("--workers", type=int, default=pr.DEFAULT_WORKERS,
@@ -1455,7 +2137,7 @@ def make_app(args: argparse.Namespace, cache: pr.Cache, client: Any = None,
     rebate_rate = Decimal(max(rebate_bps, 0)) / pp.BPS
     engine = Engine(cache, series, tz, interval, offset, clock)
     return App(engine, Watchlist(args.watchlist), client, rebate_rate, args.workers, args.backfill,
-               log=log, verbose=args.verbose)
+               log=log, verbose=args.verbose, api_check=not getattr(args, "no_api_check", False))
 
 
 def export_snapshot(args: argparse.Namespace, app: App, log: Callable[[str], None]) -> int:

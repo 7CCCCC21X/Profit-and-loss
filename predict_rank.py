@@ -226,6 +226,17 @@ def phase_of(offset: float, interval: int, phases: int = PHASES) -> int:
     return min(phases - 1, 1 + int(offset * (phases - 1) // max(interval, 1)))
 
 
+def event_key(event: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """认出同一条成交事件用的键(翻页、重复拉取时同一条事件可能出现两次)。"""
+    return (
+        event.get("transactionHash"),
+        event.get("settlementId"),
+        (event.get("taker") or {}).get("hash"),
+        event.get("executedAt"),
+        event.get("amountFilled"),
+    )
+
+
 class RoundBook:
     """一轮的账: 把成交事件逐条记到每个签名地址头上。
 
@@ -265,13 +276,7 @@ class RoundBook:
     def add(self, event: Mapping[str, Any]) -> bool:
         """记一条成交事件; 重复的事件返回 False。"""
         taker = event.get("taker") or {}
-        key = (
-            event.get("transactionHash"),
-            event.get("settlementId"),
-            taker.get("hash"),
-            event.get("executedAt"),
-            event.get("amountFilled"),
-        )
+        key = event_key(event)
         if key in self.seen:
             return False
         self.seen.add(key)
@@ -457,6 +462,153 @@ def fetch_round(
 
 
 # --------------------------------------------------------------------------- #
+# 对手方: 一个地址的每一笔成交是和谁做的
+# --------------------------------------------------------------------------- #
+PAIR_VERSION = 1           # 对手方数据的算法或格式变了就加 1, 存下来的旧数据会重新拉
+# 一个地址在一轮里和某个对手的往来, 顺序即存储顺序。金额、份额都是百万分之一的整数。
+PAIR_FIELDS = (
+    "fills",        # 成交笔数: 吃单的一笔如果吃到几笔挂单, 每笔挂单各算一笔
+    "taker_usd",    # 我吃单、对方挂单成交的金额
+    "maker_usd",    # 我挂单、对方吃单成交的金额
+    "buy_usd",      # 其中我买入的金额(其余是我卖出的)
+    "shares",       # 成交份额
+    "edge",         # 我对这个对手的输赢: 按结算价算, 不含手续费和返佣; 对方对我的输赢正好相反
+    "t_first",      # 首笔、末笔成交距开盘的秒数
+    "t_last",
+)
+P = {name: index for index, name in enumerate(PAIR_FIELDS)}
+# 核对"这个地址的成交拉全了没有"时比的字段: 笔数和各方向的买卖金额、份额(不比盈亏和返佣, 它们取决于返佣比例)
+_TRADE_FIELDS = tuple(range(F["fills"], F["sell_shares_b"] + 1))
+
+
+class PairBook:
+    """一个地址在一轮里的对手方账。
+
+    每一笔成交都正好有两方: 吃单的一方, 和被它吃到的某一笔挂单。所以这个地址当吃单方时, 对手是
+    事件里的每一笔挂单(各按各的数量和价格); 当挂单方时, 对手是吃单方 —— 同一条事件里别的挂单
+    和它没有关系。自己吃到自己的挂单(自成交)时, 对手就是它自己。
+
+    两方之间是零和的: 不管是一买一卖, 还是两边各买一个方向(互补撮合)、各卖一个方向, 一方按
+    结算价算出来赚的, 正好是另一方亏的。把一个地址对所有对手的输赢加起来, 再扣掉它付的手续费、
+    加上它拿的返佣, 就是它这一轮的盈亏。
+    """
+
+    def __init__(self, address: str, start: int) -> None:
+        self.me = address.lower()
+        self.start = start
+        self.seen: set = set()
+        self.spelling: Dict[str, str] = {}
+        self.cells: Dict[str, Dict[Tuple[int, bool], List[Decimal]]] = {}   # 对手 -> (方向, 是否买入) -> [份额, 金额]
+        self.notes: Dict[str, List[Any]] = {}                               # 对手 -> [笔数, 吃单金额, 挂单金额, 首笔, 末笔]
+
+    def add(self, event: Mapping[str, Any]) -> bool:
+        """记一条成交事件(这个地址没参与的事件不会记下任何东西); 重复的事件返回 False。"""
+        key = event_key(event)
+        if key in self.seen:
+            return False
+        self.seen.add(key)
+        taker = event.get("taker") or {}
+        makers = list(event.get("makers") or [])
+        offset = event_seconds(event.get("executedAt")) - self.start
+        taker_signer = str(taker.get("signer") or "")
+        if taker_signer.lower() == self.me:
+            for maker in makers:
+                shares = pp.from_wei(maker.get("amount"))
+                self._slice(str(maker.get("signer") or ""), True, taker, shares,
+                            pp.taker_fill_price(taker, maker) * shares, offset)
+        for maker in makers:
+            if str(maker.get("signer") or "").lower() == self.me:
+                shares = pp.from_wei(maker.get("amount"))
+                self._slice(taker_signer, False, maker, shares, shares * pp.from_wei(maker.get("price")), offset)
+        return True
+
+    def _slice(self, other: str, as_taker: bool, leg: Mapping[str, Any], shares: Decimal, usd: Decimal,
+               offset: float) -> None:
+        """记一笔: leg 是这个地址自己的那一腿, other 是对手的地址。"""
+        index = (leg.get("outcome") or {}).get("indexSet")
+        if not other or index is None or shares <= 0:
+            return
+        key = other.lower()
+        self.spelling.setdefault(key, other)
+        buying = str(leg.get("quoteType") or "").lower() == "bid"
+        cell = self.cells.setdefault(key, {}).setdefault((int(index), buying), [pp.ZERO, pp.ZERO])
+        cell[0] += shares
+        cell[1] += usd
+        note = self.notes.setdefault(key, [0, pp.ZERO, pp.ZERO, offset, offset])
+        note[0] += 1
+        note[1 if as_taker else 2] += usd
+        note[3] = min(note[3], offset)
+        note[4] = max(note[4], offset)
+
+    def rows(self, payouts: Optional[Mapping[int, Decimal]]) -> Dict[str, List[int]]:
+        """对手地址(原始写法) -> PAIR_FIELDS 对应的数值。payouts 是结算后每份各方向兑多少; 还没结算时传 None, 输赢记 0。"""
+        out: Dict[str, List[int]] = {}
+        for key, cells in self.cells.items():
+            fills, taker_usd, maker_usd, first, last = self.notes[key]
+            buy = shares = edge = pp.ZERO
+            for (index, buying), (quantity, usd) in cells.items():
+                shares += quantity
+                if buying:
+                    buy += usd
+                if payouts is not None:
+                    worth = quantity * payouts.get(index, pp.ZERO)
+                    edge += worth - usd if buying else usd - worth
+            out[self.spelling[key]] = [fills, micro(taker_usd), micro(maker_usd), micro(buy), micro(shares),
+                                       micro(edge), int(round(first)), int(round(last))]
+        return out
+
+
+@dataclasses.dataclass
+class PairResult:
+    start: int
+    address: str
+    pairs: Dict[str, List[int]]            # 对手地址 -> PAIR_FIELDS 对应的数值
+    events: int = 0                        # 这个地址参与的成交事件数
+    record: Optional[List[int]] = None     # 用这些成交重算出来的这个地址的 FIELDS 记录(没有成交时是 None)
+    settled: bool = False                  # 市场是否已经结算(没结算时 pairs 里的输赢都是 0)
+
+
+def fetch_pairs(
+    client: Any,
+    series: str,
+    start: int,
+    address: str,
+    interval: int = 300,
+    stop: Optional[threading.Event] = None,
+) -> PairResult:
+    """拉取某个地址在一轮里参与的全部成交, 算出它和每个对手的往来。
+
+    只拉这个地址自己的成交(接口按 signerAddress 过滤, 它当吃单方或挂单方的都算), 所以比拉整轮快得多。
+    """
+    slug = f"{series}-{start}"
+    pairs = PairBook(address, start)
+    book = RoundBook(start, pp.ZERO, interval)
+    for event in client.paginate("/orders/matches", {"categoryId": slug, "signerAddress": address}):
+        if stop is not None and stop.is_set():
+            raise Cancelled(slug)
+        if book.add(event):
+            pairs.add(event)
+    payouts = pp.outcome_payouts(book.market) if book.market else None
+    record: Optional[List[int]] = None
+    if pairs.me in book.books:
+        try:
+            record = book.record(pairs.me, book.sides())
+        except ValueError:
+            record = None
+    return PairResult(start, address, pairs.rows(payouts), book.count, record, payouts is not None)
+
+
+def same_trades(record: Optional[Sequence[int]], cached: Optional[Sequence[int]]) -> bool:
+    """两条 FIELDS 记录的成交是否一致(笔数、各方向买卖的金额和份额)。
+
+    用来核对按地址拉回来的成交和当初拉整轮时算的是不是同一批: 一致就说明这个地址的成交拉全了。
+    """
+    if record is None or cached is None:
+        return False
+    return all(record[index] == cached[index] for index in _TRADE_FIELDS)
+
+
+# --------------------------------------------------------------------------- #
 # 本地缓存
 # --------------------------------------------------------------------------- #
 class Cache:
@@ -509,6 +661,23 @@ class Cache:
                 signature TEXT NOT NULL,
                 payload BLOB NOT NULL,
                 PRIMARY KEY (series, first, last)
+            );
+            CREATE TABLE IF NOT EXISTS pairs (
+                series TEXT NOT NULL,
+                address TEXT NOT NULL,
+                start INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                ok INTEGER NOT NULL,
+                events INTEGER NOT NULL,
+                fetched_at INTEGER NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (series, address, start)
+            );
+            CREATE TABLE IF NOT EXISTS api_users (
+                address TEXT PRIMARY KEY,
+                flag INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
             );
             """
         )
@@ -670,6 +839,55 @@ class Cache:
             self.db.executemany(
                 "INSERT OR REPLACE INTO names VALUES (?, ?, ?)",
                 [(address.lower(), name, int(now)) for address, name in names.items()],
+            )
+            self.db.commit()
+
+    # -- 对手方(网页看板用) ------------------------------------------------- #
+    def get_pairs(self, series: str, address: str, starts: Sequence[int]) -> Dict[int, Tuple[bool, Dict[str, List[int]]]]:
+        """某个地址在这些轮次里已经存下来的对手方数据: 开始时间 -> (和缓存里的记录是否对得上, 对手 -> 数值)。"""
+        if not starts:
+            return {}
+        wanted = set(starts)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT start, ok, data FROM pairs WHERE series = ? AND address = ? AND version = ? "
+                "AND start BETWEEN ? AND ?",
+                (series, address.lower(), PAIR_VERSION, min(starts), max(starts)),
+            ).fetchall()
+        return {start: (bool(ok), json.loads(zlib.decompress(blob).decode("utf-8")))
+                for start, ok, blob in rows if start in wanted}
+
+    def save_pairs(self, series: str, address: str, start: int, pairs: Mapping[str, Sequence[int]],
+                   ok: bool, events: int, now: float) -> None:
+        blob = zlib.compress(json.dumps(pairs, separators=(",", ":")).encode("utf-8"), 6)
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (series, address.lower(), start, PAIR_VERSION, int(ok), events, int(now), blob),
+            )
+            self.db.commit()
+
+    # -- 是不是 API 用户(网页看板用) ----------------------------------------- #
+    def get_flags(self, addresses: Optional[Sequence[str]] = None) -> Dict[str, Tuple[int, str, int]]:
+        """小写地址 -> (标记, 来源, 查到的时间); 不给地址就返回全部。标记的含义见 predict_web.py。"""
+        with self.lock:
+            if addresses is None:
+                rows = self.db.execute("SELECT address, flag, source, fetched_at FROM api_users").fetchall()
+            else:
+                rows = []
+                keys = [address.lower() for address in addresses]
+                for position in range(0, len(keys), 400):
+                    chunk = keys[position:position + 400]
+                    rows += self.db.execute(
+                        "SELECT address, flag, source, fetched_at FROM api_users WHERE address IN (%s)"
+                        % ",".join("?" * len(chunk)), chunk).fetchall()
+        return {address: (flag, source, fetched) for address, flag, source, fetched in rows}
+
+    def save_flags(self, flags: Mapping[str, int], source: str, now: float) -> None:
+        with self.lock:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO api_users VALUES (?, ?, ?, ?)",
+                [(address.lower(), int(flag), source, int(now)) for address, flag in flags.items()],
             )
             self.db.commit()
 

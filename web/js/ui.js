@@ -52,7 +52,17 @@
     return button;
   };
 
-  // 地址: 有标签/昵称时显示名字 + 缩写地址, 没有就只显示缩写地址
+  // "API 用户"标记: 平时只在确认是的时候显示; full 为真时, "不是 / 查不到 / 还没查"也写出来
+  ui.apiTag = function (address, full) {
+    var flag = PB.flagOf(address);
+    if (flag === 1) return h('span', { class: 'tag api', title: 'API 用户: 这个账户在 Predict 开通了程序化下单, 多半是机器人或做市程序' }, 'API');
+    if (!full) return null;
+    if (flag === 0) return h('span', { class: 'tag', title: '查过了: 这个账户没有开通程序化下单' }, '非 API 用户');
+    if (flag === 2) return h('span', { class: 'tag', title: 'Predict 上查不到这个地址对应的账户' }, 'API 用户: 查不到账户');
+    return h('span', { class: 'tag', title: '还没有查到这个地址是不是 API 用户。查不了的原因和导入办法见右上角"设置"' }, 'API 用户: 未知');
+  };
+
+  // 地址: 有标签/昵称时显示名字 + 缩写地址, 没有就只显示缩写地址; 是 API 用户的后面带一个"API"
   ui.address = function (address, options) {
     options = options || {};
     var name = PB.nameOf(address);
@@ -60,7 +70,14 @@
       name ? h('span', { class: 'name' }, name) : null,
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
-    return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link);
+    return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link,
+      options.tag === false ? null : ui.apiTag(address));
+  };
+
+  // 表格里的小比例条
+  ui.mini = function (ratio, cls) {
+    var width = PB.clamp((ratio || 0) * 100, 0, 100);
+    return h('span', { class: 'mini' }, h('i', { class: cls || '', style: { width: width.toFixed(1) + '%' } }));
   };
 
   ui.kpi = function (label, value, note, options) {
@@ -261,9 +278,9 @@
 
   var openModal = null;
   ui.closeModal = function () { if (openModal) { openModal.remove(); openModal = null; } };
-  ui.modal = function (title, body, actions) {
+  ui.modal = function (title, body, actions, wide) {
     ui.closeModal();
-    var box = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    var box = h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('h2', null, title), body, h('div', { class: 'actions' }, actions));
     openModal = h('div', { class: 'modal-back' }, box);
     openModal.addEventListener('click', function (event) { if (event.target === openModal) ui.closeModal(); });

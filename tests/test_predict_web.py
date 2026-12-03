@@ -15,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 from decimal import Decimal as D
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,13 +30,14 @@ import predict_web as pw  # noqa: E402
 from test_predict_pnl import (  # noqa: E402
     CST, DOWN, ME, ME2, MIDNIGHT, OTHER, OTHER2, SERIES, UP, UTC, leg, make_market, make_match, taker_buy,
 )
-from test_predict_rank import RATE, FakeApi, slug_of, usd  # noqa: E402
+from test_predict_rank import PAIR, RATE, FakeApi, pair_events, slug_of, usd  # noqa: E402
 
 DAY = dt.date(2026, 12, 3)          # MIDNIGHT 是北京时间这一天的 00:00
 STRANGER = "0x" + "e5" * 20
 ROW = {name: index for index, name in enumerate(pw.ROW_FIELDS)}
 ROUND = {name: index for index, name in enumerate(pw.ROUND_FIELDS)}
 RECORD = {name: index for index, name in enumerate(pw.RECORD_FIELDS)}
+VERSUS = {name: index for index, name in enumerate(pw.VERSUS_FIELDS)}
 
 
 def iso(moment: float) -> str:
@@ -455,6 +458,7 @@ class LiveTests(WebCase):
         self.assertEqual((info["events"], info["accounts"], info["startPrice"], info["endPrice"]), (3, 5, 100000.5, None))
         self.assertEqual(info["outcomes"], ["Up", "Down"])
         self.assertEqual(info["price"], 0.6)                       # 最近的成交是 Down @0.4, 折成 Up 的价格
+        self.assertEqual(info["priceAt"], MIDNIGHT + 30)           # 页面会标出这个价格是多久以前的成交
         self.assertEqual(info["path"], [[10, 0.5], [20, 0.6], [30, 0.6]])
         self.assertEqual(info["volume"], usd(50) + usd(600) + usd(4))
 
@@ -576,6 +580,636 @@ class LiveTests(WebCase):
         self.assertIn("boom", tracker.error)
         self.assertIn("boom", tracker.view([], [])["error"])
 
+    def test_fills_say_who_was_on_the_other_side(self):
+        self.push(
+            # ME 一笔吃到两个人的卖单: 对手记被吃得最多的那一个, 另外说明一共几个
+            make_match(self.market, leg(ME, "buy", UP, 30, "0.5", "0.6"),
+                       [leg(OTHER, "sell", UP, 10, "0.5"), leg(OTHER2, "sell", UP, 20, "0.5")], at=iso(MIDNIGHT + 10)),
+            taker_buy(self.market, STRANGER, DOWN, 10, "0.4", maker=ME, at=iso(MIDNIGHT + 20)),      # ME 的挂单被路人吃掉
+            make_match(self.market, leg(ME, "buy", UP, 5, "0.5"), [leg(ME, "sell", UP, 5, "0.5")], at=iso(MIDNIGHT + 30)),   # 吃到自己的挂单
+        )
+        self.tracker.poll()
+        fills = self.tracker.view([ME, OTHER], [])["round"]["fills"]
+        self.assertEqual([(item["t"], item["address"], item["maker"], item["peer"], item["peers"]) for item in fills], [
+            (30, ME, True, ME, 1),
+            (30, ME, False, ME, 1),
+            (20, ME, True, STRANGER, 1),          # 挂单成交: 对手就是吃单的那个人
+            (10, OTHER, True, ME, 1),
+            (10, ME, False, OTHER2, 2),
+        ])
+
+    def test_next_round_is_loaded_shortly_before_it_starts(self):
+        upcoming = MIDNIGHT + 300
+        early = taker_buy(make_market(2, upcoming, None), ME, UP, 100, "0.5", at=iso(upcoming - 15))   # 开盘前就有成交
+        self.api.rounds[slug_of(upcoming)] = [early]
+        self.tracker.poll()                                        # 离收盘还远: 只拉这一轮
+        self.assertEqual([params["categoryId"] for _, params in self.api.calls], [slug_of(MIDNIGHT)])
+
+        self.clock.now = upcoming - pw.LIVE_AHEAD                  # 快收盘了: 顺便把下一轮盘前的成交拉好
+        self.tracker.poll()
+        self.tracker.poll()
+        asked = [params for _, params in self.api.calls if params["categoryId"] == slug_of(upcoming)]
+        self.assertEqual(len(asked), 2)
+        self.assertNotIn("executedAfter", asked[0])
+        self.assertEqual(asked[1]["executedAfter"], (upcoming - 15) * 1000 - 2000)
+        self.assertEqual(self.tracker.view([ME], [])["round"]["start"], MIDNIGHT)       # 页面上还是这一轮
+
+        self.clock.now = upcoming + 1                              # 换轮: 预先拉好的直接接上, 不用从头拉
+        del self.api.calls[:]
+        self.tracker.poll()
+        view = self.tracker.view([ME], [])
+        self.assertEqual((view["round"]["start"], view["round"]["primed"], view["round"]["events"]), (upcoming, True, 1))
+        self.assertEqual(view["round"]["positions"][0]["first"], -15)
+        self.assertEqual(view["prev"]["start"], MIDNIGHT)
+        self.assertEqual(self.api.calls, [("/orders/matches", {"categoryId": slug_of(upcoming), "executedAfter": (upcoming - 15) * 1000 - 2000})])
+        self.assertIsNone(self.tracker.upcoming)
+
+    def test_a_failed_look_ahead_does_not_disturb_the_running_round(self):
+        upcoming = MIDNIGHT + 300
+        self.api.fail[slug_of(upcoming)] = 502
+        self.push(taker_buy(self.market, ME, UP, 100, "0.5", at=iso(MIDNIGHT + 10)))
+        self.clock.now = upcoming - 5
+        self.tracker.poll()                                        # 下一轮没拉成: 不报错, 这一轮照常
+        self.assertEqual(self.tracker.view([ME], [])["round"]["events"], 1)
+        self.api.fail.clear()
+        self.api.rounds[slug_of(upcoming)] = []
+        self.clock.now = upcoming + 1
+        self.tracker.poll()
+        info = self.tracker.view([ME], [])["round"]
+        self.assertEqual((info["start"], info["primed"], info["events"]), (upcoming, True, 0))
+        self.assertEqual((info["price"], info["priceAt"]), (None, None))
+
+
+# --------------------------------------------------------------------------- #
+# 订单簿
+# --------------------------------------------------------------------------- #
+class BookTests(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.clock.now = MIDNIGHT + 100                           # 第一轮进行到第 100 秒
+        self.api = FakeApi(
+            categories={slug_of(MIDNIGHT): {"markets": [make_market(41, MIDNIGHT, None)]}},
+            books={41: {"marketId": 41, "updateTimestampMs": (MIDNIGHT + 99) * 1000 + 500, "lastOrderSettled": None,
+                        "bids": [[0.48, 100], [0.5, 20.129], [0.49, 5]],
+                        "asks": [[0.55, 7], [0.52, 30], [0.53, 1]]}},
+        )
+        self.tracker = pw.BookTracker(self.engine(), self.api)
+
+    def test_levels_are_cleaned_and_put_best_first(self):
+        raw = [[0.48, 100], ["0.5", "20.129"], [0.49, 5], [0, 5], [1, 5], [1.2, 5], [0.3, 0], [0.3, -4], ["x", 1], [0.4],
+               None, "ab", [0.123456, 1e16], [0.2, "inf"], [float("nan"), 3], [0.123456, 7]]
+        self.assertEqual(pw.book_levels(raw, True), [[0.5, 20.13], [0.49, 5.0], [0.48, 100.0], [0.1235, 7.0]])
+        self.assertEqual(pw.book_levels(raw, False), [[0.1235, 7.0], [0.48, 100.0], [0.49, 5.0], [0.5, 20.13]])
+        for junk in (None, {}, "text", 5):
+            self.assertEqual(pw.book_levels(junk, True), [])
+        many = [[round(0.001 * step, 3), 1] for step in range(1, 400)]
+        self.assertEqual(len(pw.book_levels(many, False)), pw.BOOK_LEVELS)
+        self.assertEqual(pw.book_levels(many, True)[0], [0.399, 1.0])     # 太深的档位丢掉, 留下的是靠近盘口的
+
+    def test_book_of_the_running_round(self):
+        self.assertIsNone(self.tracker.view(0)["book"])
+        self.tracker.poll()
+        self.assertEqual(self.api.calls, [])                       # 没有页面在看: 不请求接口
+        self.tracker.touch(0)
+        self.tracker.poll()
+        view = self.tracker.view(0)
+        self.assertEqual((view["enabled"], view["now"], view["ahead"], view["start"], view["end"], view["marketId"], view["error"]),
+                         (True, MIDNIGHT + 100, 0, MIDNIGHT, MIDNIGHT + 300, 41, None))
+        self.assertEqual((view["title"], view["outcomes"]), ("BTC Up or Down", ["Up", "Down"]))
+        self.assertEqual(view["book"], {
+            "bids": [[0.5, 20.13], [0.49, 5.0], [0.48, 100.0]],    # 买盘: 出价最高的在前
+            "asks": [[0.52, 30.0], [0.53, 1.0], [0.55, 7.0]],      # 卖盘: 要价最低的在前
+            "updatedAt": MIDNIGHT + 99.5, "fetchedAt": MIDNIGHT + 100,
+        })
+        self.tracker.poll()
+        self.tracker.poll()
+        self.assertEqual(self.api.count("/categories/"), 1)        # 这一轮是哪个市场只查一次
+        self.assertEqual(self.api.count("/markets/41/orderbook"), 3)
+
+        self.clock.now += pw.BOOK_LINGER + 1                       # 页面不看了: 停止轮询
+        self.tracker.poll()
+        self.assertEqual(self.api.count("/markets/41/orderbook"), 3)
+
+    def test_next_round_and_markets_that_do_not_exist_yet(self):
+        self.tracker.touch(1)
+        self.tracker.poll()
+        view = self.tracker.view(1)
+        self.assertEqual((view["ahead"], view["start"], view["marketId"], view["book"], view["outcomes"]), (1, MIDNIGHT + 300, None, None, []))
+        self.assertIn("还没有建出来", view["error"])
+        self.tracker.poll()
+        self.assertEqual(self.api.count("/categories/"), 1)        # 刚查过还没有: 过几秒再查, 不是每秒都查
+        self.assertIsNone(self.tracker.view(0)["error"])           # 这一轮没人问, 也就没有它的事
+
+        self.api.categories[slug_of(MIDNIGHT + 300)] = {"markets": [make_market(42, MIDNIGHT + 300, None)]}
+        self.api.books[42] = {"bids": [[0.5, 10]], "asks": [], "updateTimestampMs": None}
+        self.clock.now += 5
+        self.tracker.poll()
+        view = self.tracker.view(1)
+        self.assertEqual((view["marketId"], view["error"]), (42, None))
+        self.assertEqual((view["book"]["bids"], view["book"]["asks"], view["book"]["updatedAt"]), ([[0.5, 10.0]], [], None))
+        self.assertEqual(self.api.count("/markets/41/orderbook"), 0)
+
+        self.clock.now = MIDNIGHT + 300 + 2                        # 换轮: 刚才的"下一轮"成了"这一轮", 拉好的盘口接着用
+        self.assertEqual(self.tracker.view(0)["book"]["bids"], [[0.5, 10.0]])
+
+    def test_old_rounds_are_dropped(self):
+        self.tracker.touch(0)
+        self.tracker.poll()
+        self.assertEqual((sorted(self.tracker.books), sorted(self.tracker.markets)), ([MIDNIGHT], [MIDNIGHT]))
+        self.clock.now = MIDNIGHT + 300 + 2
+        self.tracker.touch(0)
+        self.tracker.poll()                                        # 新一轮的市场还没建出来
+        self.assertEqual((self.tracker.books, sorted(self.tracker.markets), sorted(self.tracker.errors)),
+                         ({}, [MIDNIGHT + 300], [MIDNIGHT + 300]))
+
+    def test_errors_are_shown_next_to_the_last_good_book(self):
+        self.api.fail[41] = 502
+        self.tracker.touch(0)
+        self.tracker.poll()
+        began = time.monotonic()
+        view = self.tracker.view(0, wait=30)                       # 已经知道出错了: 不用等
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual((view["book"], view["marketId"]), (None, 41))
+        self.assertIn("boom", view["error"])
+
+        self.api.fail.clear()
+        self.tracker.poll()
+        view = self.tracker.view(0)
+        self.assertEqual((view["error"], len(view["book"]["bids"])), (None, 3))
+        self.api.fail[41] = 500                                    # 之后又出错: 留着上一份盘口, 同时把错误告诉页面
+        self.clock.now += 1
+        self.tracker.poll()
+        view = self.tracker.view(0)
+        self.assertIn("boom", view["error"])
+        self.assertEqual((len(view["book"]["bids"]), view["book"]["fetchedAt"]), (3, MIDNIGHT + 100))
+
+    def test_market_lookup_errors_are_shown_too(self):
+        original = self.api.get
+
+        def broken(path, params=None):
+            if path.startswith("/categories/"):
+                raise pp.ApiError(500, "分类接口坏了")
+            return original(path, params)
+
+        self.api.get = broken
+        self.tracker.touch(0)
+        self.tracker.poll()
+        self.assertEqual(self.tracker.view(0)["error"], "分类接口坏了")
+        self.api.get = original
+        self.tracker.poll()
+        self.assertIsNone(self.tracker.view(0)["error"])
+
+    def test_first_request_wakes_the_thread_and_waits_for_the_first_book(self):
+        tracker = pw.BookTracker(self.engine(), self.api, pause=30)      # 30 秒才轮一次: 很快就有盘口只可能是被叫醒的
+        tracker.start()
+        self.addCleanup(tracker.stop)
+        tracker.halt.wait(0.1)
+        self.assertEqual(self.api.calls, [])
+        began = time.monotonic()
+        self.assertIsNone(tracker.view(0, wait=0.2)["book"])       # 没人说要看: 等一小会儿就回话, 不会一直等
+        self.assertGreaterEqual(time.monotonic() - began, 0.15)
+        tracker.touch(0)
+        view = tracker.view(0, wait=10)
+        self.assertEqual(view["book"]["asks"][0], [0.52, 30.0])
+        tracker.stop()
+        tracker.join(5)
+        self.assertFalse(tracker.is_alive())
+
+
+# --------------------------------------------------------------------------- #
+# 对手方
+# --------------------------------------------------------------------------- #
+class VersusTests(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.events = {}
+        self.api = FakeApi()
+        self.add_round(MIDNIGHT, pair_events(make_market(7, MIDNIGHT, "Up")))          # ME 和 OTHER、OTHER2、ME2 都成交过
+        self.add_round(MIDNIGHT + 300, round_events(MIDNIGHT + 300, winner="Down"))    # ME 买了 OTHER 的 100 份 Up, 结果 Down 赢
+
+    def add_round(self, start, events):
+        """排行榜的缓存里有这一轮, 接口也查得到这一轮的成交。"""
+        self.events[start] = events
+        settle(self.cache, start, events)
+        self.api.rounds[slug_of(start)] = events
+
+    def versus(self, client="fake", **kwargs):
+        self.logs = []
+        versus = pw.Versus(self.engine(), self.api if client == "fake" else client, workers=2, log=self.logs.append,
+                           **dict({"wait": 10}, **kwargs))
+        self.addCleanup(versus.stop)
+        return versus
+
+    def test_counterparties_of_a_day(self):
+        versus = self.versus()
+        info = versus.day(DAY, ME)
+        self.assertEqual((info["date"], info["address"], info["online"]), ("2026-12-03", ME, True))
+        self.assertEqual((info["rounds"], info["done"], info["pending"], info["failed"], info["mismatch"], info["error"]),
+                         (2, 2, 0, 0, 0, None))
+        self.assertEqual(tuple(info["fields"]), pw.VERSUS_FIELDS)
+        self.assertEqual(info["rows"], [                            # 成交额大的在前
+            # 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间
+            [OTHER, 2, 3, usd("107.2"), 0, usd(100), usd(210), usd("47.2") - usd(50), MIDNIGHT + 360],
+            [OTHER2, 1, 2, usd("73.8"), 0, usd(60), usd(120), usd("33.8"), MIDNIGHT + 80],
+            [ME2, 1, 1, 0, usd(10), 0, usd(40), usd(10), MIDNIGHT + 100],
+        ])
+        # 这些轮次里这个地址自己的合计(页面拿它和上面的数字对账)
+        mine = {row[0]: row for row in self.day()["rows"]}[ME]
+        self.assertEqual(info["covered"]["volume"], usd(141) + usd(50))
+        self.assertEqual(info["covered"]["volume"], sum(row[VERSUS["taker_usd"]] + row[VERSUS["maker_usd"]] for row in info["rows"]))
+        self.assertEqual((info["covered"]["pnl"], info["covered"]["fees"], info["covered"]["rebates"]),
+                         (mine[ROW["pnl"]], mine[ROW["fees"]], mine[ROW["rebates"]]))
+        self.assertEqual([params.get("signerAddress") for _, params in self.api.calls], [ME, ME])   # 只要它自己的成交
+
+        again = versus.day(DAY, ME.upper().replace("0X", "0x"))     # 地址大小写无所谓; 拉过的轮次不再请求接口
+        self.assertEqual((again["rows"], again["done"]), (info["rows"], 2))
+        self.assertEqual(self.versus().day(DAY, ME)["rows"], info["rows"])        # 重启以后也是直接读缓存
+        self.assertEqual(self.api.count("/orders/matches"), 2)
+
+    def test_one_counterparty_round_by_round(self):
+        versus = self.versus()
+        info = versus.day(DAY, ME, peer=OTHER.upper().replace("0X", "0x"))
+        self.assertEqual((info["peer"], tuple(info["fields"]), info["done"]), (OTHER.upper().replace("0X", "0x"), pw.MEETING_FIELDS, 2))
+        self.assertEqual(info["rows"], [
+            [MIDNIGHT, 2, usd("57.2"), 0, usd(50), usd(110), usd("47.2"), 60, 80],
+            [MIDNIGHT + 300, 1, usd(50), 0, usd(50), usd(100), -usd(50), 60, 60],
+        ])
+        self.assertEqual(versus.day(DAY, ME, peer=ME2)["rows"], [[MIDNIGHT, 1, 0, usd(10), 0, usd(40), usd(10), 100, 100]])
+        self.assertEqual(versus.day(DAY, ME, peer=STRANGER)["rows"], [])
+        # 从对手那边看同一天: 输赢正好相反
+        theirs = versus.day(DAY, OTHER, peer=ME)["rows"]
+        self.assertEqual([row[1 + PAIR["edge"]] for row in theirs], [-usd("47.2"), usd(50)])
+
+    def test_address_without_trades(self):
+        info = self.versus().day(DAY, STRANGER)
+        self.assertEqual((info["rounds"], info["done"], info["pending"], info["failed"], info["rows"], info["error"]), (0, 0, 0, 0, [], None))
+        self.assertEqual(info["covered"], {"volume": 0, "pnl": 0, "fees": 0, "rebates": 0})
+        other_day = self.versus().day(DAY - dt.timedelta(days=1), ME)
+        self.assertEqual((other_day["rounds"], other_day["rows"]), (0, []))
+        self.assertEqual(self.api.calls, [])
+
+    def test_rounds_are_fetched_a_batch_at_a_time(self):
+        self.add_round(MIDNIGHT + 600, round_events(MIDNIGHT + 600, winner="Up"))
+        versus = self.versus(batch=1)
+        first = versus.day(DAY, ME, brief=True)                    # 页面只是来看进度的: 没拉完就不带明细
+        self.assertEqual((first["rounds"], first["done"], first["pending"], first["failed"], first["rows"]), (3, 1, 2, 0, None))
+        self.assertEqual(first["covered"]["volume"], usd(141))
+        second = versus.day(DAY, ME)                               # 要明细: 先给已经拉到的
+        self.assertEqual((second["done"], second["pending"]), (2, 1))
+        self.assertEqual([row[:2] for row in second["rows"]], [[OTHER, 2], [OTHER2, 1], [ME2, 1]])
+        third = versus.day(DAY, ME, brief=True)
+        self.assertEqual((third["done"], third["pending"], third["error"]), (3, 0, None))
+        self.assertEqual(third["rows"][0][:3], [OTHER, 3, 4])      # 拉完了: 只问进度也带上明细
+        self.assertEqual(self.api.count("/orders/matches"), 3)
+
+    def test_offline_board_only_shows_what_was_fetched_before(self):
+        offline = self.versus(client=None)
+        info = offline.day(DAY, ME)
+        self.assertEqual((info["online"], info["rounds"], info["done"], info["pending"], info["failed"], info["rows"], info["error"]),
+                         (False, 2, 0, 0, 2, [], None))
+        self.versus().day(DAY, ME)                                 # 联网的时候查过一次
+        info = self.versus(client=None).day(DAY, ME)
+        self.assertEqual((info["online"], info["done"], info["failed"], len(info["rows"])), (False, 2, 0, 3))
+        offline.stop()                                             # 没有线程池也能正常关掉
+
+    def test_failed_rounds_are_reported_and_retried_later(self):
+        self.api.fail[slug_of(MIDNIGHT)] = 500
+        versus = self.versus()
+        info = versus.day(DAY, ME)
+        self.assertEqual((info["done"], info["pending"], info["failed"], info["error"]), (1, 0, 1, "boom"))
+        self.assertEqual([row[:2] for row in info["rows"]], [[OTHER, 1]])       # 拉到的那一轮照样给
+        versus.day(DAY, ME)
+        self.assertEqual(self.api.count("/orders/matches"), 2)     # 刚失败过: 先不重试
+
+        self.api.fail.clear()
+        self.clock.now += pw.VERSUS_RETRY + 1
+        info = versus.day(DAY, ME)
+        self.assertEqual((info["done"], info["pending"], info["failed"], info["error"]), (2, 0, 0, None))
+        self.assertEqual(self.api.count("/orders/matches"), 3)
+
+    def test_rejected_api_key_stops_the_fetching(self):
+        self.api.fail.update({slug_of(MIDNIGHT): 401, slug_of(MIDNIGHT + 300): 401})
+        versus = self.versus()
+        info = versus.day(DAY, ME, brief=True)
+        self.assertEqual((info["done"], info["pending"], info["failed"], info["error"], info["rows"]), (0, 0, 2, "boom", []))
+        self.api.fail.clear()
+        self.clock.now += pw.VERSUS_RETRY + 1
+        versus.day(DAY, ME)
+        versus.day(DAY, OTHER)
+        self.assertEqual(self.api.count("/orders/matches"), 2)     # Key 不被接受: 不再一轮轮去试(重启看板后才会再试)
+
+    def test_unsettled_answers_and_crashes_are_failures_not_data(self):
+        unsettled = pair_events(make_market(7, MIDNIGHT, None))    # 接口这时说这一轮还没结算: 输赢算不出来, 不能存
+        self.api.rounds[slug_of(MIDNIGHT)] = unsettled
+        versus = self.versus()
+        info = versus.day(DAY, ME)
+        self.assertEqual((info["done"], info["failed"]), (1, 1))
+        self.assertIn("还没有结算", info["error"])
+        self.assertEqual(sorted(self.cache.get_pairs(SERIES, ME, [MIDNIGHT, MIDNIGHT + 300])), [MIDNIGHT + 300])
+
+        self.api.rounds[slug_of(MIDNIGHT)] = []                    # 接口什么都没返回: 也不能当成"这一轮没有对手"
+        self.clock.now += pw.VERSUS_RETRY + 1
+        info = versus.day(DAY, ME)
+        self.assertEqual((info["done"], info["failed"]), (1, 1))
+        self.assertIn("没有返回", info["error"])
+
+        self.api.paginate = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("意料之外"))
+        crashed = self.versus()
+        info = crashed.day(DAY, OTHER2)
+        self.assertEqual((info["rounds"], info["done"], info["failed"]), (1, 0, 1))
+        self.assertIn("处理出错", info["error"])
+        self.assertTrue(any("RuntimeError" in line for line in self.logs))      # 详情记在运行窗口里
+
+    def test_trades_that_no_longer_match_the_board_are_flagged(self):
+        late = taker_buy(make_market(1001, MIDNIGHT + 300, "Down"), ME, DOWN, 10, "0.4", maker=OTHER2, at=iso(MIDNIGHT + 390))
+        self.api.rounds[slug_of(MIDNIGHT + 300)] = self.events[MIDNIGHT + 300] + [late]     # 排行榜缓存这一轮时还没有这一笔
+        info = self.versus().day(DAY, ME)
+        self.assertEqual((info["done"], info["mismatch"], info["error"]), (2, 1, None))
+        self.assertEqual({row[0]: row[1] for row in info["rows"]}, {OTHER: 2, OTHER2: 2, ME2: 1})
+
+    def test_stopping_cancels_the_rest(self):
+        versus = self.versus()
+        versus.stop()
+        info = versus.day(DAY, ME)                                 # 正在退出: 不再去拉, 也不报错
+        self.assertEqual((info["done"], info["rows"]), (0, []))
+        self.assertEqual(self.api.calls, [])
+
+
+# --------------------------------------------------------------------------- #
+# 是不是 API 用户
+# --------------------------------------------------------------------------- #
+class FakeGraph:
+    """假的 predict.fun 网站接口: 记下每个请求; 先按 script 里排好的回答, 排完了按 users 回答。"""
+
+    def __init__(self, users=None):
+        self.users = dict(users or {})    # 小写地址 -> True / False; 不在里面 = 平台上没有这个账户
+        self.script = []                  # (状态码, 响应头, 响应体), 或者要抛出的异常
+        self.calls = []                   # (operationName, 地址)
+        self.requests = []                # (url, 请求体, 请求头, 超时)
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def canonical(address):
+        """平台返回的地址写法(和页面上问的不一定一样)。"""
+        return "0x" + address[2:].upper()
+
+    @staticmethod
+    def answer(data, status=200, headers=None):
+        return status, dict(headers or {"content-type": "application/json"}), json.dumps(data).encode("utf-8")
+
+    def __call__(self, url, body, headers, timeout):
+        request = json.loads(body)
+        address = request["variables"]["address"]
+        with self.lock:
+            self.calls.append((request["operationName"], address))
+            self.requests.append((url, request, dict(headers), timeout))
+            canned = self.script.pop(0) if self.script else None
+        if isinstance(canned, BaseException):
+            raise canned
+        if canned is not None:
+            return canned
+        if request["operationName"] == "GetPredictAccount":
+            known = address.lower() in self.users
+            return self.answer({"data": {"account": {"address": self.canonical(address), "name": "某人"} if known else None}})
+        return self.answer({"data": {"isApiUser": self.users[address.lower()]}})
+
+
+class ApiUserTests(WebCase):
+    def flags(self, graph, **kwargs):
+        self.logs = []
+        flags = pw.ApiUsers(self.cache, self.clock, transport=graph, log=self.logs.append, **dict({"pause": 0}, **kwargs))
+        self.addCleanup(flags.stop)
+        return flags
+
+    @staticmethod
+    def quiet(flags):
+        """不真的等: 把每次想歇几秒记下来。"""
+        naps = []
+        flags._nap = naps.append
+        return naps
+
+    def wait_for(self, check, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.01)
+        self.fail("等了太久")
+
+    def test_asks_the_site_in_two_steps_with_a_plain_request(self):
+        graph = FakeGraph({ME.lower(): True, ME2.lower(): False})
+        flags = self.flags(graph)
+        self.assertEqual(flags.ask(ME), pw.FLAG_YES)
+        self.assertEqual(graph.calls, [("GetPredictAccount", ME), ("GetIsApiUser", graph.canonical(ME))])   # 第二步用平台给的写法
+        url, request, headers, timeout = graph.requests[0]
+        self.assertEqual((url, timeout), (pw.GRAPHQL_URL, pw.FLAG_TIMEOUT))
+        self.assertEqual(request, {"query": pw.ACCOUNT_QUERY, "variables": {"address": ME}, "operationName": "GetPredictAccount"})
+        self.assertEqual(graph.requests[1][1]["query"], pw.API_USER_QUERY)
+        # 就是一个普通的请求: 不带 API Key、不带登录信息, 也不冒充浏览器
+        self.assertEqual({name.lower(): value for name, value in headers.items()},
+                         {"content-type": "application/json", "accept": "application/json", "user-agent": pp.USER_AGENT})
+        self.assertNotIn("Mozilla", pp.USER_AGENT)
+
+        self.assertEqual(flags.ask(ME2), pw.FLAG_NO)
+        del graph.calls[:]
+        self.assertEqual(flags.ask(STRANGER), pw.FLAG_NONE)        # 平台上没有这个账户: 不用问第二步
+        self.assertEqual(graph.calls, [("GetPredictAccount", STRANGER)])
+        graph.script.append(graph.answer({"data": {"account": {"address": "不是地址", "name": "x"}}}))
+        self.assertEqual(flags.ask(OTHER), pw.FLAG_NONE)
+        self.assertEqual(self.cache.get_flags(), {})               # ask 只管问, 不存
+
+    def test_page_lookups_are_queued_answered_and_remembered(self):
+        graph = FakeGraph({ME.lower(): True, ME2.lower(): False})
+        flags = self.flags(graph)
+        self.assertEqual(flags.lookup([ME, ME2, STRANGER]), {"flags": {}, "pending": 3, "state": "ok", "reason": ""})
+        self.assertEqual(list(flags.queue), [ME.lower(), ME2.lower(), STRANGER.lower()])     # 页面上排在前面的先查
+        self.assertEqual(flags.lookup([OTHER, ME])["pending"], 2)   # 已经在排队的不重复排; 新问的排到最前面
+        self.assertEqual(list(flags.queue), [OTHER.lower(), ME.lower(), ME2.lower(), STRANGER.lower()])
+        self.assertEqual(graph.calls, [])                          # 还没开始查
+
+        flags.start()
+        flags.start()                                              # 多调一次也只有那两个线程
+        self.assertEqual(len(flags.threads), pw.FLAG_WORKERS)
+        self.wait_for(lambda: len(self.cache.get_flags()) == 4)
+        answer = flags.lookup([ME, ME2, STRANGER, OTHER])
+        self.assertEqual(answer, {
+            "flags": {ME.lower(): pw.FLAG_YES, ME2.lower(): pw.FLAG_NO, STRANGER.lower(): pw.FLAG_NONE, OTHER.lower(): pw.FLAG_NONE},
+            "pending": 0, "state": "ok", "reason": ""})
+        self.assertEqual(len(graph.calls), 6)                      # 两个账户各问两步, 查不到账户的两个各一步
+        self.assertEqual({entry[1] for entry in self.cache.get_flags().values()}, {"auto"})
+        self.assertEqual(flags.summary(), {"state": "ok", "reason": "", "known": 4, "api": [ME.lower()]})
+
+        # 查到的结果隔很久才重新查: "不是"和"查不到"三天, "是"三十天; 重新查到之前先用旧的
+        self.clock.now += pw.FLAG_TTL[pw.FLAG_NO] + 1
+        answer = flags.lookup([ME, ME2])
+        self.assertEqual((answer["flags"], answer["pending"]), ({ME.lower(): pw.FLAG_YES, ME2.lower(): pw.FLAG_NO}, 1))
+        self.wait_for(lambda: self.cache.get_flags([ME2])[ME2.lower()][2] == int(self.clock.now))
+        self.clock.now += pw.FLAG_TTL[pw.FLAG_YES]
+        self.assertEqual(flags.lookup([ME])["pending"], 1)
+
+    def test_a_refusal_stops_everything_for_half_an_hour(self):
+        refusals = (
+            (403, {"content-type": "text/html"}, b"<html>Just a moment...</html>"),                  # 网站的防护页
+            (401, {"content-type": "application/json"}, b'{"errors":[{"message":"unauthorized"}]}'),
+            (200, {"content-type": "text/html"}, b"<!doctype html><title>Checking your browser</title>"),
+        )
+        for refusal in refusals:
+            graph = FakeGraph({ME.lower(): True, ME2.lower(): True})
+            graph.script.append(refusal)
+            flags = self.flags(graph)
+            self.quiet(flags)
+            self.assertEqual(flags.lookup([ME, ME2, OTHER])["pending"], 3)
+            self.assertIsNone(flags.resolve(ME))
+            self.assertEqual(len(graph.calls), 1, refusal)         # 被拒绝了就是被拒绝了: 不重试, 不换个法子再问
+            state, reason = flags.state()
+            self.assertEqual(state, "blocked")
+            self.assertIn(f"HTTP {refusal[0]}", reason)
+            self.assertEqual((list(flags.queue), flags.queued, flags.spelling), ([], set(), {}))     # 排着队的也不查了
+            self.assertEqual(len(self.logs), 1)
+            self.assertIn("30 分钟", self.logs[0])
+            self.assertIsNone(flags.resolve(ME2))                  # 歇着的时候一个请求都不发
+            self.assertEqual(flags.lookup([ME, ME2]), {"flags": {}, "pending": 0, "state": "blocked", "reason": reason})
+            self.assertEqual(len(graph.calls), 1)
+            self.assertEqual(flags.summary()["state"], "blocked")
+            self.assertEqual(self.cache.get_flags(), {})
+
+        self.clock.now += pw.FLAG_REST + 1                         # 半小时后才再试
+        self.assertEqual(flags.state(), ("ok", ""))
+        self.assertEqual(flags.lookup([ME])["pending"], 1)
+        self.assertEqual(flags.resolve(ME), pw.FLAG_YES)
+        self.assertEqual(self.cache.get_flags([ME])[ME.lower()][:2], (pw.FLAG_YES, "auto"))
+
+    def test_rate_limits_are_retried_slowly_then_everything_cools_down(self):
+        graph = FakeGraph({ME.lower(): True, OTHER.lower(): False})
+        flags = self.flags(graph)
+        naps = self.quiet(flags)
+        graph.script.append((429, {"retry-after": "7"}, b"Too Many Requests"))
+        self.assertEqual(flags.resolve(ME), pw.FLAG_YES)           # 被限流一次: 等一等再问, 还是能查到
+        self.assertEqual(len(graph.calls), 3)
+        self.assertEqual(naps, [0, 7.0, 0, 0])                     # 每个请求前都歇一下(测试里设成了 0); 限流后按网站说的等 7 秒
+
+        del naps[:], graph.calls[:]
+        limited = graph.answer({"errors": [{"message": "slow down", "extensions": {"code": "RATE_LIMITED"}}]})
+        graph.script.extend([limited, graph.answer({"errors": [{"message": "Too many requests"}]})])
+        self.assertEqual(flags.resolve(OTHER), pw.FLAG_NO)         # 限流写在应答内容里的也认得
+        self.assertEqual((len(graph.calls), naps), (4, [0, 1.0, 0, 2.0, 0, 0]))
+
+        del naps[:], graph.calls[:]
+        graph.script.extend([(429, {}, b"")] * pw.FLAG_ATTEMPTS)
+        self.assertIsNone(flags.resolve(ME2))                      # 一直限流: 试三次就算了
+        self.assertEqual((len(graph.calls), naps), (pw.FLAG_ATTEMPTS, [0, 1.0, 0, 2.0, 0]))
+        self.assertEqual(flags.state(), ("blocked", "predict.fun 在限流"))
+        self.assertIn("2 分钟", self.logs[-1])
+        self.assertEqual(flags.lookup([ME2, STRANGER])["pending"], 0)
+        self.clock.now += pw.FLAG_COOL + 1
+        self.assertEqual(flags.state(), ("ok", ""))
+        self.assertEqual(flags.lookup([ME2, STRANGER])["pending"], 1)       # 刚失败过的那个地址过几分钟再查
+        self.clock.now += pw.FLAG_SKIP
+        self.assertEqual(flags.lookup([ME2])["pending"], 1)
+        self.assertEqual(sorted(self.cache.get_flags()), sorted([ME.lower(), OTHER.lower()]))
+
+    def test_server_and_network_errors_are_retried_then_given_up_quietly(self):
+        graph = FakeGraph({ME.lower(): False})
+        flags = self.flags(graph)
+        naps = self.quiet(flags)
+        graph.script.extend([(502, {}, b"Bad Gateway"), urllib.error.URLError("连接被重置")])
+        self.assertEqual(flags.resolve(ME), pw.FLAG_NO)
+        self.assertEqual((len(graph.calls), naps), (4, [0, 1.0, 0, 2.0, 0, 0]))
+
+        del graph.calls[:]
+        graph.script.extend([OSError("网络不通")] * pw.FLAG_ATTEMPTS)
+        self.assertIsNone(flags.resolve(ME2))
+        self.assertEqual(len(graph.calls), pw.FLAG_ATTEMPTS)
+        graph.script.append(graph.answer({"data": {"account": {"address": graph.canonical(ME), "name": ""}}}))
+        graph.script.append(graph.answer({"data": {"isApiUser": None}}))        # 答非所问: 不猜
+        self.assertIsNone(flags.resolve(OTHER))
+        self.assertEqual(flags.state(), ("ok", ""))                # 零星的失败不算被拒绝
+        self.assertEqual(self.logs, [])
+        self.assertEqual(sorted(self.cache.get_flags()), [ME.lower()])
+
+    def test_failing_again_and_again_means_stop_trying(self):
+        graph = FakeGraph({ME.lower(): True})
+        flags = self.flags(graph)
+        self.quiet(flags)
+        broken = graph.answer({"errors": [{"message": 'Cannot query field "isApiUser" on type "Query".'}]})
+        addresses = ["0x" + format(index, "040x") for index in range(1, 6)]
+        for address in addresses[:4]:
+            graph.script.append(broken)
+            self.assertIsNone(flags.resolve(address))
+        self.assertEqual(len(graph.calls), 4)                      # 这种错重试也没用: 每个地址只问了一次
+        self.assertEqual(flags.resolve(ME), pw.FLAG_YES)           # 中间成功过: 重新数
+        for address in addresses:
+            self.assertEqual(flags.state(), ("ok", ""))
+            graph.script.append(broken)
+            self.assertIsNone(flags.resolve(address))
+        state, reason = flags.state()
+        self.assertEqual(state, "blocked")                         # 连着五个都不行: 多半是接口变了, 别再一个个试
+        self.assertIn("接连失败", reason)
+        self.assertIn("Cannot query field", reason)
+        calls = len(graph.calls)
+        self.assertIsNone(flags.resolve(ME2))
+        self.assertEqual(len(graph.calls), calls)
+
+    def test_results_from_the_browser_or_an_import_are_checked_and_stored(self):
+        graph = FakeGraph()
+        flags = self.flags(graph)
+        flags.lookup([ME, OTHER])
+        self.assertEqual(flags.store({ME: True, ME2.upper().replace("0X", "0x"): False, STRANGER: None}, "import"), 3)
+        self.assertEqual(self.cache.get_flags(), {
+            ME.lower(): (pw.FLAG_YES, "import", int(self.clock.now)),
+            ME2.lower(): (pw.FLAG_NO, "import", int(self.clock.now)),
+            STRANGER.lower(): (pw.FLAG_NONE, "import", int(self.clock.now)),
+        })
+        self.assertEqual(list(flags.queue), [OTHER.lower()])       # 已经知道了的不用再去查
+        self.assertEqual(flags.store({}, "browser"), 0)
+        self.assertEqual(flags.store({ME: False}, "browser"), 1)    # 后来的结果盖掉先前的
+        self.assertEqual(self.cache.get_flags([ME])[ME.lower()][:2], (pw.FLAG_NO, "browser"))
+
+        too_many = {"0x" + format(index, "040x"): True for index in range(pw.MAX_FLAG_ITEMS + 1)}
+        for bad in (None, [], "x", [[ME, True]], {"0x123": True}, {ME + "00": True}, {ME: "是"}, {ME: 1}, {ME: 0},
+                    {OTHER2: True, "nope": False}, too_many):
+            with self.assertRaises(pw.BadRequest):
+                flags.store(bad, "import")
+        self.assertEqual(len(self.cache.get_flags()), 3)            # 有一条不对, 整批都不存
+        self.assertEqual(graph.calls, [])
+
+    def test_switched_off_means_cache_and_imports_only(self):
+        graph = FakeGraph({ME.lower(): True})
+        flags = self.flags(graph, enabled=False)
+        self.assertEqual(flags.state()[0], "off")
+        flags.store({ME: True}, "import")
+        answer = flags.lookup([ME, ME2])
+        self.assertEqual((answer["flags"], answer["pending"], answer["state"]), ({ME.lower(): pw.FLAG_YES}, 0, "off"))
+        self.assertEqual(len(flags.queue), 0)
+        flags.start()
+        self.assertEqual(flags.threads, [])
+        self.assertIsNone(flags.resolve(ME2))
+        self.assertEqual(graph.calls, [])
+        self.assertEqual(flags.summary(), {"state": "off", "reason": flags.state()[1], "known": 1, "api": [ME.lower()]})
+
+    def test_queue_is_bounded_and_newest_requests_go_first(self):
+        flags = self.flags(FakeGraph())
+        addresses = ["0x" + format(index, "040x") for index in range(1, pw.FLAG_QUEUE + 51)]
+        flags.lookup(addresses[:pw.FLAG_QUEUE])
+        flags.lookup(addresses[pw.FLAG_QUEUE:])                    # 后来的 50 个把最早排的 50 个里排在最后的挤掉
+        self.assertEqual(len(flags.queue), pw.FLAG_QUEUE)
+        self.assertEqual(list(flags.queue)[:51], addresses[pw.FLAG_QUEUE:] + addresses[:1])
+        self.assertEqual(flags.queue[-1], addresses[pw.FLAG_QUEUE - 51])
+        self.assertEqual((len(flags.queued), len(flags.spelling)), (pw.FLAG_QUEUE, pw.FLAG_QUEUE))
+
+    def test_stopping_interrupts_the_waiting(self):
+        graph = FakeGraph({ME.lower(): True})
+        flags = self.flags(graph, pause=60)                        # 每个请求前要歇 60 秒
+        flags.start()
+        flags.lookup([ME])
+        self.wait_for(lambda: flags.active)
+        flags.stop()
+        for thread in flags.threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(graph.calls, [])
+        self.assertEqual(self.cache.get_flags(), {})
+
 
 # --------------------------------------------------------------------------- #
 # 网页服务
@@ -594,9 +1228,12 @@ class HttpCase(WebCase):
         self.addCleanup(thread.join, 5)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.app.stop)
 
     def make_app(self, client=None):
-        return pw.App(self.engine(), pw.Watchlist(self.watch_path), client, RATE, workers=2, auto_days=-1, log=lambda message: None)
+        self.graph = FakeGraph()                                   # 测试里绝不去连真的 predict.fun
+        return pw.App(self.engine(), pw.Watchlist(self.watch_path), client, RATE, workers=2, auto_days=-1,
+                      log=lambda message: None, flag_transport=self.graph)
 
     def request(self, method, path, body=None, headers=None, host=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -635,6 +1272,9 @@ class HttpTests(HttpCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        # 页面除了看板自己, 只允许连 predict.fun 的查询接口(看板服务被拒绝时, 由浏览器去问是不是 API 用户)
+        self.assertIn("connect-src 'self' https://graphql.predict.fun;", headers["Content-Security-Policy"])
+        self.assertEqual(headers["Content-Security-Policy"].count("https://"), 1)
         self.assertEqual((headers["X-Content-Type-Options"], headers["X-Frame-Options"], headers["Cache-Control"]), ("nosniff", "DENY", "no-store"))
         page = body.decode("utf-8")
         assets = pw.SCRIPT_RE.findall(page) + pw.LINK_RE.findall(page)
@@ -779,6 +1419,56 @@ class HttpTests(HttpCase):
         self.assertEqual(self.post_json("/api/names", {"addresses": [ME, ME2]}), {"names": {ME.lower(): "阿猫"}})
         self.post_json("/api/names", {"addresses": ["不是地址"]}, expect=400)
 
+    def test_order_book_and_counterparties_without_a_connection(self):
+        meta = self.get_json("/api/meta")
+        self.assertEqual((meta["apiCheck"], meta["graphql"]), (False, pw.GRAPHQL_URL))
+        book = self.get_json("/api/book")
+        self.assertEqual((book["enabled"], book["book"], book["error"]), (False, None, None))
+        self.assertEqual(self.get_json("/api/book?round=next")["enabled"], False)
+
+        versus = self.get_json(f"/api/versus?date=2026-12-03&address={ME}")
+        self.assertEqual((versus["online"], versus["rounds"], versus["done"], versus["pending"], versus["failed"], versus["rows"]),
+                         (False, 2, 0, 0, 2, []))
+        self.assertEqual(tuple(versus["fields"]), pw.VERSUS_FIELDS)
+        meetings = self.get_json(f"/api/versus?date=2026-12-03&address={ME}&peer={OTHER}&brief=1")
+        self.assertEqual((meetings["peer"], tuple(meetings["fields"]), meetings["rows"]), (OTHER, pw.MEETING_FIELDS, []))
+        for path in ("/api/versus", "/api/versus?date=2026-12-03", "/api/versus?date=2026-12-03&address=0x123",
+                     f"/api/versus?date=2026-12-03&address={ME}&peer=someone", f"/api/versus?date=2026-12-03&address={ME},{ME2}",
+                     f"/api/versus?date=2099-01-01&address={ME}", f"/api/versus?date=tomorrow&address={ME}", f"/api/versus?address={ME}"):
+            self.assertTrue(self.get_json(path, expect=400)["error"], path)
+
+    def test_api_user_flags_can_be_imported_and_read_back(self):
+        origin = f"http://127.0.0.1:{self.port}"
+        before = self.get_json("/api/flags")
+        self.assertEqual((before["state"], before["known"], before["api"]), ("off", 0, []))
+        saved = self.post_json("/api/flags", {"results": {ME: True, ME2: False, STRANGER: None}, "source": "import"}, headers={"Origin": origin})
+        self.assertEqual(saved, {"saved": 3})
+        summary = self.get_json("/api/flags")
+        self.assertEqual((summary["state"], summary["known"], summary["api"]), ("off", 3, [ME.lower()]))
+        answer = self.post_json("/api/flags", {"addresses": [ME, ME2, STRANGER, OTHER]})
+        self.assertEqual(answer["flags"], {ME.lower(): pw.FLAG_YES, ME2.lower(): pw.FLAG_NO, STRANGER.lower(): pw.FLAG_NONE})
+        self.assertEqual((answer["pending"], answer["state"]), (0, "off"))        # 没联网: 不知道的就是不知道, 不去查
+        both = self.post_json("/api/flags", {"results": {OTHER: True}, "source": "browser", "addresses": [OTHER]})
+        self.assertEqual((both["saved"], both["flags"]), (1, {OTHER.lower(): pw.FLAG_YES}))
+        self.assertEqual(self.post_json("/api/flags", {}), {})
+
+        crowd = ["0x" + format(index, "040x") for index in range(pw.MAX_FLAGS + 1)]
+        refused = [
+            {"results": {ME: False}, "source": "auto"}, {"results": {ME: False}}, {"results": [ME], "source": "import"},
+            {"results": {"nope": True}, "source": "import"}, {"results": {ME: "yes"}, "source": "import"},
+            {"results": {ME: False, "0x12": True}, "source": "browser"},
+            {"addresses": ["nope"]}, {"addresses": ME}, {"addresses": crowd}, [], "text", None,
+        ]
+        for body in refused:
+            self.assertTrue(self.post_json("/api/flags", body, expect=400)["error"], body if len(str(body)) < 200 else "太多地址")
+        self.assertEqual(self.post_json("/api/flags", {"addresses": crowd[:pw.MAX_FLAGS]})["flags"], {})
+        # 别的网站不能替用户往看板里写标记
+        for headers, expected in (({"Content-Type": "text/plain"}, 400), ({"Content-Type": "application/json", "Origin": "http://evil.example"}, 403)):
+            status, _, _ = self.request("POST", "/api/flags", body={"results": {ME: False}, "source": "import"}, headers=headers)
+            self.assertEqual(status, expected, headers)
+        self.assertEqual(self.get_json("/api/flags")["api"], sorted([ME.lower(), OTHER.lower()]))   # 被拒绝的请求一个都没生效
+        self.assertEqual(self.graph.calls, [])                     # 没联网的看板不会去网站查
+
     def test_internal_errors_are_logged_not_leaked(self):
         logs = []
         self.app.log = logs.append
@@ -831,6 +1521,77 @@ class OnlineHttpTests(HttpCase):
         self.assertEqual([(item["address"], item["rounds"]) for item in live["smart"]], [(ME2, 4)])
         self.assertEqual({item["address"]: item["group"] for item in live["round"]["positions"]}, {ME: "watch", ME2: "smart"})
 
+    def test_order_book(self):
+        saved = pw.BOOK_FIRST_WAIT
+        pw.BOOK_FIRST_WAIT = 0.05                                  # 测试里后台线程没有开, 不用等它
+        self.addCleanup(setattr, pw, "BOOK_FIRST_WAIT", saved)
+        current = self.engine().round_start(self.clock.now)
+        self.api.categories[slug_of(current)] = {"markets": [make_market(41, current, None)]}
+        self.api.categories[slug_of(current + 300)] = {"markets": [make_market(42, current + 300, None)]}
+        self.api.books[41] = {"bids": [[0.48, 100], [0.5, 20]], "asks": [[0.52, 30]], "updateTimestampMs": current * 1000}
+        self.api.books[42] = {"bids": [], "asks": [[0.6, 5]], "updateTimestampMs": current * 1000}
+
+        first = self.get_json("/api/book")                         # 页面第一次来问: 还没拉到
+        self.assertEqual((first["enabled"], first["start"], first["book"], first["error"]), (True, current, None, None))
+        self.app.book.poll()                                       # 测试里手动走一步(真的服务里是后台线程每秒在走)
+        book = self.get_json("/api/book")
+        self.assertEqual((book["ahead"], book["marketId"], book["outcomes"]), (0, 41, ["Up", "Down"]))
+        self.assertEqual((book["book"]["bids"], book["book"]["asks"]), ([[0.5, 20.0], [0.48, 100.0]], [[0.52, 30.0]]))
+        self.assertEqual(self.api.count("/markets/42/"), 0)        # 没人看下一轮: 不拉
+
+        self.get_json("/api/book?round=next")
+        self.app.book.poll()
+        following = self.get_json("/api/book?round=next")
+        self.assertEqual((following["ahead"], following["start"], following["marketId"]), (1, current + 300, 42))
+        self.assertEqual(following["book"]["asks"], [[0.6, 5.0]])
+        self.assertEqual(self.get_json("/api/book?round=whatever")["ahead"], 0)
+
+    def test_counterparties(self):
+        path = f"/api/versus?date=2026-12-03&address={ME}"
+        self.api.rounds.update({slug_of(MIDNIGHT): round_events(MIDNIGHT, winner="Up"),
+                                slug_of(MIDNIGHT + 300): round_events(MIDNIGHT + 300, winner="Down")})
+        self.app.versus.batch, self.app.versus.wait = 1, 10
+        first = self.get_json(path + "&brief=1")
+        self.assertEqual((first["online"], first["rounds"], first["done"], first["pending"], first["rows"]), (True, 2, 1, 1, None))
+        info = self.get_json(path + "&brief=1")
+        self.assertEqual((info["done"], info["pending"], info["failed"], info["error"]), (2, 0, 0, None))
+        self.assertEqual(info["rows"], [[OTHER, 2, 2, usd(100), 0, usd(100), usd(200), 0, MIDNIGHT + 360]])   # 一轮赢它 50, 一轮输它 50
+        meetings = self.get_json(path + f"&peer={OTHER}")
+        self.assertEqual([row[:2] for row in meetings["rows"]], [[MIDNIGHT, 1], [MIDNIGHT + 300, 1]])
+        self.assertEqual(self.api.count("/orders/matches"), 2)
+
+    def test_api_user_lookups(self):
+        self.assertTrue(self.get_json("/api/meta")["apiCheck"])
+        self.graph.users.update({ME.lower(): True, ME2.lower(): False})
+        self.app.flags.pause = 0
+        first = self.post_json("/api/flags", {"addresses": [ME, ME2, OTHER]})
+        self.assertEqual(first, {"flags": {}, "pending": 3, "state": "ok", "reason": ""})
+        self.app.flags.start()                                     # 真的服务里随看板一起启动
+        for _ in range(1000):
+            if self.get_json("/api/flags")["known"] == 3:
+                break
+            time.sleep(0.01)
+        answer = self.post_json("/api/flags", {"addresses": [ME, ME2, OTHER]})
+        self.assertEqual(answer, {"flags": {ME.lower(): pw.FLAG_YES, ME2.lower(): pw.FLAG_NO, OTHER.lower(): pw.FLAG_NONE},
+                                  "pending": 0, "state": "ok", "reason": ""})
+        self.assertEqual(self.get_json("/api/flags"), {"state": "ok", "reason": "", "known": 3, "api": [ME.lower()]})
+
+        # 网站开始拒绝看板服务: 页面会被告知, 改由浏览器自己去问, 问到的结果交回来存着
+        self.graph.script.append((403, {"content-type": "text/html"}, b"<html>blocked</html>"))
+        self.post_json("/api/flags", {"addresses": [STRANGER]})
+        for _ in range(1000):
+            if self.get_json("/api/flags")["state"] == "blocked":
+                break
+            time.sleep(0.01)
+        blocked = self.post_json("/api/flags", {"addresses": [STRANGER, OTHER2]})
+        self.assertEqual((blocked["flags"], blocked["pending"], blocked["state"]), ({}, 0, "blocked"))
+        self.assertIn("HTTP 403", blocked["reason"])
+        calls = len(self.graph.calls)
+        saved = self.post_json("/api/flags", {"results": {STRANGER: True}, "source": "browser", "addresses": [STRANGER, OTHER2]})
+        self.assertEqual((saved["saved"], saved["flags"], saved["state"]), (1, {STRANGER.lower(): pw.FLAG_YES}, "blocked"))
+        self.assertEqual(self.cache.get_flags([STRANGER])[STRANGER.lower()][:2], (pw.FLAG_YES, "browser"))
+        self.assertEqual(len(self.graph.calls), calls)             # 被拒绝以后看板服务没有再发请求
+
 
 # --------------------------------------------------------------------------- #
 # 离线快照
@@ -871,6 +1632,17 @@ class SnapshotTests(HttpCase):
         self.assertEqual(data["detailAddresses"], sorted([ME.lower(), OTHER.lower(), STRANGER.lower()]))
         self.assertEqual(data["names"], {ME.lower(): "阿猫"})       # 只带榜上有的地址的昵称
         self.assertEqual(data["watchlist"][0]["label"], "关注但没成交")
+        self.assertEqual(data["flags"], {})
+
+    def test_snapshot_carries_known_api_user_flags_but_never_looks_any_up(self):
+        online = pw.App(self.engine(), pw.Watchlist(None), FakeApi(), RATE, auto_days=-1, flag_transport=self.graph)
+        self.addCleanup(online.stop)
+        self.assertTrue(online.meta()["apiCheck"])
+        online.flags.store({ME: True, OTHER: False, STRANGER: True}, "import")
+        data = json.loads(embedded(online.snapshot([DAY])))
+        self.assertEqual(data["flags"], {ME.lower(): pw.FLAG_YES, OTHER.lower(): pw.FLAG_NO})    # 只带榜上有的地址
+        self.assertEqual((data["meta"]["apiCheck"], data["meta"]["online"]), (False, False))   # 打开快照的人不会因此去连任何网站
+        self.assertEqual(self.graph.calls, [])
 
     def test_snapshot_options(self):
         self.app.watchlist.replace([{"address": STRANGER, "label": "私人备注"}])
@@ -945,6 +1717,76 @@ class PageScriptTests(unittest.TestCase):
         )
         self.assertEqual(self.run_node(script, packed + [stored]), samples + [samples[1]])
 
+    def page(self, body):
+        """不开浏览器, 只加载页面的工具函数和数据层, 再执行 body(用 input 取输入, 用 output(...) 交结果)。"""
+        files = [os.path.join(pw.WEB_DIR, "js", name) for name in ("util.js", "data.js")]
+        return ("global.window = global;"
+                + "".join(f"require({json.dumps(name)});" for name in files)
+                + "const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+                + "const output = (value) => process.stdout.write(JSON.stringify(value));"
+                + body)
+
+    def test_api_user_results_can_be_imported_in_several_shapes(self):
+        profile = "https://predict.fun/profile/"
+        texts = {
+            # predict.fun 页面上那个批量查询脚本导出的 CSV: 带 BOM, 每一格都加了引号
+            "csv": "﻿" + "\r\n".join([
+                '"地址","用户名","API用户","主页链接","错误信息"',
+                f'"{ME}","阿猫","是","{profile}{ME}",""',
+                f'"{ME2}","","否","{profile}{ME2}",""',
+                f'"{OTHER}","","未找到","",""',
+                f'"{OTHER2}","","错误","","HTTP 500"',
+                f'"{STRANGER}","名字里有,逗号 和 ""引号""","是","",""',
+                '"不是地址","","是","",""',
+            ]) + "\r\n",
+            "english": f"address,isApiUser\n{ME},true\n{ME2},false\n",
+            "lines": "\n".join([f"{ME} 是", f"{ME2},否", f"{OTHER}\tno", f"'{OTHER2} yes", "", "随手写的一行", STRANGER]),
+            "object": json.dumps({ME: True, ME2: False, OTHER: None, OTHER2: "是", "0x12": True, STRANGER: "也许"}),
+            "array": json.dumps([{"address": ME, "isApiUser": True}, {"地址": ME2, "API用户": "否"}, {"address": OTHER, "api": False},
+                                 None, {"address": "x", "isApiUser": True}]),
+            "broken": "{" + f"{ME} 是",
+            "empty": "  \n ",
+        }
+        script = self.page("const found = {}; for (const name of Object.keys(input)) found[name] = PB.data.parseFlags(input[name]); output(found);")
+        found = self.run_node(script, texts)
+        self.assertEqual(found["csv"], {"results": {ME: True, ME2: False, OTHER: None, STRANGER: True}, "skipped": 2})
+        self.assertEqual(found["english"], {"results": {ME: True, ME2: False}, "skipped": 0})
+        self.assertEqual(found["lines"], {"results": {ME: True, ME2: False, OTHER: False, OTHER2: True}, "skipped": 2})
+        self.assertEqual(found["object"], {"results": {ME: True, ME2: False, OTHER: None, OTHER2: True}, "skipped": 2})
+        self.assertEqual(found["array"], {"results": {ME: True, ME2: False, OTHER: False}, "skipped": 1})
+        self.assertEqual(found["broken"], {"results": {}, "skipped": 1})
+        self.assertEqual(found["empty"], {"results": {}, "skipped": 0})
+        # 页面解析出来的东西, 看板服务原样收得下
+        cache = pr.Cache(":memory:")
+        self.addCleanup(cache.close)
+        self.assertEqual(pw.ApiUsers(cache, enabled=False).store(found["csv"]["results"], "import"), 4)
+
+    def test_order_book_views_and_the_buy_estimate(self):
+        book = {"bids": [[0.5, 20], [0.48, 100]], "asks": [[0.52, 30], [0.55, 7]]}
+        script = self.page(
+            "output({"
+            "up: PB.calc.bookSides(input.book, 0), down: PB.calc.bookSides(input.book, 1), blank: PB.calc.bookSides({}, 1),"
+            "sweeps: input.sweeps.map((item) => PB.calc.sweep(item[0], item[1]))"
+            "});")
+        ladder = [[0.52, 50], [0.55, 100], [0.6, 1000]]
+        sweeps = [[ladder, 81], [ladder, 10], [[[0.5, 10]], 20], [[], 10], [ladder, 0], [[[0, 5], [0.5, 0], [0.4, 10]], 2]]
+        found = self.run_node(script, {"book": book, "sweeps": sweeps})
+        self.assertEqual(found["up"], book)
+        # 想卖 Up 的挂单就是想买 Down 的: 两边对调, 价格取补数, 最优的一档还是在前
+        self.assertEqual(found["down"], {"bids": [[0.48, 30], [0.45, 7]], "asks": [[0.5, 20], [0.52, 100]]})
+        self.assertEqual(found["blank"], {"bids": [], "asks": []})
+
+        def rounded(result):
+            return {key: round(value, 6) if isinstance(value, float) else value for key, value in result.items()}
+
+        results = [rounded(item) for item in found["sweeps"]]
+        self.assertEqual(results[0], {"shares": 150, "spent": 81, "average": 0.54, "levels": 2, "worst": 0.55, "short": False})   # 26 + 55
+        self.assertEqual(results[1], {"shares": round(10 / 0.52, 6), "spent": 10, "average": 0.52, "levels": 1, "worst": 0.52, "short": False})
+        self.assertEqual(results[2], {"shares": 10, "spent": 5, "average": 0.5, "levels": 1, "worst": 0.5, "short": True})         # 卖盘不够
+        self.assertEqual(results[3], {"shares": 0, "spent": 0, "average": None, "levels": 0, "worst": None, "short": True})
+        self.assertEqual(results[4], {"shares": 0, "spent": 0, "average": None, "levels": 0, "worst": None, "short": False})
+        self.assertEqual(results[5], {"shares": 5, "spent": 2, "average": 0.4, "levels": 1, "worst": 0.4, "short": False})         # 看不懂的档位跳过
+
 
 # --------------------------------------------------------------------------- #
 # 命令行
@@ -971,11 +1813,17 @@ class CliTests(WebCase):
         self.assertEqual((app.syncer.rebate_rate, app.syncer.auto_days), (D("0.25"), 0))
         self.assertTrue(app.meta()["online"])
         self.assertEqual(app.meta()["timezone"], pp.tz_label(pp.resolve_tz("UTC+8")))
+        self.assertTrue(app.meta()["apiCheck"])                      # 联网时默认会去查"是不是 API 用户"
+        self.assertIsNotNone(app.book)
+        manual = pw.make_app(self.args("--no-api-check"), self.cache, api, self.clock)
+        self.assertEqual((manual.meta()["apiCheck"], manual.meta()["online"], manual.flags.state()[0]), (False, True, "off"))
 
         offline = pw.make_app(self.args("--offline", "--maker-rebate-bps", "1000"), self.cache, None, self.clock)   # 系列信息已经在缓存里
         self.assertIsNone(offline.syncer)
         self.assertIsNone(offline.live)
+        self.assertIsNone(offline.book)
         self.assertFalse(offline.meta()["online"])
+        self.assertFalse(offline.meta()["apiCheck"])
         for bad in (["--series", "a,b"], ["--workers", "0"], ["--tz", "Mars/Olympus"]):
             with self.assertRaises(ValueError):
                 pw.make_app(self.args(*bad), self.cache, api, self.clock)

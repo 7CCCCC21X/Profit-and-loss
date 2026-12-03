@@ -8,6 +8,7 @@
     { view: 'board', label: '排行榜' },
     { view: 'watch', label: '观察列表' },
     { view: 'rounds', label: '轮次复盘' },
+    { view: 'versus', label: '对手方' },
     { view: 'live', label: '实时监控' }
   ];
   var SPANS = [1, 3, 7, 14, 30];
@@ -103,7 +104,7 @@
     });
     nodes.themeButton = themeButton;
     nodes.isDark = isDark;
-    var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、导出快照' }, '设置');
+    var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、API 用户标记、导出快照' }, '设置');
     app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
       PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'BTC 5 分钟', h('small', null, '盈亏看板')),
       nodes.nav,
@@ -118,6 +119,7 @@
     PB.clear(nodes.nav);
     NAV.forEach(function (item) {
       if (item.view === 'live' && !PB.meta.online) return;
+      if (item.view === 'versus' && PB.meta.snapshot) return;
       var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
       nodes.nav.appendChild(PB.link('/' + item.view, { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
         item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));
@@ -300,6 +302,19 @@
       panel.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
     }
     if (!PB.meta.snapshot) {
+      panel.appendChild(h('h3', null, 'API 用户标记'));
+      var flagText = h('p', { class: 'note', style: { margin: '0 4px 6px' } }, flagStatus());
+      var importButton = h('button', { class: 'btn small', type: 'button', title: '把在 predict.fun 页面上查到的结果(CSV、每行"地址 是/否"、或 JSON)导入进来' }, '导入查询结果…');
+      importButton.addEventListener('click', function () { close(); importFlags(); });
+      var waiting = PB.data.unknownFlags().length;
+      var copyButton = h('button', { class: 'btn small', type: 'button', title: '复制页面上出现过、但还不知道是不是 API 用户的地址, 每行一个' }, '复制待查地址' + (waiting ? '(' + waiting + ')' : ''));
+      copyButton.addEventListener('click', function () {
+        var list = PB.data.unknownFlags();
+        if (!list.length) { PB.toast('页面上出现过的地址都已经有标记了'); return; }
+        PB.copy(list.join('\n'));
+      });
+      panel.appendChild(flagText);
+      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start' } }, importButton, copyButton));
       panel.appendChild(h('h3', null, '导出'));
       var current = PB.span();
       panel.appendChild(h('div', { class: 'row' },
@@ -308,6 +323,58 @@
     }
     panel.appendChild(h('p', { class: 'note', style: { margin: '10px 4px 2px' } },
       '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · v' + PB.meta.version));
+  }
+
+  // "是不是 API 用户"现在查得怎么样了
+  function flagStatus() {
+    var info = PB.flagInfo, known = PB.flags.size, text = '已知 ' + fmt.int(known) + ' 个地址的标记(地址后面带"API"的就是 API 用户)。';
+    if (!PB.meta.apiCheck) return text + '自动查询没有开(只读模式, 或用了 --no-api-check): 只能导入。';
+    if (info.state === 'ok') return text + '页面上出现的地址会自动去 predict.fun 查, 查得比较慢, 查到的会存下来。';
+    if (info.browser === 'running') return text + 'predict.fun 不让看板服务查, 正在改由这个页面直接查。';
+    if (info.browser === 'ok') return text + 'predict.fun 不让看板服务查, 已改由这个页面直接查。';
+    if (info.browser === 'blocked') return text + '自动查询现在用不了: ' + (info.browserReason || info.reason || 'predict.fun 不让查') + '。半小时后会再试一次; 这期间可以把在 predict.fun 页面上查到的结果导入进来。';
+    return text + '自动查询现在用不了' + (info.reason ? ': ' + info.reason : '') + '。过一阵会再试; 这期间可以导入。';
+  }
+  function importFlags() {
+    var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', 'aria-label': '查询结果', spellcheck: 'false' });
+    var file = h('input', { type: 'file', accept: '.csv,.txt,.json,text/csv,text/plain,application/json', 'aria-label': '选择结果文件' });
+    var summary = h('p', { class: 'note', style: { 'margin-top': '8px' } }, '');
+    var save = h('button', { class: 'btn primary', type: 'button', disabled: true }, '导入');
+    var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+    var parsed = { results: {}, skipped: 0 };
+    function review() {
+      parsed = PB.data.parseFlags(area.value);
+      var keys = Object.keys(parsed.results), yes = 0, no = 0, none = 0;
+      keys.forEach(function (key) { if (parsed.results[key] === true) yes++; else if (parsed.results[key] === false) no++; else none++; });
+      summary.textContent = !area.value.trim() ? '' : keys.length
+        ? '认出 ' + keys.length + ' 个地址: 是 API 用户 ' + yes + ' 个, 不是 ' + no + ' 个' + (none ? ', 平台上查不到 ' + none + ' 个' : '') + (parsed.skipped ? ' · 另有 ' + parsed.skipped + ' 行没看懂, 已跳过' : '')
+        : '没有认出任何结果。每行要有一个完整的地址, 后面跟"是"或"否"。';
+      save.disabled = !keys.length;
+    }
+    area.addEventListener('input', PB.debounce(review, 150));
+    file.addEventListener('change', function () {
+      var picked = file.files && file.files[0];
+      if (!picked) return;
+      if (picked.size > 5 * 1024 * 1024) { PB.toast('文件太大了(超过 5 MB)', 'bad'); return; }
+      var reader = new FileReader();
+      reader.onload = function () { area.value = String(reader.result || ''); review(); };
+      reader.onerror = function () { PB.toast('读不了这个文件', 'bad'); };
+      reader.readAsText(picked);
+    });
+    cancel.addEventListener('click', ui.closeModal);
+    save.addEventListener('click', function () {
+      save.disabled = true;
+      PB.data.importFlags(parsed.results).then(function (count) {
+        ui.closeModal();
+        PB.toast('已导入 ' + count + ' 个地址的标记');
+      }, function (error) { save.disabled = false; PB.toast((error && error.message) || '导入失败', 'bad'); });
+    });
+    ui.modal('导入 API 用户查询结果', h('div', null,
+      h('p', { class: 'note', style: { 'margin-bottom': '10px' } },
+        '"是不是 API 用户"只有 predict.fun 网站自己能查。看板自动查不了的时候, 可以先在设置里"复制待查地址", 到 predict.fun 的页面上查好, 再把结果贴到这里, 或者直接选导出的 CSV 文件。'),
+      h('div', { class: 'form-row' }, h('label', null, '粘贴结果: CSV(表头里有"地址"和"API用户"两列), 或每行一个"地址 是/否", 或 JSON'), area),
+      h('div', { class: 'form-row' }, h('label', null, '或者选一个文件'), file),
+      summary), [cancel, save]);
   }
 
   // ---------- 渲染 ----------
@@ -338,6 +405,7 @@
     var view = PB.views[route.view] || PB.views.board, token = ++renderToken, ctx = context();
     PB.tip.hide();
     ui.closePopover();
+    if (options.top) ui.closeModal();        // 换页了: 之前开着的浮层不再对应当前页面
     drawNav();
     drawRangebar();
     document.title = (view.title ? view.title + ' · ' : '') + 'BTC 5 分钟盈亏看板';
@@ -379,6 +447,12 @@
     if (view && view.ownsRefresh) return;        // 这个视图自己会更新
     if (!typing()) redraw();
   }, 400));
+  // 查到了新的 API 用户标记: 把"API"补到地址后面。标记是一个个陆续查到的, 所以隔一会儿才重画一次
+  PB.on('flags', PB.throttle(function () {
+    var view = PB.views[route.view];
+    if (view && view.ownsRefresh) return;
+    if (!typing() && !document.querySelector('.popover')) redraw();
+  }, 2000));
   // 观察列表变了: 等输入框的焦点落定再重画, 免得把正在填的输入框换掉
   PB.on('watch', function () {
     if (route.view !== 'watch') return;

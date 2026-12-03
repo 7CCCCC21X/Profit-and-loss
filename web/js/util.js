@@ -154,6 +154,14 @@
       timer = setTimeout(function () { fn.apply(self, args); }, wait);
     };
   };
+  // 一段时间里最多跑一次(连续不断地触发时也会按时跑, 不像 debounce 要等到安静下来)
+  PB.throttle = function (fn, wait) {
+    var timer = null;
+    return function () {
+      if (timer) return;
+      timer = setTimeout(function () { timer = null; fn(); }, wait);
+    };
+  };
   PB.clamp = function (value, low, high) { return Math.max(low, Math.min(high, value)); };
   PB.sum = function (list, pick) {
     var total = 0;

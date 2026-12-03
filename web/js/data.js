@@ -29,7 +29,16 @@
       watchlist: function () { return request('/api/watchlist').then(function (data) { return data.items; }); },
       saveWatchlist: function (items) { return post('/api/watchlist', { items: items }).then(function (data) { return data.items; }); },
       sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
-      live: function () { return request('/api/live'); }
+      live: function () { return request('/api/live'); },
+      book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
+      // 某个地址某一天的对手方; options.peer: 只看和这个对手逐轮的往来; options.brief: 没拉完就先不带明细
+      versus: function (date, address, options) {
+        options = options || {};
+        return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : ''));
+      },
+      flags: function () { return request('/api/flags'); },
+      lookupFlags: function (list) { return post('/api/flags', { addresses: list }); },
+      saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); }
     };
   }
 
@@ -85,7 +94,12 @@
       watchlist: function () { return ok(PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || [])); },
       saveWatchlist: function (items) { PB.store.set('snapshot-watch.' + (blob.meta.generatedAt || 0), items); return ok(items); },
       sync: function () { return Promise.reject(new Error('快照是离线文件, 不能拉取数据')); },
-      live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); }
+      live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
+      book: function () { return ok({ enabled: false, book: null }); },
+      versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict_web.py 查看。')); },
+      flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
+      lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
+      saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); }
     };
   }
 
@@ -121,8 +135,10 @@
   data.init = function () {
     var element = document.getElementById('snapshot-data');
     PB.source = element ? snapshotSource(JSON.parse(element.textContent)) : httpSource();
-    return Promise.all([PB.source.meta(), PB.source.status(), PB.source.names(), PB.source.watchlist()]).then(function (parts) {
+    var flags = PB.source.flags().catch(function () { return null; });     // 取不到标记不影响别的
+    return Promise.all([PB.source.meta(), PB.source.status(), PB.source.names(), PB.source.watchlist(), flags]).then(function (parts) {
       PB.meta = parts[0];
+      data.loadFlags(parts[4]);
       PB.R = indexOf(PB.meta.fields);
       PB.F = indexOf(PB.meta.recordFields);
       PB.D = indexOf(PB.meta.roundFields);
@@ -332,8 +348,270 @@
 
   data.round = function (start) { return PB.source.round(start); };
 
+  // ---------- 是不是 API 用户 ----------
+  // PB.flags: 小写地址 -> 1 是 API 用户 / 0 不是 / 2 平台上查不到这个账户; 没查过的地址不在里面。
+  // 标记来自 predict.fun 网站自己的接口: 先由看板服务慢慢查; 它被网站拒绝时, 改由这个页面自己去问;
+  // 还是不行, 就只能把在 predict.fun 页面上查到的结果导入进来(右上角"设置")。
+  PB.flags = new Map();
+  PB.flagInfo = { state: 'off', reason: '', browser: '', known: 0 };
+  var ACCOUNT_QUERY = 'query GetPredictAccount($address: Address!) { account(address: $address) { address name } }';
+  var API_USER_QUERY = 'query GetIsApiUser($address: Address!) { isApiUser(address: $address) }';
+  var flagWaiting = new Map();      // 小写地址 -> 原始写法: 问过了、还没有结果的
+  var flagWanted = new Map();       // 小写地址 -> 原始写法: 页面上出现过、想知道标记的(给"复制待查地址"用)
+  var flagAsked = new Set();
+  var flagTimer = null, flagBusy = false;
+  var browser = { busy: false, strikes: 0 };
+
+  PB.flagOf = function (address) {
+    var value = PB.flags.get(address.toLowerCase());
+    return value === undefined ? null : value;
+  };
+  function setFlags(found) {
+    var fresh = false;
+    Object.keys(found || {}).forEach(function (key) {
+      var lower = key.toLowerCase();
+      if (PB.flags.get(lower) !== found[key]) fresh = true;
+      PB.flags.set(lower, found[key]);
+      flagWaiting.delete(lower);
+    });
+    if (fresh) PB.emit('flags');
+  }
+  data.loadFlags = function (summary) {
+    if (!summary) return;
+    PB.flagInfo.state = summary.state || 'off';
+    PB.flagInfo.reason = summary.reason || '';
+    PB.flagInfo.known = summary.known || 0;
+    (summary.api || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 1); });
+    Object.keys(summary.all || {}).forEach(function (key) { PB.flags.set(key.toLowerCase(), summary.all[key]); });
+  };
+  // 页面上出现过、但还不知道是不是 API 用户的地址, 最近出现的在前(给"复制待查地址"用)
+  data.unknownFlags = function () {
+    var out = [];
+    flagWanted.forEach(function (address, key) { if (!PB.flags.has(key)) out.push(address); });
+    return out.reverse();
+  };
+  function forgetWaiting() {
+    flagWaiting.forEach(function (address, key) { flagAsked.delete(key); });
+    flagWaiting.clear();
+  }
+  function scheduleFlags(wait) { if (!flagTimer) flagTimer = setTimeout(askFlags, wait); }
+  data.wantFlags = function (addresses) {
+    var added = false;
+    addresses.forEach(function (address) {
+      var key = address.toLowerCase();
+      if (PB.flags.has(key)) return;
+      flagWanted.delete(key);
+      flagWanted.set(key, address);
+      if (flagWanted.size > 3000) flagWanted.delete(flagWanted.keys().next().value);
+      if (!PB.meta.apiCheck || flagAsked.has(key)) return;
+      flagAsked.add(key);
+      flagWaiting.set(key, address);
+      added = true;
+    });
+    if (added) scheduleFlags(80);
+  };
+  function askFlags() {
+    flagTimer = null;
+    if (flagBusy || browser.busy || !flagWaiting.size) return;
+    flagBusy = true;
+    PB.source.lookupFlags(Array.from(flagWaiting.values()).slice(-300)).then(function (reply) {
+      flagBusy = false;
+      var before = PB.flagInfo.state;
+      PB.flagInfo.state = reply.state;
+      PB.flagInfo.reason = reply.reason || '';
+      setFlags(reply.flags);
+      if (before !== reply.state) PB.emit('flagstate');
+      if (!flagWaiting.size) return;
+      if (reply.state === 'blocked') browserLookup();
+      else if (reply.state === 'ok' && reply.pending) scheduleFlags(2500);
+      else forgetWaiting();                      // 这些暂时查不了, 以后页面再问到时重试
+    }, function () { flagBusy = false; scheduleFlags(15000); });
+  }
+
+  // 由浏览器直接去问 predict.fun。查法和节奏跟看板服务一样: 一次一个地址, 每个请求前先歇一下, 同时最多两个。
+  function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  function gql(query, address, operation, halted) {
+    var attempt = 0;
+    function once() {
+      return pause(300).then(function () {
+        if (halted()) throw new Error('已经停手了');
+        var control = window.AbortController ? new AbortController() : null;
+        var timer = setTimeout(function () { if (control) control.abort(); }, 15000);
+        return fetch(PB.meta.graphql, {
+          method: 'POST', mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query: query, variables: { address: address }, operationName: operation }),
+          signal: control ? control.signal : undefined
+        }).then(function (response) {
+          var retry = response.status === 429 || (response.status >= 500 && response.status < 600);
+          var after = Number(response.headers.get('Retry-After'));
+          return response.text().then(function (body) {
+            clearTimeout(timer);
+            var json = null, error;
+            try { json = JSON.parse(body); } catch (problem) { json = null; }
+            if (response.status === 401 || response.status === 403 || (!json && !retry)) {
+              error = new Error('predict.fun 拒绝了查询(HTTP ' + response.status + ')');
+              error.refused = true;
+              throw error;
+            }
+            var errors = json && Array.isArray(json.errors) ? json.errors : [];
+            if (errors.some(function (item) { return /RATE[\s_-]*LIMIT|TOO[\s_-]*MANY[\s_-]*REQUESTS/i.test(((item && item.message) || '') + ' ' + ((item && item.extensions && item.extensions.code) || '')); })) retry = true;
+            if (response.ok && json && !errors.length && json.data) return json.data;
+            error = new Error('HTTP ' + response.status);
+            error.retry = retry;
+            error.wait = isFinite(after) && after > 0 ? Math.min(after, 60) * 1000 : 0;
+            throw error;
+          });
+        }, function (problem) {      // 网络不通、超时, 或者浏览器按跨域规则拦下了
+          clearTimeout(timer);
+          var error = new Error('连不上 predict.fun, 或者它不允许这个页面直接查询');
+          error.retry = true;
+          error.network = true;
+          throw error;
+        });
+      }).catch(function (error) {
+        if (error.refused || !error.retry || attempt >= 2 || halted()) throw error;
+        attempt++;
+        return pause(Math.max(1000 * Math.pow(2, attempt - 1), error.wait || 0)).then(once);
+      });
+    }
+    return once();
+  }
+  function browserBlocked() { return Date.now() < PB.store.get('flag-browser-rest', 0); }
+  function browserLookup() {
+    if (browser.busy || !flagWaiting.size) return;
+    if (browserBlocked()) { PB.flagInfo.browser = 'blocked'; forgetWaiting(); PB.emit('flagstate'); return; }
+    browser.busy = true;
+    PB.flagInfo.browser = 'running';
+    PB.emit('flagstate');
+    var results = {}, taken = new Set(), stopped = false;
+    function halted() { return stopped; }
+    function flush() {
+      var batch = results;
+      results = {};
+      if (Object.keys(batch).length) PB.source.saveFlags(batch, 'browser').catch(function () { /* 存不上只是下次还得再查 */ });
+    }
+    function next() {
+      if (stopped) return Promise.resolve();
+      var keys = Array.from(flagWaiting.keys()), key = null;
+      for (var i = keys.length - 1; i >= 0; i--) if (!taken.has(keys[i])) { key = keys[i]; break; }     // 最近问的先查
+      if (key === null) return Promise.resolve();
+      taken.add(key);
+      var address = flagWaiting.get(key);
+      return gql(ACCOUNT_QUERY, address, 'GetPredictAccount', halted).then(function (found) {
+        var canonical = found.account && found.account.address;
+        if (!PB.isAddress(canonical)) return null;                      // 平台上查不到这个账户
+        return gql(API_USER_QUERY, canonical, 'GetIsApiUser', halted).then(function (answer) {
+          if (answer.isApiUser === true || answer.isApiUser === false) return answer.isApiUser;
+          throw new Error('接口没有返回明确的 true / false');
+        });
+      }).then(function (value) {
+        browser.strikes = 0;
+        results[address] = value;
+        var found = {};
+        found[key] = value === true ? 1 : value === false ? 0 : 2;
+        setFlags(found);
+        if (Object.keys(results).length >= 10) flush();
+      }, function (error) {
+        flagWaiting.delete(key);
+        flagAsked.delete(key);
+        if (stopped) return;
+        browser.strikes += 1;
+        if (error.refused || browser.strikes >= 2) {                    // 不让查就停手, 半小时内不再试
+          stopped = true;
+          PB.flagInfo.browserReason = error.message || '';
+          PB.store.set('flag-browser-rest', Date.now() + 30 * 60000);
+        }
+      }).then(next);
+    }
+    Promise.all([next(), next()]).then(function () {
+      flush();
+      browser.busy = false;
+      PB.flagInfo.browser = stopped ? 'blocked' : 'ok';
+      if (stopped) forgetWaiting();
+      PB.emit('flagstate');
+      if (!stopped && flagWaiting.size) scheduleFlags(500);
+    });
+  }
+
+  // 导入在别处查到的结果。认三种写法: predict.fun 页面脚本导出的 CSV(表头里有"地址"和"API用户"两列);
+  // 每行一个"地址 是/否"; JSON(地址 -> true/false, 或 [{address, isApiUser}])。返回 { results, skipped }。
+  data.parseFlags = function (text) {
+    var results = {}, skipped = 0;
+    function verdict(value) {
+      if (value === true || value === false || value === null) return value;
+      var word = String(value == null ? '' : value).trim().toLowerCase();
+      if (['是', 'yes', 'y', 'true', '1', 'api'].indexOf(word) >= 0) return true;
+      if (['否', '不是', 'no', 'n', 'false', '0'].indexOf(word) >= 0) return false;
+      if (['未找到', '查不到', 'null', 'none'].indexOf(word) >= 0) return null;
+      return undefined;
+    }
+    function put(address, value) {
+      address = String(address == null ? '' : address).trim().replace(/^'/, '');
+      var answer = verdict(value);
+      if (PB.isAddress(address) && answer !== undefined) results[address] = answer; else skipped++;
+    }
+    text = String(text || '').replace(/^\uFEFF/, '').trim();
+    if (/^[\[{]/.test(text)) {
+      try {
+        var parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) parsed.forEach(function (item) { if (item) put(item.address || item['地址'], 'isApiUser' in item ? item.isApiUser : 'api' in item ? item.api : item['API用户']); });
+        else Object.keys(parsed).forEach(function (key) { put(key, parsed[key]); });
+        return { results: results, skipped: skipped };
+      } catch (error) { /* 不是 JSON, 按文本处理 */ }
+    }
+    function cells(line) {
+      if (line.indexOf('"') < 0) return line.split(/[\s,;|，；]+/).filter(Boolean);
+      var out = [], cell = '', quoted = false;
+      for (var i = 0; i < line.length; i++) {
+        var ch = line[i];
+        if (quoted) {
+          if (ch === '"' && line[i + 1] === '"') { cell += '"'; i++; } else if (ch === '"') quoted = false; else cell += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ',') { out.push(cell); cell = ''; } else cell += ch;
+      }
+      out.push(cell);
+      return out.map(function (item) { return item.trim(); });
+    }
+    var addressAt = -1, flagAt = -1;
+    text.split(/\r?\n/).forEach(function (line, position) {
+      if (!line.trim()) return;
+      var row = cells(line);
+      if (position === 0) {
+        row.forEach(function (name, index) {
+          var label = name.replace(/\s+/g, '').toLowerCase();
+          if (label === '地址' || label === 'address') addressAt = index;
+          if (label === 'api用户' || label === 'isapiuser' || label === 'api') flagAt = index;
+        });
+        if (addressAt >= 0 && flagAt >= 0) return;      // 这一行是表头
+        addressAt = flagAt = -1;
+      }
+      if (addressAt >= 0) put(row[addressAt], row[flagAt]);
+      else put(row[0], row[row.length - 1]);
+    });
+    return { results: results, skipped: skipped };
+  };
+  data.importFlags = function (results) {
+    var keys = Object.keys(results), chunks = [];
+    for (var i = 0; i < keys.length; i += 1000) chunks.push(keys.slice(i, i + 1000));
+    return chunks.reduce(function (chain, chunk) {
+      return chain.then(function () {
+        var part = {};
+        chunk.forEach(function (key) { part[key] = results[key]; });
+        return PB.source.saveFlags(part, 'import');
+      });
+    }, Promise.resolve()).then(function () {
+      var found = {};
+      keys.forEach(function (key) { found[key] = results[key] === true ? 1 : results[key] === false ? 0 : 2; });
+      setFlags(found);
+      PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);
+      return keys.length;
+    });
+  };
+
   // ---------- 昵称 ----------
   data.wantNames = function (addresses) {
+    data.wantFlags(addresses);
     if (!PB.meta.online) return;
     var need = [];
     addresses.forEach(function (address) {
@@ -515,5 +793,29 @@
     var shares = (1 / price) * (1 - feeRate * Math.min(price, 1 - price));
     var payout = item.win === 2 ? 0.5 : item.win === side ? 1 : 0;
     return shares * payout - 1;
+  };
+
+  // ---------- 订单簿 ----------
+  // 接口按 Up 报价: bids 是想买 Up 的挂单, asks 是想卖 Up 的挂单, 每一档是 [价格, 份数], 最优的在前。
+  // 想卖 Up 的挂单同时也就是想买 Down 的(价格是 1 - p), 所以看 Down(side = 1)时把两边对调、价格取补数。
+  calc.bookSides = function (raw, side) {
+    if (side !== 1) return { bids: raw.bids || [], asks: raw.asks || [] };
+    function flip(levels) { return (levels || []).map(function (level) { return [Math.round((1 - level[0]) * 10000) / 10000, level[1]]; }); }
+    return { bids: flip(raw.asks), asks: flip(raw.bids) };
+  };
+  // 拿 spend USDT 从最便宜的一档开始往上吃卖盘: 能买到多少份、均价多少、吃到哪个价、吃了几档; short = 卖盘不够
+  calc.sweep = function (asks, spend) {
+    var left = spend, shares = 0, levels = 0, worst = null;
+    for (var i = 0; i < asks.length && left > 1e-9; i++) {
+      var price = asks[i][0], size = asks[i][1];
+      if (!(price > 0 && size > 0)) continue;
+      var take = price * size <= left ? size : left / price;
+      shares += take;
+      left -= take * price;
+      levels += 1;
+      worst = price;
+    }
+    var spent = spend - Math.max(0, left);
+    return { shares: shares, spent: spent, average: shares > 0 ? spent / shares : null, levels: levels, worst: worst, short: left > 0.005 };
   };
 })();

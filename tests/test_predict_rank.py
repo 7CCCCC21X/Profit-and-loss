@@ -60,9 +60,10 @@ def simple_round(start, winner="Up", market_id=1):
 class FakeApi:
     """按 predict_rank 用到的接口伪造的客户端(线程安全)。"""
 
-    def __init__(self, rounds=None, categories=None, names=None, interval=300, rebate_bps=2500, fail=None):
+    def __init__(self, rounds=None, categories=None, names=None, interval=300, rebate_bps=2500, fail=None, books=None):
         self.rounds = rounds or {}            # slug -> 成交事件列表
         self.categories = categories or {}    # slug -> 分类(没有成交的轮次用)
+        self.books = books or {}              # 市场 id -> 订单簿(接口 data 里的内容)
         self.names = names or {}
         self.interval = interval
         self.rebate_bps = rebate_bps
@@ -92,6 +93,13 @@ class FakeApi:
             if address in self.names:
                 return {"data": {"address": address, "name": self.names[address]}}
             raise pp.ApiError(404, "account not found")
+        if path.startswith("/markets/") and path.endswith("/orderbook"):
+            market_id = int(path.split("/")[2])
+            if market_id in self.fail:
+                raise pp.ApiError(self.fail[market_id], "boom")
+            if market_id in self.books:
+                return {"data": self.books[market_id]}
+            raise pp.ApiError(404, "market not found")
         raise AssertionError(f"unexpected request {path}")
 
     def paginate(self, path, params=None, page_size=150, on_page=None):
@@ -101,7 +109,12 @@ class FakeApi:
         slug = params["categoryId"]
         if slug in self.fail:
             raise pp.ApiError(self.fail[slug], "boom")
-        return iter(list(self.rounds.get(slug, [])))
+        events = list(self.rounds.get(slug, []))
+        signer = str(params.get("signerAddress") or "").lower()
+        if signer:                            # 真的接口: 这个地址当吃单方或挂单方的成交都算
+            events = [event for event in events
+                      if signer in [str(part.get("signer")).lower() for part in [event["taker"]] + list(event.get("makers") or [])]]
+        return iter(events)
 
 
 class SettleTests(unittest.TestCase):
@@ -287,10 +300,146 @@ class SettleTests(unittest.TestCase):
             pr.fetch_round(api, SERIES, MIDNIGHT, RATE, stop)
 
 
+# --------------------------------------------------------------------------- #
+# 对手方
+# --------------------------------------------------------------------------- #
+PAIR = pr.P
+
+
+def pair_events(market):
+    """ME 的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。"""
+    at = lambda second: dt.datetime.fromtimestamp(MIDNIGHT + second, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
+    return [
+        taker_buy(market, ME, UP, 100, "0.5", at=at(60)),                                            # 吃 OTHER 的卖单
+        make_match(market, leg(ME, "buy", UP, 100, "0.6", "1.2"), [leg(OTHER2, "buy", DOWN, 100, "0.4")], at=at(70)),   # 互补撮合
+        make_match(market, leg(ME, "sell", UP, 30, "0.7", "0.1"),                                    # 一笔吃到两个人的买单
+                   [leg(OTHER, "buy", UP, 10, "0.72"), leg(OTHER2, "buy", UP, 20, "0.69")], at=at(80)),
+        make_match(market, leg(ME2, "buy", DOWN, 40, "0.25", "0.5"), [leg(ME, "sell", DOWN, 40, "0.25")], at=at(100)),  # ME 的挂单被 ME2 吃掉
+        taker_buy(market, ME2, UP, 5, "0.5", maker=OTHER2, at=at(90)),                               # 和 ME 无关
+    ]
+
+
+class PairTests(unittest.TestCase):
+    def book(self, address=ME, market=None):
+        book = pr.PairBook(address, MIDNIGHT)
+        for event in pair_events(market or make_market(7, MIDNIGHT, "Up")):
+            book.add(event)
+        return book
+
+    def test_each_fill_is_booked_against_the_other_party(self):
+        rows = self.book().rows({UP: D(1), DOWN: D(0)})                # Up 赢了
+        self.assertEqual(set(rows), {OTHER, OTHER2, ME2})
+        # OTHER: 买它 100 份 @0.5(+50), 又卖给它 10 份 @0.72(7.2 - 10 = -2.8)
+        self.assertEqual(rows[OTHER], [2, usd("57.2"), 0, usd(50), usd(110), usd("47.2"), 60, 80])
+        # OTHER2: 互补撮合 ME 按 1 - 0.4 = 0.6 买到 100 份(+40); 卖给它 20 份 @0.69(13.8 - 20 = -6.2)
+        self.assertEqual(rows[OTHER2], [2, usd("73.8"), 0, usd(60), usd(120), usd("33.8"), 70, 80])
+        # ME2 吃掉了 ME 挂的卖单: 对 ME 来说是挂单成交, 卖出 40 份 Down @0.25, Down 最后不值钱 = 净赚 10
+        self.assertEqual(rows[ME2], [1, 0, usd(10), 0, usd(40), usd(10), 100, 100])
+
+    def test_the_two_sides_of_a_fill_add_up_to_zero(self):
+        payouts = {UP: D(1), DOWN: D(0)}
+        mine = self.book(ME).rows(payouts)
+        for other in (OTHER, OTHER2, ME2):
+            theirs = self.book(other).rows(payouts)[ME]
+            self.assertEqual(theirs[PAIR["edge"]], -mine[other][PAIR["edge"]], other)
+            self.assertEqual((theirs[PAIR["fills"]], theirs[PAIR["shares"]]), (mine[other][PAIR["fills"]], mine[other][PAIR["shares"]]))
+        # 对手那边看: 挂单金额就是我的吃单金额 —— 互补撮合除外, 两边各付各的(0.6 和 0.4)
+        self.assertEqual(self.book(OTHER).rows(payouts)[ME][PAIR["maker_usd"]], usd("57.2"))
+        self.assertEqual(self.book(OTHER2).rows(payouts)[ME][PAIR["maker_usd"]], usd(40) + usd("13.8"))
+        self.assertEqual(self.book(OTHER2).rows(payouts)[ME][PAIR["buy_usd"]], usd(40) + usd("13.8"))
+
+    def test_result_decides_who_won(self):
+        down = self.book().rows({UP: D(0), DOWN: D(1)})                # 换成 Down 赢
+        self.assertEqual(down[OTHER][PAIR["edge"]], usd("-50") + usd("7.2"))
+        self.assertEqual(down[ME2][PAIR["edge"]], usd(10) - usd(40))
+        tie = self.book().rows({UP: D("0.5"), DOWN: D("0.5")})
+        self.assertEqual(tie[OTHER][PAIR["edge"]], usd(0) + usd("2.2"))  # 买的 100 份值 50 = 不赚不亏; 卖的 10 份多收 2.2
+        unsettled = self.book().rows(None)
+        self.assertEqual({row[PAIR["edge"]] for row in unsettled.values()}, {0})
+        self.assertEqual(unsettled[OTHER][:PAIR["edge"]], down[OTHER][:PAIR["edge"]])   # 别的数字和结算无关
+
+    def test_repeats_strangers_and_self_trades(self):
+        market = make_market(7, MIDNIGHT, "Up")
+        book = pr.PairBook(ME.upper().replace("0X", "0x"), MIDNIGHT)   # 地址不区分大小写
+        event = taker_buy(market, ME, UP, 100, "0.5")
+        self.assertTrue(book.add(event))
+        self.assertFalse(book.add(dict(event)))                         # 翻页时重复出现的同一条: 不重复记
+        self.assertTrue(book.add(taker_buy(market, ME2, UP, 5, "0.5", maker=OTHER2)))   # 和它无关: 什么都不记
+        self.assertEqual(list(book.rows(None)), [OTHER])
+        wash = make_match(market, leg(ME, "buy", UP, 10, "0.5"), [leg(ME, "sell", UP, 10, "0.5")])
+        book.add(wash)                                                  # 吃到自己的挂单: 两条腿都记在"自己"名下
+        mine = book.rows({UP: D(1), DOWN: D(0)})[ME]
+        self.assertEqual(mine[:6], [2, usd(5), usd(5), usd(5), usd(20), 0])
+        broken = make_match(market, leg(ME, "buy", UP, 10, "0.5"), [dict(leg(OTHER2, "sell", UP, 10, "0.5"), signer=None)])
+        book.add(broken)                                                # 缺了对手地址的腿: 跳过, 不报错
+        self.assertEqual(sorted(book.rows(None)), sorted([OTHER, ME]))
+
+    def test_fetch_asks_only_for_this_address_and_recomputes_its_record(self):
+        market = make_market(7, MIDNIGHT, "Up")
+        api = FakeApi(rounds={slug_of(MIDNIGHT): pair_events(market)})
+        whole = pr.fetch_round(api, SERIES, MIDNIGHT, RATE)
+        result = pr.fetch_pairs(api, SERIES, MIDNIGHT, ME)
+        self.assertEqual(api.calls[-1], ("/orders/matches", {"categoryId": slug_of(MIDNIGHT), "signerAddress": ME}))
+        self.assertEqual((result.start, result.address, result.events, result.settled), (MIDNIGHT, ME, 4, True))
+        self.assertEqual(sorted(result.pairs), sorted([OTHER, OTHER2, ME2]))
+        self.assertTrue(pr.same_trades(result.record, whole.stats[ME]))        # 和拉整轮时算的是同一批成交
+        self.assertFalse(pr.same_trades(result.record, whole.stats[ME2]))
+        self.assertFalse(pr.same_trades(None, whole.stats[ME]))
+        self.assertFalse(pr.same_trades(result.record, None))
+        # 对所有对手的输赢, 扣掉手续费(份额按结算价折算)、加上返佣, 就是这一轮的净盈亏
+        edge = sum(row[PAIR["edge"]] for row in result.pairs.values())
+        fees = usd(2) + usd("1.2") + usd("0.1")                                 # 两笔买入各扣 2 份、1.2 份 Up(Up 赢, 每份值 1), 卖出扣 0.1 USDT
+        rebate = 0                                                              # ME2 那笔的返佣发的是 Down 份额, Up 赢了以后一文不值
+        self.assertAlmostEqual(edge - fees + rebate, whole.stats[ME][pr.F["pnl"]], delta=2)
+
+        unsettled = FakeApi(rounds={slug_of(MIDNIGHT): pair_events(make_market(7, MIDNIGHT, None))})
+        pending = pr.fetch_pairs(unsettled, SERIES, MIDNIGHT, ME)
+        self.assertEqual((pending.settled, {row[PAIR["edge"]] for row in pending.pairs.values()}), (False, {0}))
+        nobody = pr.fetch_pairs(api, SERIES, MIDNIGHT, "0x" + "77" * 20)
+        self.assertEqual((nobody.pairs, nobody.events, nobody.record, nobody.settled), ({}, 0, None, False))
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(pr.Cancelled):
+            pr.fetch_pairs(api, SERIES, MIDNIGHT, ME, stop=stop)
+
+
 class CacheTests(unittest.TestCase):
     def setUp(self):
         self.cache = pr.Cache(":memory:")
         self.addCleanup(self.cache.close)
+
+    def test_pairs_are_kept_per_address_and_round(self):
+        first = {OTHER: [2, 57200000, 0, 50000000, 110000000, 47200000, 60, 80]}
+        self.cache.save_pairs(SERIES, ME, MIDNIGHT, first, True, 4, 1000)
+        self.cache.save_pairs(SERIES, ME, MIDNIGHT + 300, {}, False, 0, 1000)       # 对不上的也存, 只是标出来
+        self.cache.save_pairs(SERIES, ME2, MIDNIGHT, {ME: [1] * 8}, True, 1, 1000)
+        self.cache.save_pairs("other-series", ME, MIDNIGHT + 600, {OTHER: [1] * 8}, True, 1, 1000)
+        starts = [MIDNIGHT, MIDNIGHT + 300, MIDNIGHT + 600]
+        self.assertEqual(self.cache.get_pairs(SERIES, ME.upper().replace("0X", "0x"), starts),
+                         {MIDNIGHT: (True, first), MIDNIGHT + 300: (False, {})})
+        self.assertEqual(self.cache.get_pairs(SERIES, ME, [MIDNIGHT, MIDNIGHT + 600]), {MIDNIGHT: (True, first)})   # 只要问到的那些
+        self.assertEqual(self.cache.get_pairs(SERIES, OTHER, starts), {})
+        self.assertEqual(self.cache.get_pairs(SERIES, ME, []), {})
+        self.cache.save_pairs(SERIES, ME, MIDNIGHT, {}, True, 0, 2000)               # 重新拉的盖掉旧的
+        self.assertEqual(self.cache.get_pairs(SERIES, ME, [MIDNIGHT]), {MIDNIGHT: (True, {})})
+        original = pr.PAIR_VERSION
+        self.addCleanup(setattr, pr, "PAIR_VERSION", original)
+        pr.PAIR_VERSION = original + 1                                               # 算法改了: 旧的不再用
+        self.assertEqual(self.cache.get_pairs(SERIES, ME, starts), {})
+
+    def test_api_user_flags(self):
+        self.assertEqual(self.cache.get_flags(), {})
+        self.cache.save_flags({ME: 1, OTHER.upper().replace("0X", "0x"): 0}, "auto", 1000)
+        self.cache.save_flags({ME2: 2}, "import", 2000.9)
+        self.assertEqual(self.cache.get_flags(), {ME.lower(): (1, "auto", 1000), OTHER.lower(): (0, "auto", 1000), ME2.lower(): (2, "import", 2000)})
+        self.assertEqual(self.cache.get_flags([ME.upper().replace("0X", "0x"), OTHER2]), {ME.lower(): (1, "auto", 1000)})
+        self.assertEqual(self.cache.get_flags([]), {})
+        self.cache.save_flags({ME: 0}, "browser", 3000)                              # 后查到的盖掉先前的
+        self.assertEqual(self.cache.get_flags([ME]), {ME.lower(): (0, "browser", 3000)})
+        many = {"0x" + format(index, "040x"): index % 2 for index in range(1, 1001)}  # 一次问很多个地址也行
+        self.cache.save_flags(many, "import", 4000)
+        found = self.cache.get_flags(list(many) + [ME])
+        self.assertEqual((len(found), found["0x" + format(7, "040x")]), (1001, (1, "import", 4000)))
 
     def test_round_trip(self):
         result = pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 3,

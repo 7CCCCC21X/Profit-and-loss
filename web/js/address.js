@@ -119,10 +119,11 @@
         h('h1', null, name || fmt.short(address)),
         h('div', { class: 'addr-row', style: { 'margin-top': '4px', 'flex-wrap': 'wrap' } },
           ui.star(address),
-          h('span', { class: 'addr plain' }, h('span', { class: 'hex' }, address)), copy, edit,
+          h('span', { class: 'addr plain' }, h('span', { class: 'hex' }, address)), ui.apiTag(address, !PB.meta.snapshot || PB.flagOf(address) != null), copy, edit,
           platform && platform !== name ? h('span', { class: 'chip' }, '平台昵称: ' + platform) : null),
         item && item.note ? h('p', { class: 'sub', style: { 'margin-top': '6px', 'max-width': '720px' } }, '备注: ' + item.note) : null),
       h('div', { class: 'addr-row' },
+        PB.meta.snapshot ? null : PB.link('/versus/' + address, { class: 'btn', title: '看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁' }, '查看对手方'),
         PB.link('/rounds/' + address, { class: 'btn', title: '在一天的轮次地图上标出这个地址每一轮的盈亏' }, '在轮次地图上看'),
         PB.link('/board', { class: 'btn ghost' }, '← 返回排行榜')));
   }

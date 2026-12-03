@@ -155,6 +155,8 @@ h1, h2, h3, p { margin: 0; }
 .page-head h1 { font-size: 18px; font-weight: 650; }
 .page-head .sub { color: var(--text-2); font-size: 13px; }
 .stack { display: grid; gap: 14px; }
+.stack.fill-last { display: flex; flex-direction: column; }      /* 最后一块把剩下的高度占满 */
+.stack.fill-last > :last-child { flex: 1; }
 .cols-2 { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .cols-3 { display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .cols-main { display: grid; gap: 14px; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
@@ -202,6 +204,14 @@ textarea.input { height: auto; padding: 8px 10px; width: 100%; resize: vertical;
 .star.on { color: var(--series-4); }
 .link { color: var(--accent); cursor: pointer; background: none; border: 0; padding: 0; }
 .link:hover { text-decoration: underline; }
+.tag {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; flex: none;
+  font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--surface-2); color: var(--text-2);
+}
+.tag.api { background: var(--text); color: var(--surface); letter-spacing: 0.02em; }
+.mini { display: inline-block; width: 64px; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; vertical-align: middle; }
+.mini i { display: block; height: 100%; border-radius: 4px; }
+:where(.mini i) { background: var(--accent); }
 
 /* ---------- 卡片与指标 ---------- */
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-width: 0; }
@@ -262,6 +272,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .segbar .b { background: var(--down); }
 .segbar .none { background: var(--grid); flex: 1; }
 .segbar.tall { height: 28px; border-radius: 4px; }
+.segbar.thick { height: 12px; }
 .segbar.tall span { border-radius: 4px; color: #fff; font-size: 12px; font-weight: 600; line-height: 28px; padding-left: 8px; overflow: hidden; white-space: nowrap; min-width: 0; }
 .lean { display: inline-grid; grid-template-columns: 64px auto; gap: 8px; align-items: center; }
 .phases { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; vertical-align: middle; }
@@ -334,11 +345,58 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .countdown i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 1s linear; }
 .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; animation: pulse 2s infinite; }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0.5); } 70% { box-shadow: 0 0 0 7px rgba(10, 172, 35, 0); } 100% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0); } }
-@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } .countdown i, .view { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } .countdown i, .view, .progress .track i { transition: none; } }
 .fills { display: grid; gap: 0; max-height: 420px; overflow: auto; }
 .fill-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; align-items: center; }
 .fill-row:first-child { border-top: 0; }
-.fill-row .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fill-row .body { min-width: 0; }
+.fill-row .what { overflow-wrap: anywhere; }
+.fill-row .what .tag { margin-left: 4px; vertical-align: 1px; }
+.fill-row .peer { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); overflow: hidden; white-space: nowrap; }
+
+/* ---------- 订单簿 ---------- */
+.book-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 10px; margin-bottom: 10px; }
+.book-stats div { min-width: 0; }
+.book-stats .label { color: var(--text-2); font-size: 12px; }
+.book-stats .value { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.book-stats .value small { font-size: 12px; font-weight: 400; color: var(--text-2); margin-left: 4px; }
+.segbar .bid { background: var(--gain); }
+.segbar .ask { background: var(--loss); }
+.ladder { font-size: 13px; font-variant-numeric: tabular-nums; }
+.ladder.scroll { max-height: 620px; overflow-y: auto; }
+.ladder-row, .ladder-head { display: grid; grid-template-columns: 0.8fr 1fr 1fr 1fr; gap: 8px; padding: 0 6px; align-items: center; }
+.ladder-head { color: var(--text-2); font-size: 12px; padding-bottom: 4px; }
+.ladder-row { position: relative; height: 21px; margin-bottom: 1px; border-radius: 4px; }
+.ladder-row span, .ladder-head span { text-align: right; position: relative; white-space: nowrap; }
+.ladder-row span:first-child, .ladder-head span:first-child { text-align: left; }
+.ladder-row .depth { position: absolute; top: 0; bottom: 0; right: 0; border-radius: 4px; opacity: 0.2; }
+.ladder-row.bid .depth { background: var(--gain); }
+.ladder-row.ask .depth { background: var(--loss); }
+.ladder-row .price { font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+.ladder-row .price::before { content: ""; width: 6px; height: 6px; border-radius: 2px; }
+.ladder-row.bid .price::before { background: var(--gain); }
+.ladder-row.ask .price::before { background: var(--loss); }
+.ladder-row.none { color: var(--text-2); display: block; text-align: center; line-height: 21px; }
+.ladder-mid {
+  display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0; padding: 5px 8px; border-radius: 6px;
+  background: var(--surface-2); color: var(--text-2); font-size: 12px;
+}
+.ladder-mid b { color: var(--text); font-weight: 650; }
+.book-try { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-2); }
+.book-try span:last-child { color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* ---------- 对手方 ---------- */
+.lookup { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.lookup .input { width: min(430px, 100%); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.picks { display: flex; gap: 6px 14px; flex-wrap: wrap; align-items: center; }
+.progress { display: grid; gap: 6px; }
+.progress .track { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
+.progress .track i { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width 0.3s; }
+.rank-list { display: grid; gap: 8px; }
+.rank-row { display: grid; grid-template-columns: minmax(120px, 1.1fr) minmax(50px, 1fr) auto; gap: 10px; align-items: center; font-size: 13px; }
+.rank-row .track { height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.rank-row .track i { display: block; height: 100%; border-radius: 4px; }
+.rank-row .figure { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 
 /* ---------- 浮层 ---------- */
 .popover {
@@ -358,6 +416,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .toast.bad { background: var(--red); color: #fff; }
 .modal-back { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 80; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
 .modal { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); width: min(560px, 100%); padding: 18px; }
+.modal.wide { width: min(900px, 100%); }
 .modal h2 { font-size: 16px; margin-bottom: 10px; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .form-row { display: grid; gap: 4px; margin-bottom: 10px; }
@@ -387,6 +446,7 @@ details.help dd { margin: 0; }
   .shell { padding: 12px 12px 48px; }
   .cols-2 { grid-template-columns: minmax(0, 1fr); }
   .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .book-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi .value { font-size: 18px; }
   .hero .figure { font-size: 40px; }
   .brand small { display: none; }

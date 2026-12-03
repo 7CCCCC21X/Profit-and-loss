@@ -1,0 +1,455 @@
+// 对手方: 输入一个地址, 看它的成交都是和谁做的 —— 和谁成交得最多、从谁身上赚、输给了谁。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
+  PB.views = PB.views || {};
+
+  var state = Object.assign({ sort: 'usd', dir: 'desc', filter: 'all', query: '', page: 1, size: 25 }, PB.store.get('versus', {}));
+  var job = null;            // 正在查 / 刚查完的那一次
+  var painter = null;        // 当前页面上负责把 job 画出来的函数
+
+  function persist() { PB.store.set('versus', { size: state.size }); }
+  function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+  function fieldIndex(fields) {
+    var map = {};
+    (fields || []).forEach(function (name, position) { map[name] = position; });
+    return map;
+  }
+  function recent() { return PB.store.get('versus-recent', []).filter(PB.isAddress); }
+  function remember(address) {
+    var list = recent().filter(function (item) { return item.toLowerCase() !== address.toLowerCase(); });
+    list.unshift(address);
+    PB.store.set('versus-recent', list.slice(0, 8));
+  }
+  function label(address) { return PB.nameOf(address) || fmt.short(address); }
+  function span(seconds) {       // 距开盘的秒数 -> "1:05" / "盘前"
+    return seconds < 0 ? '盘前' : Math.floor(seconds / 60) + ':' + PB.pad(Math.floor(seconds % 60));
+  }
+
+  // ---------- 取数: 一天一天地问, 每天问到拉完为止 ----------
+  function announce(current, part) { if (current === job && painter) painter(part); }
+  function fetchDay(current, date) {
+    if (current.dead) return Promise.resolve();
+    return PB.source.versus(date, current.address, { brief: true }).then(function (reply) {
+      if (current.dead) return null;
+      current.progress[date] = reply;
+      if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问
+        announce(current, 'progress');
+        return pause(250).then(function () { return fetchDay(current, date); });
+      }
+      current.replies[date] = reply;
+      announce(current, 'progress');
+      return null;
+    });
+  }
+  function merge(current) {
+    var index = new Map(), rows = [], errors = [];
+    var total = { rounds: 0, done: 0, failed: 0, mismatch: 0, volume: 0, pnl: 0, fees: 0, rebates: 0, online: true };
+    current.dates.forEach(function (date) {
+      var reply = current.replies[date];
+      if (!reply) return;
+      total.rounds += reply.rounds;
+      total.done += reply.done;
+      total.failed += reply.failed;
+      total.mismatch += reply.mismatch;
+      ['volume', 'pnl', 'fees', 'rebates'].forEach(function (name) { total[name] += reply.covered[name]; });
+      if (reply.error && errors.indexOf(reply.error) < 0) errors.push(reply.error);
+      if (reply.online === false) total.online = false;
+      var at = fieldIndex(reply.fields);
+      (reply.rows || []).forEach(function (row) {
+        var key = row[at.address].toLowerCase(), item = index.get(key);
+        if (!item) {
+          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0 };
+          index.set(key, item);
+          rows.push(item);
+        }
+        item.rounds += row[at.rounds];
+        item.fills += row[at.fills];
+        item.taker += row[at.taker_usd];
+        item.maker += row[at.maker_usd];
+        item.buy += row[at.buy_usd];
+        item.shares += row[at.shares];
+        item.edge += row[at.edge];
+        if (row[at.last] > item.last) item.last = row[at.last];
+      });
+    });
+    var me = current.address.toLowerCase(), sums = { usd: 0, taker: 0, edge: 0, fills: 0, self: 0, won: 0, lost: 0, peers: 0 };
+    rows.forEach(function (item) {
+      item.usd = item.taker + item.maker;
+      item.sell = item.usd - item.buy;
+      item.self = item.address.toLowerCase() === me;
+      sums.usd += item.usd;
+      sums.taker += item.taker;
+      sums.edge += item.edge;
+      sums.fills += item.fills;
+      if (item.self) { sums.self += item.usd; return; }
+      sums.peers += 1;
+      if (item.edge > 0) sums.won += 1; else if (item.edge < 0) sums.lost += 1;
+    });
+    rows.sort(function (a, b) { return b.usd - a.usd || (a.address < b.address ? -1 : 1); });
+    rows.forEach(function (item, position) { item.rank = position + 1; });
+    return { rows: rows, index: index, total: total, errors: errors, sums: sums };
+  }
+  function startJob(address, range) {
+    var dates = range.dates.slice(), previous = job;
+    var same = previous && previous.address.toLowerCase() === address.toLowerCase() && previous.dates.join() === dates.join();
+    if (previous) previous.dead = true;
+    var current = job = {
+      key: address.toLowerCase() + '|' + range.key, address: address, dates: dates,
+      progress: {}, replies: {}, running: true, error: null, dead: false,
+      merged: same ? previous.merged : null       // 同一个地址、同样的日期重新查时, 先接着显示上一次的结果
+    };
+    dates.reduce(function (chain, date) {
+      return chain.then(function () { return fetchDay(current, date); });
+    }, Promise.resolve()).then(function () {
+      if (current.dead) return;
+      current.running = false;
+      current.merged = merge(current);
+      announce(current, 'all');
+    }, function (error) {
+      if (current.dead) return;
+      current.running = false;
+      current.error = (error && error.message) || String(error);
+      announce(current, 'all');
+    });
+    return current;
+  }
+
+  // ---------- 输入地址 ----------
+  function lookupCard(range, address) {
+    var input = h('input', { class: 'input', type: 'text', placeholder: '粘贴一个 0x 开头的地址', value: address || '', 'aria-label': '要查对手方的地址', autocomplete: 'off', spellcheck: 'false' });
+    var button = h('button', { class: 'btn primary', type: 'button' }, '查看对手方');
+    function submit() {
+      var text = input.value.trim();
+      if (!PB.isAddress(text)) { PB.toast('这不是一个完整的地址(0x 加 40 位十六进制)', 'bad'); input.focus(); return; }
+      PB.go('/versus/' + text);
+    }
+    button.addEventListener('click', submit);
+    input.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); });
+    var groups = [], seen = {};
+    function pick(title, list) {
+      list = list.filter(function (item) {
+        var key = item.toLowerCase();
+        if (seen[key] || (address && key === address.toLowerCase())) return false;
+        seen[key] = true;
+        return true;
+      }).slice(0, 6);
+      if (!list.length) return;
+      PB.data.wantNames(list);
+      groups.push(h('span', { class: 'picks' }, h('span', { class: 'muted' }, title),
+        list.map(function (item) { return PB.link('/versus/' + item, { class: 'link', title: item }, label(item)); })));
+    }
+    pick('最近查过', recent());
+    pick('观察列表', PB.watch.items.map(function (item) { return item.address; }));
+    pick(range.multi ? '这几天盈利最多' : '当天盈利最多', range.rows.slice(0, 3).map(function (row) { return row[0]; }));
+    return h('section', { class: 'card' },
+      h('div', { class: 'lookup' }, input, button,
+        h('span', { class: 'note' }, '查的是上面所选日期里已经结算的轮次; 数字都是站在这个地址的角度说的')),
+      groups.length ? h('div', { class: 'picks', style: { 'margin-top': '10px' } }, groups) : null);
+  }
+
+  // ---------- 进度和提示 ----------
+  function paintProgress(holder, current, ctx) {
+    PB.clear(holder);
+    var done = 0, rounds = 0, working = null;
+    current.dates.forEach(function (date) {
+      var reply = current.progress[date];
+      if (!reply) { if (!working) working = date; return; }
+      done += reply.done;
+      rounds += reply.rounds;
+      if (reply.pending > 0) working = date;
+    });
+    if (current.running) {
+      var position = working ? current.dates.indexOf(working) + 1 : current.dates.length;
+      holder.appendChild(h('section', { class: 'card' }, h('div', { class: 'progress', role: 'status' },
+        h('div', null, h('b', null, current.merged ? '正在更新…' : '正在拉取它的成交…'),
+          h('span', { class: 'muted' }, ' ' + (working ? PB.dates.short(working) + ' · ' : '') + '已完成 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮' +
+            (current.dates.length > 1 ? ' · 第 ' + position + ' / ' + current.dates.length + ' 天' : ''))),
+        h('div', { class: 'track' }, h('i', { style: { width: (rounds ? done / rounds * 100 : 3).toFixed(1) + '%' } })),
+        h('div', { class: 'note' }, '第一次查一个地址要把它参与过的轮次逐个拉一遍(成交多的地址一天要十几秒到半分钟), 查过的会存下来, 下次直接看。'))));
+      return;
+    }
+    if (current.error) {
+      var again = h('button', { class: 'btn', type: 'button' }, '重试');
+      again.addEventListener('click', function () { job = null; ctx.redraw(); });
+      holder.appendChild(h('section', { class: 'card' }, ui.empty('没能查出来', current.error, again)));
+      return;
+    }
+    var merged = current.merged, total = merged.total, notes = [];
+    if (total.failed > 0) {
+      var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+      retry.addEventListener('click', function () { job = null; ctx.redraw(); });
+      notes.push(h('div', { class: 'banner' }, h('strong', { class: total.online ? 'loss' : '' }, total.online ? '有 ' + fmt.int(total.failed) + ' 轮暂时没拉下来' : '只读模式'),
+        total.online
+          ? '下面的数字不包含这几轮' + (merged.errors.length ? '(' + merged.errors[0] + ')' : '') + '。'
+          : '没有 API Key 或用了 --offline: 只能看以前查过的轮次, 它参与的 ' + fmt.int(total.rounds) + ' 轮里已有 ' + fmt.int(total.done) + ' 轮。',
+        total.online ? retry : null));
+    }
+    if (total.mismatch > 0) {
+      notes.push(h('div', { class: 'banner' }, h('strong', null, '有 ' + fmt.int(total.mismatch) + ' 轮可能不完整'),
+        '这几轮里接口返回的成交和排行榜的记录对不上(一般是接口漏了几笔), 对手方的数字可能略有出入。'));
+    }
+    notes.forEach(function (node) { holder.appendChild(node); });
+  }
+
+  // ---------- 结果 ----------
+  function drawKpis(merged, range) {
+    var sums = merged.sums, total = merged.total, rows = merged.rows;
+    var others = rows.filter(function (item) { return !item.self; });
+    var top = others[0], top5 = PB.sum(others.slice(0, 5), function (item) { return item.usd; }), top20 = PB.sum(others.slice(0, 20), function (item) { return item.usd; });
+    var api = 0, apiCount = 0, known = 0, knownCount = 0;
+    others.forEach(function (item) {
+      var flag = PB.flagOf(item.address);
+      if (flag == null) return;
+      known += item.usd;
+      knownCount += 1;
+      if (flag === 1) { api += item.usd; apiCount += 1; }
+    });
+    var kpis = [
+      ui.kpi('对手方', fmt.int(sums.peers), '个地址 · 相遇 ' + fmt.int(total.done) + ' 轮 · ' + fmt.int(sums.fills) + ' 笔',
+        { title: '和它成交过的不同地址有多少个。吃单的一笔如果同时吃到几笔挂单, 每笔挂单各算一笔。' }),
+      ui.kpi('成交额', fmt.compact(sums.usd), '吃单 ' + fmt.pct(sums.usd ? sums.taker / sums.usd : null, 0) + ' · 挂单 ' + fmt.pct(sums.usd ? 1 - sums.taker / sums.usd : null, 0),
+        { title: '它在这些轮次里的成交额 ' + fmt.usd(sums.usd) + ' USDT。吃单 = 它主动去成交别人挂的单; 挂单 = 它挂的单被别人吃掉。' }),
+      ui.kpi('最大的对手', top ? fmt.pct(sums.usd ? top.usd / sums.usd : null, 1) : '–', top ? label(top.address) + ' · ' + fmt.compact(top.usd) : '',
+        { title: '和它成交最多的那个地址, 占它全部成交额的比例' }),
+      ui.kpi('前 5 大对手', fmt.pct(sums.usd ? top5 / sums.usd : null, 1), '前 20 大占 ' + fmt.pct(sums.usd ? top20 / sums.usd : null, 0),
+        { title: '成交额集中在少数几个对手身上, 还是分散在很多人身上' }),
+      ui.kpi('对所有对手的输赢', fmt.compact(sums.edge, true), '赢了 ' + fmt.int(sums.won) + ' 个 · 输给 ' + fmt.int(sums.lost) + ' 个',
+        { tone: ui.tone(sums.edge), title: '按结算价算, 它和每个对手的成交各赚了还是亏了, 加在一起 ' + fmt.signed(sums.edge) + ' USDT。不含手续费和返佣; 同期它的净盈亏是 ' + fmt.signed(total.pnl) + ' USDT。' }),
+      ui.kpi('API 用户对手', knownCount ? fmt.pct(sums.usd ? api / sums.usd : null, 0) : '–',
+        knownCount ? '成交额占比 · 已查 ' + fmt.int(knownCount) + ' 个里有 ' + fmt.int(apiCount) + ' 个' : (PB.flagInfo.state === 'ok' || PB.flagInfo.browser === 'running' ? '正在查…' : '还没有查到标记, 见"设置"'),
+        { title: '它的成交额里有多少是和 API 用户(程序化下单的账户)做的。只统计已经查明标记的对手: 目前查明的对手覆盖了它成交额的 ' + fmt.pct(sums.usd ? known / sums.usd : null, 0) + '。' })
+    ];
+    return h('div', { class: 'kpis' }, kpis);
+  }
+
+  function rankCard(title, sub, items, cls, emptyText) {
+    var top = items.length ? Math.abs(items[0].edge) : 0;
+    return ui.card(title, sub, items.length ? h('div', { class: 'rank-list' }, items.map(function (item) {
+      return h('div', { class: 'rank-row' },
+        ui.address(item.address, { star: false }),
+        h('span', { class: 'track', title: '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔' }, h('i', { class: cls, style: { width: (top ? Math.abs(item.edge) / top * 100 : 0).toFixed(1) + '%' } })),
+        h('span', { class: 'figure' }, ui.pnl(item.edge)));
+    })) : h('p', { class: 'note' }, emptyText));
+  }
+
+  function columns(merged, range) {
+    var total = merged.sums.usd, biggest = merged.rows.length ? merged.rows[0].usd : 0;
+    function when(item) { return range.multi ? fmt.dateTime(item.last, range.offsetFor(item.last)) : fmt.clockSeconds(item.last, range.offsetFor(item.last)); }
+    return [
+      { key: 'address', title: '对手方', align: 'left', cls: 'left', sticky: true, cell: function (item) {
+        return h('span', { class: 'addr-row' }, ui.address(item.address), item.self ? h('span', { class: 'chip', title: '吃到了自己挂的单; 两条腿各算一次成交额' }, '自成交') : null);
+      } },
+      { key: 'usd', title: '成交额', sort: true, tip: '它和这个对手之间成交的金额(USDT)', cell: function (item) { return fmt.usd(item.usd); } },
+      { key: 'share', title: '占比', sort: true, align: 'left', cls: 'left num', tip: '占它全部成交额的比例; 条的长度是和最大的那个对手比', cell: function (item) {
+        return h('span', { class: 'addr-row' }, ui.mini(biggest ? item.usd / biggest : 0), fmt.pct(total ? item.usd / total : null, 1));
+      } },
+      { key: 'fills', title: '笔数', sort: true, cell: function (item) { return fmt.int(item.fills); } },
+      { key: 'rounds', title: '相遇轮数', sort: true, tip: '有多少轮里它俩成交过', cell: function (item) { return fmt.int(item.rounds); } },
+      { key: 'taker', title: '它吃单占比', sort: true, tip: '它俩的成交里, 有多少是它主动去吃对方挂的单(其余是对方来吃它挂的单)', cell: function (item) { return fmt.pct(item.usd ? item.taker / item.usd : null, 0); } },
+      { key: 'buy', title: '它买入', sort: true, tip: '和这个对手成交时它买入的金额', cell: function (item) { return item.buy ? fmt.usd(item.buy) : h('span', { class: 'muted' }, '–'); } },
+      { key: 'sell', title: '它卖出', sort: true, tip: '和这个对手成交时它卖出的金额', cell: function (item) { return item.sell ? fmt.usd(item.sell) : h('span', { class: 'muted' }, '–'); } },
+      { key: 'edge', title: '它对这个对手的输赢', sort: true, tip: '按结算价算, 它和这个对手的成交赚了还是亏了(不含手续费和返佣)。对方对它的输赢正好相反。', cell: function (item) { return ui.pnl(item.edge); } },
+      { key: 'last', title: '最近成交', sort: true, cell: when }
+    ];
+  }
+  function listRows(merged) {
+    var query = state.query.trim().toLowerCase(), total = merged.sums.usd;
+    var rows = merged.rows.filter(function (item) {
+      if (state.filter === 'api' && PB.flagOf(item.address) !== 1) return false;
+      if (state.filter === 'human' && PB.flagOf(item.address) !== 0) return false;
+      if (state.filter === 'watch' && !PB.watch.has(item.address)) return false;
+      if (state.filter === 'won' && !(item.edge > 0)) return false;
+      if (state.filter === 'lost' && !(item.edge < 0)) return false;
+      if (!query) return true;
+      return item.address.toLowerCase().indexOf(query) >= 0 || (PB.nameOf(item.address) || '').toLowerCase().indexOf(query) >= 0;
+    });
+    function value(item) {
+      if (state.sort === 'share') return item.usd;
+      if (state.sort === 'taker') return item.usd ? item.taker / item.usd : -1;
+      return item[state.sort];
+    }
+    var sign = state.dir === 'asc' ? 1 : -1;
+    rows.sort(function (a, b) { return (value(a) - value(b)) * sign || b.usd - a.usd; });
+    return rows;
+  }
+  function exportCsv(current, merged, rows, range) {
+    var total = merged.sums.usd;
+    function money(micro) { return (micro / PB.MICRO).toFixed(2); }
+    function flag(address) { var value = PB.flagOf(address); return value === 1 ? '是' : value === 0 ? '否' : value === 2 ? '未找到' : '未知'; }
+    PB.csv('对手方-' + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+      ['对手方地址', '昵称或标签', 'API用户', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
+      rows.map(function (item) {
+        return [item.address, PB.nameOf(item.address) || '', flag(item.address), money(item.usd), total ? (item.usd / total * 100).toFixed(2) + '%' : '',
+          item.fills, item.rounds, money(item.taker), money(item.maker), money(item.buy), money(item.sell), money(item.shares), money(item.edge), item.last];
+      }));
+  }
+  function drawTable(holder, current, merged, range, ctx) {
+    var rows = listRows(merged), from = (Math.min(state.page, Math.max(1, Math.ceil(rows.length / state.size))) - 1) * state.size;
+    var slice = rows.slice(from, from + state.size);
+    PB.data.wantNames(slice.map(function (item) { return item.address; }));
+    PB.clear(holder);
+    if (!rows.length) {
+      holder.appendChild(ui.empty('没有符合条件的对手', state.filter === 'api' || state.filter === 'human' ? '这个筛选只认已经查明标记的地址; 标记查不了的时候, 可以到右上角"设置"里导入。' : '换个筛选条件或清空搜索再试试。'));
+      return;
+    }
+    holder.appendChild(ui.table({
+      columns: [{ key: 'rank', title: '#', align: 'center', cls: 'center rank', tip: '按成交额排的名次', cell: function (item) { return String(item.rank); } }].concat(columns(merged, range)),
+      rows: slice, offset: from,
+      sort: { key: state.sort, dir: state.dir },
+      onSort: function (key) {
+        if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc';
+        else { state.sort = key; state.dir = 'desc'; }
+        state.page = 1;
+        drawTable(holder, current, merged, range, ctx);
+      },
+      onRow: function (item) { openPeer(item, current, range); },
+      rowClass: function (item) { return PB.watch.has(item.address) ? 'is-watch' : ''; }
+    }));
+    holder.appendChild(ui.pager(rows.length, state, function (sizeChanged) {
+      if (sizeChanged) persist();
+      drawTable(holder, current, merged, range, ctx);
+    }));
+  }
+
+  function paintResult(holder, current, range, ctx) {
+    PB.clear(holder);
+    var merged = current.merged;
+    if (!merged) return;
+    if (!merged.rows.length) {
+      if (current.running) return;
+      holder.appendChild(h('section', { class: 'card' }, ui.empty(range.label() + ' 没有它的对手方数据',
+        merged.total.rounds ? '它参与过的轮次还没有拉下来。' : (range.rows.length ? '这个地址在所选日期里没有已结算的成交。把日期范围放宽(比如近 7 天)再看看。' : '所选日期还没有已结算的数据, 先到排行榜拉取数据。'))));
+      return;
+    }
+    var others = merged.rows.filter(function (item) { return !item.self; });
+    PB.data.wantFlags(others.slice(0, 80).map(function (item) { return item.address; }));     // 成交额靠前的对手都查一下是不是 API 用户
+    var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; }).slice(0, 8);
+    var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; }).slice(0, 8);
+    PB.data.wantNames(winners.concat(losers).map(function (item) { return item.address; }));
+    holder.appendChild(drawKpis(merged, range));
+    holder.appendChild(h('div', { class: 'cols-2' },
+      rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。'),
+      rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。')));
+
+    var table = h('div');
+    var search = h('input', { class: 'input', type: 'search', placeholder: '筛选地址、昵称或标签', value: state.query, 'aria-label': '筛选对手方', style: { width: '210px' } });
+    search.addEventListener('input', PB.debounce(function () { state.query = search.value; state.page = 1; drawTable(table, current, merged, range, ctx); }, 180));
+    var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部对手导出成 CSV' }, '导出 CSV');
+    exportButton.addEventListener('click', function () { exportCsv(current, merged, listRows(merged), range); });
+    holder.appendChild(h('section', { class: 'card flush' },
+      h('div', { class: 'toolbar' },
+        h('h2', { style: { 'font-size': '14px' } }, '全部对手方'),
+        h('span', { class: 'muted' }, '共 ' + fmt.int(merged.rows.length) + ' 个 · 点一行看逐轮的往来'),
+        ui.seg([{ value: 'all', label: '全部' }, { value: 'api', label: 'API 用户', title: '只列已经查明是 API 用户的' }, { value: 'human', label: '非 API', title: '只列已经查明不是 API 用户的' },
+          { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],
+          state.filter, function (value) { state.filter = value; state.page = 1; ctx.redraw(); }, '筛选对手方'),
+        search, h('span', { class: 'spacer' }), exportButton),
+      table));
+    drawTable(table, current, merged, range, ctx);
+    holder.appendChild(ui.help('这些数字是怎么算的', [
+      ['对手方', '每一笔成交都正好有两方: 吃单的一方, 和被它吃到的某一笔挂单。它吃单时, 对手是被吃到的每一笔挂单; 它挂单时, 对手是来吃单的那个地址。'],
+      ['成交额', '它和这个对手之间成交的金额。全部对手加起来就是它自己的成交额(买入 + 卖出)。'],
+      ['输赢', '按这一轮的结算结果算: 买入的那部分 = 份数 × 兑付 − 花的钱, 卖出的那部分 = 收的钱 − 份数 × 兑付。两方之间是零和的, 它赚的就是对方亏的。'],
+      ['和净盈亏的关系', '对所有对手的输赢加起来, 再扣掉它付的手续费、加上它拿的返佣, 就是它在这些轮次里的净盈亏。以份额收付的手续费和返佣在这里要按结算价折算, 所以用排行榜里的"手续费""返佣"两列(按成交价折算)去加减, 会差一点。'],
+      ['API 用户', '在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序。这个标记来自 predict.fun 网站, 查不到的时候显示为未知。'],
+      ['范围', '只包含已经结算的轮次。正在进行的这一轮, 可以在"实时监控"的成交动态里看每一笔的对手。']
+    ]));
+  }
+
+  // ---------- 和某一个对手逐轮的往来 ----------
+  function openPeer(item, current, range) {
+    var holder = h('div', { style: { 'margin-top': '12px' } }, h('p', { class: 'note' }, '正在读取逐轮的往来…'));
+    var close = h('button', { class: 'btn', type: 'button' }, '关闭');
+    close.addEventListener('click', ui.closeModal);
+    ui.modal(item.self ? '它和自己的成交(自成交)' : '它和这个对手的往来', h('div', null,
+      h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } },
+        ui.address(item.address, { full: true }), ui.apiTag(item.address, true),
+        item.self ? null : PB.link('/versus/' + item.address, { class: 'btn small', title: '换成看这个对手的对手方' }, '看它的对手方')),
+      h('p', { class: 'note', style: { 'margin-top': '8px' } },
+        '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔 · 相遇 ' + fmt.int(item.rounds) + ' 轮 · ' + label(current.address) + ' 对它的输赢 ', ui.pnl(item.edge)),
+      holder), [close], true);
+    var meetings = [];
+    current.dates.reduce(function (chain, date) {
+      return chain.then(function () {
+        return PB.source.versus(date, current.address, { peer: item.address }).then(function (reply) {
+          var at = fieldIndex(reply.fields);
+          (reply.rows || []).forEach(function (row) {
+            meetings.push({ start: row[at.start], fills: row[at.fills], taker: row[at.taker_usd], maker: row[at.maker_usd], buy: row[at.buy_usd],
+              shares: row[at.shares], edge: row[at.edge], first: row[at.t_first], last: row[at.t_last] });
+          });
+        });
+      });
+    }, Promise.resolve()).then(function () {
+      if (!holder.isConnected) return;
+      PB.clear(holder);
+      if (!meetings.length) { holder.appendChild(h('p', { class: 'note' }, '没有找到它俩的成交。')); return; }
+      meetings.sort(function (a, b) { return b.start - a.start; });
+      holder.appendChild(ui.table({
+        columns: [
+          { key: 'start', title: '轮次', align: 'left', cls: 'left num', cell: function (m) {
+            var offset = range.offsetFor(m.start);
+            return PB.link('/round/' + m.start, { class: 'link', title: '打开这一轮' }, (range.multi ? fmt.monthDay(m.start, offset) + ' ' : '') + fmt.clock(m.start, offset));
+          } },
+          { key: 'win', title: '结果', align: 'left', cls: 'left', cell: function (m) {
+            var day = range.dayFor(m.start), round = day && day.roundIndex.get(m.start);
+            return ui.side(round ? round[PB.D.win] : null);
+          } },
+          { key: 'fills', title: '笔数', cell: function (m) { return fmt.int(m.fills); } },
+          { key: 'usd', title: '成交额', cell: function (m) { return fmt.usd(m.taker + m.maker); } },
+          { key: 'taker', title: '它吃单占比', cell: function (m) { return fmt.pct(m.taker + m.maker ? m.taker / (m.taker + m.maker) : null, 0); } },
+          { key: 'buy', title: '它买入', cell: function (m) { return m.buy ? fmt.usd(m.buy) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'sell', title: '它卖出', cell: function (m) { var sell = m.taker + m.maker - m.buy; return sell ? fmt.usd(sell) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'edge', title: '输赢', cell: function (m) { return ui.pnl(m.edge); } },
+          { key: 'time', title: '成交时间', tip: '第一笔到最后一笔, 距开盘多久', cell: function (m) { return m.first === m.last ? span(m.first) : span(m.first) + ' – ' + span(m.last); } }
+        ],
+        rows: meetings.slice(0, 300)
+      }));
+      if (meetings.length > 300) holder.appendChild(h('p', { class: 'note', style: { 'margin-top': '8px' } }, '只列了最近的 300 轮, 一共 ' + fmt.int(meetings.length) + ' 轮。'));
+    }, function (error) {
+      if (holder.isConnected) PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '没能读出来: ' + ((error && error.message) || error)));
+    });
+  }
+
+  PB.views.versus = {
+    title: '对手方',
+    usesRange: true,
+    load: function (ctx) { return PB.data.range(ctx.end, ctx.days); },
+    draw: function (root, range, ctx) {
+      PB.currentRange = range;
+      var address = PB.isAddress(ctx.arg) ? ctx.arg : '';
+      painter = null;
+      root.appendChild(h('div', { class: 'page-head' },
+        h('div', null, h('h1', null, '对手方'),
+          h('div', { class: 'sub' }, '输入一个地址, 看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁')),
+        address ? h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } },
+          ui.address(address, { full: true, tag: false }), ui.apiTag(address, true),
+          PB.link('/address/' + address, { class: 'btn', title: '看这个地址自己的盈亏和每一轮的明细' }, '打开地址页')) : null));
+      var box = h('div', { class: 'stack' });
+      root.appendChild(box);
+      if (PB.meta.snapshot) {
+        box.appendChild(h('section', { class: 'card' }, ui.empty('快照里没有对手方数据', '快照是离线文件。要查对手方, 请在电脑上运行 predict_web.py。')));
+        return;
+      }
+      box.appendChild(lookupCard(range, address));
+      if (!address) {
+        box.appendChild(h('section', { class: 'card' }, ui.empty(ctx.arg ? '这不是一个完整的地址' : '先输入一个地址',
+          '可以粘贴任意一个参与过 BTC 5 分钟市场的地址; 在排行榜或地址页里点"查看对手方"也会跳到这里。')));
+        return;
+      }
+      remember(address);
+      PB.data.wantNames([address]);
+      var current = job && job.key === address.toLowerCase() + '|' + range.key ? job : startJob(address, range);
+      var progress = h('div', { class: 'stack' }), result = h('div', { class: 'stack' });
+      box.appendChild(progress);
+      box.appendChild(result);
+      painter = function (part) {
+        if (job !== current || !box.isConnected) return;
+        paintProgress(progress, current, ctx);
+        if (part === 'all') paintResult(result, current, range, ctx);
+      };
+      paintProgress(progress, current, ctx);
+      paintResult(result, current, range, ctx);
+    }
+  };
+})();
