@@ -1,0 +1,472 @@
+//! Predict REST API 的只读客户端: 自动翻页、限流等待、失败重试。
+//!
+//! 和 `api.rs` 里"每个请求只发一次"的录制用客户端不同, 这里是给统计用的: 宁可多等, 也要把数据拿全。
+
+use std::collections::{HashSet, VecDeque};
+use std::io::Read as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::api::{self, ApiError, USER_AGENT};
+use crate::py::{text_of, truthy};
+
+/// /orders/matches 与 /account/{address}/activity 的单页上限
+pub const PAGE_SIZE: usize = 150;
+const RETRY_STATUS: [u16; 5] = [429, 500, 502, 503, 504];
+/// 持仓变动里会影响盈亏判断的几种事件
+pub const ACTIVITY_TYPES: [&str; 4] = ["SPLIT", "MERGE", "REFUND", "CONVERT"];
+
+/// 查询参数: 保持加入的顺序, 同名的后一次覆盖前一次。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query(Vec<(String, String)>);
+
+impl Query {
+    pub fn new() -> Query {
+        Query(Vec::new())
+    }
+
+    pub fn set(&mut self, key: &str, value: impl ToString) {
+        let value = value.to_string();
+        match self.0.iter_mut().find(|(name, _)| name == key) {
+            Some(slot) => slot.1 = value,
+            None => self.0.push((key.to_string(), value)),
+        }
+    }
+
+    pub fn with(mut self, key: &str, value: impl ToString) -> Query {
+        self.set(key, value);
+        self
+    }
+
+    /// 值是 `None` 的参数不发。
+    pub fn opt(self, key: &str, value: Option<impl ToString>) -> Query {
+        match value {
+            Some(value) => self.with(key, value),
+            None => self,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+    }
+
+    /// 拼成 `a=1&b=x+y` 这样的查询串: 字母、数字和 `_.-~` 原样, 空格写成 `+`, 其余按 UTF-8 逐字节写成 %XX。
+    pub fn encode(&self) -> String {
+        fn quote(text: &str, out: &mut String) {
+            for byte in text.bytes() {
+                match byte {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(byte as char),
+                    b' ' => out.push('+'),
+                    other => out.push_str(&format!("%{other:02X}")),
+                }
+            }
+        }
+        let mut out = String::new();
+        for (index, (key, value)) in self.0.iter().enumerate() {
+            if index > 0 {
+                out.push('&');
+            }
+            quote(key, &mut out);
+            out.push('=');
+            quote(value, &mut out);
+        }
+        out
+    }
+}
+
+/// 传输层的一次回答。HTTP 错误(4xx/5xx)也算回答, 不算失败。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HttpReply {
+    pub status: u16,
+    /// 响应头, 名字一律小写
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpReply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+
+    fn seconds(&self, name: &str) -> Option<f64> {
+        self.header(name)?.trim().parse::<f64>().ok().filter(|value| value.is_finite())
+    }
+}
+
+/// 发 HTTP 请求的那一层: 给完整的网址和请求头, 拿回状态码、响应头、响应体。连不上、超时返回 `Err(原因)`。
+pub trait Http: Send + Sync {
+    fn get(&self, url: &str, headers: &[(&str, String)], timeout: f64) -> Result<HttpReply, String>;
+}
+
+/// 真正走 HTTPS 的传输层。
+pub struct UreqHttp {
+    agent: ureq::Agent,
+}
+
+impl UreqHttp {
+    pub fn new() -> Result<UreqHttp, String> {
+        Ok(UreqHttp { agent: api::build_agent(true)? })
+    }
+}
+
+impl Http for UreqHttp {
+    fn get(&self, url: &str, headers: &[(&str, String)], timeout: f64) -> Result<HttpReply, String> {
+        let wait = Duration::from_secs_f64(timeout.clamp(1.0, 600.0));
+        let mut request = self
+            .agent
+            .get(url)
+            .config()
+            .timeout_connect(Some(wait))
+            .timeout_recv_response(Some(wait))
+            .timeout_recv_body(Some(wait * 4))
+            .build();
+        for (name, value) in headers {
+            // 压缩由 ureq 自己协商和解开(解开后会去掉 content-encoding 响应头)
+            if !name.eq_ignore_ascii_case("accept-encoding") {
+                request = request.header(*name, value);
+            }
+        }
+        let mut response = request.call().map_err(|err| err.to_string())?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str().to_ascii_lowercase(), value.to_str().ok()?.to_string())))
+            .collect();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|err| format!("响应没读完: {err}"))?;
+        Ok(HttpReply { status, headers, body })
+    }
+}
+
+/// 统计用到的接口只有"按路径和参数取一个 JSON"这一种; 测试里换成假的。
+pub trait Api: Sync {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError>;
+
+    /// 到现在一共发了多少次请求(含重试)。
+    fn requests(&self) -> u64 {
+        0
+    }
+}
+
+type Sleep = Box<dyn Fn(f64) + Send + Sync>;
+
+pub struct PredictClient {
+    base_url: String,
+    api_key: Option<String>,
+    pub timeout: f64,
+    pub max_retries: u32,
+    http: Box<dyn Http>,
+    sleep: Sleep,
+    requests: AtomicU64,
+}
+
+impl PredictClient {
+    pub fn new(base_url: &str, api_key: Option<String>, http: Box<dyn Http>) -> PredictClient {
+        PredictClient {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: api_key.filter(|key| !key.is_empty()),
+            timeout: 30.0,
+            max_retries: 5,
+            http,
+            sleep: Box::new(|seconds| std::thread::sleep(Duration::from_secs_f64(seconds.max(0.0)))),
+            requests: AtomicU64::new(0),
+        }
+    }
+
+    /// 连真实的接口。
+    pub fn connect(base_url: &str, api_key: Option<String>) -> Result<PredictClient, String> {
+        Ok(PredictClient::new(base_url, api_key, Box::new(UreqHttp::new()?)))
+    }
+
+    /// 换掉"等待"的做法(测试里用来记下等了多久而不真的等)。
+    pub fn with_sleep(mut self, sleep: impl Fn(f64) + Send + Sync + 'static) -> PredictClient {
+        self.sleep = Box::new(sleep);
+        self
+    }
+
+    pub fn with_retries(mut self, max_retries: u32) -> PredictClient {
+        self.max_retries = max_retries;
+        self
+    }
+
+    fn retry_wait(reply: &HttpReply, delay: f64) -> f64 {
+        if reply.status == 429 {
+            if let Some(hinted) = reply.seconds("retry-after").or_else(|| reply.seconds("ratelimit-reset")) {
+                return (hinted.max(0.0) + 1.0).min(65.0);
+            }
+        }
+        delay
+    }
+
+    /// 额度快用完时主动等到下一个限流窗口, 避免触发 429。
+    fn pace(&self, reply: &HttpReply) {
+        if reply.seconds("ratelimit-remaining").is_some_and(|remaining| remaining <= 1.0) {
+            let reset = reply.seconds("ratelimit-reset").unwrap_or(1.0);
+            (self.sleep)((reset.max(0.0) + 0.5).min(65.0));
+        }
+    }
+}
+
+/// 把接口的报错说成人话。
+fn error_message(status: u16, body: &[u8]) -> String {
+    let detail = match parse_json(body) {
+        Some(Value::Object(payload)) => {
+            let pick = |name: &str| payload.get(name).filter(|value| truthy(value)).map(text_of);
+            pick("message").or_else(|| pick("error")).unwrap_or_default()
+        }
+        Some(_) => String::new(),
+        None => String::from_utf8_lossy(&body[..body.len().min(200)]).trim().to_string(),
+    };
+    api::error_message(status, &detail)
+}
+
+fn parse_json(body: &[u8]) -> Option<Value> {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    serde_json::from_slice(body).ok()
+}
+
+fn gunzip(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut plain = Vec::new();
+    flate2::read::MultiGzDecoder::new(body).read_to_end(&mut plain).map_err(|err| err.to_string())?;
+    Ok(plain)
+}
+
+impl Api for PredictClient {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        let encoded = query.encode();
+        let mut url = format!("{}/v1{path}", self.base_url);
+        if !encoded.is_empty() {
+            url.push('?');
+            url.push_str(&encoded);
+        }
+        let mut headers = vec![
+            ("Accept", "application/json".to_string()),
+            ("Accept-Encoding", "gzip".to_string()),
+            ("User-Agent", USER_AGENT.to_string()),
+        ];
+        if let Some(key) = &self.api_key {
+            headers.push(("x-api-key", key.clone()));
+        }
+
+        let fail = |status: u16, message: String| ApiError { status, message, reset: None };
+        let mut delay = 1.0f64;
+        for attempt in 0..=self.max_retries {
+            let last_attempt = attempt == self.max_retries;
+            let retry = |wait: f64, delay: &mut f64| {
+                (self.sleep)(wait);
+                *delay = (*delay * 2.0).min(30.0);
+            };
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let mut reply = match self.http.get(&url, &headers, self.timeout) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    if last_attempt {
+                        return Err(fail(0, format!("网络请求失败: {reason}")));
+                    }
+                    retry(delay, &mut delay);
+                    continue;
+                }
+            };
+            if reply.header("content-encoding").is_some_and(|encoding| encoding.eq_ignore_ascii_case("gzip")) {
+                match gunzip(&reply.body) {
+                    Ok(plain) => reply.body = plain,
+                    Err(reason) => {
+                        if last_attempt {
+                            return Err(fail(reply.status, format!("响应解压失败: {reason}")));
+                        }
+                        retry(delay, &mut delay);
+                        continue;
+                    }
+                }
+            }
+            if reply.status == 200 {
+                let Some(payload) = parse_json(&reply.body) else {
+                    if last_attempt {
+                        return Err(fail(reply.status, "接口返回的不是合法 JSON".into()));
+                    }
+                    retry(delay, &mut delay);
+                    continue;
+                };
+                if payload.get("success") == Some(&Value::Bool(false)) {
+                    return Err(fail(reply.status, error_message(reply.status, &reply.body)));
+                }
+                self.pace(&reply);
+                return Ok(payload);
+            }
+            if RETRY_STATUS.contains(&reply.status) && !last_attempt {
+                retry(PredictClient::retry_wait(&reply, delay), &mut delay);
+                continue;
+            }
+            return Err(fail(reply.status, error_message(reply.status, &reply.body)));
+        }
+        Err(fail(0, "请求失败".into()))
+    }
+
+    fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+}
+
+type OnPage<'a> = Box<dyn FnMut(usize, usize) + 'a>;
+
+/// 按 cursor 逐页读取列表接口, 一条一条往外给; 读到一页的末尾才去拿下一页。过滤条件每一页都会重新带上。
+pub struct Pages<'a> {
+    api: &'a dyn Api,
+    path: String,
+    query: Query,
+    seen_cursors: HashSet<String>,
+    page: usize,
+    items: VecDeque<Value>,
+    /// 这一页给完之后要做的事: 继续拿下一页 / 结束 / 报错
+    next: Next,
+    on_page: Option<OnPage<'a>>,
+}
+
+enum Next {
+    Fetch,
+    Stop,
+    Fail(ApiError),
+}
+
+pub fn paginate<'a>(api: &'a dyn Api, path: &str, query: Query, page_size: usize) -> Pages<'a> {
+    Pages {
+        api,
+        path: path.to_string(),
+        query: query.with("first", page_size),
+        seen_cursors: HashSet::new(),
+        page: 0,
+        items: VecDeque::new(),
+        next: Next::Fetch,
+        on_page: None,
+    }
+}
+
+impl<'a> Pages<'a> {
+    /// 每拿到一页就调用一次: (第几页, 这一页有几条)。
+    pub fn on_page(mut self, callback: impl FnMut(usize, usize) + 'a) -> Pages<'a> {
+        self.on_page = Some(Box::new(callback));
+        self
+    }
+}
+
+impl Iterator for Pages<'_> {
+    type Item = Result<Value, ApiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.items.pop_front() {
+                return Some(Ok(item));
+            }
+            match std::mem::replace(&mut self.next, Next::Stop) {
+                Next::Stop => return None,
+                Next::Fail(err) => return Some(Err(err)),
+                Next::Fetch => {}
+            }
+            let mut payload = match self.api.get(&self.path, &self.query) {
+                Ok(payload) => payload,
+                Err(err) => return Some(Err(err)),
+            };
+            let items = match payload.get_mut("data").map(Value::take) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
+            self.page += 1;
+            if let Some(callback) = self.on_page.as_mut() {
+                callback(self.page, items.len());
+            }
+            let cursor = payload.get("cursor").filter(|cursor| truthy(cursor)).map(text_of);
+            self.next = match cursor {
+                Some(cursor) if !items.is_empty() => {
+                    if self.seen_cursors.insert(cursor.clone()) {
+                        self.query.set("after", cursor);
+                        Next::Fetch
+                    } else {
+                        Next::Fail(ApiError::network(format!("翻页游标重复, 已中止: {}", self.path)))
+                    }
+                }
+                _ => Next::Stop,
+            };
+            self.items = items.into();
+        }
+    }
+}
+
+/// 某地址作为吃单方或挂单方参与的成交, 新的在前。时间边界均为开区间(毫秒)。
+pub fn iter_matches<'a>(api: &'a dyn Api, address: &str, after_ms: Option<i64>, before_ms: Option<i64>) -> Pages<'a> {
+    let query = Query::new()
+        .with("signerAddress", address)
+        .opt("executedAfter", after_ms)
+        .opt("executedBefore", before_ms);
+    paginate(api, "/orders/matches", query, PAGE_SIZE)
+}
+
+/// 某地址的链上持仓变动(拆分/合并/退款/转换)。成交不在这里, 在 `iter_matches`。
+pub fn iter_activity<'a>(
+    api: &'a dyn Api,
+    address: &str,
+    after_ms: Option<i64>,
+    before_ms: Option<i64>,
+    event_types: &[&str],
+) -> Pages<'a> {
+    let query = Query::new()
+        .with("eventTypes", event_types.join(","))
+        .opt("occurredAfter", after_ms)
+        .opt("occurredBefore", before_ms);
+    paginate(api, &format!("/account/{address}/activity"), query, PAGE_SIZE)
+}
+
+pub fn get_market(api: &dyn Api, market_id: i64) -> Result<Value, ApiError> {
+    Ok(api.get(&format!("/markets/{market_id}"), &Query::new())?["data"].take())
+}
+
+pub fn get_account(api: &dyn Api, address: &str) -> Result<Value, ApiError> {
+    Ok(api.get(&format!("/account/{address}"), &Query::new())?["data"].take())
+}
+
+/// 某个系列的挂单返佣比例(占吃单手续费的万分比); 查不到返回 `None`。
+///
+/// 返佣比例挂在轮次所属分类的标签上(makerRebateBps), 取其中最大的一个。
+pub fn get_maker_rebate_bps(api: &dyn Api, series_slug: &str) -> Result<Option<i64>, ApiError> {
+    for status in ["ACTIVE", "ENDED"] {
+        let query = Query::new().with("status", status).with("first", 1);
+        let payload = api.get(&format!("/series/{series_slug}/rounds"), &query)?;
+        let Some(first) = payload["data"].as_array().and_then(|rounds| rounds.first()) else {
+            continue;
+        };
+        let rates = first["tags"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let best = rates
+            .iter()
+            .map(|tag| match &tag["makerRebateBps"] {
+                Value::Number(number) => number.as_f64().unwrap_or(0.0),
+                Value::String(text) => text.trim().parse::<f64>().unwrap_or(0.0),
+                _ => 0.0,
+            })
+            .fold(None, |best: Option<f64>, rate| Some(best.map_or(rate, |best| best.max(rate))));
+        return Ok(Some(best.map_or(0, |rate| rate.trunc() as i64)));
+    }
+    Ok(None)
+}
+
+/// 某地址在指定市场里的当前持仓(含已判负的方向)。一次最多查 100 个市场。
+pub fn iter_positions<'a>(
+    api: &'a dyn Api,
+    address: &'a str,
+    market_ids: &'a [i64],
+) -> impl Iterator<Item = Result<Value, ApiError>> + 'a {
+    market_ids.chunks(100).flat_map(move |chunk| {
+        let ids = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let query = Query::new().with("marketIds", ids).with("includeLost", "true");
+        paginate(api, &format!("/positions/{address}"), query, 100)
+    })
+}
+
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;

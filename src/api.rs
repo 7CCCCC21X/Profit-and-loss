@@ -67,35 +67,40 @@ pub struct Client {
     api_key: Option<String>,
 }
 
+/// 建一个发 HTTPS 请求用的 ureq 客户端。`use_env_proxy`: 是否按 HTTPS_PROXY 等环境变量走代理。
+pub fn build_agent(use_env_proxy: bool) -> Result<ureq::Agent, String> {
+    let mut tls = ureq::tls::TlsConfig::builder();
+    // 设了 SSL_CERT_FILE 就只信那个文件里的根证书(公司代理、抓包工具之类), 否则用内置的根证书
+    if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
+        let pem = std::fs::read(&path)
+            .map_err(|err| format!("读不了 SSL_CERT_FILE 指向的证书文件 {}: {err}", path.to_string_lossy()))?;
+        let certs: Vec<_> = ureq::tls::parse_pem(&pem)
+            .filter_map(|item| match item {
+                Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
+                _ => None,
+            })
+            .collect();
+        if certs.is_empty() {
+            return Err(format!("SSL_CERT_FILE 指向的文件里没有证书: {}", path.to_string_lossy()));
+        }
+        tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
+    }
+    let mut config = ureq::Agent::config_builder()
+        .tls_config(tls.build())
+        .http_status_as_error(false)
+        .user_agent(USER_AGENT)
+        .max_idle_connections_per_host(4);
+    if !use_env_proxy {
+        config = config.proxy(None);
+    }
+    Ok(config.build().into())
+}
+
 impl Client {
     /// `use_env_proxy`: 是否按 HTTPS_PROXY 等环境变量走代理。
     pub fn new(base_url: &str, api_key: Option<String>, use_env_proxy: bool) -> Result<Client, String> {
-        let mut tls = ureq::tls::TlsConfig::builder();
-        // 设了 SSL_CERT_FILE 就只信那个文件里的根证书(公司代理、抓包工具之类), 否则用内置的根证书
-        if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
-            let pem = std::fs::read(&path)
-                .map_err(|err| format!("读不了 SSL_CERT_FILE 指向的证书文件 {}: {err}", path.to_string_lossy()))?;
-            let certs: Vec<_> = ureq::tls::parse_pem(&pem)
-                .filter_map(|item| match item {
-                    Ok(ureq::tls::PemItem::Certificate(cert)) => Some(cert),
-                    _ => None,
-                })
-                .collect();
-            if certs.is_empty() {
-                return Err(format!("SSL_CERT_FILE 指向的文件里没有证书: {}", path.to_string_lossy()));
-            }
-            tls = tls.root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)));
-        }
-        let mut config = ureq::Agent::config_builder()
-            .tls_config(tls.build())
-            .http_status_as_error(false)
-            .user_agent(USER_AGENT)
-            .max_idle_connections_per_host(4);
-        if !use_env_proxy {
-            config = config.proxy(None);
-        }
         Ok(Client {
-            agent: config.build().into(),
+            agent: build_agent(use_env_proxy)?,
             base: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty()),
         })

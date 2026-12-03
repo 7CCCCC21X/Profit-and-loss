@@ -17,7 +17,8 @@ FROM python:3.12-slim-bookworm
 WORKDIR /app
 COPY predict_pnl.py predict_rank.py predict_web.py ./
 COPY web ./web
-COPY --from=book /build/target/release/predict-book ./
+# 程序现在叫 predict(正在把整个工具迁到 Rust); 用旧名字 predict-book 启动时行为不变
+COPY --from=book /build/target/release/predict ./predict-book
 
 # 缓存、录下来的订单簿和观察列表都放在 /data: 把持久化的盘挂到这里, 重新部署后数据还在
 ENV PREDICT_CACHE_DIR=/data/cache \

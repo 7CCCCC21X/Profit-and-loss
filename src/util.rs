@@ -114,20 +114,7 @@ pub fn load_dotenv(path: &std::path::Path) -> Vec<String> {
 
 /// 显示宽度: 中日韩文字和全角符号占两格。
 pub fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|ch| {
-            let code = ch as u32;
-            let wide = (0x1100..=0x115f).contains(&code)
-                || (0x2e80..=0xa4cf).contains(&code)
-                || (0xac00..=0xd7a3).contains(&code)
-                || (0xf900..=0xfaff).contains(&code)
-                || (0xfe30..=0xfe4f).contains(&code)
-                || (0xff00..=0xff60).contains(&code)
-                || (0xffe0..=0xffe6).contains(&code)
-                || (0x20000..=0x3fffd).contains(&code);
-            if wide { 2 } else { 1 }
-        })
-        .sum()
+    crate::py::display_width(text)
 }
 
 /// 把若干行排成对齐的表格。`right` 里列出要右对齐的列。

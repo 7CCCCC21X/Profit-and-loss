@@ -1,0 +1,300 @@
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+
+use super::*;
+
+const ME: &str = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+const SERIES: &str = "btc-updown-5m";
+
+type Sent = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+
+/// 假的传输层: 按顺序给出事先准备好的回答, 并记下每次请求的网址和请求头。
+struct FakeHttp {
+    responses: Mutex<VecDeque<Result<HttpReply, String>>>,
+    sent: Sent,
+}
+
+impl Http for FakeHttp {
+    fn get(&self, url: &str, headers: &[(&str, String)], _timeout: f64) -> Result<HttpReply, String> {
+        let headers = headers.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
+        self.sent.lock().unwrap().push((url.to_string(), headers));
+        self.responses.lock().unwrap().pop_front().expect("请求次数比准备的回答多")
+    }
+}
+
+fn reply(status: u16, headers: &[(&str, &str)], body: Value) -> Result<HttpReply, String> {
+    let headers = headers.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+    Ok(HttpReply { status, headers, body: body.to_string().into_bytes() })
+}
+
+fn ok(data: Value, cursor: Option<&str>) -> Result<HttpReply, String> {
+    reply(200, &[], json!({"success": true, "cursor": cursor, "data": data}))
+}
+
+struct Harness {
+    client: PredictClient,
+    sent: Sent,
+    sleeps: Arc<Mutex<Vec<f64>>>,
+}
+
+impl Harness {
+    fn urls(&self) -> Vec<String> {
+        self.sent.lock().unwrap().iter().map(|(url, _)| url.clone()).collect()
+    }
+
+    fn sleeps(&self) -> Vec<f64> {
+        self.sleeps.lock().unwrap().clone()
+    }
+}
+
+fn harness_with(responses: Vec<Result<HttpReply, String>>, api_key: Option<&str>, max_retries: u32) -> Harness {
+    let sent: Sent = Arc::default();
+    let sleeps: Arc<Mutex<Vec<f64>>> = Arc::default();
+    let http = FakeHttp { responses: Mutex::new(responses.into()), sent: sent.clone() };
+    let log = sleeps.clone();
+    let client = PredictClient::new("https://api.example.invalid/", api_key.map(str::to_string), Box::new(http))
+        .with_sleep(move |seconds| log.lock().unwrap().push(seconds))
+        .with_retries(max_retries);
+    Harness { client, sent, sleeps }
+}
+
+fn harness(responses: Vec<Result<HttpReply, String>>) -> Harness {
+    harness_with(responses, Some("test-key"), 5)
+}
+
+fn collect(pages: impl Iterator<Item = Result<Value, ApiError>>) -> Result<Vec<Value>, ApiError> {
+    pages.collect()
+}
+
+#[test]
+fn url_and_headers() {
+    let h = harness(vec![ok(json!([]), None)]);
+    let query = Query::new().with("signerAddress", ME).with("first", 150).opt("after", None::<String>);
+    h.client.get("/orders/matches", &query).unwrap();
+    let (url, headers) = h.sent.lock().unwrap()[0].clone();
+    assert_eq!(url, format!("https://api.example.invalid/v1/orders/matches?signerAddress={ME}&first=150"));
+    let header = |name: &str| headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+    assert_eq!(header("x-api-key").as_deref(), Some("test-key"));
+    assert_eq!(header("Accept-Encoding").as_deref(), Some("gzip"));
+    assert_eq!(header("Accept").as_deref(), Some("application/json"));
+    assert_eq!(header("User-Agent").as_deref(), Some("predict-pnl/1.0"));
+}
+
+#[test]
+fn no_key_header_without_key() {
+    for key in [None, Some("")] {
+        let h = harness_with(vec![ok(json!([]), None)], key, 5);
+        h.client.get("/series", &Query::new()).unwrap();
+        let (url, headers) = h.sent.lock().unwrap()[0].clone();
+        assert_eq!(url, "https://api.example.invalid/v1/series");
+        assert!(headers.iter().all(|(name, _)| name != "x-api-key"));
+    }
+}
+
+#[test]
+fn query_strings_are_encoded_like_urlencode() {
+    let query = Query::new().with("a", "x y").with("b", "1,2").with("c", "中").with("d", "a_b.c-d~e").with("e", "&=/?");
+    assert_eq!(query.encode(), "a=x+y&b=1%2C2&c=%E4%B8%AD&d=a_b.c-d~e&e=%26%3D%2F%3F");
+    let mut query = Query::new().with("first", 10).with("status", "ENDED");
+    query.set("first", 20);
+    query.set("after", "c1");
+    assert_eq!(query.encode(), "first=20&status=ENDED&after=c1", "同名参数原地覆盖, 新参数排在后面");
+    assert_eq!(query.get("status"), Some("ENDED"));
+    assert_eq!(query.get("none"), None);
+}
+
+#[test]
+fn pagination_follows_cursor_and_resends_filters() {
+    let h = harness(vec![ok(json!([1, 2]), Some("c1")), ok(json!([3]), None)]);
+    let mut pages = Vec::new();
+    let items = collect(iter_matches(&h.client, ME, Some(111), Some(222)).on_page(|page, size| pages.push((page, size))));
+    assert_eq!(items.unwrap(), vec![json!(1), json!(2), json!(3)]);
+    assert_eq!(pages, vec![(1, 2), (2, 1)]);
+    let urls = h.urls();
+    assert!(urls[0].contains("executedAfter=111&executedBefore=222&first=150"));
+    assert!(!urls[0].contains("after=c1"));
+    assert!(urls[1].contains("executedAfter=111&executedBefore=222&first=150&after=c1"));
+}
+
+#[test]
+fn pages_are_fetched_only_when_needed() {
+    let h = harness(vec![ok(json!([1, 2]), Some("c1")), ok(json!([3]), None)]);
+    let mut pages = paginate(&h.client, "/x", Query::new(), PAGE_SIZE);
+    assert_eq!(pages.next().unwrap().unwrap(), json!(1));
+    assert_eq!(pages.next().unwrap().unwrap(), json!(2));
+    assert_eq!(h.client.requests(), 1, "第一页还没用完时不去拿第二页");
+    assert_eq!(pages.next().unwrap().unwrap(), json!(3));
+    assert!(pages.next().is_none());
+    assert_eq!(h.client.requests(), 2);
+}
+
+#[test]
+fn pagination_stops_on_empty_page_and_detects_cursor_loop() {
+    let h = harness(vec![ok(json!([]), Some("c1"))]);
+    assert_eq!(collect(paginate(&h.client, "/x", Query::new(), PAGE_SIZE)).unwrap(), Vec::<Value>::new());
+    let h = harness(vec![ok(json!([1]), Some("c1")), ok(json!([2]), Some("c1"))]);
+    let mut seen = Vec::new();
+    let mut failure = None;
+    for item in paginate(&h.client, "/x", Query::new(), PAGE_SIZE) {
+        match item {
+            Ok(item) => seen.push(item),
+            Err(err) => failure = Some(err),
+        }
+    }
+    assert_eq!(seen, vec![json!(1), json!(2)], "出错之前的数据照常给出");
+    let failure = failure.expect("游标重复应当报错");
+    assert_eq!(failure.status, 0);
+    assert_eq!(failure.message, "翻页游标重复, 已中止: /x");
+}
+
+#[test]
+fn activity_request() {
+    let h = harness(vec![ok(json!([]), None)]);
+    collect(iter_activity(&h.client, ME, Some(5), None, &ACTIVITY_TYPES)).unwrap();
+    let expected = format!("/v1/account/{ME}/activity?eventTypes=SPLIT%2CMERGE%2CREFUND%2CCONVERT&occurredAfter=5&first=150");
+    assert!(h.urls()[0].contains(&expected), "{}", h.urls()[0]);
+}
+
+#[test]
+fn rate_limit_retry_honours_retry_after() {
+    let h = harness(vec![reply(429, &[("retry-after", "2")], json!({})), ok(json!([7]), None)]);
+    assert_eq!(h.client.get("/x", &Query::new()).unwrap()["data"], json!([7]));
+    assert_eq!(h.sleeps(), vec![3.0]);
+    assert_eq!(h.client.requests(), 2);
+    // 没有 retry-after 时看 ratelimit-reset; 都没有就按 1、2、4 秒退避
+    let h = harness(vec![
+        reply(429, &[("ratelimit-reset", "100")], json!({})),
+        reply(429, &[], json!({})),
+        reply(429, &[("retry-after", "soon")], json!({})),
+        ok(json!([]), None),
+    ]);
+    h.client.get("/x", &Query::new()).unwrap();
+    assert_eq!(h.sleeps(), vec![65.0, 2.0, 4.0]);
+}
+
+#[test]
+fn server_errors_are_retried_then_raised() {
+    let responses = (0..3).map(|_| reply(500, &[], json!({"message": "boom"}))).collect();
+    let h = harness_with(responses, Some("test-key"), 2);
+    let failure = h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!(failure.status, 500);
+    assert_eq!(failure.message, "HTTP 500: 接口请求失败 — boom");
+    assert_eq!(h.sleeps(), vec![1.0, 2.0]);
+}
+
+#[test]
+fn backoff_is_capped_at_thirty_seconds() {
+    let responses = (0..8).map(|_| reply(503, &[], json!({}))).collect();
+    let h = harness_with(responses, None, 7);
+    assert_eq!(h.client.get("/x", &Query::new()).unwrap_err().status, 503);
+    assert_eq!(h.sleeps(), vec![1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]);
+}
+
+#[test]
+fn auth_error_is_not_retried() {
+    let h = harness(vec![reply(401, &[], json!({"message": "Invalid API key"}))]);
+    let failure = h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!(failure.status, 401);
+    assert_eq!(failure.message, "HTTP 401: API Key 无效或缺失(主网每个请求都需要 x-api-key) — Invalid API key");
+    assert_eq!(h.sleeps(), Vec::<f64>::new());
+}
+
+#[test]
+fn error_details_come_from_the_body() {
+    let message = |status: u16, body: &[u8]| {
+        let h = harness_with(vec![Ok(HttpReply { status, headers: Vec::new(), body: body.to_vec() })], None, 0);
+        h.client.get("/x", &Query::new()).unwrap_err().message
+    };
+    assert_eq!(message(404, b"{\"error\": \"no such market\"}"), "HTTP 404: 资源不存在 — no such market");
+    assert_eq!(message(404, b"{\"message\": \"\", \"error\": \"gone\"}"), "HTTP 404: 资源不存在 — gone");
+    assert_eq!(message(403, b"[1, 2]"), "HTTP 403: 没有权限访问该接口");
+    assert_eq!(message(502, b"  <html>Bad Gateway</html>\n"), "HTTP 502: 接口请求失败 — <html>Bad Gateway</html>");
+    assert_eq!(message(429, b""), "HTTP 429: 请求过于频繁, 已超出限流额度");
+    let long = "x".repeat(500);
+    assert_eq!(message(500, long.as_bytes()), format!("HTTP 500: 接口请求失败 — {}", "x".repeat(200)));
+}
+
+#[test]
+fn gzip_body() {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(json!({"success": true, "data": {"id": 5}}).to_string().as_bytes()).unwrap();
+    let body = encoder.finish().unwrap();
+    let packed = HttpReply { status: 200, headers: vec![("content-encoding".into(), "gzip".into())], body };
+    let h = harness(vec![Ok(packed)]);
+    assert_eq!(get_market(&h.client, 5).unwrap(), json!({"id": 5}));
+    assert_eq!(h.urls(), vec!["https://api.example.invalid/v1/markets/5"]);
+    // 压缩包是坏的: 重试, 最后一次还坏就报错
+    let broken = || Ok(HttpReply { status: 200, headers: vec![("content-encoding".into(), "GZIP".into())], body: b"junk".to_vec() });
+    let h = harness_with(vec![broken(), broken()], None, 1);
+    let failure = h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!(failure.status, 200);
+    assert!(failure.message.starts_with("响应解压失败: "), "{}", failure.message);
+    assert_eq!(h.sleeps(), vec![1.0]);
+}
+
+#[test]
+fn network_errors() {
+    let h = harness_with(vec![Err("down".into()), Err("slow".into()), ok(json!([1]), None)], Some("k"), 2);
+    assert_eq!(h.client.get("/x", &Query::new()).unwrap()["data"], json!([1]));
+    assert_eq!(h.sleeps(), vec![1.0, 2.0]);
+    let h = harness_with(vec![Err("down".into()), Err("down".into())], Some("k"), 1);
+    let failure = h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!(failure.status, 0);
+    assert_eq!(failure.message, "网络请求失败: down");
+}
+
+#[test]
+fn success_false_and_bad_json() {
+    let h = harness(vec![reply(200, &[], json!({"success": false, "message": "nope"}))]);
+    let failure = h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!((failure.status, failure.message.as_str()), (200, "HTTP 200: 接口请求失败 — nope"));
+    assert_eq!(h.client.requests(), 1, "接口明确说失败了就不重试");
+    let html = Ok(HttpReply { status: 200, headers: Vec::new(), body: b"<html>".to_vec() });
+    let h = harness(vec![html.clone(), ok(json!([2]), None)]);
+    assert_eq!(h.client.get("/x", &Query::new()).unwrap()["data"], json!([2]));
+    let h = harness_with(vec![html.clone(), html], None, 1);
+    assert_eq!(h.client.get("/x", &Query::new()).unwrap_err().message, "接口返回的不是合法 JSON");
+}
+
+#[test]
+fn slows_down_when_quota_is_nearly_used() {
+    let h = harness(vec![
+        reply(200, &[("ratelimit-remaining", "0"), ("ratelimit-reset", "3")], json!({"success": true, "data": []})),
+        reply(200, &[("ratelimit-remaining", "500"), ("ratelimit-reset", "3")], json!({"success": true, "data": []})),
+        reply(200, &[("ratelimit-remaining", "1")], json!({"success": true, "data": []})),
+        reply(200, &[("ratelimit-remaining", "1"), ("ratelimit-reset", "900")], json!({"success": true, "data": []})),
+    ]);
+    for _ in 0..4 {
+        h.client.get("/x", &Query::new()).unwrap();
+    }
+    assert_eq!(h.sleeps(), vec![3.5, 1.5, 65.0]);
+}
+
+#[test]
+fn maker_rebate_bps() {
+    let tags = json!([{"name": "Crypto", "makerRebateBps": 2500}, {"name": "BTC", "makerRebateBps": 0}, {"name": "x"}]);
+    let h = harness(vec![ok(json!([]), None), ok(json!([{"slug": "r", "tags": tags}]), None)]);
+    assert_eq!(get_maker_rebate_bps(&h.client, SERIES).unwrap(), Some(2500));
+    assert!(h.urls()[0].contains("/v1/series/btc-updown-5m/rounds?status=ACTIVE&first=1"));
+    assert!(h.urls()[1].contains("status=ENDED"));
+    let h = harness(vec![ok(json!([]), None), ok(json!([]), None)]);
+    assert_eq!(get_maker_rebate_bps(&h.client, SERIES).unwrap(), None);
+    let h = harness(vec![ok(json!([{"slug": "r", "tags": []}]), None)]);
+    assert_eq!(get_maker_rebate_bps(&h.client, SERIES).unwrap(), Some(0));
+    let h = harness(vec![ok(json!([{"slug": "r"}]), None)]);
+    assert_eq!(get_maker_rebate_bps(&h.client, SERIES).unwrap(), Some(0));
+}
+
+#[test]
+fn positions_are_requested_in_chunks_of_100() {
+    let h = harness(vec![ok(json!([{"n": 1}]), None), ok(json!([{"n": 2}]), None)]);
+    let ids: Vec<i64> = (0..150).collect();
+    assert_eq!(collect(iter_positions(&h.client, ME, &ids)).unwrap(), vec![json!({"n": 1}), json!({"n": 2})]);
+    let urls = h.urls();
+    let joined = |range: std::ops::Range<i64>| range.map(|id| id.to_string()).collect::<Vec<_>>().join("%2C");
+    assert!(urls[0].contains(&format!("marketIds={}&", joined(0..100))));
+    assert!(urls[1].contains(&format!("marketIds={}&", joined(100..150))));
+    assert!(urls[0].contains("includeLost=true&first=100"));
+}
