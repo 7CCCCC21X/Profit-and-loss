@@ -31,6 +31,8 @@ import concurrent.futures
 import datetime as dt
 import errno
 import gzip
+import hashlib
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -118,6 +120,10 @@ class NotFound(LookupError):
 
 class Forbidden(Exception):
     """这个请求不允许。"""
+
+
+class Unauthorized(Exception):
+    """设了访问密码, 这个请求没带对。"""
 
 
 def gz_json(data: Any, level: int = 5) -> bytes:
@@ -1802,7 +1808,12 @@ PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 's
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 STATIC_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+\.(?:html|css|js|svg)$")
 HOSTNAME_RE = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$")
-PROXY_HINT = "看板放在反向代理后面时, 启动参数要加 --public-url 写上网页实际打开的地址"
+PUBLIC_URL_ENV = "PREDICT_PUBLIC_URL"
+PROXY_HINT = f"看板放在反向代理后面时, 要用启动参数 --public-url(或环境变量 {PUBLIC_URL_ENV})写上网页实际打开的地址"
+PASSWORD_ENV = "PREDICT_WEB_PASSWORD"
+PASSWORD_MIN = 8
+LOGIN_CHALLENGE = 'Basic realm="Predict Board", charset="UTF-8"'
+LOGIN_DELAY = 0.5          # 密码不对时等这么久再回答
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1868,6 +1879,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if allowed is not None and (self.headers.get("Host") or "").lower() not in allowed:
             raise Forbidden(f"不接受这个 Host({PROXY_HINT})")
 
+    def check_login(self) -> None:
+        """设了访问密码时, 每个请求都要带着它: HTTP Basic 认证, 浏览器会自己弹框来问, 用户名随便填。"""
+        expected = self.server.password_digest  # type: ignore[attr-defined]
+        if expected is None:
+            return
+        scheme, _, encoded = (self.headers.get("Authorization") or "").strip().partition(" ")
+        if scheme.lower() == "basic" and encoded.strip():
+            try:
+                supplied = base64.b64decode(encoded.strip(), validate=True).partition(b":")[2]
+            except ValueError:
+                supplied = b""
+            # 比的是摘要: 花的时间和密码对了几位、有多长都没有关系
+            if hmac.compare_digest(hashlib.sha256(supplied).digest(), expected):
+                return
+            self.server.pause(LOGIN_DELAY)  # type: ignore[attr-defined]  不让人很快地一个个试
+        raise Unauthorized("需要访问密码")
+
     def check_origin(self) -> None:
         """浏览器给 POST 带的来源必须是看板自己的页面: 主机就是这次请求的 Host, 或者是 --public-url 写明的地址。
         协议不限 —— 页面经过 HTTPS 反向代理打开时来源是 https 的, 而到这里的请求是 http。"""
@@ -1917,6 +1945,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             or (self.headers.get("Content-Length") or "0").strip() != "0"
         try:
             self.check_host()
+            self.check_login()
             parsed = urllib.parse.urlsplit(self.path)
             query = {key: values[-1] for key, values in urllib.parse.parse_qs(parsed.query).items()}
             if parsed.path.startswith("/api/"):
@@ -1933,6 +1962,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.fail(400, str(exc))
         except Forbidden as exc:
             self.fail(403, str(exc))
+        except Unauthorized as exc:
+            body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+            self.reply(401, body, CONTENT_TYPES[".json"], extra={"WWW-Authenticate": LOGIN_CHALLENGE})
         except NotFound as exc:
             self.fail(404, str(exc))
         except pp.ApiError as exc:
@@ -2060,8 +2092,11 @@ class Server(http.server.ThreadingHTTPServer):
     # Windows 上打开这个选项会让两个程序同时占住同一个端口, 请求不知道会落到哪一个
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, address: Tuple[str, int], app: App, public_urls: Sequence[str] = ()) -> None:
+    def __init__(self, address: Tuple[str, int], app: App, public_urls: Sequence[str] = (),
+                 password: Optional[str] = None) -> None:
         public = [public_origin(url) for url in public_urls]   # 写错了就直接报错, 不要先把端口占上
+        self.password_digest = password_digest(password)
+        self.pause: Callable[[float], None] = time.sleep
         super().__init__(address, Handler)
         self.app = app
         host, port = self.server_address[0], self.server_address[1]
@@ -2083,6 +2118,16 @@ def is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+def password_digest(password: Optional[str]) -> Optional[bytes]:
+    """访问密码(环境变量 PREDICT_WEB_PASSWORD)。没设就是 None: 不要求登录。只留摘要, 不留原文。"""
+    password = (password or "").strip()
+    if not password:
+        return None
+    if len(password) < PASSWORD_MIN:
+        raise ValueError(f"{PASSWORD_ENV} 太短了: 访问密码至少要 {PASSWORD_MIN} 位")
+    return hashlib.sha256(password.encode("utf-8")).digest()
 
 
 def public_origin(url: str) -> Tuple[str, Set[str]]:
@@ -2126,13 +2171,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="predict_web.py",
         description="Predict.fun BTC 5 分钟涨跌市场的网页看板: 排行榜复盘、地址画像、观察列表、轮次复盘、实时监控。",
-        epilog="API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里), 只留在本机, 不会发给浏览器。",
+        epilog="API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里), 只留在本机, 不会发给浏览器。"
+               f"对外开放时, 设置环境变量 {PASSWORD_ENV} 可以给看板加一个访问密码。",
     )
     parser.add_argument("--host", default=DEFAULT_HOST,
                         help=f"监听地址, 默认 {DEFAULT_HOST}(只有本机能访问)。改成 0.0.0.0 后, 能连到这个端口的人都能打开")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"端口, 默认 {DEFAULT_PORT}")
     parser.add_argument("--public-url", action="append", metavar="URL",
-                        help="放在反向代理(域名、HTTPS)后面时, 网页实际打开的地址, 例如 https://board.example.com; 可以写多次")
+                        help="放在反向代理(域名、HTTPS)后面时, 网页实际打开的地址, 例如 https://board.example.com; 可以写多次, "
+                             f"也可以写在环境变量 {PUBLIC_URL_ENV} 里(多个用逗号隔开)")
     parser.add_argument("--open", action="store_true", help="启动后自动用浏览器打开")
     parser.add_argument("--tz", default=os.environ.get("PREDICT_TZ", pp.DEFAULT_TZ),
                         help=f"按哪个时区划分每一天, 默认 {pp.DEFAULT_TZ}; 也可写 UTC、UTC+8")
@@ -2194,6 +2241,11 @@ def make_app(args: argparse.Namespace, cache: pr.Cache, client: Any = None,
                log=log, verbose=args.verbose, api_check=not getattr(args, "no_api_check", False))
 
 
+def public_urls(args: argparse.Namespace) -> List[str]:
+    """--public-url 和环境变量 PREDICT_PUBLIC_URL(容器里改启动命令不方便, 多个用逗号或空格隔开)合在一起。"""
+    return list(args.public_url or ()) + (os.environ.get(PUBLIC_URL_ENV) or "").replace(",", " ").split()
+
+
 def export_snapshot(args: argparse.Namespace, app: App, log: Callable[[str], None]) -> int:
     engine = app.engine
     if args.days < 1 or args.days > 14:
@@ -2224,7 +2276,7 @@ def run(args: argparse.Namespace) -> int:
         if args.export:
             return export_snapshot(args, app, log)
         try:
-            server = Server((args.host, args.port), app, args.public_url or ())
+            server = Server((args.host, args.port), app, public_urls(args), os.environ.get(PASSWORD_ENV))
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 raise ValueError(f"端口 {args.port} 已经被占用(是不是已经开着一个看板?), 可以换一个: --port {args.port + 1}") from exc
@@ -2240,10 +2292,11 @@ def run(args: argparse.Namespace) -> int:
             log("后台会自动补拉" + ("今天" if args.backfill == 0 else f"今天和之前 {args.backfill} 天") + "还没缓存的轮次")
         if server.allowed_origins:
             log("对外的地址(经反向代理): " + "、".join(f"{origin}/" for origin in sorted(server.allowed_origins)))
-        if server.allowed_hosts is None:
-            log("[注意] 监听的不是本机地址: 能连到这个端口的人都能打开这个看板、修改观察列表、触发数据拉取")
-        if server.allowed_hosts is None or server.allowed_origins:
-            log("[注意] 看板自己没有登录: 对外开放前, 请在前面加一层访问控制(反向代理的密码、IP 白名单、VPN)")
+        if server.password_digest is not None:
+            log(f"已设置访问密码({PASSWORD_ENV}): 打开页面时浏览器会问, 用户名随便填。密码是明文传的, 只应该在 HTTPS 后面用")
+        elif server.allowed_hosts is None or server.allowed_origins:
+            log("[注意] 看板对外开放了, 但没有设访问密码: 能连上的人都能打开它、修改观察列表、触发数据拉取。"
+                f"请设置环境变量 {PASSWORD_ENV}, 或者在前面加一层访问控制(反向代理的密码、IP 白名单、VPN)")
         app.start()
         if args.open:
             import webbrowser

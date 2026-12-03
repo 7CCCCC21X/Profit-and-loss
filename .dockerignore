@@ -1,0 +1,8 @@
+# 镜像里只需要三个脚本和 web/; 密钥、缓存、观察列表都不该进去
+.git
+.env
+cache/
+watchlist.json
+*.csv
+tests/
+__pycache__/

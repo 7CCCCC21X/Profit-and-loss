@@ -1223,11 +1223,13 @@ class HttpCase(WebCase):
         self.watch_path = os.path.join(self.folder, "watchlist.json")
         self.app = self.make_app()
         self.addCleanup(self.app.stop)
+        self.pauses = []
         self.server = self.serve()
         self.port = self.server.server_address[1]
 
-    def serve(self, host="127.0.0.1", public_urls=()):
-        server = pw.Server((host, 0), self.app, public_urls)
+    def serve(self, host="127.0.0.1", public_urls=(), password=None):
+        server = pw.Server((host, 0), self.app, public_urls, password)
+        server.pause = self.pauses.append                           # 密码不对时本来要等一下: 测试里只记下来, 不真的等
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
@@ -1447,6 +1449,68 @@ class HttpTests(HttpCase):
                                         headers={"Content-Type": "application/json", "Origin": origin})
             self.assertEqual(status, 403, (host, origin))
         self.assertEqual(self.get_json("/api/watchlist"), {"items": items})
+
+    def test_access_password(self):
+        """设了访问密码: 页面、接口、保存都要带着它; 没设的时候(上面所有测试)什么都不问。"""
+        def basic(password, user="me"):
+            raw = user.encode("utf-8") + b":" + password.encode("utf-8")
+            return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
+
+        self.assertIsNone(self.server.password_digest)
+        secret = "对的密码 horse:battery"                           # 可以有空格、冒号、中文
+        server = self.serve("0.0.0.0", password=f"  {secret}\n")     # 平台的变量框里多带的空白不算
+        port = server.server_address[1]
+        self.assertNotIn(secret.encode("utf-8"), repr(vars(server)).encode("utf-8"))   # 服务里只留摘要
+
+        refused = [None, basic("wrong password"), basic(""), basic(secret[:-1]), basic(secret + "x"), basic(secret.upper()),
+                   basic("me", user=secret),                         # 密码写到了用户名里
+                   {"Authorization": "Bearer " + base64.b64encode(("me:" + secret).encode("utf-8")).decode("ascii")},
+                   {"Authorization": "Basic"}, {"Authorization": "Basic !!!not-base64!!!"}, {"Authorization": "Basic caf\u00e9"},
+                   {"Authorization": "Basic " + base64.b64encode(secret.encode("utf-8")).decode("ascii")}]   # 没有"用户名:"
+        for path in ("/", "/api/meta", "/js/util.js", "/api/watchlist", "/nope"):
+            for headers in refused:
+                status, reply, body = self.request("GET", path, headers=headers, port=port, host="board.example")
+                self.assertEqual(status, 401, (path, headers))
+                self.assertEqual(reply["WWW-Authenticate"], 'Basic realm="Predict Board", charset="UTF-8"')
+                self.assertEqual(json.loads(body), {"error": "需要访问密码"})          # 没登录时什么数据都不给
+        items = [{"address": ME, "label": "", "note": "", "addedAt": 5}]
+        status, _, _ = self.request("POST", "/api/watchlist", body={"items": items}, port=port, host="board.example",
+                                    headers={"Content-Type": "application/json", "Origin": "https://board.example"})
+        self.assertEqual(status, 401)
+        self.assertEqual(self.get_json("/api/watchlist"), {"items": []})               # 没带密码的保存没有生效
+
+        for headers in (basic(secret), basic(secret, user=""), basic(secret, user="随便"),
+                        {"Authorization": "basic   " + basic(secret)["Authorization"][6:]}):
+            status, reply, body = self.request("GET", "/", headers=headers, port=port, host="board.example")
+            self.assertEqual(status, 200, headers)
+            self.assertNotIn("WWW-Authenticate", reply)
+            self.assertIn(b"<!doctype html>", body.lower())
+            self.assertEqual(self.request("GET", "/api/meta", headers=headers, port=port, host="board.example")[0], 200)
+        saved = self.post_json("/api/watchlist", {"items": items}, port=port, host="board.example",
+                               headers=dict(basic(secret), Origin="https://board.example"))
+        self.assertEqual(saved, {"items": items})
+        status, _, _ = self.request("POST", "/api/watchlist", body={"items": []}, port=port, host="board.example",   # 有密码也挡跨站请求
+                                    headers=dict(basic(secret), **{"Content-Type": "application/json", "Origin": "https://evil.example"}))
+        self.assertEqual(status, 403)
+
+        # 密码不对时会等一下再回答; 没带密码的第一次请求(浏览器还没弹框)和密码对的请求都不等
+        del self.pauses[:]
+        self.assertEqual(self.request("GET", "/api/meta", port=port)[0], 401)
+        self.assertEqual(self.request("GET", "/api/meta", headers=basic(secret), port=port)[0], 200)
+        self.assertEqual(self.pauses, [])
+        self.assertEqual(self.request("GET", "/api/meta", headers=basic("wrong password"), port=port)[0], 401)
+        self.assertEqual(self.request("GET", "/api/meta", headers={"Authorization": "Basic !!!"}, port=port)[0], 401)
+        self.assertEqual(self.pauses, [pw.LOGIN_DELAY, pw.LOGIN_DELAY])
+
+    def test_refused_post_with_a_password_closes_the_connection_cleanly(self):
+        server = self.serve(password="long enough password")
+        port = server.server_address[1]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/api/watchlist", body=json.dumps({"items": []}), headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        self.assertEqual((response.status, response.getheader("Connection")), (401, "close"))   # 请求体没读: 不留在连接上
+        response.read()
 
     def test_refused_post_does_not_leave_its_body_on_the_connection(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -1872,6 +1936,15 @@ class CliTests(WebCase):
         self.assertIsNone(self.args().public_url)
         self.assertEqual(self.args("--public-url", "https://a.example", "--public-url", "https://b.example").public_url,
                          ["https://a.example", "https://b.example"])
+        saved = os.environ.pop("PREDICT_PUBLIC_URL", None)             # 容器里用环境变量写更方便
+        self.addCleanup(lambda: os.environ.pop("PREDICT_PUBLIC_URL", None) if saved is None else os.environ.update({"PREDICT_PUBLIC_URL": saved}))
+        self.assertEqual(pw.public_urls(self.args()), [])
+        self.assertEqual(pw.public_urls(self.args("--public-url", "https://a.example")), ["https://a.example"])
+        os.environ["PREDICT_PUBLIC_URL"] = " https://c.example, https://d.example:8443 "
+        self.assertEqual(pw.public_urls(self.args("--public-url", "https://a.example")),
+                         ["https://a.example", "https://c.example", "https://d.example:8443"])
+        os.environ["PREDICT_PUBLIC_URL"] = ""
+        self.assertEqual(pw.public_urls(self.args()), [])
         good = {
             "https://board.example": ("https://board.example", {"board.example", "board.example:443"}),
             " HTTPS://Board.Example:443/ ": ("https://board.example", {"board.example", "board.example:443"}),
@@ -1907,6 +1980,31 @@ class CliTests(WebCase):
         self.addCleanup(outside.server_close)
         self.assertIsNone(outside.allowed_hosts)
         self.assertEqual(outside.allowed_origins, {"https://board.example"})
+
+    def test_access_password_setting(self):
+        self.assertIsNone(pw.password_digest(None))
+        self.assertIsNone(pw.password_digest(""))
+        self.assertIsNone(pw.password_digest("  \n"))
+        self.assertEqual(pw.password_digest(" 12345678\n"), pw.password_digest("12345678"))
+        self.assertNotEqual(pw.password_digest("12345678"), pw.password_digest("12345679"))
+        self.assertEqual(len(pw.password_digest("密码密码密码密码")), 32)
+        for short in ("1234567", "口令", " 1234567 "):
+            with self.assertRaises(ValueError) as caught:
+                pw.password_digest(short)
+            self.assertIn("PREDICT_WEB_PASSWORD", str(caught.exception))
+            self.assertNotIn(short.strip(), str(caught.exception))       # 报错里不把密码写出来
+
+        # 变量写得太短: 启动时就报错, 而不是悄悄地不设密码
+        saved = {name: os.environ.get(name) for name in ("PREDICT_API_KEY", "PREDICT_WEB_PASSWORD")}
+        os.environ.update({"PREDICT_API_KEY": "test-key", "PREDICT_WEB_PASSWORD": "short"})
+        self.addCleanup(lambda: [os.environ.pop(name, None) if value is None else os.environ.update({name: value})
+                                 for name, value in saved.items()])
+        cache = pr.Cache(os.path.join(self.folder, "predict_rank.sqlite3"))   # run() 自己打开的就是这个文件
+        cache.save_series_info(SERIES, 300, 0, 2500, 4102444800)             # 很久以后才过期: 不会去请求接口
+        cache.close()
+        with self.assertRaises(ValueError) as caught:
+            pw.run(self.args("--port", "0", "--backfill", "-1"))
+        self.assertIn("PREDICT_WEB_PASSWORD", str(caught.exception))
 
     def test_app_from_arguments(self):
         api = FakeApi(interval=300, rebate_bps=2500)
