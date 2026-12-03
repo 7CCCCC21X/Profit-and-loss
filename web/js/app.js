@@ -305,6 +305,8 @@
     if (!PB.meta.snapshot) {
       panel.appendChild(h('h3', null, 'API 用户标记'));
       var flagText = h('p', { class: 'note', style: { margin: '0 4px 6px' } }, flagStatus());
+      var guideButton = h('button', { class: 'btn small primary', type: 'button', title: '一步一步教你在 predict.fun 的页面上查, 再把结果导回来' }, '怎么查? 看引导');
+      guideButton.addEventListener('click', function () { close(); PB.openFlagGuide(); });
       var importButton = h('button', { class: 'btn small', type: 'button', title: '把在 predict.fun 页面上查到的结果(CSV、每行"地址 是/否"、或 JSON)导入进来' }, '导入查询结果…');
       importButton.addEventListener('click', function () { close(); importFlags(); });
       var waiting = PB.data.unknownFlags().length;
@@ -315,7 +317,7 @@
         PB.copy(list.join('\n'));
       });
       panel.appendChild(flagText);
-      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start' } }, importButton, copyButton));
+      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton));
       panel.appendChild(h('h3', null, '导出'));
       var current = PB.span();
       panel.appendChild(h('div', { class: 'row' },
@@ -328,14 +330,20 @@
 
   // "是不是 API 用户"现在查得怎么样了
   function flagStatus() {
-    var info = PB.flagInfo, known = PB.flags.size, text = '已知 ' + fmt.int(known) + ' 个地址的标记(地址后面带"API"的就是 API 用户)。';
-    if (!PB.meta.apiCheck) return text + '自动查询没有开(只读模式, 或用了 --no-api-check): 只能导入。';
+    // 看板服务存着的总数和这个页面拿到手的, 哪个多算哪个(页面只取它显示过的地址的标记)
+    var info = PB.flagInfo, known = Math.max(info.known || 0, PB.flags.size), text = '已知 ' + fmt.int(known) + ' 个地址的标记(地址后面带"API"的就是 API 用户)。';
+    if (!PB.meta.apiCheck) return text + '自动查询没有开(只读模式, 或用了 --no-api-check): 要照引导自己查了再导入。';
     if (info.state === 'ok') return text + '页面上出现的地址会自动去 predict.fun 查, 查得比较慢, 查到的会存下来。';
     if (info.browser === 'running') return text + 'predict.fun 不让看板服务查, 正在改由这个页面直接查。';
     if (info.browser === 'ok') return text + 'predict.fun 不让看板服务查, 已改由这个页面直接查。';
-    if (info.browser === 'blocked') return text + '自动查询现在用不了: ' + (info.browserReason || info.reason || 'predict.fun 不让查') + '。半小时后会再试一次; 这期间可以把在 predict.fun 页面上查到的结果导入进来。';
-    return text + '自动查询现在用不了' + (info.reason ? ': ' + info.reason : '') + '。过一阵会再试; 这期间可以导入。';
+    if (info.browser === 'blocked') return text + '自动查询现在用不了: ' + (info.browserReason || info.reason || 'predict.fun 不让查') + '。半小时后会再试一次; 这期间可以照引导自己查了再导入。';
+    return text + '自动查询现在用不了' + (info.reason ? ': ' + info.reason : '') + '。过一阵会再试; 这期间可以照引导自己查了再导入。';
   }
+  // "API 用户怎么查"的分步引导(设置里、"API 用户: 未知"的标记上、对手方页面都能点开)
+  PB.openFlagGuide = function () {
+    if (PB.meta.snapshot) { PB.toast('快照是离线文件, 查不了也存不了标记。请运行 predict web。'); return; }
+    PB.guide.open({ status: flagStatus(), onImport: importFlags });
+  };
   function importFlags() {
     var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', 'aria-label': '查询结果', spellcheck: 'false' });
     var file = h('input', { type: 'file', accept: '.csv,.txt,.json,text/csv,text/plain,application/json', 'aria-label': '选择结果文件' });
@@ -347,9 +355,12 @@
       parsed = PB.data.parseFlags(area.value);
       var keys = Object.keys(parsed.results), yes = 0, no = 0, none = 0;
       keys.forEach(function (key) { if (parsed.results[key] === true) yes++; else if (parsed.results[key] === false) no++; else none++; });
+      var extra = (parsed.unanswered ? ' · 另有 ' + parsed.unanswered + ' 个地址那次没查出结果(出错或中途停下的), 回去再点一次"开始查询"就行' : '')
+        + (parsed.skipped ? ' · 另有 ' + parsed.skipped + ' 行没看懂, 已跳过' : '');
       summary.textContent = !area.value.trim() ? '' : keys.length
-        ? '认出 ' + keys.length + ' 个地址: 是 API 用户 ' + yes + ' 个, 不是 ' + no + ' 个' + (none ? ', 平台上查不到 ' + none + ' 个' : '') + (parsed.skipped ? ' · 另有 ' + parsed.skipped + ' 行没看懂, 已跳过' : '')
-        : '没有认出任何结果。每行要有一个完整的地址, 后面跟"是"或"否"。';
+        ? '认出 ' + keys.length + ' 个地址: 是 API 用户 ' + yes + ' 个, 不是 ' + no + ' 个' + (none ? ', 平台上查不到 ' + none + ' 个' : '') + extra
+        : parsed.unanswered ? '这里面的 ' + parsed.unanswered + ' 个地址都没有查出结果(出错或中途停下的)。回到查询窗口再点一次"开始查询"。'
+          : '没有认出任何结果。每行要有一个完整的地址, 后面跟"是"或"否"。';
       save.disabled = !keys.length;
     }
     area.addEventListener('input', PB.debounce(review, 150));
@@ -370,9 +381,11 @@
         PB.toast('已导入 ' + count + ' 个地址的标记');
       }, function (error) { save.disabled = false; PB.toast((error && error.message) || '导入失败', 'bad'); });
     });
+    var guideLink = h('button', { class: 'link', type: 'button' }, '还没查? 看分步引导');
+    guideLink.addEventListener('click', function () { PB.openFlagGuide(); });
     ui.modal('导入 API 用户查询结果', h('div', null,
       h('p', { class: 'note', style: { 'margin-bottom': '10px' } },
-        '"是不是 API 用户"只有 predict.fun 网站自己能查。看板自动查不了的时候, 可以先在设置里"复制待查地址", 到 predict.fun 的页面上查好, 再把结果贴到这里, 或者直接选导出的 CSV 文件。'),
+        '"是不是 API 用户"只有 predict.fun 网站自己能查。看板自动查不了的时候, 要在 predict.fun 的页面上查好, 再把结果贴到这里, 或者直接选下载的 CSV 文件。 ', guideLink),
       h('div', { class: 'form-row' }, h('label', null, '粘贴结果: CSV(表头里有"地址"和"API用户"两列), 或每行一个"地址 是/否", 或 JSON'), area),
       h('div', { class: 'form-row' }, h('label', null, '或者选一个文件'), file),
       summary), [cancel, save]);
@@ -454,6 +467,13 @@
     if (view && view.ownsRefresh) return;
     if (!typing() && !document.querySelector('.popover')) redraw();
   }, 2000));
+  // 看板服务和这个页面都查不了"是不是 API 用户"(predict.fun 拒绝了): 提醒一下可以照引导自己查, 一天最多提醒一次
+  PB.on('flagstate', function () {
+    if (PB.flagInfo.browser !== 'blocked' || PB.meta.snapshot) return;
+    if (Date.now() - PB.store.get('flag-guide-hint', 0) < 24 * 3600000) return;
+    PB.store.set('flag-guide-hint', Date.now());
+    PB.toast('predict.fun 现在不让自动查"是不是 API 用户"。可以自己查了再导入: 右上角"设置" → "怎么查? 看引导"', '', 12000);
+  });
   // 观察列表变了: 等输入框的焦点落定再重画, 免得把正在填的输入框换掉
   PB.on('watch', function () {
     if (route.view !== 'watch') return;

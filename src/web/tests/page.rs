@@ -3,6 +3,7 @@
 //!
 //! 不开浏览器, 用 node 只加载页面的工具函数和数据层; 机器上没有 node 时这几项跳过。
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,7 +12,8 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use super::support::*;
-use crate::web::flags::ApiUsers;
+use crate::web::assets::EMBEDDED;
+use crate::web::flags::{ApiUsers, ACCOUNT_QUERY, API_USER_QUERY, FLAG_ATTEMPTS, FLAG_PAUSE, FLAG_TIMEOUT, FLAG_WORKERS, GRAPHQL_URL};
 use crate::web::snapshot::pack;
 
 /// 页面的一个脚本文件, 写成 JS 里的字符串。
@@ -138,17 +140,184 @@ fn api_user_results_can_be_imported_in_several_shapes() {
     let Some(found) = run_node(&script, &texts) else {
         return;
     };
-    assert_eq!(found["csv"], json!({"results": {ME: true, ME2: false, OTHER: null, STRANGER: true}, "skipped": 2}));
-    assert_eq!(found["english"], json!({"results": {ME: true, ME2: false}, "skipped": 0}));
-    assert_eq!(found["lines"], json!({"results": {ME: true, ME2: false, OTHER: false, OTHER2: true}, "skipped": 2}));
-    assert_eq!(found["object"], json!({"results": {ME: true, ME2: false, OTHER: null, OTHER2: true}, "skipped": 2}));
-    assert_eq!(found["array"], json!({"results": {ME: true, ME2: false, OTHER: false}, "skipped": 1}));
-    assert_eq!(found["broken"], json!({"results": {}, "skipped": 1}));
-    assert_eq!(found["empty"], json!({"results": {}, "skipped": 0}));
+    // "错误"那一行地址没问题, 只是那次没查出来: 算在 unanswered 里, 不算没看懂
+    assert_eq!(found["csv"], json!({"results": {ME: true, ME2: false, OTHER: null, STRANGER: true}, "skipped": 1, "unanswered": 1}));
+    assert_eq!(found["english"], json!({"results": {ME: true, ME2: false}, "skipped": 0, "unanswered": 0}));
+    assert_eq!(found["lines"], json!({"results": {ME: true, ME2: false, OTHER: false, OTHER2: true}, "skipped": 2, "unanswered": 0}));
+    assert_eq!(found["object"], json!({"results": {ME: true, ME2: false, OTHER: null, OTHER2: true}, "skipped": 2, "unanswered": 0}));
+    assert_eq!(found["array"], json!({"results": {ME: true, ME2: false, OTHER: false}, "skipped": 1, "unanswered": 0}));
+    assert_eq!(found["broken"], json!({"results": {}, "skipped": 1, "unanswered": 0}));
+    assert_eq!(found["empty"], json!({"results": {}, "skipped": 0, "unanswered": 0}));
     // 页面解析出来的东西, 看板服务原样收得下
     let bench = Bench::new("page-flags");
     let users = ApiUsers::new(bench.cache.clone(), bench.clock.clock(), false, None, Lines::default().log());
     assert_eq!(users.store(&found["csv"]["results"], "import").map_err(|_| "没收下").unwrap(), 4);
+}
+
+/// 页面的每个脚本(连同引导里那段查询代码)至少得是写法没错的 JavaScript: 有的脚本只画界面, 别的测试执行不到它。
+#[test]
+fn every_page_script_parses() {
+    let scripts: Vec<Value> = EMBEDDED.iter().filter(|(name, _)| name.ends_with(".js")).map(|(name, text)| json!([name, text])).collect();
+    assert!(scripts.len() >= 15, "{}", scripts.len());
+    let script = "const vm = require('vm');\
+        const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));\
+        const broken = [];\
+        for (const [name, text] of input) { try { new vm.Script(text, { filename: name }); } catch (error) { broken.push(name + ': ' + error.message); } }\
+        process.stdout.write(JSON.stringify(broken));";
+    let Some(found) = run_node(script, &Value::Array(scripts)) else {
+        return;
+    };
+    assert_eq!(found, json!([]));
+}
+
+/// 关掉自动查询(或者只读缓存)时, 标记只能靠导入。导入的结果存在看板服务那里, 所以页面照样要去问它 ——
+/// 不然刷新一下页面, 导入过的"不是 API 用户"又都成了"未知"。
+#[test]
+fn stored_flags_are_fetched_even_when_automatic_lookup_is_off() {
+    let body = "PB.meta = { apiCheck: false, snapshot: false };\
+        const calls = [];\
+        PB.source = { lookupFlags: (list) => {\
+          calls.push(list.slice());\
+          const flags = {};\
+          list.forEach((address) => { const key = address.toLowerCase(); if (key in input.known) flags[key] = input.known[key]; });\
+          return Promise.resolve({ flags, pending: 0, state: 'off', reason: '' });\
+        } };\
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\
+        (async () => {\
+          PB.data.wantFlags(input.first);\
+          await wait(250);\
+          const first = { calls: calls.length, asked: calls[0], flags: Array.from(PB.flags.entries()), unknown: PB.data.unknownFlags() };\
+          PB.data.wantFlags(input.first);\
+          await wait(250);\
+          const again = calls.length;\
+          PB.data.wantFlags(input.many);\
+          await wait(500);\
+          const sizes = calls.slice(1).map((list) => list.length);\
+          PB.meta.snapshot = true;\
+          PB.data.wantFlags(input.late);\
+          await wait(250);\
+          output({ first, again, sizes, total: calls.length, unknown: PB.data.unknownFlags().length, state: PB.flagInfo.state });\
+        })();";
+    let many: Vec<String> = (1..=320).map(|number| format!("0x{number:040x}")).collect();
+    let payload = json!({"first": [ME, ME2, OTHER, STRANGER], "known": {ME: 1, ME2: 0, OTHER: 2}, "many": many, "late": [OTHER2]});
+    let Some(found) = run_node(&page(body), &payload) else {
+        return;
+    };
+    // 问了一次, 存着的三种标记都拿到了; 没有标记的那个还算"待查"
+    assert_eq!(found["first"], json!({"calls": 1, "asked": [ME, ME2, OTHER, STRANGER], "flags": [[ME, 1], [ME2, 0], [OTHER, 2]], "unknown": [STRANGER]}));
+    // 同样的地址再出现, 不重复去问(服务不会自己去查, 再问也是同样的回答); 一次太多就分批问完
+    assert_eq!((&found["again"], &found["sizes"]), (&json!(1), &json!([300, 20])));
+    // 快照是离线文件, 没有服务可问
+    assert_eq!((&found["total"], &found["unknown"], &found["state"]), (&json!(3), &json!(322), &json!("off")));
+}
+
+/// "API 用户怎么查"的引导里, 让用户复制到 predict.fun 页面的控制台去运行的那段查询代码(原文)。
+fn check_script() -> &'static str {
+    EMBEDDED.iter().find(|(name, _)| *name == "tools/api-check.js").map(|(_, text)| *text).expect("查询代码没有打进程序里")
+}
+
+#[test]
+fn the_query_script_asks_what_the_board_itself_would_ask() {
+    let script = check_script();
+    // 问的是同一个接口、同样的两句话, 节奏也和看板服务自己查的时候一样
+    assert!(script.contains(&format!("const EP = '{GRAPHQL_URL}';")));
+    assert!(script.contains(&format!("const Q_ACC = '{ACCOUNT_QUERY}';")));
+    assert!(script.contains(&format!("const Q_API = '{API_USER_QUERY}';")));
+    assert!(script.contains(&format!("const WORKERS = {FLAG_WORKERS};")));
+    assert!(script.contains(&format!("const PAUSE_MS = {};", (FLAG_PAUSE * 1000.0) as i64)));
+    assert!(script.contains(&format!("const ATTEMPTS = {FLAG_ATTEMPTS};")));
+    assert!(script.contains(&format!("const TIMEOUT_MS = {};", (FLAG_TIMEOUT * 1000.0) as i64)));
+    assert!(script.contains("const MAX_STRIKES = 5;")); // 引导里写着"连续 5 个地址查不成就自己停下"
+    // 只有一处发请求, 不带登录信息; 除了 predict.fun 不提别的网站
+    assert_eq!(script.matches("fetch(").count(), 1);
+    assert!(script.contains("        const res = await fetch(EP, {\n          method: 'POST',\n          credentials: 'omit',"));
+    let hosts: BTreeSet<&str> = script
+        .match_indices("https://")
+        .map(|(at, _)| {
+            let rest = &script[at + "https://".len()..];
+            &rest[..rest.find(['/', '\'', '"', '`', ' ', '\n']).unwrap_or(rest.len())]
+        })
+        .collect();
+    assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["graphql.predict.fun", "predict.fun"]);
+    // 这段代码要粘贴到别的网站的页面上运行: 登录状态、钱包、本地存储一概不碰, 也不把文字当成 HTML 或代码
+    let forbidden = [
+        "cookie", "localStorage", "sessionStorage", "indexedDB", "ethereum", "wallet", "innerHTML", "outerHTML", "insertAdjacentHTML",
+        "document.write", "eval(", "Function(", "import(", "XMLHttpRequest", "WebSocket", "sendBeacon", "postMessage",
+    ];
+    for word in forbidden {
+        assert!(!script.contains(word), "{word}");
+    }
+    // 这是给人照着看的代码: 里面不能有看不见的字符(零宽字符、改变文字方向的控制符之类), 也没有制表符
+    let hidden = |c: char| c != '\n' && (c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'));
+    assert_eq!(script.chars().filter(|c| hidden(*c)).count(), 0);
+    // 留给看板填地址的位置只有一处
+    assert_eq!(script.matches("const PRESET = [/*@ADDRESSES@*/];").count(), 1);
+    assert_eq!(script.matches("/*@ADDRESSES@*/").count(), 1);
+}
+
+#[test]
+fn only_well_formed_addresses_go_into_the_query_script() {
+    let shouting = ME.to_uppercase().replacen("0X", "0x", 1); // 和 ME 是同一个地址, 只是大小写不同
+    let addresses = json!([ME, ME2, shouting, "0x12", "'); alert(1); ('", format!("{OTHER}'"), format!(" {OTHER2}"), null, 7, OTHER, ME2]);
+    let script = page(
+        "const vm = require('vm');\
+         const built = PB.data.flagScript(input.template, input.addresses);\
+         new vm.Script(input.template);\
+         new vm.Script(built.code);\
+         const preset = /const PRESET = \\[(.*)\\];/.exec(built.code)[1];\
+         const fails = (template) => { try { PB.data.flagScript(template, input.addresses); return false; } catch (error) { return true; } };\
+         output({ count: built.count, preset,\
+                  untouched: built.code.replace(preset, '/*@ADDRESSES@*/') === input.template,\
+                  empty: PB.data.flagScript(input.template, []).code === input.template.replace('/*@ADDRESSES@*/', ''),\
+                  nothing: PB.data.flagScript(input.template).count,\
+                  noSlot: fails('const PRESET = [];'), twoSlots: fails(input.template + input.template), notText: fails(null) });",
+    );
+    let Some(found) = run_node(&script, &json!({"template": check_script(), "addresses": addresses})) else {
+        return;
+    };
+    // 填进去的只有写法合法的地址, 重复的只留第一个; 别的一个字都没动, 填完还是一段能运行的代码
+    assert_eq!(found["count"], 3);
+    assert_eq!(found["preset"], format!("'{ME}', '{ME2}', '{OTHER}'"));
+    assert_eq!(found["untouched"], true);
+    assert_eq!((&found["empty"], &found["nothing"]), (&json!(true), &json!(0)));
+    assert_eq!([&found["noSlot"], &found["twoSlots"], &found["notText"]], [&json!(true); 3]);
+}
+
+#[test]
+fn what_the_query_script_exports_can_be_imported() {
+    let script = check_script();
+    let (from, to) = (script.find("// ---- 纯函数开始").unwrap(), script.find("// ---- 纯函数结束 ----").unwrap());
+    let row = |address: &str, name: &str, answer: &str, problem: &str| {
+        json!({"地址": address, "用户名": name, "API用户": answer, "主页链接": format!("https://predict.fun/zh-cn/portfolio/{address}"), "错误信息": problem})
+    };
+    let stopped = "0xf6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6";
+    let rows = json!([
+        row(ME, "阿猫", "是", ""),
+        row(ME2, "=HYPERLINK(\"https://example.invalid\")", "否", ""), // 像公式的用户名
+        row(OTHER, "名字里有,逗号 和 \"引号\"\r\n还换了行", "是", ""),
+        row(OTHER2, "", "未找到", "接口没有返回这个地址的账户"),
+        row(STRANGER, "", "错误", "HTTP 403: 请求失败"),
+        row(stopped, "", "已停止", ""),
+        row("不是地址", "", "格式错误", "应当是 0x 开头、共 42 位的地址"),
+    ]);
+    let pasted = format!("{ME}\n{ME2}, {ME}；{OTHER}|x  \n\n{}", ME2.to_uppercase());
+    let body = "const parts = new Function(input.pure + '; return { splitAddresses, toCsv, COLS, ADDR_RE, ANSWERS };')();\
+                const csv = parts.toCsv(input.rows);\
+                output({ lines: csv.split('\\r\\n').length, bom: csv.charCodeAt(0) === 0xFEFF, formula: csv.includes(input.quoted),\
+                         parsed: PB.data.parseFlags(csv), split: parts.splitAddresses(input.pasted), blank: parts.splitAddresses(' \\n '),\
+                         columns: parts.COLS, answers: parts.ANSWERS, strict: [input.rows[0]['地址'], '0x12', ' ' + input.rows[0]['地址']].map((text) => parts.ADDR_RE.test(text)) });";
+    let Some(found) = run_node(&page(body), &json!({"pure": &script[from..to], "rows": rows, "pasted": pasted, "quoted": "\"'=HYPERLINK(\"\"https://example.invalid\"\")\""})) else {
+        return;
+    };
+    // 一行一个地址(用户名里的换行不会把一行拆成两行), 外加表头
+    assert_eq!((&found["lines"], &found["bom"], &found["formula"]), (&json!(8), &json!(true), &json!(true)));
+    // 查到的三种结果都收下; 出错的、中途停下的算"没查出来"; 写错的地址才算没看懂
+    assert_eq!(found["parsed"], json!({"results": {ME: true, ME2: false, OTHER: true, OTHER2: null}, "skipped": 1, "unanswered": 2}));
+    assert_eq!(found["split"], json!([ME, ME2, OTHER, "x"]));
+    assert_eq!(found["blank"], json!([]));
+    assert_eq!(found["columns"], json!(["地址", "用户名", "API用户", "主页链接", "错误信息"]));
+    assert_eq!(found["answers"], json!(["是", "否", "未找到"]));
+    assert_eq!(found["strict"], json!([true, false, false]));
 }
 
 /// 两个结果是不是一回事: 数字允许差在第 6 位小数以后。

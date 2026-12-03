@@ -290,7 +290,12 @@
     PB.data.wantNames(slice.map(function (item) { return item.address; }));
     PB.clear(holder);
     if (!rows.length) {
-      holder.appendChild(ui.empty('没有符合条件的对手', state.filter === 'api' || state.filter === 'human' ? '这个筛选只认已经查明标记的地址; 标记查不了的时候, 可以到右上角"设置"里导入。' : '换个筛选条件或清空搜索再试试。'));
+      var byFlag = state.filter === 'api' || state.filter === 'human', guide = null;
+      if (byFlag) {
+        guide = h('button', { class: 'btn', type: 'button' }, '怎么查 API 用户?');
+        guide.addEventListener('click', function () { PB.openFlagGuide(); });
+      }
+      holder.appendChild(ui.empty('没有符合条件的对手', byFlag ? '这个筛选只认已经查明标记的地址。标记自动查不了的时候, 可以照引导自己查了再导入。' : '换个筛选条件或清空搜索再试试。', guide));
       return;
     }
     holder.appendChild(ui.table({
@@ -352,7 +357,7 @@
       ['成交额', '它和这个对手之间成交的金额。全部对手加起来就是它自己的成交额(买入 + 卖出)。'],
       ['输赢', '按这一轮的结算结果算: 买入的那部分 = 份数 × 兑付 − 花的钱, 卖出的那部分 = 收的钱 − 份数 × 兑付。两方之间是零和的, 它赚的就是对方亏的。'],
       ['和净盈亏的关系', '对所有对手的输赢加起来, 再扣掉它付的手续费、加上它拿的返佣, 就是它在这些轮次里的净盈亏。以份额收付的手续费和返佣在这里要按结算价折算, 所以用排行榜里的"手续费""返佣"两列(按成交价折算)去加减, 会差一点。'],
-      ['API 用户', '在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序。这个标记来自 predict.fun 网站, 查不到的时候显示为未知。'],
+      ['API 用户', '在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序。这个标记来自 predict.fun 网站, 查不到的时候显示为未知; 右上角"设置"里有一步一步自己查的引导。'],
       ['范围', '只包含已经结算的轮次。正在进行的这一轮, 可以在"实时监控"的成交动态里看每一笔的对手。']
     ]));
   }

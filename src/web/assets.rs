@@ -15,6 +15,7 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/board.js", include_str!("../../web/js/board.js")),
     ("js/charts.js", include_str!("../../web/js/charts.js")),
     ("js/data.js", include_str!("../../web/js/data.js")),
+    ("js/guide.js", include_str!("../../web/js/guide.js")),
     ("js/inflate.js", include_str!("../../web/js/inflate.js")),
     ("js/live.js", include_str!("../../web/js/live.js")),
     ("js/rounds.js", include_str!("../../web/js/rounds.js")),
@@ -23,6 +24,8 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/util.js", include_str!("../../web/js/util.js")),
     ("js/versus.js", include_str!("../../web/js/versus.js")),
     ("js/watch.js", include_str!("../../web/js/watch.js")),
+    // 不是看板自己运行的脚本: "API 用户怎么查"的引导里, 让用户复制到 predict.fun 页面的控制台去运行的查询代码
+    ("tools/api-check.js", include_str!("../../web/tools/api-check.js")),
 ];
 
 /// 按扩展名决定 Content-Type; 不认识的扩展名返回 None。

@@ -50,6 +50,11 @@ fn page_and_assets() {
         let expected = if name.ends_with(".css") { "text/css" } else { "text/javascript" };
         assert!(reply.header("Content-Type").is_some_and(|kind| kind.starts_with(expected)), "{name}");
     }
+    // 引导里让用户复制的查询代码: 页面不引用它(不在看板里运行), 要的时候当文本取
+    assert!(assets.contains(&"js/guide.js".to_string()) && !assets.iter().any(|name| name.starts_with("tools/")));
+    let script = board.get("/tools/api-check.js");
+    assert_eq!((script.status, script.header("Content-Type")), (200, Some("text/javascript; charset=utf-8")));
+    assert!(script.text().contains("const PRESET = [/*@ADDRESSES@*/];"));
     // HEAD 只有应答头: 后面要是跟着应答体, send() 会当成多出来的字节报错
     let head = board.ask("HEAD", "/").send();
     assert_eq!((head.status, head.body.len()), (200, 0));

@@ -209,6 +209,9 @@ textarea.input { height: auto; padding: 8px 10px; width: 100%; resize: vertical;
   font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--surface-2); color: var(--text-2);
 }
 .tag.api { background: var(--text); color: var(--surface); letter-spacing: 0.02em; }
+button.tag { border: 0; cursor: pointer; }
+button.tag.ask { color: var(--accent); }
+button.tag.ask:hover { text-decoration: underline; }
 .mini { display: inline-block; width: 64px; height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; vertical-align: middle; }
 .mini i { display: block; height: 100%; border-radius: 4px; }
 :where(.mini i) { background: var(--accent); }
@@ -427,6 +430,30 @@ details.help dl { display: grid; grid-template-columns: max-content 1fr; gap: 4p
 details.help dt { color: var(--text); white-space: nowrap; }
 details.help dd { margin: 0; }
 .note { color: var(--text-2); font-size: 12px; }
+
+/* ---------- 分步引导("API 用户怎么查") ---------- */
+.guide .lead { color: var(--text-2); font-size: 13px; }
+.guide .note { margin-top: 6px; }
+.steps { list-style: none; margin: 14px 0 12px; padding: 0; counter-reset: step; display: grid; gap: 16px; }
+.steps > li { counter-increment: step; position: relative; padding-left: 38px; min-width: 0; }
+.steps > li::before {
+  content: counter(step); position: absolute; left: 0; top: 0; width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: #fff; font-size: 13px; font-weight: 600;
+  display: flex; align-items: center; justify-content: center;
+}
+.steps h3 { font-size: 14px; font-weight: 650; padding-top: 3px; margin-bottom: 4px; }
+.steps p { color: var(--text-2); font-size: 13px; margin: 4px 0; }
+.steps .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.steps p.done { color: var(--text); font-weight: 600; }
+.steps p.done:empty { display: none; }
+.steps p.done.bad { color: var(--red-text); }
+.steps kbd { margin: 0 1px; }
+.guide details.help { margin-top: 6px; }
+.guide details.help ul { margin: 6px 0 0; padding-left: 18px; }
+.guide details.help li { margin: 2px 0; }
+textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; margin-top: 8px; }
+.faq p { margin-top: 8px; }
+.faq b { color: var(--text); font-weight: 600; margin-right: 6px; }
 .inline-edit { border: 1px solid transparent; background: none; border-radius: 6px; padding: 2px 6px; width: 100%; min-width: 96px; text-overflow: ellipsis; }
 .inline-edit::placeholder { color: var(--axis); }
 .tbl td.wide { min-width: 200px; width: 22%; }

@@ -59,7 +59,10 @@
     if (!full) return null;
     if (flag === 0) return h('span', { class: 'tag', title: '查过了: 这个账户没有开通程序化下单' }, '非 API 用户');
     if (flag === 2) return h('span', { class: 'tag', title: 'Predict 上查不到这个地址对应的账户' }, 'API 用户: 查不到账户');
-    return h('span', { class: 'tag', title: '还没有查到这个地址是不是 API 用户。查不了的原因和导入办法见右上角"设置"' }, 'API 用户: 未知');
+    if (PB.meta.snapshot || !PB.openFlagGuide) return h('span', { class: 'tag', title: '还没有查到这个地址是不是 API 用户' }, 'API 用户: 未知');
+    var unknown = h('button', { class: 'tag ask', type: 'button', title: '还没有查到这个地址是不是 API 用户。点一下看怎么查' }, 'API 用户: 未知 · 怎么查?');
+    unknown.addEventListener('click', function (event) { event.preventDefault(); event.stopPropagation(); PB.openFlagGuide(); });
+    return unknown;
   };
 
   // 地址: 有标签/昵称时显示名字 + 缩写地址, 没有就只显示缩写地址; 是 API 用户的后面带一个"API"

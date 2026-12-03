@@ -44,7 +44,14 @@
         return request('/api/' + name + (query ? '?' + query : ''));
       },
       lookupFlags: function (list) { return post('/api/flags', { addresses: list }); },
-      saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); }
+      saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); },
+      // 在 predict.fun 页面上手动查"是不是 API 用户"用的那段代码(原文; 引导里把待查的地址填进去再给用户复制)
+      checkScript: function () {
+        return fetch('/tools/api-check.js', { cache: 'no-cache' }).then(function (response) {
+          if (!response.ok) throw new Error('取不到查询代码(' + response.status + ')');
+          return response.text();
+        }, function () { throw new Error('连不上看板服务, 它还在运行吗?'); });
+      }
     };
   }
 
@@ -106,7 +113,8 @@
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
-      saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); }
+      saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); },
+      checkScript: function () { return Promise.reject(new Error('快照是离线文件, 里面没有带查询代码。请运行 predict web。')); }
     };
   }
 
@@ -358,7 +366,8 @@
   // ---------- 是不是 API 用户 ----------
   // PB.flags: 小写地址 -> 1 是 API 用户 / 0 不是 / 2 平台上查不到这个账户; 没查过的地址不在里面。
   // 标记来自 predict.fun 网站自己的接口: 先由看板服务慢慢查; 它被网站拒绝时, 改由这个页面自己去问;
-  // 还是不行, 就只能把在 predict.fun 页面上查到的结果导入进来(右上角"设置")。
+  // 还是不行, 就只能把在 predict.fun 页面上查到的结果导入进来(右上角"设置"里有分步引导)。
+  // 自动查询没开(--no-api-check、只读缓存)时, 页面仍然会问看板服务: 它不去网站查, 只回答已经存着的标记。
   PB.flags = new Map();
   PB.flagInfo = { state: 'off', reason: '', browser: '', known: 0 };
   var ACCOUNT_QUERY = 'query GetPredictAccount($address: Address!) { account(address: $address) { address name } }';
@@ -410,7 +419,8 @@
       flagWanted.delete(key);
       flagWanted.set(key, address);
       if (flagWanted.size > 3000) flagWanted.delete(flagWanted.keys().next().value);
-      if (!PB.meta.apiCheck || flagAsked.has(key)) return;
+      // 自动查询没开的时候也要问看板服务: 它不会去 predict.fun 查, 但以前查到的、导入过的结果都存在它那里
+      if (PB.meta.snapshot || flagAsked.has(key)) return;
       flagAsked.add(key);
       flagWaiting.set(key, address);
       added = true;
@@ -421,7 +431,8 @@
     flagTimer = null;
     if (flagBusy || browser.busy || !flagWaiting.size) return;
     flagBusy = true;
-    PB.source.lookupFlags(Array.from(flagWaiting.values()).slice(-300)).then(function (reply) {
+    var asking = Array.from(flagWaiting.keys()).slice(-300);
+    PB.source.lookupFlags(asking.map(function (key) { return flagWaiting.get(key); })).then(function (reply) {
       flagBusy = false;
       var before = PB.flagInfo.state;
       PB.flagInfo.state = reply.state;
@@ -431,7 +442,11 @@
       if (!flagWaiting.size) return;
       if (reply.state === 'blocked') browserLookup();
       else if (reply.state === 'ok' && reply.pending) scheduleFlags(2500);
-      else forgetWaiting();                      // 这些暂时查不了, 以后页面再问到时重试
+      else if (reply.state === 'off') {
+        // 自动查询没开: 看板服务只回答它已经知道的。问过的地址, 这次打开页面期间不再问(之后导入的结果会直接记到页面里)
+        asking.forEach(function (key) { flagWaiting.delete(key); });
+        if (flagWaiting.size) scheduleFlags(80);
+      } else forgetWaiting();                    // 这些暂时查不了, 以后页面再问到时重试
     }, function () { flagBusy = false; scheduleFlags(15000); });
   }
 
@@ -541,22 +556,28 @@
     });
   }
 
-  // 导入在别处查到的结果。认三种写法: predict.fun 页面脚本导出的 CSV(表头里有"地址"和"API用户"两列);
-  // 每行一个"地址 是/否"; JSON(地址 -> true/false, 或 [{address, isApiUser}])。返回 { results, skipped }。
+  // 导入在别处查到的结果。认三种写法: predict.fun 页面上那段查询代码导出的 CSV(表头里有"地址"和"API用户"两列);
+  // 每行一个"地址 是/否"; JSON(地址 -> true/false, 或 [{address, isApiUser}])。
+  // 返回 { results, skipped, unanswered }: skipped 是没看懂的行数; unanswered 是地址没问题、但那一次没查出结果的
+  // (查询代码把出错、中途停下的也列在 CSV 里), 这些不算写错, 回去再查一次就行。
+  var NO_ANSWER = {};
   data.parseFlags = function (text) {
-    var results = {}, skipped = 0;
+    var results = {}, skipped = 0, unanswered = 0;
     function verdict(value) {
       if (value === true || value === false || value === null) return value;
       var word = String(value == null ? '' : value).trim().toLowerCase();
       if (['是', 'yes', 'y', 'true', '1', 'api'].indexOf(word) >= 0) return true;
       if (['否', '不是', 'no', 'n', 'false', '0'].indexOf(word) >= 0) return false;
       if (['未找到', '查不到', 'null', 'none'].indexOf(word) >= 0) return null;
+      if (['错误', '已停止', '未知', '等待查询', '查询中', 'error', 'unknown'].indexOf(word) >= 0) return NO_ANSWER;
       return undefined;
     }
     function put(address, value) {
       address = String(address == null ? '' : address).trim().replace(/^'/, '');
       var answer = verdict(value);
-      if (PB.isAddress(address) && answer !== undefined) results[address] = answer; else skipped++;
+      if (!PB.isAddress(address) || answer === undefined) skipped++;
+      else if (answer === NO_ANSWER) unanswered++;
+      else results[address] = answer;
     }
     text = String(text || '').replace(/^\uFEFF/, '').trim();
     if (/^[\[{]/.test(text)) {
@@ -564,7 +585,7 @@
         var parsed = JSON.parse(text);
         if (Array.isArray(parsed)) parsed.forEach(function (item) { if (item) put(item.address || item['地址'], 'isApiUser' in item ? item.isApiUser : 'api' in item ? item.api : item['API用户']); });
         else Object.keys(parsed).forEach(function (key) { put(key, parsed[key]); });
-        return { results: results, skipped: skipped };
+        return { results: results, skipped: skipped, unanswered: unanswered };
       } catch (error) { /* 不是 JSON, 按文本处理 */ }
     }
     function cells(line) {
@@ -596,7 +617,22 @@
       if (addressAt >= 0) put(row[addressAt], row[flagAt]);
       else put(row[0], row[row.length - 1]);
     });
-    return { results: results, skipped: skipped };
+    return { results: results, skipped: skipped, unanswered: unanswered };
+  };
+
+  // 在 predict.fun 页面上手动查用的代码: 把待查的地址填进查询代码里留好的位置, 得到可以直接粘贴到控制台的一段。
+  // 这段文字是要当代码运行的, 所以只放写法合法的地址(0x + 40 位十六进制), 别的一律不放; 重复的只留第一个。
+  var SCRIPT_SLOT = '/*@ADDRESSES@*/';
+  data.flagScript = function (template, addresses) {
+    if (typeof template !== 'string' || template.split(SCRIPT_SLOT).length !== 2) throw new Error('查询代码不完整, 请刷新页面再试');
+    var seen = new Set(), list = [];
+    (addresses || []).forEach(function (address) {
+      var written = String(address), key = written.toLowerCase();
+      if (!PB.isAddress(written) || seen.has(key)) return;
+      seen.add(key);
+      list.push("'" + written + "'");
+    });
+    return { code: template.replace(SCRIPT_SLOT, function () { return list.join(', '); }), count: list.length };
   };
   data.importFlags = function (results) {
     var keys = Object.keys(results), chunks = [];
