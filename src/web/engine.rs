@@ -6,16 +6,18 @@ use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use jiff::civil::Date;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cache::{decode_stats, find_records, Cache, RawRound};
 use crate::clock::{shift_date, Zone};
 use crate::error::Res;
-use crate::py;
+use crate::py::{self, dumps, dumps_into, Json};
 use crate::rank::day_slots;
 use crate::rounds::{add_record, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
-use super::{gunzip, gz_json, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, ROUND_FIELDS, SMART_COUNT};
+use super::{gunzip, gzip, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, ROUND_FIELDS, SMART_COUNT};
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
 pub type Stamp = (i64, String, i64);
@@ -109,23 +111,101 @@ impl DayBoard {
         Ok(())
     }
 
-    /// 排行榜的全部行, 按净盈亏从高到低; 盈亏相同时成交额大的在前(与命令行的排名一致)。
-    pub fn rows(&self) -> Vec<Value> {
+    /// 排行榜的全部行: (地址原来的写法, 各项合计), 按净盈亏从高到低; 盈亏相同时成交额大的在前(与命令行的排名一致)。
+    fn ranked(&self) -> Vec<(&str, &Vec<i64>)> {
         let mut order: Vec<(&String, &Vec<i64>)> = self.totals.iter().collect();
         let volume = |total: &[i64]| total[s::BUY_A] + total[s::SELL_A] + total[s::BUY_B] + total[s::SELL_B];
         order.sort_by(|(left_key, left), (right_key, right)| {
             (Reverse(left[s::PNL]), Reverse(volume(left)), left_key).cmp(&(Reverse(right[s::PNL]), Reverse(volume(right)), right_key))
         });
-        order
+        order.into_iter().map(|(key, total)| (self.spelling.get(key).map(String::as_str).unwrap_or(key.as_str()), total)).collect()
+    }
+
+    /// 排行榜的全部行, 每行是 [地址, 各项合计...]。
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<Value> {
+        self.ranked()
             .into_iter()
-            .map(|(key, total)| {
+            .map(|(address, total)| {
                 let mut row = Vec::with_capacity(total.len() + 1);
-                row.push(Value::from(self.spelling.get(key).map(String::as_str).unwrap_or(key.as_str())));
+                row.push(Value::from(address));
                 row.extend(total.iter().map(|value| Value::from(*value)));
                 Value::Array(row)
             })
             .collect()
     }
+
+    /// 排行榜的全部行写成一行 JSON, 接到 `out` 后面。
+    ///
+    /// 一天有一万多个地址、几十万个数: 先展开成一棵 JSON 树再写要多占几十 MB, 而这一天每新结算一轮都要重写一遍,
+    /// 所以这里一个数一个数直接写。写出来的和把 `rows()` 整个交给 `dumps` 一个字不差(有测试盯着)。
+    pub fn write_rows(&self, out: &mut String) {
+        out.push('[');
+        for (position, (address, total)) in self.ranked().into_iter().enumerate() {
+            if position > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            dumps_into(out, &Value::from(address), Json::COMPACT);
+            for value in total {
+                out.push(',');
+                dumps_into(out, &Value::from(*value), Json::COMPACT);
+            }
+            out.push(']');
+        }
+        out.push(']');
+    }
+}
+
+/// 一天的汇总里, 排行榜的一行只取三样: 地址、净盈亏、参与轮数; 别的格子跳过不读。
+struct SlimRow {
+    address: Option<String>,
+    pnl: i64,
+    rounds: i64,
+}
+
+impl<'de> Deserialize<'de> for SlimRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Cells;
+        impl<'de> Visitor<'de> for Cells {
+            type Value = SlimRow;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("排行榜的一行")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<SlimRow, A::Error> {
+                let (pnl_at, rounds_at) = (1 + s::PNL, 1 + s::ROUNDS);
+                let mut row = SlimRow { address: None, pnl: 0, rounds: 0 };
+                let mut index = 0;
+                loop {
+                    if index == 0 || index == pnl_at || index == rounds_at {
+                        let Some(cell) = cells.next_element::<Value>()? else {
+                            break;
+                        };
+                        match (index, cell) {
+                            (0, Value::String(address)) => row.address = Some(address),
+                            (0, _) => {}
+                            (_, cell) if index == pnl_at => row.pnl = cell.as_i64().unwrap_or(0),
+                            (_, cell) => row.rounds = cell.as_i64().unwrap_or(0),
+                        }
+                    } else if cells.next_element::<IgnoredAny>()?.is_none() {
+                        break;
+                    }
+                    index += 1;
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_seq(Cells)
+    }
+}
+
+/// 一天的汇总(render_day 写出来的那份 JSON)里只读排行榜那一部分。
+#[derive(Deserialize)]
+struct SlimDay {
+    #[serde(default)]
+    rows: Vec<SlimRow>,
 }
 
 /// 一个地址在某一天的逐轮记录, 以及已经查过哪些轮次(新结算的轮次只需要补查)。
@@ -388,30 +468,41 @@ impl Engine {
     }
 
     fn render_day(&self, day: Date, slots: &[i64], board: &DayBoard, signature: &str) -> Vec<u8> {
-        gz_json(
-            &json!({
-                "date": day.to_string(),
-                "signature": signature,
-                "utcOffset": self.utc_offset(day),
-                "interval": self.interval,
-                "first": slots[0],
-                "slots": slots.len(),
-                "settled": board.rounds.len(),
-                "missing": board.missing.iter().collect::<Vec<_>>(),
-                "complete": board.stamps.len() == slots.len(),
-                "roundFields": ROUND_FIELDS,
-                "rounds": board.rounds.values().collect::<Vec<_>>(),
-                "fields": row_fields(),
-                "rows": board.rows(),
-            }),
-            5,
-        )
+        let head = json!({
+            "date": day.to_string(),
+            "signature": signature,
+            "utcOffset": self.utc_offset(day),
+            "interval": self.interval,
+            "first": slots[0],
+            "slots": slots.len(),
+            "settled": board.rounds.len(),
+            "missing": board.missing.iter().collect::<Vec<_>>(),
+            "complete": board.stamps.len() == slots.len(),
+            "roundFields": ROUND_FIELDS,
+            "rounds": board.rounds.values().collect::<Vec<_>>(),
+            "fields": row_fields(),
+        });
+        // 最后一个键 "rows" 是每个地址一行的排行榜, 也是最大的一块: 不放进上面那棵树, 直接写成文本接在后面
+        let mut text = dumps(&head, Json::COMPACT);
+        text.pop(); // 去掉结尾的 "}", 接着写
+        text.push_str(",\"rows\":");
+        board.write_rows(&mut text);
+        text.push('}');
+        gzip(text.as_bytes(), 5)
     }
 
     pub fn day_data(&self, day: Date) -> Out<Value> {
         let (_, payload) = self.day_payload(day)?;
         let raw = gunzip(&payload).map_err(Fail::internal)?;
         serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))
+    }
+
+    /// 某一天排行榜每一行的 (地址, 净盈亏, 参与轮数)。和从 day_data 里读出来的一样, 只是不把整份汇总展开成一棵树。
+    fn day_slim_rows(&self, day: Date) -> Out<Vec<SlimRow>> {
+        let (_, payload) = self.day_payload(day)?;
+        let raw = gunzip(&payload).map_err(Fail::internal)?;
+        let slim: SlimDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        Ok(slim.rows)
     }
 
     // -- 地址明细 ----------------------------------------------------------- //
@@ -558,22 +649,19 @@ impl Engine {
             return Ok(cached.clone());
         }
         let mut merged: IndexMap<String, (String, i64, i64)> = IndexMap::new();
-        let (pnl_at, rounds_at) = (1 + s::PNL, 1 + s::ROUNDS);
         for day in days {
-            let data = self.day_data(*day)?;
-            for row in data["rows"].as_array().map(Vec::as_slice).unwrap_or_default() {
-                let Some(address) = row[0].as_str() else {
+            for row in self.day_slim_rows(*day)? {
+                let Some(address) = row.address else {
                     continue;
                 };
-                let (pnl, rounds) = (row[pnl_at].as_i64().unwrap_or(0), row[rounds_at].as_i64().unwrap_or(0));
                 match merged.entry(address.to_lowercase()) {
                     indexmap::map::Entry::Occupied(mut entry) => {
                         let current = entry.get_mut();
-                        current.1 += pnl;
-                        current.2 += rounds;
+                        current.1 += row.pnl;
+                        current.2 += row.rounds;
                     }
                     indexmap::map::Entry::Vacant(entry) => {
-                        entry.insert((address.to_string(), pnl, rounds));
+                        entry.insert((address, row.pnl, row.rounds));
                     }
                 }
             }
@@ -595,7 +683,7 @@ impl Engine {
         Ok(result)
     }
 
-    /// "聪明钱": 最近三天合计盈利最多的地址。
+    /// "聪明钱": 这几天合计盈利最多、又至少参与了 3 轮的地址。
     pub fn smart_addresses(&self, days: &[Date]) -> Out<Arc<Vec<Value>>> {
         self.top_addresses(days, SMART_COUNT, 3)
     }

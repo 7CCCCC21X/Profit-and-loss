@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 
-use crate::client::{paginate, Query, PAGE_SIZE};
+use crate::client::{paginate, parse_item, Query, PAGE_SIZE};
 use crate::dec::Dec;
 use crate::error::{Error, Res};
 use crate::ledger::{from_wei, makers_complete, outcome_payouts, taker_notional, Market};
@@ -102,11 +103,15 @@ impl LiveRound {
 
     /// 把一批成交按时间先后记下来(`fresh` 是接口的顺序: 新的在前)。
     ///
+    /// 每一条给的是原文, 记到哪一条才解析哪一条: 看板在一轮中途启动时, 第一次要把这一轮已有的几千笔
+    /// 成交全部拿来, 都先解析好的话要占上百 MB(原文只有十几 MB)。
+    ///
     /// 遇到挂单明细还没写全的就停在那里, 它和比它新的都留给下一次(顺序不能乱); 一笔成交等了
     /// LIVE_PATIENCE 秒还是那样, 就照现在的样子记。
-    pub fn absorb(&mut self, fresh: &[Value], now: f64) -> Res<()> {
+    pub fn absorb(&mut self, fresh: &[Box<RawValue>], now: f64) -> Res<()> {
         let mut stalled = None;
-        for event in fresh.iter().rev() {
+        for raw in fresh.iter().rev() {
+            let event = &parse_item(raw)?;
             if self.book.has(event) {
                 continue;
             }
@@ -293,16 +298,17 @@ impl LiveTracker {
         if primed && last_ms != 0 {
             query.set("executedAfter", last_ms - 2000); // 往回多要两秒, 重复的会被去掉
         }
-        let fresh: Vec<Value> = paginate(self.api.as_ref(), "/orders/matches", query, PAGE_SIZE).collect::<Result<_, _>>()?;
+        let fresh: Vec<Box<RawValue>> =
+            paginate(self.api.as_ref(), "/orders/matches", query, PAGE_SIZE).raw().collect::<Result<_, _>>()?;
         let mut tracks = locked(&self.tracks);
         let Some(target) = tracks.slot(slot) else {
             return Ok(());
         };
         target.absorb(&fresh, self.engine.now())?;
         if let Some(newest) = fresh.first() {
-            let snapshot = Market::slim(&newest["market"]);
+            let snapshot = Market::slim(&parse_item(newest)?["market"]);
             if target.book.market.as_ref().is_none_or(|known| py::equal(&snapshot.id, &known.id)) {
-                target.book.market = Some(snapshot); // 用最新的市场快照(是否已结算以它为准)
+                target.book.market = Some(Arc::new(snapshot)); // 用最新的市场快照(是否已结算以它为准)
             }
         }
         target.primed = true;
@@ -407,7 +413,7 @@ impl LiveTracker {
 
 fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: bool) -> Res<Map<String, Value>> {
     let book = &target.book;
-    let market = book.market.as_ref();
+    let market = book.market.as_deref();
     let payouts = market.and_then(outcome_payouts);
     let field = |pick: fn(&Market) -> &Value| market.map(pick).cloned().unwrap_or(Value::Null);
     let info = json!({

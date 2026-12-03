@@ -179,7 +179,7 @@ fn ledgers_and_whole_commands_match_the_python_version() {
     assert!(ledgers >= 100 && runs >= 40, "对照数据太少: {ledgers} 个账本场景, {runs} 个命令场景");
 }
 
-/// 想多核对一些时: 用生成脚本另外做一份大的对照数据, 把路径放进 PNL_CASES 再跑这个测试。
+/// 手头另有一份更大的对照数据(同样的格式)时, 把路径放进 PNL_CASES 再跑这个测试。
 #[test]
 fn extra_cases_from_a_file_if_given() {
     if let Some(path) = std::env::var_os("PNL_CASES") {

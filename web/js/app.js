@@ -135,7 +135,7 @@
       nodes.banner.appendChild(h('div', { class: 'banner' },
         h('strong', null, '离线快照'),
         '生成于 ' + fmt.dateTime(meta.generatedAt, meta.utcOffset) + ' · 包含 ' + (days.length > 1 ? days[0] + ' ~ ' + days[days.length - 1] : days[0] || '') +
-        ' · 排行榜是完整的; 逐轮明细只带了观察列表和盈亏靠前的地址 · 想看任意地址和实时监控, 请运行 predict_web.py'));
+        ' · 排行榜是完整的; 逐轮明细只带了观察列表和盈亏靠前的地址 · 想看任意地址和实时监控, 请运行 predict web'));
     } else if (!meta.online) {
       nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', null, '只读模式'),
         '没有 API Key 或用了 --offline: 只能看已经缓存的日期, 不能拉取新数据, 也没有实时监控。'));

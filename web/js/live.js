@@ -413,7 +413,7 @@
       if (!PB.meta.online || !data || data.enabled === false) {
         parts = null;
         root.appendChild(h('div', { class: 'card' }, ui.empty('这里没有实时监控',
-          PB.meta.snapshot ? '快照是离线文件。要盯正在进行的轮次, 请在电脑上运行 predict_web.py。' : '需要 API Key 才能盯正在进行的轮次: 设置 PREDICT_API_KEY 后重新启动看板。')));
+          PB.meta.snapshot ? '快照是离线文件。要盯正在进行的轮次, 请在电脑上运行 predict web。' : '需要 API Key 才能盯正在进行的轮次: 设置 PREDICT_API_KEY 后重新启动看板。')));
         return;
       }
       state.chartKey = '';

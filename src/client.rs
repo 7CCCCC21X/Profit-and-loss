@@ -3,11 +3,14 @@
 //! 和 `api.rs` 里"每个请求只发一次"的录制用客户端不同, 这里是给统计用的: 宁可多等, 也要把数据拿全。
 
 use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::api::{self, ApiError, USER_AGENT};
@@ -16,6 +19,7 @@ use crate::py::{parse_float, text_of, truthy};
 /// /orders/matches 与 /account/{address}/activity 的单页上限
 pub const PAGE_SIZE: usize = 150;
 const RETRY_STATUS: [u16; 5] = [429, 500, 502, 503, 504];
+const BAD_JSON: &str = "接口返回的不是合法 JSON";
 /// 持仓变动里会影响盈亏判断的几种事件
 pub const ACTIVITY_TYPES: [&str; 4] = ["SPLIT", "MERGE", "REFUND", "CONVERT"];
 
@@ -253,6 +257,18 @@ impl<H: Http> Http for Throttled<H> {
 pub trait Api: Sync {
     fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError>;
 
+    /// 取列表接口的一页, 里面的每一条先只留着原文(见 [`Page`])。
+    ///
+    /// 默认的做法是把 [`Api::get`] 取回来的整页再写成文本去拆(测试里假的接口都走这里);
+    /// [`PredictClient`] 直接拆接口返回的原文, 不经过整页的那棵树。
+    fn get_page(&self, path: &str, query: &Query) -> Result<Page, ApiError> {
+        let payload = self.get(path, query)?;
+        match Page::parse(payload.to_string().as_bytes()) {
+            Some((page, _)) => Ok(page),
+            None => Err(bad_json(200)),
+        }
+    }
+
     /// 到现在一共发了多少次请求(含重试; 测试里核对用)。
     #[cfg(test)]
     fn requests(&self) -> u64 {
@@ -321,6 +337,10 @@ impl PredictClient {
     }
 }
 
+fn bad_json(status: u16) -> ApiError {
+    ApiError { status, message: BAD_JSON.into(), reset: None }
+}
+
 /// 把接口的报错说成人话。
 fn error_message(status: u16, body: &[u8]) -> String {
     let detail = match parse_json(body) {
@@ -345,8 +365,11 @@ fn gunzip(body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(plain)
 }
 
-impl Api for PredictClient {
-    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+impl PredictClient {
+    /// 发一个请求, 把回答交给 `parse` 去读; 限流、出错、回答读不出来时等一等再试。
+    ///
+    /// `parse` 给出 (读出来的结果, 接口有没有明说失败); 回答不是合法的 JSON 时给 `None`。
+    fn fetch<T>(&self, path: &str, query: &Query, parse: impl Fn(&[u8]) -> Option<(T, bool)>) -> Result<T, ApiError> {
         let encoded = query.encode();
         let mut url = format!("{}/v1{path}", self.base_url);
         if !encoded.is_empty() {
@@ -394,14 +417,14 @@ impl Api for PredictClient {
                 }
             }
             if reply.status == 200 {
-                let Some(payload) = parse_json(&reply.body) else {
+                let Some((payload, refused)) = parse(&reply.body) else {
                     if last_attempt {
-                        return Err(fail(reply.status, "接口返回的不是合法 JSON".into()));
+                        return Err(bad_json(reply.status));
                     }
                     retry(delay, &mut delay);
                     continue;
                 };
-                if payload.get("success") == Some(&Value::Bool(false)) {
+                if refused {
                     return Err(fail(reply.status, error_message(reply.status, &reply.body)));
                 }
                 self.pace(&reply);
@@ -415,10 +438,165 @@ impl Api for PredictClient {
         }
         Err(fail(0, "请求失败".into()))
     }
+}
+
+impl Api for PredictClient {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        self.fetch(path, query, |body| {
+            let payload = parse_json(body)?;
+            let refused = payload.get("success") == Some(&Value::Bool(false));
+            Some((payload, refused))
+        })
+    }
+
+    fn get_page(&self, path: &str, query: &Query) -> Result<Page, ApiError> {
+        self.fetch(path, query, Page::parse)
+    }
 
     #[cfg(test)]
     fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// 列表接口的一页
+// --------------------------------------------------------------------------- //
+/// 列表接口的一页: 里面的每一条只留着原文, 轮到它的时候才解析([`Pages`] 一条一条往外给)。
+///
+/// 成交记录每条都带着一份很大的 market 对象: 一页 150 条, 原文约 700 KB, 整页解析成 JSON 树要占近 5 MB。
+/// 只留原文, 用一条解析一条, 同时拉 8 轮也只是几 MB。
+#[derive(Debug, Default)]
+pub struct Page {
+    items: VecDeque<Box<RawValue>>,
+    /// 接口给的翻页游标, 没有就是 null
+    cursor: Value,
+}
+
+impl Page {
+    /// 从接口返回的原文里拆出一页; 第二项是接口有没有明说失败("success": false)。原文不是合法的 JSON 时给 `None`。
+    ///
+    /// "data" 里的每一条在这里只检查写法、留下原文, 其余部分和整页解析是一回事:
+    /// 最外层不是对象、"data" 不是数组, 都当作这一页没有数据; 同名的键以后一个为准。
+    fn parse(body: &[u8]) -> Option<(Page, bool)> {
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+        let outline: Outline = serde_json::from_slice(body).ok()?;
+        Some((Page { items: outline.items.0.into(), cursor: outline.cursor }, outline.refused))
+    }
+}
+
+/// 把一条的原文解析出来。
+///
+/// 整页的写法在 [`Page::parse`] 里已经检查过了, 这里还会出错的只剩极少见的情况(比如一个大得存不下的数)。
+pub fn parse_item(raw: &RawValue) -> Result<Value, ApiError> {
+    serde_json::from_str(raw.get()).map_err(|_| bad_json(200))
+}
+
+/// 一页的骨架。
+#[derive(Default)]
+struct Outline {
+    items: Items,
+    cursor: Value,
+    refused: bool,
+}
+
+/// "data" 数组里每一条的原文。
+#[derive(Default)]
+struct Items(Vec<Box<RawValue>>);
+
+/// 本该是对象或数组的地方写的是数字、字符串、布尔值或 null: 当作什么都没有。
+macro_rules! scalars_mean_nothing {
+    () => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+    };
+}
+
+impl<'de> Deserialize<'de> for Outline {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Outline, D::Error> {
+        struct Top;
+
+        impl<'de> Visitor<'de> for Top {
+            type Value = Outline;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("一段 JSON")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Outline, A::Error> {
+                let mut outline = Outline::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "data" => outline.items = map.next_value()?,
+                        "cursor" => outline.cursor = map.next_value()?,
+                        "success" => outline.refused = map.next_value::<Value>()? == Value::Bool(false),
+                        _ => drop(map.next_value::<Value>()?),
+                    }
+                }
+                Ok(outline)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Outline, A::Error> {
+                while seq.next_element::<Value>()?.is_some() {}
+                Ok(Outline::default())
+            }
+
+            scalars_mean_nothing!();
+        }
+
+        deserializer.deserialize_any(Top)
+    }
+}
+
+impl<'de> Deserialize<'de> for Items {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Items, D::Error> {
+        struct List;
+
+        impl<'de> Visitor<'de> for List {
+            type Value = Items;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("一段 JSON")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Items, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Items(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Items, A::Error> {
+                while map.next_entry::<String, Value>()?.is_some() {}
+                Ok(Items::default())
+            }
+
+            scalars_mean_nothing!();
+        }
+
+        deserializer.deserialize_any(List)
     }
 }
 
@@ -431,7 +609,8 @@ pub struct Pages<'a> {
     query: Query,
     seen_cursors: HashSet<String>,
     page: usize,
-    items: VecDeque<Value>,
+    /// 这一页里还没给出去的, 都还是原文
+    items: VecDeque<Box<RawValue>>,
     /// 这一页给完之后要做的事: 继续拿下一页 / 结束 / 报错
     next: Next,
     on_page: Option<OnPage<'a>>,
@@ -462,12 +641,15 @@ impl<'a> Pages<'a> {
         self.on_page = Some(Box::new(callback));
         self
     }
-}
 
-impl Iterator for Pages<'_> {
-    type Item = Result<Value, ApiError>;
+    /// 不解析, 一条一条给原文。要把很多条先攒起来再处理时用: 原文比解析出来的树小得多,
+    /// 处理到哪一条再用 [`parse_item`] 解析哪一条。
+    pub fn raw(self) -> RawPages<'a> {
+        RawPages(self)
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    /// 下一条的原文; 这一页给完了就去拿下一页。
+    fn next_raw(&mut self) -> Option<Result<Box<RawValue>, ApiError>> {
         loop {
             if let Some(item) = self.items.pop_front() {
                 return Some(Ok(item));
@@ -477,21 +659,17 @@ impl Iterator for Pages<'_> {
                 Next::Fail(err) => return Some(Err(err)),
                 Next::Fetch => {}
             }
-            let mut payload = match self.api.get(&self.path, &self.query) {
-                Ok(payload) => payload,
+            let page = match self.api.get_page(&self.path, &self.query) {
+                Ok(page) => page,
                 Err(err) => return Some(Err(err)),
-            };
-            let items = match payload.get_mut("data").map(Value::take) {
-                Some(Value::Array(items)) => items,
-                _ => Vec::new(),
             };
             self.page += 1;
             if let Some(callback) = self.on_page.as_mut() {
-                callback(self.page, items.len());
+                callback(self.page, page.items.len());
             }
-            let cursor = payload.get("cursor").filter(|cursor| truthy(cursor)).map(text_of);
+            let cursor = truthy(&page.cursor).then(|| text_of(&page.cursor));
             self.next = match cursor {
-                Some(cursor) if !items.is_empty() => {
+                Some(cursor) if !page.items.is_empty() => {
                     if self.seen_cursors.insert(cursor.clone()) {
                         self.query.set("after", cursor);
                         Next::Fetch
@@ -501,8 +679,36 @@ impl Iterator for Pages<'_> {
                 }
                 _ => Next::Stop,
             };
-            self.items = items.into();
+            self.items = page.items;
         }
+    }
+}
+
+impl Iterator for Pages<'_> {
+    type Item = Result<Value, ApiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self.next_raw()? {
+            Ok(raw) => parse_item(&raw),
+            Err(err) => return Some(Err(err)),
+        };
+        if item.is_err() {
+            // 这一条读不出来: 后面的也不要了
+            self.items.clear();
+            self.next = Next::Stop;
+        }
+        Some(item)
+    }
+}
+
+/// [`Pages::raw`]: 和 [`Pages`] 一样翻页, 给出的是每一条的原文。
+pub struct RawPages<'a>(Pages<'a>);
+
+impl Iterator for RawPages<'_> {
+    type Item = Result<Box<RawValue>, ApiError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next_raw()
     }
 }
 

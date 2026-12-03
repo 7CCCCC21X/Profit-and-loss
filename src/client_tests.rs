@@ -375,3 +375,187 @@ fn throttled_transport_paces_every_request() {
     assert_eq!(http.get(ORDERS_URL, &[], 5.0).unwrap_err(), "断了");
     assert_eq!(*sleeps.lock().unwrap(), vec![2.5, 2.5]);
 }
+
+// --------------------------------------------------------------------------- //
+// 一页只留原文, 一条一条解析
+// --------------------------------------------------------------------------- //
+fn raw(body: &str) -> Result<HttpReply, String> {
+    Ok(HttpReply { status: 200, headers: Vec::new(), body: body.as_bytes().to_vec() })
+}
+
+/// 整页解析的做法(改成逐条解析之前就是这样): "data" 是数组就取它, 不是就当作没有。
+fn whole_page_items(body: &str) -> Vec<Value> {
+    let mut payload: Value = serde_json::from_str(body.strip_prefix('\u{feff}').unwrap_or(body)).unwrap();
+    match payload.get_mut("data").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
+fn first_page(h: &Harness) -> Result<Vec<Value>, ApiError> {
+    collect(paginate(&h.client, "/x", Query::new(), PAGE_SIZE))
+}
+
+#[test]
+fn items_parsed_one_by_one_equal_the_whole_page_parse() {
+    let bodies = [
+        // 平常的样子: 嵌套的对象、各种数字、转义和非 ASCII 字符、记号之间的空白
+        concat!(
+            "{\"success\": true, \"cursor\": null,\n \"data\": [ {\"id\": 7, \"market\": {\"title\": \"涨\\u8dcc \\ud83d\\ude00 \\\"q\\\" \\\\\", ",
+            "\"variantData\": {\"startPrice\": 97123.45, \"x\": [1, [2, {\"y\": null}]]}}, \"amount\": \"1000000000000000000\"},\n",
+            "  2, -0.0, 1.5e3, 0.1, 18446744073709551615, -9223372036854775808, 123456789012345678901234567890, ",
+            "\"x\", \"\", null, true, false, [1, 2], [], {} ] }"
+        ),
+        "\u{feff}{\"data\":[{\"a\":1},{\"a\":2}]}",
+        "{\"data\":[]}",
+        "{\"success\":true}",
+        "{\"data\":null}",
+        "{\"data\":{\"not\":[\"a\",\"list\"]}}",
+        "{\"data\":\"text\"}",
+        "{\"data\":12}",
+        "{\"data\":false}",
+        // 同名的键以后一个为准
+        "{\"data\":[1],\"data\":[2,3]}",
+        "{\"data\":[1],\"data\":\"x\"}",
+        "{\"data\":{},\"data\":[4]}",
+        // 只认最外层的 "data"
+        "{\"other\":{\"data\":[9]},\"data\":[{\"data\":[8]}]}",
+        // 最外层不是对象
+        "[1,2,3]",
+        "[{\"data\":[1]}]",
+        "\"text\"",
+        "12.5",
+        "null",
+        "true",
+    ];
+    for body in bodies {
+        let expected = whole_page_items(body);
+        let h = harness(vec![raw(body)]);
+        assert_eq!(first_page(&h).unwrap(), expected, "{body}");
+        assert_eq!(h.client.requests(), 1, "{body}");
+        // 先拿原文、过后再解析, 也是一样的
+        let h = harness(vec![raw(body)]);
+        let mut sizes = Vec::new();
+        let texts: Vec<Box<RawValue>> = paginate(&h.client, "/x", Query::new(), PAGE_SIZE)
+            .on_page(|_, size| sizes.push(size))
+            .raw()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(texts.iter().map(|text| parse_item(text).unwrap()).collect::<Vec<_>>(), expected, "{body}");
+        assert_eq!(sizes, vec![expected.len()], "{body}");
+    }
+}
+
+#[test]
+fn the_text_of_each_item_is_kept_as_sent() {
+    let h = harness(vec![raw("{\"data\": [ {\"a\" : 1.50,\n\"b\":\"\\u6da8\"} , 2 ], \"cursor\": \"c1\"}"), raw("{\"data\":[\"three\"]}")]);
+    let texts: Vec<String> =
+        paginate(&h.client, "/x", Query::new(), PAGE_SIZE).raw().map(|text| text.unwrap().get().to_string()).collect();
+    assert_eq!(texts, vec!["{\"a\" : 1.50,\n\"b\":\"\\u6da8\"}", "2", "\"three\""]);
+    assert_eq!(h.client.requests(), 2);
+}
+
+#[test]
+fn cursor_of_a_page() {
+    // 有游标(不管写成字符串还是数字)就接着翻; 空的、0、false、null 都算到头了
+    for (cursor, after) in [("\"c1\"", Some("after=c1")), ("7", Some("after=7")), ("\"\"", None), ("0", None), ("false", None), ("null", None)] {
+        let first = format!("{{\"cursor\":{cursor},\"data\":[1]}}");
+        let h = harness(vec![raw(&first), raw("{\"data\":[2]}")]);
+        let items = first_page(&h).unwrap();
+        match after {
+            Some(after) => {
+                assert_eq!(items, vec![json!(1), json!(2)], "{cursor}");
+                assert!(h.urls()[1].ends_with(after), "{cursor}: {}", h.urls()[1]);
+            }
+            None => {
+                assert_eq!(items, vec![json!(1)], "{cursor}");
+                assert_eq!(h.client.requests(), 1, "{cursor}");
+            }
+        }
+    }
+    // 同名的键以后一个为准
+    let h = harness(vec![raw("{\"cursor\":\"c1\",\"data\":[1],\"cursor\":null}"), raw("{\"data\":[2]}")]);
+    assert_eq!(first_page(&h).unwrap(), vec![json!(1)]);
+    let h = harness(vec![raw("{\"cursor\":null,\"data\":[1],\"cursor\":\"c2\"}"), raw("{\"data\":[2]}")]);
+    assert_eq!(first_page(&h).unwrap(), vec![json!(1), json!(2)]);
+    assert!(h.urls()[1].ends_with("after=c2"));
+    // 这一页没有数据, 有游标也不翻了
+    let h = harness(vec![raw("{\"cursor\":\"c1\",\"data\":{}}"), raw("{\"data\":[2]}")]);
+    assert_eq!(first_page(&h).unwrap(), Vec::<Value>::new());
+    assert_eq!(h.client.requests(), 1);
+}
+
+#[test]
+fn a_page_the_api_refuses_or_garbles() {
+    // 接口明说失败了: 报它给的原因, 不重试
+    let h = harness(vec![raw("{\"success\":false,\"message\":\"nope\",\"data\":[1]}")]);
+    let failure = first_page(&h).unwrap_err();
+    assert_eq!((failure.status, failure.message.as_str()), (200, "HTTP 200: 接口请求失败 — nope"));
+    assert_eq!(h.client.requests(), 1);
+    // "success" 写的不是 false 就不算失败; 同名的键以后一个为准
+    for body in [
+        "{\"success\":null,\"data\":[1]}",
+        "{\"success\":0,\"data\":[1]}",
+        "{\"success\":\"false\",\"data\":[1]}",
+        "{\"success\":false,\"data\":[1],\"success\":true}",
+    ] {
+        let h = harness(vec![raw(body)]);
+        assert_eq!(first_page(&h).unwrap(), vec![json!(1)], "{body}");
+    }
+    let h = harness(vec![raw("{\"success\":true,\"data\":[1],\"success\":false}")]);
+    assert_eq!(first_page(&h).unwrap_err().status, 200);
+    // 回答不是合法的 JSON(网页、半截的、多了少了东西的、空的): 等一等再试, 一直不行才报错
+    for bad in [
+        "<html>",
+        "",
+        "{\"data\":[{\"a\":1},{\"b\":",
+        "{\"data\":[1,]}",
+        "{\"data\":[1 2]}",
+        "{\"data\":[1]} x",
+        "{\"data\":[\"\\q\"]}",
+        "{\"data\":[{\"a\":01}]}",
+        "{\"data\":[1],\"more\":tru}",
+        "{\"data\":{\"a\":}}",
+    ] {
+        assert!(serde_json::from_str::<Value>(bad).is_err(), "{bad}");
+        let h = harness(vec![raw(bad), raw("{\"data\":[2]}")]);
+        assert_eq!(first_page(&h).unwrap(), vec![json!(2)], "{bad}");
+        assert_eq!((h.client.requests(), h.sleeps()), (2, vec![1.0]), "{bad}");
+        let h = harness_with(vec![raw(bad), raw(bad)], None, 1);
+        let failure = first_page(&h).unwrap_err();
+        assert_eq!((failure.status, failure.message.as_str()), (200, "接口返回的不是合法 JSON"), "{bad}");
+        assert_eq!(h.client.requests(), 2, "{bad}");
+    }
+}
+
+#[test]
+fn an_item_that_cannot_be_read_ends_the_listing() {
+    // 写法没问题, 只是数字大得存不下: 检查整页的写法时看不出来, 轮到这一条才知道
+    let body = "{\"cursor\":\"c1\",\"data\":[1,{\"n\":1e999},3]}";
+    assert!(serde_json::from_str::<Value>(body).is_err());
+    let h = harness(vec![raw(body), raw("{\"data\":[4]}")]);
+    let mut pages = paginate(&h.client, "/x", Query::new(), PAGE_SIZE);
+    assert_eq!(pages.next().unwrap().unwrap(), json!(1));
+    let failure = pages.next().unwrap().unwrap_err();
+    assert_eq!((failure.status, failure.message.as_str()), (200, "接口返回的不是合法 JSON"));
+    assert!(pages.next().is_none(), "出错以后不再往下给, 也不去拿下一页");
+    assert_eq!(h.client.requests(), 1);
+}
+
+#[test]
+fn any_api_can_be_listed_page_by_page() {
+    /// 只会 `get` 的接口(测试里假的接口都是这样)。
+    struct Canned;
+    impl Api for Canned {
+        fn get(&self, _path: &str, query: &Query) -> Result<Value, ApiError> {
+            Ok(match query.get("after") {
+                None => json!({"success": true, "cursor": "c1", "data": [{"n": 1.5, "big": 18446744073709551615u64, "s": "涨\"\\\n"}, 2]}),
+                Some(_) => json!({"data": [[3]], "cursor": null}),
+            })
+        }
+    }
+    let mut pages = Vec::new();
+    let items = collect(paginate(&Canned, "/x", Query::new(), PAGE_SIZE).on_page(|page, size| pages.push((page, size))));
+    assert_eq!(items.unwrap(), vec![json!({"n": 1.5, "big": 18446744073709551615u64, "s": "涨\"\\\n"}), json!(2), json!([3])]);
+    assert_eq!(pages, vec![(1, 2), (2, 1)]);
+}

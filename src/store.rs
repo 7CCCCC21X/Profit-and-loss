@@ -218,7 +218,7 @@ impl Store {
             None => store.set_meta("schema", &SCHEMA_VERSION.to_string())?,
             Some(found) if found > SCHEMA_VERSION => {
                 return Err(StoreError(format!(
-                    "{} 是更新版本的程序写的(格式 {found}), 这个版本读不了, 请升级 predict-book",
+                    "{} 是更新版本的程序写的(格式 {found}), 这个版本读不了, 请升级这个程序",
                     path.display()
                 )));
             }

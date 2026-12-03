@@ -71,7 +71,7 @@ fn every_operation_matches_python_decimal_at_28_digits() {
     assert_eq!(checked, 1200);
 }
 
-/// 想多核对一些时: 用 Python 另外生成一份大的对照数据, 把路径放进 DEC_VECTORS(60 位)或
+/// 想多核对一些时: 用 Python 的 decimal 另外算一份大的对照数据(同样的格式), 把路径放进 DEC_VECTORS(60 位)或
 /// DEC_VECTORS_28(28 位)再跑这个测试。
 #[test]
 fn extra_vectors_from_a_file_if_given() {

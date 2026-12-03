@@ -86,6 +86,33 @@ pub fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
+/// 让内存分配器少开几个"池子"; 要在程序一开头、别的线程起来之前调用。
+///
+/// Linux 上常用的分配器(glibc)会给同时在申请内存的线程各开一个池子(最多 8 × 核数个), 各个池子里用完的内存
+/// 各自留着、互不通用。同时拉 8 轮成交时, 这些池子合起来比真正在用的内存多出几十 MB, 而且拉得越久越多。
+/// 限制成两个以后这部分就没有了(实测数字见 README 的"机器大小"), 拉数据和回测的速度没有变化。
+///
+/// 环境变量 MALLOC_ARENA_MAX 设了的话听它的。别的系统上没有这个参数, 这里什么都不做。
+pub fn limit_memory_pools() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::ffi::c_int;
+
+        extern "C" {
+            fn mallopt(param: c_int, value: c_int) -> c_int;
+        }
+        /// glibc 的 malloc.h 里的 M_ARENA_MAX
+        const M_ARENA_MAX: c_int = -8;
+        if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+            return;
+        }
+        // SAFETY: mallopt 是 glibc 自己的函数, 这里只是改分配器的一个参数, 不涉及任何内存的读写。
+        unsafe {
+            mallopt(M_ARENA_MAX, 2);
+        }
+    }
+}
+
 /// 读取 .env(KEY=VALUE), 不覆盖已有的环境变量。返回读到并设置的变量名。
 pub fn load_dotenv(path: &std::path::Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {

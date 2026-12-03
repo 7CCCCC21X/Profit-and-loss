@@ -493,7 +493,7 @@ pub fn sync_rounds(
             let sender = sender.clone();
             let (halt, next) = (&halt, &next);
             scope.spawn(move || {
-                // 和 Python 版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
+                // 和原先 Python 版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
                 dec::set_precision(dec::THREAD_PREC);
                 while !halt.load(Ordering::Relaxed) {
                     let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) else {

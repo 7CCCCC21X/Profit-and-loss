@@ -20,7 +20,10 @@ use super::orderbook::BookTracker;
 use super::sync::{Settings, Syncer};
 use super::versus::Versus;
 use super::watch::Watchlist;
-use super::{locked, record_fields, row_fields, Fail, Log, Out, SharedApi, APP_VERSION, BIG_FILL, BOOK_FIRST_WAIT, ROUND_FIELDS};
+use super::{
+    locked, record_fields, release_memory, row_fields, Fail, Log, Out, SharedApi, Signal, APP_VERSION, BIG_FILL, BOOK_FIRST_WAIT, ROUND_FIELDS,
+    TIDY_EVERY,
+};
 
 /// 搭一个看板要用到的东西。
 pub struct Parts {
@@ -59,6 +62,8 @@ pub struct App {
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: Mutex<Option<(Instant, Arc<Value>)>>,
     started: AtomicBool,
+    /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
+    tidy: Arc<Signal>,
 }
 
 impl App {
@@ -95,6 +100,7 @@ impl App {
             flags,
             status_cache: Mutex::new(None),
             started: AtomicBool::new(false),
+            tidy: Arc::new(Signal::new()),
         }
     }
 
@@ -119,6 +125,15 @@ impl App {
         }
         self.flags.start();
         self.lab.start();
+        let tidy = self.tidy.clone();
+        launch(
+            "predict-tidy",
+            Box::new(move || {
+                while !tidy.pause(TIDY_EVERY) {
+                    release_memory();
+                }
+            }),
+        );
     }
 
     pub fn stop(&self) {
@@ -134,6 +149,7 @@ impl App {
         self.flags.stop();
         self.versus.stop();
         self.lab.stop();
+        self.tidy.stop();
     }
 
     // -- 各个接口的数据 ----------------------------------------------------- //
@@ -156,7 +172,7 @@ impl App {
             "bigFill": BIG_FILL,
             "apiCheck": self.flags.enabled,     // 会不会自动去查"是不是 API 用户"
             "graphql": GRAPHQL_URL,
-            "lab": {"available": true, "managed": self.lab.record, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
+            "lab": {"managed": self.lab.record, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
         })
     }
 

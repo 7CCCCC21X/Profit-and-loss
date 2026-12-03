@@ -34,7 +34,7 @@ fn floats_are_written_and_rounded_like_python() {
     assert_eq!(check_vectors(include_str!("testdata/float_vectors.tsv")), 1200);
 }
 
-/// 想多核对一些时: 用 Python 另外生成一份大的对照数据, 把路径放进 FLOAT_VECTORS 再跑这个测试。
+/// 想多核对一些时: 用 Python 另外算一份大的对照数据(同样的格式), 把路径放进 FLOAT_VECTORS 再跑这个测试。
 #[test]
 fn extra_vectors_from_a_file_if_given() {
     if let Some(path) = std::env::var_os("FLOAT_VECTORS") {

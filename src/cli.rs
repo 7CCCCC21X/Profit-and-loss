@@ -319,7 +319,7 @@ struct WebArgs {
     /// 顺带在后台录订单簿(给"策略"页面用), 也可以设环境变量 PREDICT_RECORD=1
     #[arg(long)]
     record: bool,
-    /// 以前用来指明 predict-book 程序在哪; 现在录制和分析都在这个程序里, 用不着了(留着是为了旧的启动命令还能用)
+    /// 以前用来指明另一个负责录订单簿的程序在哪; 现在录制和分析都在这个程序里, 用不着了(留着是为了旧的启动命令还能用)
     #[arg(long, value_name = "FILE", hide = true)]
     book_bin: Option<String>,
     /// 不启动服务, 把看板和数据导出成一个离线网页文件
@@ -457,22 +457,10 @@ fn on_interrupt(message: impl Into<String>, grace: Duration) -> Arc<AtomicBool> 
     flag
 }
 
-/// 以前这个程序叫 predict-book、只有订单簿那几个命令: 用旧名字启动时照旧(等于 `predict book …`)。
-fn arguments() -> Vec<OsString> {
-    let mut args: Vec<OsString> = std::env::args_os().collect();
-    let old_name = args
-        .first()
-        .and_then(|program| std::path::Path::new(program).file_stem())
-        .is_some_and(|stem| stem == "predict-book");
-    if old_name {
-        args.insert(1, "book".into());
-    }
-    args
-}
-
 pub fn main() -> ExitCode {
+    util::limit_memory_pools();
     util::load_dotenv(std::path::Path::new(".env"));
-    let cli = Cli::parse_from(arguments());
+    let cli = Cli::parse();
     let done = match &cli.command {
         Command::Pnl(args) => run_pnl(&cli.common, args),
         Command::Rank(args) => run_rank(&cli.common, args),

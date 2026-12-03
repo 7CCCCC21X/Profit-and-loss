@@ -177,7 +177,6 @@ impl Lab {
             }
         };
         json!({
-            "available": true,
             "managed": self.record,   // 是不是由看板负责录
             "running": running,       // 看板这边的录制是不是正在进行
             "exit": exit,

@@ -62,6 +62,18 @@ fn every_signer_gets_its_own_pnl() {
 }
 
 #[test]
+fn every_seat_of_a_round_shares_one_market_snapshot() {
+    // 一轮有上千个地址: 每本账各存一份市场快照的话, 光这一项就是几 MB
+    let mut book = RoundBook::new(MIDNIGHT, rate(), 300);
+    for event in two_trades() {
+        assert!(book.add(&event).unwrap());
+    }
+    let shared = book.market.as_ref().unwrap();
+    assert_eq!(book.seats.len(), 4);
+    assert!(book.seats.values().all(|seat| Arc::ptr_eq(&seat.book.market, shared)));
+}
+
+#[test]
 fn round_meta() {
     let meta = fetch(two_trades()).meta;
     let expected = json!({

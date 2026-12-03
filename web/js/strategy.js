@@ -1,5 +1,5 @@
 // 策略: 录订单簿 -> 看市场定价准不准、盘口有多厚 -> 在录下来的订单簿上回测吃单规则。
-// 数据和计算都来自看板服务后面的 predict-book 程序, 这里只负责问和画。
+// 录制、统计和回测都在看板服务那一头做, 这里只负责问和画。
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
@@ -57,19 +57,14 @@
     refresh.addEventListener('click', function () { ctx.reload(); });
     var chip;
     if (store && store.recording) chip = h('span', { class: 'chip ok' }, h('span', { class: 'dot' }), '正在录');
-    else if (recorder.managed && recorder.running) chip = h('span', { class: 'chip busy' }, h('span', { class: 'dot' }), '录制程序已启动, 等第一帧');
+    else if (recorder.managed && recorder.running) chip = h('span', { class: 'chip busy' }, h('span', { class: 'dot' }), '已经开始录, 等第一帧');
     else chip = h('span', { class: 'chip bad' }, h('span', { class: 'dot' }), '没在录');
     var card = ui.card('订单簿录制', null);
     card.querySelector('.card-head').appendChild(h('span', { class: 'head-tools' }, chip, refresh));
-    if (!recorder.available) {
-      card.appendChild(h('div', { class: 'card-body' }, ui.empty('还没有 predict-book 程序', recorder.error || '',
-        h('p', { class: 'note' }, '它负责录订单簿和做回测, 是用 Rust 写的。编译好之后重启看板, 这一页就能用了; 具体步骤见 README 的"订单簿录制与策略分析"。'))));
-      return card;
-    }
     if (!store || !store.exists) {
       card.appendChild(h('div', { class: 'card-body' }, ui.empty('还没有录制数据',
         recorder.error && !/不存在/.test(recorder.error) ? recorder.error
-          : (recorder.managed ? '录制程序刚启动, 过一会儿点"刷新"。' : '启动看板时加上 --record(或设置环境变量 PREDICT_RECORD=1), 看板就会在后台一直录; 也可以单独运行 predict-book record。'),
+          : (recorder.managed ? '刚开始录, 过一会儿点"刷新"。' : '启动看板时加上 --record(或设置环境变量 PREDICT_RECORD=1), 看板就会在后台一直录; 也可以单独运行 predict book record。'),
         h('p', { class: 'note' }, '录制只读公开的订单簿, 每秒一次。至少录满几轮(每轮 5 分钟), 下面的统计才有内容; 想得出靠谱的结论, 要录上好几天。'))));
       return card;
     }
@@ -79,12 +74,15 @@
       ui.kpi('数据大小', bytes(store.fileBytes), '每天大约 20 ~ 30 MB'),
       ui.kpi('时间范围', store.firstStart ? dayTime(store.firstStart) : '–', store.lastStart ? '到 ' + dayTime(store.lastStart) : null))));
     if (!store.recording) {
-      card.appendChild(h('p', { class: 'note card-body' }, recorder.managed
-        ? '看板负责的录制程序现在没有在写数据' + (recorder.exit != null ? '(上次退出代码 ' + recorder.exit + ')' : '') + ', 它会自动重启; 原因见下面的输出。'
-        : '现在没有程序在录。启动看板时加上 --record, 或者单独运行 predict-book record。'));
+      // 看板负责录的时候分两种: 录制在运行但还没有新的一帧(刚启动, 或者暂时拿不到数据); 录制停了(过一会儿会自动重新开始)
+      card.appendChild(h('p', { class: 'note card-body' }, !recorder.managed
+        ? '现在没有在录。启动看板时加上 --record, 或者单独运行 predict book record。'
+        : recorder.running
+          ? '录制在运行, 但最近半分钟没有录到新的一帧: 刚启动的话, 过几秒点"刷新"就好; 一直这样的话, 原因见下面的输出。'
+          : '看板负责的录制现在停着' + (recorder.exit != null ? '(上次结束时的代码 ' + recorder.exit + ')' : '') + ', 它会自动重新开始; 原因见下面的输出。'));
     }
     if (recorder.log && recorder.log.length) {
-      card.appendChild(h('details', { class: 'help card-body' }, h('summary', null, '录制程序最近的输出'),
+      card.appendChild(h('details', { class: 'help card-body' }, h('summary', null, '录制最近的输出'),
         h('pre', { class: 'loglines' }, recorder.log.join('\n'))));
     }
     return card;

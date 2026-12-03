@@ -138,15 +138,15 @@ fn page_requests_become_checked_arguments() {
     let site = site(&bench, Arc::new(Lab::new(common, false, Lines::default().log())));
     assert_eq!(
         ok(&site, "/api/meta")["lab"],
-        json!({"available": true, "managed": false, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID})
+        json!({"managed": false, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID})
     );
     let status = ok(&site, "/api/recorder");
     let store = status["store"].as_object().unwrap();
     assert_eq!((&store["exists"], &store["rounds"]), (&json!(true), &json!(3)));
     assert!(!store.contains_key("path")); // 服务器上的路径不给页面
     assert_eq!(
-        (&status["available"], &status["managed"], &status["running"], &status["error"]),
-        (&json!(true), &json!(false), &json!(false), &Value::Null)
+        (&status["managed"], &status["running"], &status["error"]),
+        (&json!(false), &json!(false), &Value::Null)
     );
 
     let listed = request("/api/recorded").unwrap();
@@ -276,9 +276,9 @@ fn the_lab_is_built_in() {
     let common = common(&bench);
     let lab = Arc::new(Lab::new(common.clone(), false, Lines::default().log()));
     let site = site(&bench, lab.clone());
-    assert_eq!(site.app.meta()["lab"]["available"], json!(true));
+    assert_eq!(site.app.meta()["lab"]["managed"], json!(false));
     let status = lab.status();
-    assert_eq!((&status["available"], &status["managed"], &status["running"]), (&json!(true), &json!(false), &json!(false)));
+    assert_eq!((&status["managed"], &status["running"]), (&json!(false), &json!(false)));
     assert_eq!(status["store"], json!({"exists": false, "series": SERIES}));
     assert_eq!(status["error"], Value::Null);
     assert_eq!(lab.store_path(), common.db_path());
@@ -458,7 +458,7 @@ fn recorded_books_are_read_analysed_and_backtested() {
 
     let status = ok(&site, "/api/recorder");
     let store = status["store"].as_object().unwrap();
-    assert_eq!((&status["available"], &status["error"]), (&json!(true), &Value::Null));
+    assert_eq!(status["error"], Value::Null);
     assert_eq!(
         (&store["exists"], &store["rounds"], &store["resolved"], &store["frames"], &store["recording"]),
         (&json!(true), &json!(3), &json!(3), &json!(903), &json!(false))

@@ -1,21 +1,40 @@
 # Predict.fun BTC 5 分钟市场 · 盈亏统计与策略分析
 
 统计 [Predict.fun](https://predict.fun) **BTC 5 分钟涨跌市场**(系列 `btc-updown-5m`)的盈亏, 并且可以把订单簿录下来做策略分析。
-包含三个 Python 脚本和一个 Rust 写的小工具:
+整个工具是一个用 Rust 写的程序 `predict`, 有四个命令:
 
-| 程序 | 用途 |
+| 命令 | 用途 |
 | :-- | :-- |
-| `predict_web.py` | **网页看板**: 在浏览器里复盘每天的排行榜、看某个地址是怎么交易的、查它的对手方是谁、维护观察列表、逐轮复盘、实时盯当前这一轮(含实时订单簿), 以及在录下来的订单簿上做策略分析 |
-| `predict_rank.py` | **盈利地址排行榜**(命令行): 某一天全市场所有地址的盈亏排名; 已结算的轮次缓存在本地, 之后再看当天或昨天都很快 |
-| `predict_pnl.py` | **单个账户的每日盈亏**(命令行): 一个(或多个)地址每天的盈亏、胜率、手续费等 |
-| `predict-book`(Rust) | **订单簿录制与策略分析**: 每秒把订单簿录到本地, 在录下来的数据上统计"市场定价准不准"、盘口有多厚, 回测吃单策略。可以单独在命令行里用, 也可以让看板在后台录、在"策略"页面里看 |
+| `predict web` | **网页看板**: 在浏览器里复盘每天的排行榜、看某个地址是怎么交易的、查它的对手方是谁、维护观察列表、逐轮复盘、实时盯当前这一轮(含实时订单簿), 以及在录下来的订单簿上做策略分析 |
+| `predict rank` | **盈利地址排行榜**(命令行): 某一天全市场所有地址的盈亏排名; 已结算的轮次缓存在本地, 之后再看当天或昨天都很快 |
+| `predict pnl` | **单个账户的每日盈亏**(命令行): 一个(或多个)地址每天的盈亏、胜率、手续费等 |
+| `predict book` | **订单簿录制与策略分析**: 每秒把订单簿录到本地, 在录下来的数据上统计"市场定价准不准"、盘口有多厚, 回测吃单策略。可以单独在命令行里用, 也可以让看板在后台录、在"策略"页面里看 |
 
 - 只读平台的公开 REST 接口, **只需要 API Key, 不需要私钥**, 不会下单或动用资金。
-- 三个脚本只用 Python 标准库, 不用装任何依赖(Python 3.9 及以上), 和 `web/` 目录放在一起即可。
-- `predict-book` 要用 Rust 编译一次(见"四、订单簿录制与策略分析")。用不到录订单簿和策略分析的话可以不管它, 其余功能不受影响。
+- 编译出来就是一个可执行文件: 看板的页面也打在里面, 运行时不用再装 Python、Node 或别的东西; 数据存在本地的 SQLite 文件里。
 - 按"每一轮 5 分钟市场"计算真实的现金流盈亏, 手续费、挂单返佣、平局都算在内, 再按天汇总。
+- 这个工具原先是三个 Python 脚本(`predict_web.py`、`predict_rank.py`、`predict_pnl.py`)加一个 Rust 小工具 `predict-book`,
+  现在合成了一个程序。命令怎么对应、原来的数据怎么接着用, 见文末"从 Python 版升级"。
 
 ## 准备
+
+### 1. 编译出 `predict`
+
+装好 [Rust](https://rustup.rs)(1.89 及以上)和 C 编译器(Debian / Ubuntu: `sudo apt install build-essential`; macOS: `xcode-select --install`),
+在仓库目录里执行一次:
+
+```bash
+cargo build --release      # 第一次要一两分钟, 编译出来的程序是 target/release/predict
+```
+
+下文的 `predict` 指的就是这个程序: 可以写全路径 `./target/release/predict`, 也可以把它拷到 PATH 里的某个目录
+(或者用 `cargo install --path . --locked` 装到 `~/.cargo/bin`)。它是一个独立的文件, 运行时不需要仓库里的其他文件。
+
+- 只打算用 Docker 或 Railway 部署的话, 不用自己编译: 构建镜像时会编译(见"部署到服务器")。
+- 目前只在 Linux 上实际运行和测试过, macOS 和 Windows 没有验证过。
+- `predict --help`、`predict web --help` 这样可以看到每个命令的全部参数。
+
+### 2. API Key
 
 1. 在[开发者后台](https://developers.predict.fun)创建一个 API Key。
 2. 设置环境变量(Windows PowerShell 写成 `$env:PREDICT_API_KEY="你的APIKey"`):
@@ -24,19 +43,32 @@
 export PREDICT_API_KEY=你的APIKey
 ```
 
-也可以把 `.env.example` 复制成 `.env` 填好, 脚本会自动读取。
+也可以把 `.env.example` 复制成 `.env` 填好: 程序会读**运行时所在的目录**下的 `.env`。
 
-## 一、网页看板 `predict_web.py`
+### 3. 数据放在哪
+
+默认都在**运行 `predict` 时所在的目录**(当前目录)里, 所以最省事的做法是总在同一个目录(比如仓库目录)里运行:
+
+| 文件 | 内容 | 怎么换位置 |
+| :-- | :-- | :-- |
+| `cache/predict_rank.sqlite3` | 排行榜的缓存(看板和 `predict rank` 共用), 每天约 17 MB | `--cache-dir DIR` 或环境变量 `PREDICT_CACHE_DIR` |
+| `cache/predict_book.sqlite3` | 录下来的订单簿, 每天约 20 MB | 同上 |
+| `watchlist.json` | 看板的观察列表(地址、标签、备注) | `predict web --watchlist FILE` |
+| `.env` | API Key 等配置 | 只读当前目录的这一个 |
+
+这几样都已经在 `.gitignore` 里。`--series`、`--cache-dir`、`--tz`、`--testnet`、`--base-url` 是四个命令通用的选项, 写在命令前面或后面都可以。
+
+## 一、网页看板 `predict web`
 
 ```bash
-python3 predict_web.py              # 启动后用浏览器打开 http://127.0.0.1:8787/
-python3 predict_web.py --open       # 启动后自动打开浏览器
-python3 predict_web.py --backfill 3 # 自动补拉今天往前 3 天的数据(默认只补今天和昨天)
-python3 predict_web.py --offline    # 只看已经缓存的日期, 不联网、不需要 API Key
-python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出一个可以离线打开的网页文件
+predict web              # 启动后用浏览器打开 http://127.0.0.1:8787/
+predict web --open       # 启动后自动打开浏览器
+predict web --backfill 3 # 自动补拉今天往前 3 天的数据(默认只补今天和昨天)
+predict web --offline    # 只看已经缓存的日期, 不联网、不需要 API Key
+predict web --export board.html --days 3   # 不启动服务, 导出一个可以离线打开的网页文件
 ```
 
-看板和 `predict_rank.py` 共用同一份缓存: 开着的时候会在后台自动把新结束的轮次拉下来, 页面自己更新, 不用刷新。
+看板和 `predict rank` 共用同一份缓存: 开着的时候会在后台自动把新结束的轮次拉下来, 页面自己更新, 不用刷新。
 第一次看某一天需要先把这一天拉下来(见下文"缓存"里的耗时), 页面右上方会显示进度; 之后再看就是秒开。
 
 ### 七个页面
@@ -58,7 +90,7 @@ python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出�
 - **网址可以收藏**: 每个页面的状态都在网址里, 比如 `#/address/0x…?end=2026-12-02&days=3`。
 - **下单提醒**: 在"设置"里打开后, 观察列表里的地址在当前这一轮一有成交, 页面右下角(以及浏览器通知)就会提示。需要页面开着。
 - **显示**: 深色 / 浅色主题; 盈亏颜色可以切换成"红盈绿亏"。手机宽度也能用。
-- **观察列表**保存在脚本旁边的 `watchlist.json`(已在 `.gitignore` 里), 可以用 `--watchlist` 换位置, 也可以直接手写这个文件。
+- **观察列表**保存在当前目录的 `watchlist.json`(已在 `.gitignore` 里), 可以用 `--watchlist` 换位置, 也可以直接手写这个文件。
 
 ### 订单簿
 
@@ -107,7 +139,7 @@ python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出�
 ### 离线快照
 
 页面"设置 → 导出离线快照", 或者命令行 `--export`, 会把看板连同所选日期的数据打包成**一个 HTML 文件**
-(每天约 1.7 MB), 双击就能在浏览器里打开, 不需要运行脚本, 也不联网 —— 适合存档, 或者发到手机上看。
+(每天约 1.7 MB), 双击就能在浏览器里打开, 不需要运行这个程序, 也不联网 —— 适合存档, 或者发到手机上看。
 
 - 快照里排行榜是完整的; 逐轮明细只带观察列表里的地址和盈亏靠前靠后的地址(`--detail-top K`, 默认每天前后各 20 个)。
 - 快照里没有实时监控、对手方和策略; 在快照里改观察列表只保存在打开它的那个浏览器里。
@@ -125,34 +157,36 @@ python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出�
 | `--backfill N` | 自动补拉今天往前 N 天还没缓存的轮次, 默认 1(今天和昨天); 0 只拉今天, -1 完全不自动拉 |
 | `--offline` | 只用缓存, 不请求接口(也就没有实时监控和订单簿, 对手方只能看以前查过的) |
 | `--no-api-check` | 不自动去查"是不是 API 用户"(见上文); 仍然可以手动导入 |
-| `--record` | 在后台录订单簿(由看板启动并看着 `predict-book record`), 给"策略"页面用; 也可以设环境变量 `PREDICT_RECORD=1`。见"四、订单簿录制与策略分析" |
-| `--book-bin FILE` | `predict-book` 程序在哪; 不写就在脚本旁边、`target/release/` 和 PATH 里找。也可以用环境变量 `PREDICT_BOOK_BIN` |
-| `--watchlist FILE` | 观察列表保存在哪个文件 |
+| `--record` | 在后台录订单簿(就在看板这个进程里录, 相当于同时开着 `predict book record`), 给"策略"页面用; 也可以设环境变量 `PREDICT_RECORD=1`。见"四、订单簿录制与策略分析" |
+| `--watchlist FILE` | 观察列表保存在哪个文件, 默认是当前目录的 `watchlist.json` |
 | `--tz` | 按哪个时区划分每一天, 默认 `Asia/Shanghai` |
-| `--cache-dir DIR` | 缓存目录, 与 `predict_rank.py` 共用 |
+| `--cache-dir DIR` | 缓存目录, 与 `predict rank` 共用 |
 | `--workers N` | 同时拉取几轮, 默认 8 |
 | `--export FILE` | 不启动服务, 导出离线快照; 配合 `--date`(最后一天)、`--days`(几天, 最多 14)、`--detail-top`、`--no-watchlist` |
+| `--maker-rebate-bps` | 手动指定挂单返佣比例(万分比), 默认从接口读取 |
+| `--verbose` | 在运行窗口里显示每一个网页请求 |
+| `--web-dir DIR` | 页面文件(HTML / CSS / JS)从这个目录读, 而不是用打在程序里的那一份; 改页面的时候用(见"开发") |
 | `--series` | 市场系列, 默认 `btc-updown-5m` |
 
 ### 部署到服务器
 
-看板就是一个 Python 进程(要录订单簿的话, 它会再带一个 `predict-book` 进程), 部署时要填的只有这几项:
+看板就是 `predict` 这一个程序、一个进程(录订单簿也在这个进程里), 部署时要填的只有这几项:
 
 | 项目 | 填什么 |
 | :-- | :-- |
-| 运行环境 | Python 3.9 及以上。没有第三方依赖, 安装命令、构建命令都留空; 它不是 WSGI 应用, 不能用 gunicorn、uwsgi 启动。用容器的话仓库里带着 `Dockerfile`。要用"策略"页面, 还要有编译好的 `predict-book`(`Dockerfile` 里已经包含这一步; 不用容器的话见"四"里的"编译") |
-| 代码 | 整个仓库(三个 `.py` 和 `web/` 目录要放在一起; 编译好的 `predict-book` 放在它们旁边或者留在 `target/release/` 里) |
+| 运行环境 | 只要编译好的 `predict` 这一个文件(见"准备"): 页面已经打在里面, 不用装 Python 或别的运行环境, 也没有安装命令。在哪种系统上运行, 就在同一种系统上编译(Linux 上它只依赖系统自带的 C 库)。用容器的话仓库里带着 `Dockerfile`, 构建镜像时会自己编译 |
+| 代码 | 编译时要整个仓库; 编译完只需要 `target/release/predict` 这一个文件, 可以拷到别的目录, 或者拷到另一台同样系统的机器上 |
 | 启动命令 | 见下面三种方式; 端口默认 8787, 用 `--port` 改 |
 | 环境变量 | `PREDICT_API_KEY`(必填, 填在平台的环境变量里, 或者写进启动目录下的 `.env`); `PREDICT_WEB_PASSWORD`(访问密码, 对外开放时要设, 见下面); `PREDICT_TZ`(可选, 默认 `Asia/Shanghai`); `PREDICT_RECORD=1`(可选, 在后台录订单簿)和 `PREDICT_BOOK_KEEP_DAYS`(可选, 订单簿只留最近多少天) |
-| 要保留的数据 | 缓存目录(默认是脚本旁边的 `cache/`: 排行榜每天约 17 MB, 录订单簿的话另外每天约 20 MB)和观察列表 `watchlist.json`。容器、托管平台重新部署时会清空磁盘, 要挂一块持久化的盘, 再用环境变量 `PREDICT_CACHE_DIR=/data/cache` 和参数 `--watchlist /data/watchlist.json` 指过去 |
+| 要保留的数据 | 缓存目录(默认是启动目录下的 `cache/`: 排行榜每天约 17 MB, 录订单簿的话另外每天约 20 MB)和观察列表 `watchlist.json`。容器、托管平台重新部署时会清空磁盘, 要挂一块持久化的盘, 再用环境变量 `PREDICT_CACHE_DIR=/data/cache` 和参数 `--watchlist /data/watchlist.json` 指过去 |
 | 访问地址 | 必须是域名(或 IP:端口)的根路径, 不能放在 `/board/` 这样的子路径下 |
 | 访问密码 | 看板默认不要求登录。设了环境变量 `PREDICT_WEB_PASSWORD`(至少 8 位)之后, 打开页面时浏览器会弹框问用户名和密码: 用户名随便填, 密码就是这个变量的值。密码是随每个请求明文发送的, **只应该在 HTTPS 后面用** |
-| 机器大小 | 最小的规格就够: 实测常驻内存 60 ~ 100 MB, 拉取数据时约 110 MB, 导出 3 天快照时峰值约 160 MB。录订单簿另外占十几 MB; 在"策略"页面上做一次最大的批量回测(30 天、600 组参数)时, 临时再多用约 60 MB |
+| 机器大小 | 最小的规格就够。实测内存: 刚启动约 10 MB; 开着页面(实时监控、订单簿一直在刷新)时 25 ~ 45 MB —— 一天里越往后, 当天榜单上的地址越多, 占得也多一些; 翻看往日的数据在 35 MB 上下; 导出 3 天快照时峰值约 75 MB(每多一天多 10 MB 左右); 占得最多的是补拉一整天(近 300 轮)的时候, 实测峰值 85 MB 左右。录订单簿只多占几 MB; 在"策略"页面上做一次最大的批量回测(30 天、600 组参数)时, 临时再多用约 50 MB。用完的内存过几十秒会还给系统 |
 
 **一、有域名和 HTTPS, 前面放 nginx / 宝塔 / Caddy 这类反向代理(推荐)**。看板只监听本机, 启动时告诉它网页实际的地址:
 
 ```bash
-python3 predict_web.py --public-url https://board.example.com
+predict web --public-url https://board.example.com
 ```
 
 ```nginx
@@ -168,8 +202,8 @@ location / {
 没写 `--public-url` 的话, 页面会显示"不接受这个 Host", 或者能打开但保存、拉取时提示"不接受来自其他网页的请求"。
 不想配 nginx 的密码, 也可以改用看板自己的访问密码(`PREDICT_WEB_PASSWORD`) —— 两种选一种就行, 不要同时用。
 
-**二、托管平台(以 Railway 为例)或 Docker**。仓库里带着 `Dockerfile`: 监听所有地址、端口用平台给的 `PORT`(没有就是 8787)、
-缓存和观察列表放在 `/data`。平台会直接用它构建, 构建命令和启动命令都留空。在 Railway 上:
+**二、托管平台(以 Railway 为例)或 Docker**。仓库里带着 `Dockerfile`: 先把 `predict` 编译出来, 再放进一个只有它的精简镜像(约 130 MB);
+监听所有地址、端口用平台给的 `PORT`(没有就是 8787)、缓存和观察列表放在 `/data`。平台会直接用它构建, 构建命令和启动命令都留空。在 Railway 上:
 
 1. New Project → Deploy from GitHub repo, 选这个仓库(构建日志里会有一行 `Using detected Dockerfile!`)。
 2. 服务的 **Variables** 里加两个变量: `PREDICT_API_KEY`(你的 Key)和 `PREDICT_WEB_PASSWORD`(自己定一个访问密码, 至少 8 位)。
@@ -179,7 +213,7 @@ location / {
 5. 打开生成的 `https://….up.railway.app`, 用户名随便填, 密码填第 2 步定的那个。
 
 如果在填变量之前它已经自动部署了一次并且失败了(日志里是"缺少 API Key"), 不用管, 填完变量、挂好盘之后重新部署就行。
-镜像构建时要把 `predict-book` 编译出来, 所以构建会比只有 Python 时多花一两分钟。
+镜像构建时要把程序编译出来, 所以每次部署的构建要花几分钟(4 核的机器上实测一分半左右)。
 
 **托管平台给的网址是公开的, 谁都能打开** —— 所以第 2 步的访问密码不要省。
 平台的入口一般会把域名原样转发过来, 不用管 `--public-url`; 万一保存时提示"不接受来自其他网页的请求",
@@ -208,22 +242,22 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=/opt/Profit-and-loss
-ExecStart=/usr/bin/python3 predict_web.py --public-url https://board.example.com
+ExecStart=/opt/Profit-and-loss/target/release/predict web --public-url https://board.example.com
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-要录订单簿就在 `ExecStart` 后面加上 `--record`。API Key 写在 `WorkingDirectory` 下的 `.env` 里(`chmod 600 .env`)。建议在 `[Service]` 里再加一行 `User=某个普通用户`,
-不用 root 跑(这个用户要能写 `cache/` 和 `watchlist.json`)。另外两点:
+要录订单簿就在 `ExecStart` 后面加上 `--record`。缓存、观察列表和 `.env` 都在 `WorkingDirectory` 里; API Key 写在那里的 `.env` 里(`chmod 600 .env`)。
+建议在 `[Service]` 里再加一行 `User=某个普通用户`, 不用 root 跑(这个用户要能写 `cache/` 和 `watchlist.json`)。另外两点:
 
 - 页面只用普通的短请求(没有 WebSocket、长连接), 反向代理用默认的超时设置就行。
 - "是不是 API 用户"的自动查询在云服务器上多半会被 predict.fun 拒绝, 这时页面会改由浏览器去试, 还不行就手动导入(见上文)。
 
 ### 看板的安全说明
 
-- 看板默认只监听 `127.0.0.1`, 只有运行脚本的这台电脑能打开。**它默认不要求登录**: 如果用 `--host 0.0.0.0`
+- 看板默认只监听 `127.0.0.1`, 只有运行它的这台电脑能打开。**它默认不要求登录**: 如果用 `--host 0.0.0.0`
   对外开放, 能连到这个端口的任何人(服务器有公网 IP 时就是所有人)都能看到看板、修改观察列表、触发数据拉取(消耗你的接口额度)。
   只建议在自己信任的网络里这样用; 放到服务器上时要设访问密码或在前面加访问控制(见上面"部署到服务器"); 想在手机上看, 更稳妥的做法是导出快照。
 - 访问密码(`PREDICT_WEB_PASSWORD`)用的是浏览器自带的 HTTP Basic 认证: 设了以后页面、数据、保存全都要带着它。
@@ -231,24 +265,23 @@ WantedBy=multi-user.target
   并且只在 HTTPS 后面用(不加密的 http 上, 同一网络里的人能看到密码)。
 - 修改类的请求(保存观察列表、拉取数据等)只接受看板自己的页面发来的: 浏览器带的来源必须和请求的 Host 是同一个地址,
   或者是 `--public-url` 写明的地址。只监听本机时还会检查 Host, 别的网页没法借你的浏览器读到看板的数据。
-- API Key 只在运行脚本的这台电脑上使用, 不会发给浏览器, 快照文件里也没有。看板启动录制程序时, Key 是通过环境变量交给它的,
-  不出现在命令行(进程列表)里。
-- "策略"页面填的参数由看板检查过写法之后, 一个个单独传给 `predict-book`(不经过 shell); 写法不对的直接拒绝。
+- API Key 只在运行看板的这台机器上使用, 不会发给浏览器, 快照文件里也没有; `--help` 也不会把环境变量里的 Key 显示出来。
+- "策略"页面填的参数, 看板先按白名单检查过写法和范围才拿去算; 写法不对的直接拒绝。
 - 页面不加载任何外部资源, 断网也能看已经缓存的数据。地址昵称来自平台, 页面只把它们当纯文本显示。
 - 页面唯一会直接连接的外部地址是 `graphql.predict.fun`, 而且只在看板服务查 API 用户标记被拒绝之后才会去连
   (见上文"是不是 API 用户"); 请求里只有要查的地址, 不带 Cookie。用了 `--no-api-check` 或者离线模式就完全不会连。
 
-## 二、盈利地址排行榜 `predict_rank.py`
+## 二、盈利地址排行榜 `predict rank`
 
 ```bash
-python3 predict_rank.py                              # 今天(北京时间)到目前为止的盈利榜
-python3 predict_rank.py --date yesterday             # 昨天
-python3 predict_rank.py --date 2026-12-01 --top 50   # 指定日期, 显示前 50 名
-python3 predict_rank.py --losers                     # 同时显示亏损最多的地址
-python3 predict_rank.py --days 7                     # 最近 7 天合计排名
-python3 predict_rank.py -a 0x你的地址                 # 顺便看某个地址排第几
-python3 predict_rank.py --date yesterday --csv rank.csv   # 把全部地址的排名导出成 CSV
-python3 predict_rank.py --date yesterday --offline   # 只读缓存, 不联网
+predict rank                              # 今天(北京时间)到目前为止的盈利榜
+predict rank --date yesterday             # 昨天
+predict rank --date 2026-12-01 --top 50   # 指定日期, 显示前 50 名
+predict rank --losers                     # 同时显示亏损最多的地址
+predict rank --days 7                     # 最近 7 天合计排名
+predict rank -a 0x你的地址                 # 顺便看某个地址排第几
+predict rank --date yesterday --csv rank.csv   # 把全部地址的排名导出成 CSV
+predict rank --date yesterday --offline   # 只读缓存, 不联网
 ```
 
 输出示例(示例数据, 地址与昵称均为虚构):
@@ -292,22 +325,22 @@ Up + Down, 再把两边分别挂单卖出(拆分不是成交, 不计入买入额
 ### 缓存
 
 - 一轮结算之后结果不会再变, 所以**算完一轮就存一轮**; 还没结算的轮次不存, 下次运行再拉。
-- 缓存文件是脚本所在目录下的 `cache/predict_rank.sqlite3`, 可以用 `--cache-dir` 或环境变量 `PREDICT_CACHE_DIR` 改位置。
+- 缓存文件是当前目录下的 `cache/predict_rank.sqlite3`, 可以用 `--cache-dir` 或环境变量 `PREDICT_CACHE_DIR` 改位置。
   `cache/` 已在 `.gitignore` 里。每天的数据约 17 MB, 不想要了直接删掉即可。
 - 看**今天**: 每次只补拉上次之后新结束的轮次。看**昨天或更早**: 第一次拉完之后就全部来自缓存, 秒出,
   而且不需要联网和 API Key。
 - 第一次拉一整天要请求 5000 多次(288 轮, 每轮两三千笔成交、约 1000 个地址)。耗时取决于 Key 的限流额度:
-  额度 2000 次/分钟约需 3~4 分钟, 新申请的 Key 默认 500 次/分钟, 约需 10~12 分钟。脚本会按额度自动控制节奏,
+  额度 2000 次/分钟约需 3~4 分钟, 新申请的 Key 默认 500 次/分钟, 约需 10~12 分钟。程序会按额度自动控制节奏,
   中途中断也没关系, 已算完的轮次都在缓存里, 重新运行会接着拉。
 - `--refresh` 会丢掉所选日期的缓存重新拉取。
-- 脚本升级后如果统计的内容变了(比如新增了列), 旧缓存会自动作废, 用到哪天就重新拉哪天。
+- 程序升级后如果统计的内容变了(比如新增了列), 旧缓存会自动作废, 用到哪天就重新拉哪天。
 
 ### 排行榜是怎么算的
 
 - 每一轮用 `GET /v1/orders/matches?categoryId=<这一轮的 slug>` 拉出全部成交, 对成交里的**每一个地址**
   (吃单方和所有被吃到的挂单方)按下文"计算方法"里的规则记账, 得到每个地址在这一轮的盈亏。
 - 不需要查拆分/合并: 1 USDT 拆出的一对 Up + Down 在结算时正好兑回 1 USDT, 所以它们不影响已结算轮次的盈亏。
-- 与 `predict_pnl.py` 用真实账户对比过(吃单型、挂单做市型都有), 两边的盈亏、成交额、手续费、返佣一致。
+- 与 `predict pnl` 用真实账户对比过(吃单型、挂单做市型都有), 两边的盈亏、成交额、手续费、返佣一致。
 - 这是个零和市场: 全市场所有地址的盈亏之和, 正好等于平台净收手续费(手续费 − 返佣)的相反数
   (以份额收取的部分按结算后的实际价值算)。抽查的轮次(含平局)上这个等式严格成立。
 
@@ -327,22 +360,24 @@ Up + Down, 再把两边分别挂单卖出(拆分不是成交, 不计入买入额
 | `--refresh` | 忽略所选日期的缓存, 重新拉取 |
 | `--no-names` | 不查询地址的昵称 |
 | `--workers N` | 同时拉取几轮, 默认 8 |
+| `--maker-rebate-bps` | 手动指定挂单返佣比例(万分比), 默认从接口读取 |
+| `--quiet` | 不显示拉取进度 |
 | `--cache-dir DIR` | 缓存目录 |
 | `--series` | 市场系列, 默认 `btc-updown-5m` |
 
-## 三、账户每日盈亏 `predict_pnl.py`
+## 三、账户每日盈亏 `predict pnl`
 
 要统计的账户地址: 网页端用户用 **Predict 账户地址**, 在 [Portfolio 页面](https://predict.fun/portfolio)可以看到;
 不是登录用的钱包地址, 也不是跨链充值用的 Global Deposit Address。直接用普通钱包(EOA)交易的, 填钱包地址。
 
 ```bash
-python3 predict_pnl.py -a 0x你的地址                  # 最近 7 天(默认), 按北京时间分日
-python3 predict_pnl.py -a 0x你的地址 --days 30        # 最近 30 天
-python3 predict_pnl.py -a 0x你的地址 --start 2026-12-01 --end 2026-12-03 --detail   # 指定区间 + 逐轮明细
-python3 predict_pnl.py -a 0x地址A,0x地址B             # 多个账户: 各出一张表, 再出一张合计表
-python3 predict_pnl.py -a 0x你的地址 --csv daily.csv --detail-csv rounds.csv        # 导出 CSV
-python3 predict_pnl.py -a 0x你的地址 --json --detail > pnl.json                     # 输出 JSON
-python3 predict_pnl.py -a 0x你的地址 --verify         # 用平台的持仓记录核对计算结果
+predict pnl -a 0x你的地址                  # 最近 7 天(默认), 按北京时间分日
+predict pnl -a 0x你的地址 --days 30        # 最近 30 天
+predict pnl -a 0x你的地址 --start 2026-12-01 --end 2026-12-03 --detail   # 指定区间 + 逐轮明细
+predict pnl -a 0x地址A,0x地址B             # 多个账户: 各出一张表, 再出一张合计表
+predict pnl -a 0x你的地址 --csv daily.csv --detail-csv rounds.csv        # 导出 CSV
+predict pnl -a 0x你的地址 --json --detail > pnl.json                     # 输出 JSON
+predict pnl -a 0x你的地址 --verify         # 用平台的持仓记录核对计算结果
 ```
 
 输出示例(示例数据):
@@ -405,33 +440,23 @@ Predict.fun btc-updown-5m 每日盈亏(单位 USDT)
 ### 核对功能(`--verify`)
 
 对每个已结算轮次的每个方向检查: `算出的份额 − 已赎回 − 已合并 + 已拆分` 是否等于平台上记录的当前持仓。
-成交和返佣是本脚本算的, 其余几项直接取自平台, 所以对得上就说明份额算得没错。
+成交和返佣是这里算的, 其余几项直接取自平台, 所以对得上就说明份额算得没错。
 平台的持仓接口不显示不足 0.01 份的零头, 这类卖剩的零头不算不一致。
 
-## 四、订单簿录制与策略分析 `predict-book`
+## 四、订单簿录制与策略分析 `predict book`
 
 接口只给得出"此刻"的订单簿, 过去某一秒的盘口事后是查不到的。所以要研究"什么时候、什么价位进场才划算", 得先自己把订单簿录下来。
-`predict-book` 干的就是这两件事: **录**(每秒把订单簿存到本地)和**算**(在录下来的数据上做统计和回测)。
-它是用 Rust 写的: 录制可以一直开着, 只占十几 MB 内存; 一个月的数据上比较几百组参数也就十几秒。
+`predict book` 干的就是这两件事: **录**(每秒把订单簿存到本地)和**算**(在录下来的数据上做统计和回测)。
+录制可以一直开着, 只占十几 MB 内存; 一个月的数据上比较几百组参数也就十几秒。
 
-### 编译
-
-装好 [Rust](https://rustup.rs)(1.89 及以上)之后, 在仓库目录里执行一次:
-
-```bash
-cargo build --release      # 第一次要一两分钟, 编译出来的程序是 target/release/predict-book
-```
-
-下文的 `predict-book` 指的就是这个程序: 可以写全路径 `./target/release/predict-book`, 也可以把它拷到 PATH 里的某个目录。
-在仓库目录里运行时, 它和三个脚本读同一个 `.env`、用同一个缓存目录, 数据存在 `cache/predict_book.sqlite3`;
-在别的目录里运行, 要用 `--cache-dir`(或环境变量 `PREDICT_CACHE_DIR`)指到同一个地方。用 Docker 部署的话, 镜像里已经编译好了。
+它和另外三个命令读同一个 `.env`、用同一个缓存目录, 数据存在 `cache/predict_book.sqlite3`。
 
 ### 录制
 
 ```bash
-predict-book record                  # 一直录, 按 Ctrl+C 停止
-predict-book record --keep-days 30   # 订单簿只保留最近 30 天
-python3 predict_web.py --record      # 或者让网页看板在后台录: 看板开着就在录, 在"策略"页面里看
+predict book record                  # 一直录, 按 Ctrl+C 停止
+predict book record --keep-days 30   # 订单簿只保留最近 30 天
+predict web --record                 # 或者让网页看板在后台录: 看板开着就在录, 在"策略"页面里看
 ```
 
 - **录什么**: 每一轮开盘后**每秒**拿一次订单簿, 收盘后再录几秒; 下一轮从**开盘前 5 分钟**就开始录(每 5 秒一次) —— 市场提前建出来之后,
@@ -451,17 +476,17 @@ python3 predict_web.py --record      # 或者让网页看板在后台录: 看板
 | `--lead 秒`、`--lead-interval 秒` | 开盘前多少秒开始录下一轮、每隔几秒拿一次, 默认 300 和 5 |
 | `--tail 秒` | 收盘后再录几秒, 默认 6 |
 | `--keep-days 天` | 订单簿只保留最近多少天, 默认 0(一直留着) |
-| `--series`、`--cache-dir`、`--tz`、`--testnet`、`--base-url` | 所有命令通用, 含义和三个脚本的同名参数一样 |
+| `--series`、`--cache-dir`、`--tz`、`--testnet`、`--base-url` | 所有命令通用, 含义和其他命令的同名参数一样 |
 
 ### 看录了什么
 
 ```bash
-predict-book status                        # 录了多少、录制器是不是还在跑
-predict-book rounds --date yesterday       # 某一天录到的每一轮: 帧数、最长缺口、结果、BTC 起止价
-predict-book show --round 17:30            # 回放一轮: 每 10 秒一行买一、卖一和挂单量(--step 改间隔)
-predict-book show --round 17:30 --at 240   # 这一轮开盘后第 240 秒的完整订单簿(负数是开盘前)
-predict-book export --date yesterday --out books.csv                 # 导出 CSV: 每帧一行, 买卖各 5 档(--depth 改档数)
-predict-book export --round 17:30 --format jsonl --out round.jsonl  # 或 JSON Lines: 每帧一个对象, 带完整订单簿
+predict book status                        # 录了多少、录制器是不是还在跑
+predict book rounds --date yesterday       # 某一天录到的每一轮: 帧数、最长缺口、结果、BTC 起止价
+predict book show --round 17:30            # 回放一轮: 每 10 秒一行买一、卖一和挂单量(--step 改间隔)
+predict book show --round 17:30 --at 240   # 这一轮开盘后第 240 秒的完整订单簿(负数是开盘前)
+predict book export --date yesterday --out books.csv                 # 导出 CSV: 每帧一行, 买卖各 5 档(--depth 改档数)
+predict book export --round 17:30 --format jsonl --out round.jsonl  # 或 JSON Lines: 每帧一个对象, 带完整订单簿
 ```
 
 `--round` 可以写 `latest`(最近录完的一轮)、今天的开始时间 `HH:MM`、`"YYYY-MM-DD HH:MM"` 或 Unix 秒。除了 `record` 和 `export`,
@@ -473,9 +498,9 @@ Up 的价格可以看成"市场认为会收涨的概率"。如果价格是准的
 只有某个时刻、某个价位上**实际胜率明显高于买入价**, 那里才可能有便宜可占。`analyze` 把这件事数出来:
 
 ```bash
-predict-book analyze                                  # 今天
-predict-book analyze --date yesterday --days 7        # 到昨天为止的 7 天
-predict-book analyze --at 120,60,30,10 --buckets 5    # 自己定看哪几个时刻、价格分几档
+predict book analyze                                  # 今天
+predict book analyze --date yesterday --days 7        # 到昨天为止的 7 天
+predict book analyze --at 120,60,30,10 --buckets 5    # 自己定看哪几个时刻、价格分几档
 ```
 
 输出示例(只录了一个小时, 仅示意格式, 这些数字没有参考意义):
@@ -521,13 +546,13 @@ predict-book analyze --at 120,60,30,10 --buckets 5    # 自己定看哪几个时
 
 ```bash
 # 收盘前 60 ~ 10 秒, 热门方的卖一价在 0.60 ~ 0.95 之间就买 100 USDT, 拿到结算
-predict-book backtest --side favorite --from 60 --to 10 --min-price 0.6 --max-price 0.95 --trades
+predict book backtest --side favorite --from 60 --to 10 --min-price 0.6 --max-price 0.95 --trades
 
 # 参数给多个值(逗号分隔)就是批量比较: 这里是 3 × 3 × 2 = 18 组
-predict-book backtest --days 7 --side favorite,underdog,momentum --from 120,60,30 --to 5 --max-price 0.9,0.95
+predict book backtest --days 7 --side favorite,underdog,momentum --from 120,60,30 --to 5 --max-price 0.9,0.95
 
 # 带止盈、止损和定时出场; 每笔交易导出成 CSV
-predict-book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 --min-move 0.05 \
+predict book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 --min-move 0.05 \
     --take-profit 0.1 --stop-loss 0.1 --exit-at 5 --csv trades.csv
 ```
 
@@ -562,13 +587,13 @@ predict-book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 
 
 ### 在看板里用
 
-启动看板时加 `--record`(或者设环境变量 `PREDICT_RECORD=1`), 看板就会在后台启动并看着录制程序: 它意外退出了会自动重启,
-看板退出时它跟着停。看板会在脚本旁边、`target/release/` 和 PATH 里找 `predict-book`, 也可以用 `--book-bin` 或环境变量 `PREDICT_BOOK_BIN` 指明。
-不加 `--record` 时看板不录, 但只要数据文件在(比如另外开着 `predict-book record`), "策略"页面照样能看。
+启动看板时加 `--record`(或者设环境变量 `PREDICT_RECORD=1`), 看板就会在后台录 —— 就在看板这个进程里, 不另起程序:
+录制意外停了会过一会儿自动重新开始, 看板退出时它跟着收尾。
+不加 `--record` 时看板不录, 但只要数据文件在(比如另外开着 `predict book record`), "策略"页面照样能看。
 
 "策略"页面上有:
 
-- **录制状态**: 录了多少轮、多少帧、占了多大地方、是不是还在录, 以及录制程序最近的输出。
+- **录制状态**: 录了多少轮、多少帧、占了多大地方、是不是还在录, 以及录制最近的输出。
 - **定价校准**: 就是上面 `analyze` 的表一、表二, 画成一张带颜色的表(可以切换看"每 1 USDT 赚多少"还是"胜率 − 买入价"), 样本少于 5 个的格子是灰的。
 - **盘口厚度**: `analyze` 的表三。
 - **回测**: 填规则、点"开始回测"; 每个参数都可以填多个值来批量比较(页面上一次最多 600 组), 结果里点"看明细"可以看其中一组的
@@ -592,7 +617,7 @@ predict-book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 
 
 ## 计算方法
 
-三个脚本用的是同一套记账规则。每一轮(一个市场)单独记账, 盈亏在结算时确定:
+`pnl`、`rank`、`web` 三个命令用的是同一套记账规则(同一份代码)。每一轮(一个市场)单独记账, 盈亏在结算时确定:
 
 ```text
 单轮净盈亏 = 卖出收到的 USDT(扣手续费后) + 合并收回 + USDT 返佣
@@ -608,7 +633,7 @@ predict-book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 
   公开接口不直接给出每笔返佣, 这里按成交数据推算: 每笔挂单的返佣 = 返佣比例 × 费率 × min(p, 1−p) × 份额,
   且一笔吃单的返佣合计不超过它实付手续费的 25%。这条规则用真实挂单账户的持仓逐笔核对过, 份额完全一致。
 - **平局**: 开始价与结束价相同时两个方向各兑 0.5 USDT(接口会把两个方向都标为 WON)。
-- **拆分 / 合并**(仅 `predict_pnl.py`)来自 `GET /v1/account/{address}/activity`。赎回不影响盈亏, 它只是把已经确定的回款领走。
+- **拆分 / 合并**(仅 `predict pnl`)来自 `GET /v1/account/{address}/activity`。赎回不影响盈亏, 它只是把已经确定的回款领走。
 - **归属日期**: 每一轮按开始时间(分类 slug 末尾的时间戳)归到某一天, 不按成交时间。
 - **未结算的轮次**不计入盈亏。正在进行或刚刚结束的轮次也按未结算处理, 以保证算进去的每一轮成交都是完整的。
 
@@ -623,38 +648,82 @@ predict-book backtest --days 7 --side momentum --from 120 --to 30 --lookback 30 
 - 排行榜按**地址**统计: 同一个人用多个地址不会合并, 地址之间互相对敲的盈亏也只是各算各的。
 - 看板里的"跟单参考"是按对方的平均买入价、吃单手续费 2% 估算的上限, 真去跟的话成交价会更差, 只能当作粗略参考。
 - 实时监控每隔几秒拉一次当前这一轮的成交, 比真实成交晚几秒; 这一轮还没结算, 所以显示的是持仓和假设盈亏, 不是最终结果。
+  接口里一笔成交刚出现的头一两秒, 被它吃到的挂单可能还没写全: 看板会等它写全了再记(最多等 10 秒), 所以个别成交会再晚一两秒出现。
 - 订单簿每秒拉一次; 成交每隔几秒才拉一次, 所以行情走得快的时候, "最新成交价"会比盘口慢几秒(页面上标了它是多久以前的成交),
   这时以订单簿的买一、卖一为准。订单簿只有各价位的总量, 看不到挂单的人。
 - 对手方的"输赢"不含手续费和返佣, 也只统计已结算的轮次。对手是地址, 不是人: 同一个人的几个地址之间对敲, 也会显示成互为对手。
 - "API 用户"标记取自 predict.fun 网站的内部接口, 含义以平台为准; 这个接口随时可能限流、改动或拒绝访问, 届时只能手动导入。
-- 份额的链上直接转入、转出无法从接口得知, 涉及转账的地址盈亏可能不准(`predict_pnl.py` 遇到持仓为负会提示)。
+- 份额的链上直接转入、转出无法从接口得知, 涉及转账的地址盈亏可能不准(`predict pnl` 遇到持仓为负会提示)。
 - 返佣比例取接口当前的配置。如果平台调整过比例, 调整之前的日期可能有微小偏差, 可用 `--maker-rebate-bps` 指定。
 - 邀请他人获得的返佣、积分等奖励, 以及链上 gas 费不在统计范围内。
-- REFUND、CONVERT 这两类事件没有计入盈亏(BTC 5 分钟市场一般不会出现), `predict_pnl.py` 遇到时会提示。
-- 成交很多的账户(例如做市账户)每天有上万笔成交, `predict_pnl.py` 拉取需要几分钟; 接口限流时会自动等待重试。
+- REFUND、CONVERT 这两类事件没有计入盈亏(BTC 5 分钟市场一般不会出现), `predict pnl` 遇到时会提示。
+- 成交很多的账户(例如做市账户)每天有上万笔成交, `predict pnl` 拉取需要几分钟; 接口限流时会自动等待重试。
 - 其他系列(如 `eth-updown-5m`)可以用 `--series` 统计, 计算方法相同, 但没有逐一核对过。
 - 订单簿录制和策略分析的局限(只模拟吃单、每秒一帧、没有 BTC 实时价格、样本量)见上文"这些数字能信到什么程度"。
-  网页看板的后端仍然是 Python; `predict-book` 目前只负责录订单簿和在上面做分析。
+- 程序目前只在 Linux 上实际运行和测试过。
 
 ## 安全说明
 
 - API Key 只从环境变量或本地 `.env` 读取, `.env` 已在 `.gitignore` 里, 不要把它提交到仓库。
-- 脚本和 `predict-book` 对平台的开放接口只发 GET 请求, 不需要也不会读取私钥。看板查 API 用户标记时, 会向 predict.fun 网站的查询接口
+- 程序对平台的开放接口只发 GET 请求, 不需要也不会读取私钥。看板查 API 用户标记时, 会向 predict.fun 网站的查询接口
   发只读的查询(POST), 里面只有要查的地址, 不带 API Key。
 - 网页看板默认只在本机可访问, 详见上文"看板的安全说明"。
 
 ## 开发
 
 ```bash
-python3 -m unittest discover -s tests -v    # 三个脚本和看板
-cargo test                                   # predict-book
+cargo test                     # 全部测试
+cargo build --release          # 编译出 target/release/predict
+predict web --web-dir web      # 改页面的时候: 页面文件直接从 web/ 目录读, 改完刷新浏览器就行, 不用重新编译
 ```
 
-测试全部使用虚构的地址和数据, 不访问网络(看板的测试只在本机回环地址上起一个临时服务)。
+测试全部使用虚构的地址和数据, 不访问网络(看板的测试只在本机回环地址上起临时服务)。
 装了 Node.js 的话, 还会顺带检查页面里的几段纯计算代码(快照解压、导入结果的解析、订单簿换算); 没装会自动跳过。
-编译过 `predict-book` 的话, 看板的测试还会用它读一份测试数据、把"策略"页面的请求走一遍; 没编译会自动跳过。
+`src/testdata/` 里是用原先的 Python 版生成的对照数据(小数运算、账户盈亏、排行榜的输入和应有的输出), 测试会逐条核对,
+保证算出来的数字和输出的格式(修约、JSON、CSV)与原来逐位一致。
 
-`predict-book` 的源码在 `src/`: `record.rs` 录制, `book.rs` 订单簿和存盘格式, `store.rs` 数据文件(SQLite),
-`analyze.rs` 定价与盘口统计, `backtest.rs` 回测, `api.rs` 接口, `cli.rs` 命令行。
+源码在 `src/`:
 
-网页看板的前端在 `web/` 目录: 原生 JavaScript, 没有构建步骤, 也没有第三方库, 改完刷新页面即可。
+| 文件 | 内容 |
+| :-- | :-- |
+| `cli.rs`、`bookcli.rs` | 命令行: 四个命令和各自的参数 |
+| `client.rs`、`api.rs` | 接口。前一个给统计用(自动翻页、限流等待、失败重试), 后一个给录制用(每个请求只发一次, 过时的订单簿没有再拿的意义) |
+| `ledger.rs`、`rounds.rs` | 记账规则: 一个账户的账, 以及一轮里每个地址的账、和每个对手的往来 |
+| `pnl.rs`、`rank.rs`、`cache.rs` | 账户盈亏、排行榜, 以及排行榜的缓存(SQLite) |
+| `dec.rs`、`py.rs`、`clock.rs` | 十进制数(金额和份额不用浮点数)、输出格式(浮点数、JSON、CSV 的写法)、时间和时区 |
+| `record.rs`、`book.rs`、`store.rs` | 订单簿的录制、存盘格式和数据文件(SQLite) |
+| `analyze.rs`、`backtest.rs` | 定价与盘口统计、回测 |
+| `web/` | 看板的服务端: `http.rs` HTTP 服务, `routes.rs` 各个接口, `engine.rs` 按天的排行榜和明细, `sync.rs` 后台拉取, `live.rs` 实时监控, `orderbook.rs` 订单簿, `versus.rs` 对手方, `flags.rs` API 用户标记, `watch.rs` 观察列表, `snapshot.rs` 离线快照, `lab.rs` "策略"页面和后台录制, `assets.rs` 页面文件 |
+
+看板的页面在仓库根目录的 `web/`: 原生 JavaScript, 没有构建步骤, 也没有第三方库; 编译时会被打进程序里。
+
+## 从 Python 版升级
+
+以前的三个 Python 脚本和 `predict-book` 现在合成了 `predict` 一个程序, 功能、参数、输出格式和页面都没有变:
+
+| 以前 | 现在 |
+| :-- | :-- |
+| `python3 predict_web.py …` | `predict web …` |
+| `python3 predict_rank.py …` | `predict rank …` |
+| `python3 predict_pnl.py …` | `predict pnl …` |
+| `predict-book record`、`status`、`analyze`、`backtest` 等 | `predict book record`、`predict book status` 等 |
+
+- **数据原样接着用**: `cache/predict_rank.sqlite3`、`cache/predict_book.sqlite3`、`watchlist.json` 和 `.env` 的格式都没变, 不用重新拉、重新录。
+- **默认位置有一点不同**: 以前缓存和观察列表默认放在"脚本所在的目录", 现在是"运行时所在的目录"。一直在仓库目录里运行的话没有区别;
+  在别的目录里运行, 就用 `--cache-dir`(或 `PREDICT_CACHE_DIR`)和 `--watchlist` 指到原来的地方。
+- **Railway / Docker**: 重新部署一次就行(Railway 在推送之后会自己用新的 `Dockerfile` 构建)。挂在 `/data` 的盘和环境变量都不用动;
+  服务设置里的启动命令要保持为空 —— 如果以前手动填过 `python3 predict_web.py …`, 要删掉, 新镜像里没有 Python。
+- **systemd**: 把 `ExecStart` 换成 `…/target/release/predict web …`(见"部署到服务器")。
+- 看板自己就能录订单簿, 不再需要旁边放一个 `predict-book`: `--book-bin` 和环境变量 `PREDICT_BOOK_BIN` 用不着了(写了也只是被忽略)。
+  以前编译出来的 `target/release/predict-book` 不会再更新, 可以删掉。
+
+行为上有意改动的只有这几处:
+
+- 实时监控会等接口把一笔成交写全了再记。以前碰上还没写全的成交, 页面会提示"实时数据出错", 这一轮的实时数字还会少算几笔。
+- 后台的线程(拉取、实时监控、订单簿、对手方、API 用户标记)遇到意料之外的错误时, 记到运行窗口里然后接着干, 不会悄悄停掉。
+- 占的内存少了: 按两版各自实测的数字, 开着页面时从 60 ~ 100 MB 降到 25 ~ 45 MB, 拉取数据时从约 110 MB 降到最多 85 MB 左右,
+  导出 3 天快照的峰值从约 160 MB 降到约 75 MB(见"部署到服务器"里的"机器大小"); 用完的内存会定时还给系统。
+- 几个边角: `--api-key ""` 不再回退到环境变量里的 Key; `--public-url` 的方括号里必须是 IPv6 地址;
+  不合规矩的 HTTP 请求得到的是一页纯文字的错误说明; 数字参数只认普通的阿拉伯数字。
+
+Python 版留在 git 历史里: 最后一个带着它的提交是 `77fe609`。

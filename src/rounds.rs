@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -337,10 +337,11 @@ pub struct RoundBook {
     pub start: i64,
     pub rebate_rate: Dec,
     pub interval: i64,
-    /// 第一条事件带的市场快照
-    pub market: Option<Market>,
-    /// 小写地址 -> 账, 按第一次出现的先后排
-    pub seats: IndexMap<String, Seat>,
+    /// 第一条事件带的市场快照(这一轮每个地址的账都指着它, 不各存一份)
+    pub market: Option<Arc<Market>>,
+    /// 小写地址 -> 账, 按第一次出现的先后排。一项有近 1 KB, 所以单独放, 表里只留指针:
+    /// 表是成倍扩容的, 直接放进去的话空着的位置也要占那么多
+    pub seats: IndexMap<String, Box<Seat>>,
     seen: HashSet<String>,
     /// 价格走势: 每一格里成交了多少份、折合方向 a 的价格 × 份额、吃单一侧的成交额
     pub path_shares: [Dec; PATH_BUCKETS],
@@ -428,7 +429,7 @@ impl RoundBook {
         }
         let market = &event["market"];
         match &self.market {
-            None => self.market = Some(Market::slim(market)),
+            None => self.market = Some(Arc::new(Market::slim(market))),
             // 涨跌系列每一轮只有一个市场; 万一不是, 宁可报错也不要把两个市场的份额混在一起算
             Some(known) if !equal(&market["id"], &known.id) => {
                 return Err(Error::usage(format!("{} 里有不止一个市场, 排行榜不支持这种系列", self.label())));
@@ -472,7 +473,7 @@ impl RoundBook {
         let position = match self.seats.get_index_of(&key) {
             Some(position) => position,
             None => {
-                let market = self.market.clone().unwrap_or_else(|| Market::slim(&Value::Null));
+                let market = self.market.clone().unwrap_or_else(|| Arc::new(Market::slim(&Value::Null)));
                 let market_id = int_of(&market.id).unwrap_or(0);
                 let seat = Seat {
                     spelling: signer,
@@ -480,7 +481,7 @@ impl RoundBook {
                     activity: Activity::default(),
                     maker_volume: None,
                 };
-                self.seats.insert_full(key, seat).0
+                self.seats.insert_full(key, Box::new(seat)).0
             }
         };
         let seat = &mut self.seats[position];
@@ -594,11 +595,11 @@ pub fn fetch_round(
             Err(err) => return Err(err.into()),
         };
         match category["markets"].as_array().and_then(|markets| markets.first()) {
-            Some(first) => book.market = Some(Market::slim(first)),
+            Some(first) => book.market = Some(Arc::new(Market::slim(first))),
             None => return Ok(RoundResult::new(series, start, State::Missing)),
         }
     }
-    let market = book.market.clone().unwrap_or_else(|| Market::slim(&Value::Null));
+    let market = book.market.clone().unwrap_or_else(|| Arc::new(Market::slim(&Value::Null)));
 
     let market_id = match &market.id {
         Value::Null => None,
@@ -877,7 +878,7 @@ pub fn fetch_pairs(
             pairs.add(&event)?;
         }
     }
-    let payouts = book.market.as_ref().and_then(outcome_payouts);
+    let payouts = book.market.as_deref().and_then(outcome_payouts);
     let record = match book.seats.contains_key(&pairs.me) {
         true => book.sides().and_then(|sides| book.record(&pairs.me, sides)).ok(),
         false => None,

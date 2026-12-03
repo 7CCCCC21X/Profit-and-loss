@@ -1,10 +1,8 @@
-# 镜像里只需要三个脚本、web/ 和 predict-book 的源码(Cargo.*、src/); 密钥、缓存、观察列表都不该进去
+# 镜像里只需要源码(Cargo.*、src/)和页面文件(web/); 密钥、缓存、观察列表都不该进去
 .git
 .env
 cache/
 watchlist.json
 *.csv
-tests/
-__pycache__/
-# 本机编译 predict-book 的产物(几百 MB), 镜像里会重新编译
+# 本机编译的产物(几百 MB), 镜像里会重新编译
 target/

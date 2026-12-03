@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use super::support::*;
 use crate::cache::Cache;
 use crate::clock::shift_date;
+use crate::py::{dumps, Json};
 use crate::rounds::{RoundResult, State, FIELDS, PATH_BUCKETS};
+use crate::web::engine::DayBoard;
 use crate::web::{gunzip, record_fields, row_fields, Fail, ROUND_FIELDS};
 
 /// 默认的那笔成交(ME 吃单买 100 份 Up @0.50), 只是这一轮的结果换一下。
@@ -266,6 +268,47 @@ fn round_detail() {
     assert!(matches!(engine.round_detail(MIDNIGHT + 300), Err(Fail::NotFound(_))));
 }
 
+/// 把缓存里某一天的轮次直接加成一张榜单(不经过 Engine)。
+fn board_of(cache: &Cache, first: i64) -> DayBoard {
+    let stamps = cache.round_stamps(SERIES, first, first + 86400 - 300).unwrap();
+    let mut starts: Vec<i64> = stamps.keys().copied().collect();
+    starts.sort_unstable();
+    let mut board = DayBoard::default();
+    for row in cache.raw_rounds(SERIES, &starts, true).unwrap() {
+        board.absorb(&row, stamps[&row.start].clone()).unwrap();
+    }
+    board
+}
+
+#[test]
+fn rows_written_straight_to_text_match_the_tree() {
+    let bench = Bench::new("engine-rows-text");
+    // 几个地址, 有赚有亏, 还有盈亏相同的(靠成交额和地址排先后)
+    settle(&bench.cache, MIDNIGHT, &Trade::default());
+    settle(&bench.cache, MIDNIGHT + 300, &won_by("Down"));
+    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, shares: "250", price: "0.37", ..Trade::default() });
+    settle(&bench.cache, MIDNIGHT + 900, &Trade { buyer: OTHER2, outcome: 2, ..won_by("tie") });
+    let board = board_of(&bench.cache, MIDNIGHT);
+    let rows = board.rows();
+    assert!(rows.len() >= 4, "{}", rows.len());
+    let mut text = String::from("前面已经有的不动");
+    board.write_rows(&mut text);
+    assert_eq!(text, format!("前面已经有的不动{}", dumps(&Value::Array(rows.clone()), Json::COMPACT)));
+
+    // 给页面的那一份: 最后一个键是 rows, 整份和"先拼成一棵树再写"的一个字不差
+    let (_, payload) = bench.engine().day_payload(day()).unwrap();
+    let written = String::from_utf8(gunzip(&payload).unwrap()).unwrap();
+    let parsed: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(parsed["rows"], Value::Array(rows));
+    assert_eq!(parsed.as_object().unwrap().keys().last().map(String::as_str), Some("rows"));
+    assert_eq!(written, dumps(&parsed, Json::COMPACT));
+
+    // 一行都没有的时候
+    let mut empty = String::new();
+    DayBoard::default().write_rows(&mut empty);
+    assert_eq!(empty, "[]");
+}
+
 #[test]
 fn top_addresses_are_the_recent_winners() {
     let bench = Bench::new("engine-top");
@@ -282,4 +325,26 @@ fn top_addresses_are_the_recent_winners() {
     let wider = engine.top_addresses(&days, 5, 1).unwrap();
     assert_eq!(wider.iter().map(|item| item["address"].as_str().unwrap()).collect::<Vec<_>>(), [ME, ME2]);
     assert_eq!(engine.top_addresses(&days, 1, 1).unwrap()[0]["address"], ME);
+
+    // 只读三列的读法, 和把这两天的汇总整份展开来加的结果一样(这里不设轮数、名额的门槛, 赚钱的都在)
+    let mut sums: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let column = |wanted: &str| row_fields().iter().position(|name| *name == wanted).unwrap();
+    let (pnl_at, rounds_at) = (column("pnl"), column("rounds"));
+    for day in days {
+        let data = unpack(&engine.day_payload(day).unwrap().1);
+        for row in data["rows"].as_array().unwrap() {
+            let sum = sums.entry(row[0].as_str().unwrap().to_string()).or_default();
+            sum.0 += row[pnl_at].as_i64().unwrap();
+            sum.1 += row[rounds_at].as_i64().unwrap();
+        }
+    }
+    let winners: BTreeMap<String, (i64, i64)> = sums.into_iter().filter(|(_, sum)| sum.0 > 0).collect();
+    let listed: BTreeMap<String, (i64, i64)> = engine
+        .top_addresses(&days, 100, 0)
+        .unwrap()
+        .iter()
+        .map(|item| (item["address"].as_str().unwrap().to_string(), (item["pnl"].as_i64().unwrap(), item["rounds"].as_i64().unwrap())))
+        .collect();
+    assert!(!listed.is_empty());
+    assert_eq!(listed, winners);
 }

@@ -246,6 +246,26 @@ fn settled_market_reports_the_winner() {
 }
 
 #[test]
+fn the_newest_trade_says_whether_the_round_is_settled() {
+    // 每笔成交都带着当时的市场快照: 以最新那一笔带的为准
+    let desk = Desk::new("live-newest-settled");
+    desk.push(vec![
+        taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10)),
+        taker_buy_at(make_market(1, MIDNIGHT, Some("Up")), ME, UP, "100", "0.5", &iso(MIDNIGHT + 20)),
+    ]);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[ME], &[])["round"]["win"], json!(0));
+    // 反过来: 旧的一笔带着"已结算", 最新的一笔带的还没有 —— 没结算
+    let desk = Desk::new("live-newest-open");
+    desk.push(vec![
+        taker_buy_at(make_market(1, MIDNIGHT, Some("Up")), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10)),
+        taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 20)),
+    ]);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[ME], &[])["round"]["win"], Value::Null);
+}
+
+#[test]
 fn tracker_only_polls_while_a_page_is_watching() {
     let desk = Desk::new("live-watching");
     let mut tracker = desk.spare(0.01);

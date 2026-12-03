@@ -1,7 +1,7 @@
 //! 本地缓存(SQLite): 每一轮的结果存一行, 地址明细压缩后放在 data 里。
 //!
 //! 已经结算的轮次不会再变, 算完就存下来, 以后再看当天或昨天的排名都直接读缓存。
-//! 表结构和存法与 Python 版完全相同, 所以以前攒下来的缓存文件可以原样接着用。
+//! 表结构和存法与原先的 Python 版完全相同, 所以以前攒下来的缓存文件可以原样接着用。
 //! 所有方法都加了锁, 多个线程可以共用同一个实例。
 
 use std::collections::{HashMap, HashSet};
@@ -285,7 +285,7 @@ impl Cache {
         self.db().execute(sql, []).map_err(db_error)
     }
 
-    /// 按一条查询把表原样读出来(测试里用来和 Python 版写下的内容逐项对照); 压缩的列解开成文字。
+    /// 按一条查询把表原样读出来(测试里用来和原先的 Python 版写下的内容逐项对照); 压缩的列解开成文字。
     #[cfg(test)]
     pub fn dump(&self, sql: &str) -> Vec<Vec<Value>> {
         use rusqlite::types::ValueRef;

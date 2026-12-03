@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::api::ApiError;
 use crate::error::Error;
-use crate::py::{self, dumps, Json};
+use crate::py;
 use crate::rounds::{FIELDS, PAIR_FIELDS, SUM_FIELDS};
 
 pub mod app;
@@ -74,6 +74,8 @@ pub const VERSUS_BATCH: usize = 24;
 pub const VERSUS_WAIT: f64 = 2.5;
 /// 某一轮没拉下来, 过多少秒再试
 pub const VERSUS_RETRY: f64 = 20.0;
+/// 每隔多少秒把用完的内存还给系统一次(见 release_memory)
+pub const TIDY_EVERY: f64 = 20.0;
 /// 一次请求最多问多少个地址是不是 API 用户
 pub const MAX_FLAGS: usize = 400;
 /// 一次最多导入多少条 API 用户查询结果
@@ -203,11 +205,6 @@ impl From<ApiError> for Fail {
     }
 }
 
-/// JSON 写成一行再用 gzip 压缩。
-pub fn gz_json(data: &Value, level: u32) -> Vec<u8> {
-    gzip(dumps(data, Json::COMPACT).as_bytes(), level)
-}
-
 pub fn gzip(raw: &[u8], level: u32) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3 + 32), flate2::Compression::new(level));
     let _ = encoder.write_all(raw);
@@ -292,7 +289,7 @@ pub fn micros_of(seconds: f64) -> i64 {
     whole * 1_000_000 + micros
 }
 
-/// 启动一个后台线程。看板的各个线程都用 28 位有效数字算账: Python 版里只有主线程设成了 60 位,
+/// 启动一个后台线程。看板的各个线程都用 28 位有效数字算账: 原先的 Python 版里只有主线程设成了 60 位,
 /// 其余线程用的是 decimal 默认的 28 位, 这里照做, 算出来的数才会逐位相同(见 dec::THREAD_PREC)。
 pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name(name.to_string()).spawn(move || {
@@ -368,6 +365,25 @@ impl Signal {
             state = self.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
         state.1
+    }
+}
+
+/// 把用完的内存还给系统。
+///
+/// 拉一轮成交、打开一天的榜单、导出快照这类操作会临时用掉几十 MB。用完以后这些内存是空闲的, 可是 Linux 上常用的那个
+/// 分配器(glibc)多半把它们留在自己手里, 进程看上去就一直占着那么多。隔一阵子叫它整理一次,
+/// 看板常驻的内存才会降回实际在用的大小。别的系统上没有这个接口, 这里什么都不做。
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: malloc_trim 是 glibc 自己的函数, 只整理分配器记着的空闲块, 不碰任何还在用的内存;
+        // 它自己加锁, 可以在任何线程、任何时候调用。
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }
 

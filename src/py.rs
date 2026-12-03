@@ -245,8 +245,13 @@ impl Json {
 /// 和 Python 的 `json.dumps` 逐字符一致的输出(浮点数用 Python 的写法, 键的顺序就是放进去的顺序)。
 pub fn dumps(value: &Value, style: Json) -> String {
     let mut out = String::new();
-    write_json(&mut out, value, style, 0);
+    dumps_into(&mut out, value, style);
     out
+}
+
+/// 同 [`dumps`], 只是接着往 `out` 后面写。
+pub fn dumps_into(out: &mut String, value: &Value, style: Json) {
+    write_json(out, value, style, 0);
 }
 
 fn write_json(out: &mut String, value: &Value, style: Json, depth: usize) {

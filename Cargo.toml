@@ -4,7 +4,6 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Predict.fun 涨跌市场: 账户盈亏、盈利排行榜、网页看板、订单簿录制与策略分析"
-license = "MIT"
 publish = false
 
 [[bin]]
@@ -27,7 +26,7 @@ percent-encoding = "2"
 ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 subtle = "2"
 ureq = { version = "3.5", features = ["json"] }
 

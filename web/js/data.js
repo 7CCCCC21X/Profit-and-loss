@@ -102,8 +102,8 @@
       sync: function () { return Promise.reject(new Error('快照是离线文件, 不能拉取数据')); },
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
       book: function () { return ok({ enabled: false, book: null }); },
-      versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict_web.py 查看。')); },
-      lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict_web.py 查看。')); },
+      versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
+      lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
       saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); }

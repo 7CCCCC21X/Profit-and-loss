@@ -1,6 +1,6 @@
 //! 和原先的 Python 版逐项对照。
 //!
-//! 对照数据由生成脚本用 predict_rank.py 算出, 每行一个场景:
+//! 对照数据是迁移时用原先的 predict_rank.py 算出来的, 每行一个场景:
 //! - `round`: 一轮的全部成交 -> 这一轮的结算结果、某个地址的对手方, 分别按 28 位和 60 位精度各算一遍
 //!   (排行榜在工作线程里结算, 用的是 28 位; 账户盈亏在主线程里, 用的是 60 位);
 //! - `run`: 在同一份缓存上接连跑几次命令 -> 标准输出、进度和报错、退出码、CSV、等待的秒数、
@@ -368,7 +368,7 @@ fn rounds_and_whole_commands_match_the_python_version() {
     );
 }
 
-/// 想多核对一些时: 用生成脚本另外做一份大的对照数据, 把路径放进 RANK_CASES 再跑这个测试。
+/// 手头另有一份更大的对照数据(同样的格式)时, 把路径放进 RANK_CASES 再跑这个测试。
 #[test]
 fn extra_cases_from_a_file_if_given() {
     if let Some(path) = std::env::var_os("RANK_CASES") {

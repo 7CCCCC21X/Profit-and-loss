@@ -3,7 +3,7 @@
 //! 份额和金额都是 18 位小数的整数串, 全程用十进制精确计算。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use jiff::civil::Date;
@@ -307,7 +307,8 @@ pub enum Role {
 /// 账户在某一轮(一个市场)里的全部现金流与结算。金额单位都是 USDT。
 #[derive(Clone, Debug)]
 pub struct RoundPnl {
-    pub market: Market,
+    /// 市场快照。排行榜里一轮的每个地址各有一本账, 它们共用同一份快照
+    pub market: Arc<Market>,
     pub market_id: i64,
     /// 结算时持有的份额: (方向, 数量), 按第一次出现的先后排
     pub shares: Vec<(i64, Dec)>,
@@ -341,9 +342,9 @@ pub struct RoundPnl {
 }
 
 impl RoundPnl {
-    pub fn new(market: Market, market_id: i64, complete: bool) -> RoundPnl {
+    pub fn new(market: impl Into<Arc<Market>>, market_id: i64, complete: bool) -> RoundPnl {
         let mut round = RoundPnl {
-            market,
+            market: market.into(),
             market_id,
             shares: Vec::new(),
             outcome_names: Vec::new(),
@@ -451,7 +452,7 @@ impl RoundPnl {
         if outcome_payouts(&self.market).is_some() && outcome_payouts(&fresh).is_none() {
             return;
         }
-        self.market = fresh;
+        self.market = Arc::new(fresh);
         self.register_outcomes();
     }
 

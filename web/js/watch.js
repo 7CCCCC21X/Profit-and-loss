@@ -280,7 +280,7 @@
       [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
       var importButton = h('button', { class: 'btn', type: 'button' }, '批量导入');
       importButton.addEventListener('click', openImport);
-      var exportButton = h('button', { class: 'btn', type: 'button', title: '导出成 JSON, 可以再导入, 也可以直接放到脚本旁边当 watchlist.json' }, '导出');
+      var exportButton = h('button', { class: 'btn', type: 'button', title: '导出成 JSON, 可以再导入, 也可以直接放到启动看板的目录里当 watchlist.json' }, '导出');
       exportButton.addEventListener('click', exportList);
 
       root.appendChild(h('div', { class: 'page-head' },

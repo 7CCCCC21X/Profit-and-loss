@@ -1004,11 +1004,16 @@ pub mod tests {
             std::thread::sleep(Duration::from_millis(1500));
             stop.store(true, Ordering::SeqCst);
         });
+        let started_ms = crate::util::now_ms();
         recorder.run().unwrap();
         stopper.join().unwrap();
         let store = store.lock().unwrap();
         let frames = store.frame_rows(5).unwrap().len() + store.frame_rows(6).unwrap().len();
-        assert!((5..=20).contains(&frames), "{frames}");
+        // 平时只有正在进行的那一轮在录, 一秒半是十几帧。测试正好跨过 5 分钟整点的话, 刚结束的和新开的两轮都在录,
+        // 帧数会多出一倍
+        let crossed = started_ms.div_euclid(300_000) != crate::util::now_ms().div_euclid(300_000);
+        let most = if crossed { 40 } else { 20 };
+        assert!((5..=most).contains(&frames), "{frames}");
         let lines = lines.lock().unwrap().clone();
         assert!(lines.iter().any(|line| line.contains("轮录完")), "{lines:?}");
         let finished = store.rounds("btc-updown-5m", 0, i64::MAX).unwrap().iter().filter(|round| round.frames.is_some()).count();

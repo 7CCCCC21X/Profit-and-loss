@@ -428,7 +428,7 @@
       var box = h('div', { class: 'stack' });
       root.appendChild(box);
       if (PB.meta.snapshot) {
-        box.appendChild(h('section', { class: 'card' }, ui.empty('快照里没有对手方数据', '快照是离线文件。要查对手方, 请在电脑上运行 predict_web.py。')));
+        box.appendChild(h('section', { class: 'card' }, ui.empty('快照里没有对手方数据', '快照是离线文件。要查对手方, 请在电脑上运行 predict web。')));
         return;
       }
       box.appendChild(lookupCard(range, address));
