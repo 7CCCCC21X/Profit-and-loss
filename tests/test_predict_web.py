@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,13 @@ import threading
 import time
 import unittest
 import urllib.error
+from unittest import mock
 from decimal import Decimal as D
+
+try:
+    import fcntl
+except ImportError:      # Windows 上没有
+    fcntl = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1912,6 +1919,426 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(results[3], {"shares": 0, "spent": 0, "average": None, "levels": 0, "worst": None, "short": True})
         self.assertEqual(results[4], {"shares": 0, "spent": 0, "average": None, "levels": 0, "worst": None, "short": False})
         self.assertEqual(results[5], {"shares": 5, "spent": 2, "average": 0.4, "levels": 1, "worst": 0.4, "short": False})         # 看不懂的档位跳过
+
+
+# --------------------------------------------------------------------------- #
+# 订单簿录制与策略分析(predict-book)
+# --------------------------------------------------------------------------- #
+class FakeRun:
+    """代替 subprocess.run: 记下每一次调用, 按命令给出事先准备好的结果。"""
+
+    def __init__(self):
+        self.calls = []
+        self.replies = {}        # 命令 -> (返回码, 标准输出, 标准错误), 或者一个要抛出的异常
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        reply = self.replies.get(argv[1], (0, b"{}", b""))
+        if isinstance(reply, BaseException):
+            raise reply
+        return subprocess.CompletedProcess(argv, reply[0], reply[1], reply[2])
+
+    def last(self):
+        return self.calls[-1][0]
+
+
+class FakeChild:
+    """代替录制进程: 说几句话, 然后一直"跑"到让它退出为止。"""
+
+    def __init__(self, lines, code=0, linger=True, stubborn=False):
+        self.released = threading.Event()
+        if not linger:
+            self.released.set()
+        self.lines, self.code, self.stubborn = list(lines), code, stubborn
+        self.closed = self.killed = False
+        self.stdin = self
+        self.stderr = self.speak()
+
+    def speak(self):
+        for line in self.lines:
+            yield line
+        self.released.wait(10)
+
+    def close(self):              # 标准输入被关上: 正常的录制进程会就此收尾
+        self.closed = True
+        if not self.stubborn:
+            self.released.set()
+
+    def poll(self):
+        return self.code if self.released.is_set() else None
+
+    def wait(self, timeout=None):
+        if not self.released.wait(timeout):
+            raise subprocess.TimeoutExpired("predict-book", timeout)
+        return self.code
+
+    def kill(self):
+        self.killed = True
+        self.released.set()
+
+
+class BookLabTests(HttpCase):
+    TOOL = "/opt/tools/predict-book"
+
+    def make_app(self, client=None):
+        self.graph = FakeGraph()
+        self.runner = FakeRun()
+        with mock.patch.dict(os.environ, {"PREDICT_API_KEY": "sk-test-not-real"}):
+            self.lab = pw.BookLab(self.TOOL, self.folder, SERIES, "UTC+08:00", run=self.runner)
+        return pw.App(self.engine(), pw.Watchlist(self.watch_path), client, RATE, workers=2, auto_days=-1,
+                      log=lambda message: None, flag_transport=self.graph, lab=self.lab)
+
+    def common(self):
+        return [f"--cache-dir={self.folder}", f"--series={SERIES}", "--tz=UTC+08:00"]
+
+    def test_page_requests_become_checked_arguments(self):
+        self.assertEqual(self.get_json("/api/meta")["lab"],
+                         {"available": True, "managed": False, "maxDays": pw.BOOK_MAX_DAYS, "maxGrid": pw.BOOK_MAX_GRID})
+        self.runner.replies["status"] = (0, json.dumps({"exists": True, "path": "/srv/data/predict_book.sqlite3", "rounds": 3}).encode(), b"")
+        status = self.get_json("/api/recorder")
+        self.assertEqual(status["store"], {"exists": True, "rounds": 3})          # 服务器上的路径不给页面
+        self.assertEqual((status["available"], status["managed"], status["running"], status["error"]), (True, False, False, None))
+        self.assertEqual(self.runner.last(), [self.TOOL, "status", "--json", *self.common()])
+        argv, kwargs = self.runner.calls[-1]
+        self.assertNotIn("shell", kwargs)                                        # 参数是一个个传的, 不经过 shell
+        self.assertNotIn("PREDICT_API_KEY", kwargs["env"])                       # 只读本地文件的分析用不着 Key
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+
+        self.get_json("/api/recorded")
+        self.assertEqual(self.runner.last(), [self.TOOL, "rounds", "--json", *self.common(), "--date=2026-12-03", "--days=1"])
+        self.get_json("/api/recorded?date=2026-12-02&days=2")
+        self.assertEqual(self.runner.last()[-2:], ["--date=2026-12-02", "--days=2"])
+
+        self.get_json("/api/calibration?days=7&at=120,60&buckets=5&budgets=100,500&stale=4")
+        self.assertEqual(self.runner.last(), [self.TOOL, "analyze", "--json", *self.common(), "--date=2026-12-03", "--days=7",
+                                              "--at=120,60", "--buckets=5", "--budgets=100,500", "--max-stale=4"])
+
+        self.get_json("/api/backtest?side=Favorite,underdog&from=240,120&to=5&min=0.5&max=0.9,1&lookback=30&move=0.05"
+                      "&tp=none,0.05&sl=0.1&exit=none&spread=0.02&stake=50&latency=0.25&sort=roi&top=10&entries=5")
+        self.assertEqual(self.runner.last(), [
+            self.TOOL, "backtest", "--json", *self.common(), "--date=2026-12-03", "--days=1",
+            "--side=favorite,underdog", "--from=240,120", "--to=5", "--min-price=0.5", "--max-price=0.9,1", "--lookback=30",
+            "--min-move=0.05", "--take-profit=none,0.05", "--stop-loss=0.1", "--exit-at=none",
+            "--max-spread=0.02", "--stake=50", "--latency=0.25", "--sort=roi", "--top=10", "--min-entries=5"])
+        self.get_json("/api/backtest")                                           # 什么都不给: 用 predict-book 自己的默认值
+        self.assertEqual(self.runner.last(), [self.TOOL, "backtest", "--json", *self.common(), "--date=2026-12-03", "--days=1"])
+
+        self.get_json("/api/replay?start=1796270400&at=-5")
+        self.assertEqual(self.runner.last(), [self.TOOL, "show", "--json", *self.common(), "--round=1796270400", "--at=-5"])
+        self.get_json("/api/replay?start=1796270400")
+        self.assertEqual(self.runner.last()[-1], "--round=1796270400")
+
+    def test_anything_unexpected_is_refused_before_the_program_runs(self):
+        many = ",".join(["60"] * 30)
+        for path in (
+            "/api/backtest?side=favorite%7Crm",
+            "/api/backtest?side=--help",
+            "/api/backtest?from=--version",
+            "/api/backtest?from=60&to=5%20--csv%3D/tmp/x",
+            "/api/backtest?stake=1e9",
+            "/api/backtest?stake=100,200",
+            "/api/backtest?tp=nope",
+            "/api/backtest?sort=name",
+            "/api/backtest?days=99",
+            "/api/backtest?days=two",
+            "/api/backtest?date=2026-13-40",
+            "/api/calibration?buckets=500",
+            "/api/calibration?at=" + many,
+            "/api/calibration?budgets=-5",
+            "/api/replay",
+            "/api/replay?start=abc",
+            "/api/replay?start=12",
+            "/api/replay?start=1796270400&at=999999",
+            "/api/replay?start=1796270400&at=1.5",
+            "/api/recorded?days=0",
+        ):
+            self.assertIn("error", self.get_json(path, expect=400), path)
+        self.assertEqual(self.runner.calls, [])
+
+        # 批量比较的组数有上限; 追涨 / 抄底才用得上的两个参数, 只在选了它们时才算进组数
+        tens = ",".join(str(value) for value in range(10, 110, 10))
+        grid = f"/api/backtest?from={tens}&to=1,2,3,4,5&lookback={tens}&move=0.01,0.02"
+        self.assertIn("太多", self.get_json(grid + "&side=momentum", expect=400)["error"])
+        self.assertEqual(self.runner.calls, [])
+        self.get_json(grid + "&side=favorite")
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_failures_of_the_program_are_explained(self):
+        self.runner.replies["analyze"] = (1, b"", "错误: 还没有录制数据(x 不存在)。先运行 predict-book record 录一段时间。\n".encode("utf-8"))
+        self.assertTrue(self.get_json("/api/calibration", expect=400)["error"].startswith("还没有录制数据"))
+        self.runner.replies["backtest"] = subprocess.TimeoutExpired("predict-book", 60)
+        self.assertIn("没算完", self.get_json("/api/backtest", expect=400)["error"])
+        self.runner.replies["show"] = OSError("boom")
+        self.assertIn("启动不了", self.get_json("/api/replay?start=1796270400", expect=400)["error"])
+        self.runner.replies["rounds"] = (0, b"not json", b"")
+        self.assertNotIn("not json", json.dumps(self.get_json("/api/recorded", expect=500)))
+        self.runner.replies["rounds"] = (2, b"", b"")
+        self.assertIn("代码 2", self.get_json("/api/recorded", expect=400)["error"])
+        # 录制状态查不出来: 页面照样能打开, 原因写在里面
+        self.runner.replies["status"] = (1, b"", "错误: 打不开数据文件\n".encode("utf-8"))
+        status = self.get_json("/api/recorder")
+        self.assertEqual((status["store"], status["error"]), (None, "打不开数据文件"))
+        # 出了错也要把"同时只算几个"的名额还回去
+        for _ in range(pw.BOOK_JOBS):
+            self.assertTrue(self.lab.slots.acquire(blocking=False))
+        with mock.patch.object(pw, "BOOK_BUSY_WAIT", 0.01):
+            self.assertIn("没算完", self.get_json("/api/backtest?side=up", expect=400)["error"])     # 名额占满: 排不上
+            self.get_json("/api/recorder")                                                              # 看状态不用排队
+        for _ in range(pw.BOOK_JOBS):
+            self.lab.slots.release()
+
+    def test_without_the_program_the_page_says_what_to_do(self):
+        app = pw.App(self.engine(), pw.Watchlist(None))
+        self.addCleanup(app.stop)
+        self.assertEqual(app.meta()["lab"]["available"], False)
+        status = app.lab.status()
+        self.assertEqual((status["available"], status["managed"], status["store"]), (False, False, None))
+        self.assertIn("cargo build --release", status["error"])
+        with self.assertRaises(pw.BadRequest):
+            app.lab.call("analyze")
+        app.lab.start()           # 没有程序: 什么也不启动
+        self.assertIsNone(app.lab.thread)
+
+    def test_the_program_is_looked_up_where_told(self):
+        tool = os.path.join(self.folder, "predict-book")
+        with open(tool, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(tool, 0o755)
+        self.assertEqual(pw.find_book_tool(tool), tool)
+        with mock.patch.dict(os.environ, {pw.BOOK_BIN_ENV: tool}):
+            self.assertEqual(pw.find_book_tool(), tool)
+        with self.assertRaises(ValueError):
+            pw.find_book_tool(os.path.join(self.folder, "missing"))
+        os.chmod(tool, 0o644)     # 不能执行的文件不算
+        with self.assertRaises(ValueError):
+            pw.find_book_tool(tool)
+
+    def test_recording_is_opt_in_and_needs_a_key(self):
+        tool = os.path.join(self.folder, "predict-book")
+        with open(tool, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(tool, 0o755)
+
+        def lab(*extra, env=None):
+            args = pw.build_parser().parse_args(["--cache-dir", self.folder, "--book-bin", tool, *extra])
+            with mock.patch.dict(os.environ, env or {}, clear=True):
+                return pw.make_lab(args, SERIES, CST)
+
+        key = {"PREDICT_API_KEY": "sk-test-not-real"}
+        self.assertFalse(lab(env=key).record)                                    # 默认不录
+        self.assertFalse(lab("--record").record)                                 # 主网没有 Key: 录不了
+        self.assertTrue(lab("--record", env=key).record)
+        self.assertTrue(lab(env=dict(key, PREDICT_RECORD="1")).record)
+        self.assertFalse(lab(env=dict(key, PREDICT_RECORD="0")).record)
+        self.assertFalse(lab("--record", "--offline", env=key).record)
+        self.assertFalse(lab("--record", "--export", "x.html", env=key).record)
+        self.assertTrue(lab("--record", "--testnet").record)
+        made = lab("--record", "--api-key", "sk-from-argument", "--base-url", "http://127.0.0.1:9")
+        self.assertTrue(made.record)
+        self.assertEqual(made.record_env["PREDICT_API_KEY"], "sk-from-argument")
+        self.assertNotIn("PREDICT_API_KEY", made.plain_env)
+        self.assertEqual(made.common, [f"--cache-dir={self.folder}", f"--series={SERIES}", "--tz=UTC+08:00", "--base-url=http://127.0.0.1:9"])
+        self.assertNotIn("sk-from-argument", " ".join(made.common))             # Key 不出现在命令行上
+
+    def test_the_recorder_is_started_watched_restarted_and_stopped(self):
+        children = [FakeChild([b"[12-03 12:00:00] first try\n"], code=7, linger=False),
+                    FakeChild(["[12-03 12:00:05] 开始录制\n".encode("utf-8")])]
+        spawned, logs = [], []
+
+        def popen(argv, **kwargs):
+            spawned.append((list(argv), kwargs))
+            return children[len(spawned) - 1]
+
+        with mock.patch.object(pw, "BOOK_RESTART", (0.01, 0.01, 0.01)):
+            lab = pw.BookLab(self.TOOL, self.folder, SERIES, "UTC+08:00", record=True, api_key="sk-test-not-real",
+                             log=logs.append, run=self.runner, popen=popen)
+            self.addCleanup(lab.stop)
+            lab.start()
+            deadline = time.time() + 10
+            while time.time() < deadline and not any("开始录制" in line for line in logs):
+                time.sleep(0.01)
+            self.assertEqual(len(spawned), 2, logs)                               # 第一个进程退出后重启了一次
+            argv, kwargs = spawned[0]
+            self.assertEqual(argv, [self.TOOL, "record", "--stop-with-stdin", *self.common()])
+            self.assertEqual(kwargs["env"]["PREDICT_API_KEY"], "sk-test-not-real")
+            self.assertNotIn("sk-test-not-real", " ".join(argv))
+            self.assertEqual(kwargs["stdin"], subprocess.PIPE)                    # 靠关掉标准输入来让它停
+            status = lab.status()
+            self.assertEqual((status["managed"], status["running"], status["exit"]), (True, True, 7))
+            self.assertEqual(status["log"][0], "[12-03 12:00:00] first try")
+            self.assertIn("[12-03 12:00:05] 开始录制", status["log"])
+            self.assertTrue(any("退出了(代码 7)" in line for line in status["log"]))
+            self.assertIn("[录制] [12-03 12:00:00] first try", logs)
+            lab.stop()
+        self.assertTrue(children[1].closed)
+        self.assertFalse(children[1].killed)
+        self.assertFalse(lab.thread.is_alive())
+        self.assertEqual(len(spawned), 2)                                         # 看板自己退出时不再重启
+        self.assertFalse(lab.status()["running"])
+
+    def test_the_dashboard_yields_to_another_recorder_and_takes_over_later(self):
+        busy = pw.BOOK_BUSY_EXIT
+        children = [FakeChild([], code=busy, linger=False), FakeChild([], code=busy, linger=False),
+                    FakeChild(["[12-03 12:01:00] 开始录制\n".encode("utf-8")])]
+        spawned, logs = [], []
+
+        def popen(argv, **kwargs):
+            spawned.append(list(argv))
+            return children[len(spawned) - 1]
+
+        # 普通的意外退出要等 30 秒才重启; "已经有人在录"不算出错, 按另一个间隔来
+        with mock.patch.object(pw, "BOOK_RESTART", (30, 30, 30)), mock.patch.object(pw, "BOOK_BUSY_RETRY", 0.01):
+            lab = pw.BookLab(self.TOOL, self.folder, SERIES, "UTC+08:00", record=True, api_key="sk-test-not-real",
+                             log=logs.append, run=self.runner, popen=popen)
+            self.addCleanup(lab.stop)
+            lab.start()
+            deadline = time.time() + 10
+            while time.time() < deadline and not any("开始录制" in line for line in logs):
+                time.sleep(0.01)
+            self.assertEqual(len(spawned), 3, logs)                               # 对方停了以后, 第三次启动接手成功
+            self.assertEqual(sum("已经有另一个录制程序" in line for line in logs), 1, logs)   # 只说一次, 不刷屏
+            self.assertFalse(any("退出了" in line for line in logs), logs)
+            status = lab.status()
+            self.assertEqual((status["running"], status["exit"]), (True, busy))
+            lab.stop()
+        self.assertTrue(children[2].closed)
+
+    def test_a_recorder_that_will_not_stop_is_killed(self):
+        child = FakeChild([b"hello\n"], stubborn=True)
+        lab = pw.BookLab(self.TOOL, self.folder, SERIES, "UTC+08:00", record=True, api_key="sk-test-not-real",
+                         run=self.runner, popen=lambda argv, **kwargs: child)
+        lab.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and lab.child is None:
+            time.sleep(0.01)
+        with mock.patch.object(pw, "BOOK_STOP_WAIT", 0.05):
+            lab.stop()
+        self.assertTrue(child.closed and child.killed)
+        self.assertFalse(lab.thread.is_alive())
+
+
+def book_frame(bids, asks):
+    """predict-book 存盘格式里的一个完整帧: 标志字节(1 = 完整帧), 然后买盘、卖盘各一段:
+    档数, 再是一对对(档位与上一档的差, 数量), 全部是 varint。档位 = 价格 × 100, 数量的单位是 0.01 份。"""
+    def varint(value):
+        out = bytearray()
+        while value >= 0x80:
+            out.append((value & 0x7F) | 0x80)
+            value >>= 7
+        out.append(value)
+        return bytes(out)
+
+    out = bytearray([1])
+    for levels in (bids, asks):
+        out += varint(len(levels))
+        last = 0
+        for tick, quantity in sorted(levels):
+            out += varint(tick - last) + varint(quantity)
+            last = tick
+    return bytes(out)
+
+
+def write_book_db(path, rounds):
+    """照 predict-book 的存盘格式写一个小数据库。rounds: [(开始时间, 结果, 买一档, 卖一档)], 每轮每秒一帧, 每档 1000 份。"""
+    db = sqlite3.connect(path)
+    db.executescript(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE rounds (series TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, market_id INTEGER NOT NULL,"
+        " title TEXT, precision INTEGER NOT NULL, fee_bps INTEGER NOT NULL, status TEXT, start_price REAL, end_price REAL,"
+        " result TEXT, frames INTEGER, first_ms INTEGER, last_ms INTEGER, gap_ms INTEGER, PRIMARY KEY (series, start));"
+        "CREATE TABLE frames (market_id INTEGER NOT NULL, recv_ms INTEGER NOT NULL, upd_ms INTEGER NOT NULL, data BLOB NOT NULL,"
+        " PRIMARY KEY (market_id, recv_ms)) WITHOUT ROWID;"
+        "INSERT INTO meta VALUES ('schema', '1');")
+    for index, (start, result, bid, ask) in enumerate(rounds):
+        market = 9000 + index
+        db.execute("INSERT INTO rounds VALUES (?, ?, ?, ?, ?, 2, 200, 'RESOLVED', 56000.0, 56010.0, ?, 301, ?, ?, 1000)",
+                   (SERIES, start, start + 300, market, "测试轮", result, start * 1000 + 150, (start + 300) * 1000 + 150))
+        data = book_frame([(bid - 1, 100000), (bid, 100000)], [(ask, 100000), (ask + 1, 100000)])
+        db.executemany("INSERT INTO frames VALUES (?, ?, ?, ?)",
+                       [(market, (start + second) * 1000 + 150, (start + second) * 1000, data) for second in range(301)])
+    db.commit()
+    db.close()
+
+
+def real_book_tool():
+    try:
+        return pw.find_book_tool()
+    except ValueError:
+        return None
+
+
+@unittest.skipUnless(real_book_tool(), "没有编译 predict-book(cargo build --release), 跳过和真程序一起跑的测试")
+class BookToolTests(HttpCase):
+    """用真的 predict-book 程序读一份照它的存盘格式写出来的数据, 走一遍页面会发的请求。"""
+
+    def make_app(self, client=None):
+        self.graph = FakeGraph()
+        first = MIDNIGHT + 11 * 3600 + 1800                  # 北京时间 12 月 3 日 11:30 起的三轮: Up 一直报 0.70 / 0.72
+        self.starts = [first, first + 300, first + 600]
+        write_book_db(os.path.join(self.folder, "predict_book.sqlite3"),
+                      [(self.starts[0], "up", 70, 72), (self.starts[1], "up", 70, 72), (self.starts[2], "down", 70, 72)])
+        lab = pw.BookLab(real_book_tool(), self.folder, SERIES, "UTC+08:00")
+        return pw.App(self.engine(), pw.Watchlist(self.watch_path), client, RATE, workers=2, auto_days=-1,
+                      log=lambda message: None, flag_transport=self.graph, lab=lab)
+
+    def test_recorded_books_are_read_analysed_and_backtested(self):
+        status = self.get_json("/api/recorder")
+        store = status["store"]
+        self.assertEqual((status["available"], status["error"]), (True, None))
+        self.assertEqual((store["exists"], store["rounds"], store["resolved"], store["frames"], store["recording"]), (True, 3, 3, 903, False))
+        self.assertNotIn("path", store)
+
+        rounds = self.get_json("/api/recorded?date=2026-12-03")["rounds"]
+        self.assertEqual([item["start"] for item in rounds], self.starts)
+        self.assertEqual([item["result"] for item in rounds], ["up", "up", "down"])
+        self.assertEqual(rounds[0]["time"], "2026-12-03 11:30")
+        self.assertEqual(self.get_json("/api/recorded?date=2026-12-02")["rounds"], [])
+
+        analysis = self.get_json("/api/calibration?date=2026-12-03&at=60&buckets=10")
+        self.assertEqual((analysis["rounds"], analysis["resolved"], analysis["up"], analysis["down"]), (3, 3, 2, 1))
+        up, down = analysis["calibration"][0]["cells"][7], analysis["calibration"][0]["cells"][3]
+        self.assertEqual((up["n"], up["wins"], down["n"], down["wins"]), (3, 2.0, 3, 1.0))      # Down 的卖一价是 1 - 0.70 = 0.30
+        self.assertAlmostEqual(up["avgPrice"], 0.72)
+        self.assertAlmostEqual(analysis["liquidity"][0]["spread"], 0.02)
+
+        # 买热门方: 三轮都以 0.72 买到 Up, 赢两轮。手续费 = 2% × min(0.72, 0.28) × 份数, 从到手的份数里扣
+        shares = 100 / 0.72 * (1 - 0.02 * 0.28 / 0.72)
+        back = self.get_json("/api/backtest?date=2026-12-03&from=60&to=5&stake=100&latency=0.5")
+        self.assertEqual((back["rounds"], back["entries"], back["wins"]), (3, 3, 2))
+        self.assertAlmostEqual(back["pnl"], 2 * (shares - 100) - 100, delta=0.05)
+        self.assertEqual([trade["side"] for trade in back["trades"]], ["Up", "Up", "Up"])
+        self.assertEqual([trade["round"] for trade in back["trades"]], self.starts)
+        self.assertEqual(back["days"][0]["day"], "2026-12-03")
+
+        grid = self.get_json("/api/backtest?date=2026-12-03&side=favorite,underdog&from=120,60&to=5")
+        self.assertEqual((grid["combinations"], len(grid["results"])), (4, 4))
+        self.assertEqual(grid["results"][0]["strategy"]["side"], "underdog")                    # 0.30 买 Down, 三轮赢一轮, 是赚的
+        self.assertGreater(grid["results"][0]["pnl"], 0)
+        self.assertLess(grid["results"][-1]["pnl"], 0)
+
+        replay = self.get_json(f"/api/replay?start={self.starts[1]}&at=150")
+        self.assertEqual(replay["round"]["start"], self.starts[1])
+        self.assertEqual(replay["ladder"], {"bids": [[0.7, 1000.0], [0.69, 1000.0]], "asks": [[0.72, 1000.0], [0.73, 1000.0]]})
+        self.assertEqual((replay["series"][0]["t"], replay["series"][0]["bid"], replay["series"][0]["ask"]), (1, 0.7, 0.72))
+        self.assertIn("没有录到", self.get_json("/api/replay?start=1796000100", expect=400)["error"])
+        self.assertIn("没有录到", self.get_json(f"/api/replay?start={self.starts[1]}&at=900", expect=400)["error"])
+
+    @unittest.skipIf(fcntl is None, "这个系统没有 fcntl, 没法在测试里模拟另一个录制程序")
+    def test_a_second_recorder_on_the_same_data_is_refused(self):
+        # 另一个录制程序拿着锁(这里由测试自己拿着)。接口地址指向一个连不上的端口: 被拒绝应当发生在联网之前
+        command = [real_book_tool(), "record", f"--cache-dir={self.folder}", f"--series={SERIES}", "--base-url=http://127.0.0.1:9"]
+        env = {name: value for name, value in os.environ.items() if not name.startswith("PREDICT_")}
+        with open(os.path.join(self.folder, "predict_book.lock"), "w", encoding="utf-8") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=30, check=False)
+            self.assertEqual(done.returncode, pw.BOOK_BUSY_EXIT)
+            self.assertIn("已经有一个录制程序", done.stderr.decode("utf-8"))
+            # 由看板启动的: 只用退出码说话, 看板自己会说明
+            quiet = subprocess.run(command + ["--stop-with-stdin"], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=30, check=False)
+            self.assertEqual((quiet.returncode, quiet.stderr), (pw.BOOK_BUSY_EXIT, b""))
+        frames = sqlite3.connect(os.path.join(self.folder, "predict_book.sqlite3"))
+        self.addCleanup(frames.close)
+        self.assertEqual(frames.execute("SELECT COUNT(*) FROM frames").fetchone()[0], 903)      # 被拒绝的那两次什么也没写
 
 
 # --------------------------------------------------------------------------- #

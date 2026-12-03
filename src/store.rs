@@ -138,6 +138,43 @@ pub fn longest_gap_ms(times: &[i64], start_ms: i64, end_ms: i64) -> i64 {
     longest.max(end_ms - previous)
 }
 
+/// 录制锁用的文件(和数据文件放在一起)。
+pub const LOCK_FILE: &str = "predict_book.lock";
+
+/// 同一份数据同时只让一个录制程序写。
+///
+/// 每个录制程序存的是"和自己上一帧相比变了什么"; 两个程序的帧混在一起, 回放出来的订单簿就是错的。
+/// 锁加在数据文件旁边的一个空文件上, 进程退出(包括被杀掉)时操作系统会自动放开, 不会留下死锁。
+#[derive(Debug)]
+pub struct RecorderLock {
+    _file: std::fs::File,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LockError {
+    /// 已经有别的录制程序在录这份数据
+    Busy,
+    /// 锁本身用不了(比如文件系统不支持)
+    Unavailable(String),
+}
+
+impl RecorderLock {
+    pub fn acquire(db_path: &Path) -> std::result::Result<RecorderLock, LockError> {
+        let path = db_path.with_file_name(LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|err| LockError::Unavailable(format!("建不了锁文件 {}: {err}", path.display())))?;
+        match file.try_lock() {
+            Ok(()) => Ok(RecorderLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy),
+            Err(std::fs::TryLockError::Error(err)) => Err(LockError::Unavailable(format!("没法给 {} 加锁: {err}", path.display()))),
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -391,6 +428,22 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_one_recorder_may_hold_the_lock() {
+        let dir = TempDir::new("lock");
+        let store = Store::open(&dir.db()).unwrap();
+        let first = RecorderLock::acquire(store.path()).unwrap();
+        assert_eq!(RecorderLock::acquire(store.path()).unwrap_err(), LockError::Busy);
+        drop(first);
+        // 前一个放开了(进程退出也一样), 后来的就能拿到
+        let again = RecorderLock::acquire(store.path()).unwrap();
+        assert!(dir.db().with_file_name(LOCK_FILE).exists());
+        drop(again);
+        // 锁文件建不出来: 说得出原因, 由调用的地方决定要不要继续
+        let nowhere = dir.0.join("nowhere").join(DB_FILE);
+        assert!(matches!(RecorderLock::acquire(&nowhere), Err(LockError::Unavailable(reason)) if reason.contains("建不了锁文件")));
     }
 
     pub fn info(start: i64, market_id: i64) -> RoundInfo {

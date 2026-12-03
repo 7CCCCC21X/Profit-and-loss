@@ -39,7 +39,9 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -95,6 +97,26 @@ FLAG_REST = 1800           # 网站拒绝查询以后, 歇多少秒再试
 FLAG_COOL = 120            # 一直被限流时歇多少秒
 FLAG_SKIP = 300            # 某个地址查失败了, 过多少秒再试
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+# 录订单簿和策略分析由 Rust 写的 predict-book 程序来做(源码在 src/), 看板负责启动它、把页面的请求转给它
+BOOK_BIN_ENV = "PREDICT_BOOK_BIN"      # predict-book 程序放在哪(不设就在脚本旁边、target/release/ 和 PATH 里找)
+RECORD_ENV = "PREDICT_RECORD"          # 设成 1: 看板启动时顺带在后台录订单簿
+BOOK_TIMEOUT = 60.0        # 一次分析 / 回测最多算多久
+BOOK_JOBS = 2              # 同时最多算几个
+BOOK_BUSY_WAIT = 20.0      # 都在忙时, 新来的请求最多排多久
+BOOK_MAX_DAYS = 31         # 一次最多分析多少天
+BOOK_MAX_GRID = 600        # 页面上一次批量回测最多比较多少组参数
+BOOK_RESTART = (5, 15, 60)  # 录制程序意外退出后, 过多少秒重启(一次比一次久)
+BOOK_LOG_LINES = 30        # 留着录制程序最近的多少行输出给页面看
+BOOK_STOP_WAIT = 8.0       # 看板退出时, 最多等录制程序几秒让它自己收尾
+BOOK_BUSY_EXIT = 3         # predict-book record 发现已经有别的录制程序在录同一份数据时的退出码
+BOOK_BUSY_RETRY = 60.0     # 这种情况下每隔多少秒再看一次(对方停了就接手)
+BOOK_NO_TOOL = ("没有找到 predict-book 程序。它是用 Rust 写的: 在看板所在目录执行 cargo build --release 编译出来, "
+                f"或者用环境变量 {BOOK_BIN_ENV} 指明它在哪")
+NUMBER_RE = re.compile(r"^\d+(\.\d+)?$")
+NUMBERS_RE = re.compile(r"^\d+(\.\d+)?(,\d+(\.\d+)?){0,19}$")                           # 60 或 240,120,60
+MAYBE_NUMBERS_RE = re.compile(r"^(none|\d+(\.\d+)?)(,(none|\d+(\.\d+)?)){0,19}$")      # none 表示"不设"
+SIDES_RE = re.compile(r"^(favorite|underdog|up|down|momentum|reversal)(,(favorite|underdog|up|down|momentum|reversal)){0,5}$")
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 RATE_LIMIT_RE = re.compile(r"RATE[\s_-]*LIMIT|TOO[\s_-]*MANY[\s_-]*REQUESTS", re.IGNORECASE)
@@ -1568,6 +1590,245 @@ class ApiUsers:
 # --------------------------------------------------------------------------- #
 # 应用: 把上面这些拼起来, 给 HTTP 处理器用
 # --------------------------------------------------------------------------- #
+def find_book_tool(explicit: Optional[str] = None) -> Optional[str]:
+    """predict-book 程序在哪。--book-bin / PREDICT_BOOK_BIN 指明的优先; 否则在脚本旁边、target/release/ 和 PATH 里找。"""
+    name = "predict-book.exe" if os.name == "nt" else "predict-book"
+    chosen = (explicit or os.environ.get(BOOK_BIN_ENV) or "").strip()
+    if chosen:
+        if not (os.path.isfile(chosen) and os.access(chosen, os.X_OK)):
+            raise ValueError(f"找不到 predict-book 程序: {chosen}(来自 --book-bin 或环境变量 {BOOK_BIN_ENV})")
+        return os.path.abspath(chosen)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, name), os.path.join(here, "target", "release", name)):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which(name)
+
+
+class BookLab:
+    """订单簿录制和策略分析。活是 predict-book 程序干的: 这里启动并看着录制进程, 把页面的请求转成它的命令。
+
+    参数一律以列表传给它(不经过 shell), 而且先按白名单检查过; API Key 只通过环境变量给录制进程, 不出现在命令行上。
+    """
+
+    def __init__(
+        self,
+        binary: Optional[str],
+        cache_dir: str,
+        series: str,
+        tz_name: str,
+        record: bool = False,
+        api_key: Optional[str] = None,
+        extra: Sequence[str] = (),
+        log: Optional[Callable[[str], None]] = None,
+        run: Callable[..., Any] = subprocess.run,
+        popen: Callable[..., Any] = subprocess.Popen,
+    ) -> None:
+        self.binary = binary
+        self.record = bool(record and binary)
+        self.common = [f"--cache-dir={cache_dir}", f"--series={series}", f"--tz={tz_name}"] + list(extra)
+        self.log = log or (lambda message: None)
+        self._run, self._popen = run, popen
+        # 分析只读本地文件, 用不着 API Key: 不把它交给那些进程
+        self.plain_env = {name: value for name, value in os.environ.items() if name != "PREDICT_API_KEY"}
+        self.record_env = dict(self.plain_env)
+        if api_key:
+            self.record_env["PREDICT_API_KEY"] = api_key
+        self.slots = threading.BoundedSemaphore(BOOK_JOBS)
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.child: Any = None
+        self.last_exit: Optional[int] = None
+        self.lines: "collections.deque[str]" = collections.deque(maxlen=BOOK_LOG_LINES)
+        self.store_cache: Tuple[float, Optional[Dict[str, Any]], Optional[str]] = (0.0, None, None)
+
+    # -- 调用 predict-book 的只读命令 ------------------------------------------- #
+    def call(self, command: str, options: Sequence[str] = (), timeout: float = BOOK_TIMEOUT, heavy: bool = True) -> Any:
+        """跑一次 predict-book 的只读命令, 返回它输出的 JSON。heavy: 费时的分析要排队, 同时只算几个。"""
+        if self.binary is None:
+            raise BadRequest(BOOK_NO_TOOL)
+        if heavy and not self.slots.acquire(timeout=BOOK_BUSY_WAIT):
+            raise BadRequest("前面还有分析没算完, 请过一会儿再试")
+        try:
+            done = self._run([self.binary, command, "--json", *self.common, *options], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=self.plain_env, check=False)
+        except subprocess.TimeoutExpired:
+            raise BadRequest(f"算了 {timeout:.0f} 秒还没算完: 请缩短日期范围, 或者少给几组参数") from None
+        except OSError as exc:
+            raise BadRequest(f"启动不了 predict-book: {exc}") from exc
+        finally:
+            if heavy:
+                self.slots.release()
+        if done.returncode != 0:
+            lines = [line.strip() for line in done.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
+            message = lines[-1] if lines else f"predict-book 出错了(代码 {done.returncode})"
+            raise BadRequest(message[4:] if message.startswith("错误: ") else message)
+        try:
+            return json.loads(done.stdout.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError("predict-book 的输出不是合法的 JSON") from exc
+
+    def status(self) -> Dict[str, Any]:
+        """录制器在不在跑、已经录了多少。"""
+        with self.lock:
+            child = self.child
+            info: Dict[str, Any] = {
+                "available": self.binary is not None,
+                "managed": self.record,                                   # 是不是由看板负责启动
+                "running": child is not None and child.poll() is None,    # 看板启动的那个进程还在不在
+                "exit": self.last_exit,
+                "log": list(self.lines),
+                "store": None,
+                "error": None if self.binary else BOOK_NO_TOOL,
+            }
+            stamp, store, error = self.store_cache
+        if self.binary is None:
+            return info
+        if store is None and error is None or time.monotonic() - stamp > 1.5:
+            try:
+                store, error = self.call("status", timeout=15, heavy=False), None
+                store.pop("path", None)        # 服务器上的文件路径不必告诉页面
+            except BadRequest as exc:
+                store, error = None, str(exc)
+            with self.lock:
+                self.store_cache = (time.monotonic(), store, error)
+        info["store"], info["error"] = store, error
+        return info
+
+    # -- 录制进程 --------------------------------------------------------------- #
+    def start(self) -> None:
+        if self.record and self.thread is None:
+            self.thread = threading.Thread(target=self._supervise, name="book-recorder", daemon=True)
+            self.thread.start()
+
+    def _supervise(self) -> None:
+        """启动录制进程, 把它说的话转到看板的日志里; 它意外退出了就过一会儿重启。"""
+        failures = 0
+        yielding = False              # 已经有别的录制程序在录同一份数据, 这边先让着
+        while not self.stopping.is_set():
+            began = time.monotonic()
+            try:
+                # 标准输入留着不关: 看板一退出它就读到结尾, 录制进程据此自己停下(--stop-with-stdin), 不会变成没人管的进程
+                child = self._popen([self.binary, "record", "--stop-with-stdin", *self.common], stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=self.record_env)
+            except OSError as exc:
+                self._say(f"启动不了录制程序: {exc}")
+                code: Optional[int] = None
+            else:
+                with self.lock:
+                    self.child = child
+                for raw in child.stderr:
+                    self._say(raw.decode("utf-8", "replace").rstrip())
+                code = child.wait()
+                with self.lock:
+                    self.child, self.last_exit = None, code
+            if self.stopping.wait(0.5):       # 是看板自己在退出(Ctrl+C 两边都会收到): 不用重启
+                return
+            if code == BOOK_BUSY_EXIT:
+                # 同一份数据只能有一个程序在录(两个一起写, 回放出来的订单簿会出错)。这不算出错: 等对方停了再接手
+                if not yielding:
+                    self._say(f"已经有另一个录制程序在录这份数据, 看板这边先不录; 每 {BOOK_BUSY_RETRY:g} 秒看一次, 它停了就接手")
+                yielding, failures = True, 0
+                if self.stopping.wait(BOOK_BUSY_RETRY):
+                    return
+                continue
+            yielding = False
+            failures = 1 if time.monotonic() - began > 300 else failures + 1     # 跑了很久才退出的, 不算连续失败
+            delay = BOOK_RESTART[min(failures, len(BOOK_RESTART)) - 1]
+            self._say(f"录制程序退出了(代码 {code}), {delay} 秒后重新启动")
+            if self.stopping.wait(delay):
+                return
+
+    def _say(self, line: str) -> None:
+        if not line:
+            return
+        with self.lock:
+            self.lines.append(line)
+        self.log("[录制] " + line)
+
+    def stop(self) -> None:
+        self.stopping.set()
+        with self.lock:
+            child = self.child
+        if child is None:
+            return
+        try:
+            child.stdin.close()               # 让它正常收尾
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=BOOK_STOP_WAIT)
+        except subprocess.TimeoutExpired:
+            child.kill()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+
+
+def book_window(query: Mapping[str, str], today: dt.date) -> List[str]:
+    """页面选的日期范围 -> predict-book 的 --date / --days。"""
+    last = parse_iso_day(query.get("date") or today.isoformat())
+    try:
+        days = int(query.get("days") or 1)
+    except ValueError as exc:
+        raise BadRequest("days 应当是天数") from exc
+    if not 1 <= days <= BOOK_MAX_DAYS:
+        raise BadRequest(f"一次最多分析 {BOOK_MAX_DAYS} 天")
+    return [f"--date={last.isoformat()}", f"--days={days}"]
+
+
+def book_option(query: Mapping[str, str], key: str, flag: str, pattern: "re.Pattern[str]") -> List[str]:
+    """页面传来的一个参数 -> predict-book 的一个选项。只放行写法完全符合预期的值; 没给就用 predict-book 的默认值。"""
+    value = (query.get(key) or "").strip().lower()
+    if not value:
+        return []
+    if len(value) > 120 or not pattern.fullmatch(value):
+        raise BadRequest(f"参数 {key} 的写法不对")
+    return [f"{flag}={value}"]
+
+
+BACKTEST_LISTS = (          # 可以给多个值(逗号隔开)来批量比较的参数: 页面参数名, predict-book 的选项, 写法
+    ("side", "--side", SIDES_RE),
+    ("from", "--from", NUMBERS_RE),
+    ("to", "--to", NUMBERS_RE),
+    ("min", "--min-price", NUMBERS_RE),
+    ("max", "--max-price", NUMBERS_RE),
+    ("lookback", "--lookback", NUMBERS_RE),
+    ("move", "--min-move", NUMBERS_RE),
+    ("tp", "--take-profit", MAYBE_NUMBERS_RE),
+    ("sl", "--stop-loss", MAYBE_NUMBERS_RE),
+    ("exit", "--exit-at", MAYBE_NUMBERS_RE),
+)
+BACKTEST_SINGLES = (        # 只能给一个值的
+    ("spread", "--max-spread", NUMBER_RE),
+    ("stake", "--stake", NUMBER_RE),
+    ("latency", "--latency", NUMBER_RE),
+    ("stale", "--max-stale", NUMBER_RE),
+    ("sort", "--sort", re.compile(r"^(pnl|roi)$")),
+    ("top", "--top", re.compile(r"^\d{1,3}$")),
+    ("entries", "--min-entries", re.compile(r"^\d{1,6}$")),
+)
+
+
+def backtest_options(query: Mapping[str, str]) -> List[str]:
+    options: List[str] = []
+    combinations = 1
+    for key, flag, pattern in BACKTEST_LISTS:
+        option = book_option(query, key, flag, pattern)
+        options += option
+        if option and key not in ("lookback", "move"):
+            combinations *= option[0].count(",") + 1
+    sides = (query.get("side") or "").lower().split(",")
+    if "momentum" in sides or "reversal" in sides:      # 这两个参数只有追涨 / 抄底用得上
+        for key in ("lookback", "move"):
+            combinations *= (query.get(key) or "").count(",") + 1
+    if combinations > BOOK_MAX_GRID:
+        raise BadRequest(f"参数组合太多了({combinations} 组), 页面上一次最多比较 {BOOK_MAX_GRID} 组; 更多的请用命令行 predict-book backtest")
+    for key, flag, pattern in BACKTEST_SINGLES:
+        options += book_option(query, key, flag, pattern)
+    return options
+
+
 class App:
     def __init__(
         self,
@@ -1582,8 +1843,10 @@ class App:
         verbose: bool = False,
         api_check: bool = True,
         flag_transport: Any = graphql_transport,
+        lab: Optional[BookLab] = None,
     ) -> None:
         self.engine = engine
+        self.lab = lab or BookLab(None, "", engine.series, pp.tz_label(engine.tz))
         self.watchlist = watchlist
         self.client = client
         self.workers = workers
@@ -1601,12 +1864,12 @@ class App:
         self.lock = threading.Lock()
 
     def start(self) -> None:
-        for worker in (self.syncer, self.live, self.book, self.flags):
+        for worker in (self.syncer, self.live, self.book, self.flags, self.lab):
             if worker is not None:
                 worker.start()
 
     def stop(self) -> None:
-        for worker in (self.syncer, self.live, self.book, self.flags, self.versus):
+        for worker in (self.syncer, self.live, self.book, self.flags, self.versus, self.lab):
             if worker is not None:
                 worker.stop()
 
@@ -1629,6 +1892,8 @@ class App:
             "bigFill": BIG_FILL,
             "apiCheck": self.flags.enabled,         # 会不会自动去查"是不是 API 用户"
             "graphql": GRAPHQL_URL,
+            "lab": {"available": self.lab.binary is not None, "managed": self.lab.record,
+                    "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
         }
 
     def status(self) -> Dict[str, Any]:
@@ -2072,6 +2337,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             reply.update(self.app.flags.lookup(clean_addresses(body.get("addresses"), MAX_FLAGS)))
         self.reply_json(reply)
 
+    # 订单簿录制与策略分析(predict-book)
+    def api_get_recorder(self, query: Mapping[str, str]) -> None:
+        self.reply_json(self.app.lab.status())
+
+    def api_get_recorded(self, query: Mapping[str, str]) -> None:
+        self.reply_json(self.app.lab.call("rounds", book_window(query, self.app.engine.today()), heavy=False))
+
+    def api_get_replay(self, query: Mapping[str, str]) -> None:
+        try:
+            start = int(query.get("start") or "")
+            at = int(query["at"]) if query.get("at") else None
+        except ValueError as exc:
+            raise BadRequest("start 应当是这一轮开始的 Unix 秒, at 是开盘后的第几秒") from exc
+        if not 10 ** 8 <= start < 2 ** 40 or (at is not None and not -3600 <= at <= 86400):
+            raise BadRequest("start 应当是这一轮开始的 Unix 秒, at 是开盘后的第几秒")
+        options = [f"--round={start}"] + ([f"--at={at}"] if at is not None else [])
+        self.reply_json(self.app.lab.call("show", options + book_option(query, "stale", "--max-stale", NUMBER_RE), heavy=False))
+
+    def api_get_calibration(self, query: Mapping[str, str]) -> None:
+        options = book_window(query, self.app.engine.today())
+        options += book_option(query, "at", "--at", NUMBERS_RE)
+        options += book_option(query, "buckets", "--buckets", re.compile(r"^\d{1,2}$"))
+        options += book_option(query, "budgets", "--budgets", NUMBERS_RE)
+        options += book_option(query, "stale", "--max-stale", NUMBER_RE)
+        self.reply_json(self.app.lab.call("analyze", options))
+
+    def api_get_backtest(self, query: Mapping[str, str]) -> None:
+        options = book_window(query, self.app.engine.today()) + backtest_options(query)
+        self.reply_json(self.app.lab.call("backtest", options))
+
     def api_get_snapshot(self, query: Mapping[str, str]) -> None:
         end = parse_iso_day(query.get("end") or self.app.engine.today().isoformat())
         try:
@@ -2196,6 +2491,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="自动补拉今天往前 N 天还没缓存的轮次, 默认 1(今天和昨天); 0 只拉今天, -1 不自动拉")
     parser.add_argument("--workers", type=int, default=pr.DEFAULT_WORKERS,
                         help=f"同时拉取几轮, 默认 {pr.DEFAULT_WORKERS}")
+    parser.add_argument("--record", action="store_true",
+                        help=f"顺带在后台录订单簿(给\"策略\"页面用; 需要 predict-book 程序), 也可以设环境变量 {RECORD_ENV}=1")
+    parser.add_argument("--book-bin", metavar="FILE",
+                        help=f"predict-book 程序在哪; 默认在脚本旁边、target/release/ 和 PATH 里找, 也可以写在环境变量 {BOOK_BIN_ENV} 里")
     parser.add_argument("--export", metavar="FILE", help="不启动服务, 把看板和数据导出成一个离线网页文件")
     parser.add_argument("--date", default="today", metavar="DAY",
                         help="配合 --export: 快照的最后一天, today(默认)、yesterday、YYYY-MM-DD 或 -N")
@@ -2238,7 +2537,24 @@ def make_app(args: argparse.Namespace, cache: pr.Cache, client: Any = None,
     rebate_rate = Decimal(max(rebate_bps, 0)) / pp.BPS
     engine = Engine(cache, series, tz, interval, offset, clock)
     return App(engine, Watchlist(args.watchlist), client, rebate_rate, args.workers, args.backfill,
-               log=log, verbose=args.verbose, api_check=not getattr(args, "no_api_check", False))
+               log=log, verbose=args.verbose, api_check=not getattr(args, "no_api_check", False),
+               lab=make_lab(args, series, tz, log))
+
+
+def record_wanted(args: argparse.Namespace) -> bool:
+    return bool(getattr(args, "record", False)) or os.environ.get(RECORD_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def make_lab(args: argparse.Namespace, series: str, tz: dt.tzinfo, log: Optional[Callable[[str], None]] = None) -> BookLab:
+    """订单簿录制和策略分析: 找到 predict-book 程序, 决定要不要由看板在后台录。"""
+    binary = find_book_tool(getattr(args, "book_bin", None))
+    wanted = record_wanted(args)
+    api_key = getattr(args, "api_key", None) or os.environ.get("PREDICT_API_KEY")
+    extra = (["--testnet"] if args.testnet else []) + ([f"--base-url={args.base_url}"] if args.base_url else [])
+    # 离线模式、导出快照时不录; 主网没有 API Key 也录不了
+    can_record = not args.offline and not getattr(args, "export", None) and bool(api_key or args.testnet or args.base_url)
+    return BookLab(binary, getattr(args, "cache_dir", ""), series, pp.tz_label(tz), record=bool(wanted and can_record),
+                   api_key=api_key, extra=extra, log=log)
 
 
 def public_urls(args: argparse.Namespace) -> List[str]:
@@ -2290,6 +2606,10 @@ def run(args: argparse.Namespace) -> int:
             log("[注意] 没有 API Key 或处于离线模式: 只能看已经缓存的日期, 没有实时监控")
         elif args.backfill >= 0:
             log("后台会自动补拉" + ("今天" if args.backfill == 0 else f"今天和之前 {args.backfill} 天") + "还没缓存的轮次")
+        if app.lab.record:
+            log(f"后台在录订单簿(predict-book record), 存到 {os.path.join(args.cache_dir, 'predict_book.sqlite3')}; \"策略\"页面里看")
+        elif record_wanted(args):
+            log("[注意] 要求了录订单簿, 但没法录: " + (BOOK_NO_TOOL if app.lab.binary is None else "没有 API Key 或处于离线模式"))
         if server.allowed_origins:
             log("对外的地址(经反向代理): " + "、".join(f"{origin}/" for origin in sorted(server.allowed_origins)))
         if server.password_digest is not None:

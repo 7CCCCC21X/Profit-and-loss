@@ -37,6 +37,12 @@
         return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : ''));
       },
       flags: function () { return request('/api/flags'); },
+      // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
+      lab: function (name, params) {
+        var query = Object.keys(params || {}).filter(function (key) { return params[key] != null && params[key] !== ''; })
+          .map(function (key) { return key + '=' + encodeURIComponent(params[key]); }).join('&');
+        return request('/api/' + name + (query ? '?' + query : ''));
+      },
       lookupFlags: function (list) { return post('/api/flags', { addresses: list }); },
       saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); }
     };
@@ -97,6 +103,7 @@
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
       book: function () { return ok({ enabled: false, book: null }); },
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict_web.py 查看。')); },
+      lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict_web.py 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
       saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); }

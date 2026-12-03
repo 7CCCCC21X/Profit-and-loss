@@ -26,11 +26,16 @@ const HELP_TEMPLATE: &str = "{about-with-newline}\n用法: {usage}\n\n{all-args}
     help_template = HELP_TEMPLATE,
     subcommand_help_heading = "命令",
     next_help_heading = "通用选项",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    disable_help_flag = true,
+    disable_version_flag = true
 )]
 struct Cli {
     #[command(flatten)]
     common: Common,
+    /// 显示版本号
+    #[arg(short = 'V', long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
     #[command(subcommand)]
     command: Command,
 }
@@ -55,6 +60,9 @@ struct Common {
     /// 自定义接口地址
     #[arg(long, global = true, value_name = "URL")]
     base_url: Option<String>,
+    /// 显示这份说明
+    #[arg(short = 'h', long, global = true, action = clap::ArgAction::Help)]
+    help: Option<bool>,
 }
 
 #[derive(Subcommand)]
@@ -99,6 +107,9 @@ struct RecordArgs {
     /// 订单簿只保留最近多少天(0 表示一直留着; 结算结果始终保留)
     #[arg(long, env = "PREDICT_BOOK_KEEP_DAYS", default_value_t = 0, value_name = "天")]
     keep_days: u32,
+    /// 由别的程序(比如网页看板)启动时用: 标准输入一关闭(启动它的程序退出了)就停止录制
+    #[arg(long, hide = true)]
+    stop_with_stdin: bool,
 }
 
 #[derive(Args)]
@@ -311,7 +322,10 @@ fn milliseconds(seconds: f64, name: &str, min: f64, max: f64) -> Outcome<i64> {
     Ok((seconds * 1000.0).round() as i64)
 }
 
-fn run_record(common: &Common, args: &RecordArgs) -> Outcome<()> {
+/// `record` 发现已经有别的录制程序在录同一份数据时的退出码(网页看板据此知道不用重启, 等着接手就行)。
+const EXIT_ALREADY_RECORDING: u8 = 3;
+
+fn run_record(common: &Common, args: &RecordArgs) -> Outcome<ExitCode> {
     let tz = common.tz()?;
     let settings = record::Settings {
         series: common.series.clone(),
@@ -325,6 +339,23 @@ fn run_record(common: &Common, args: &RecordArgs) -> Outcome<()> {
     let client = common.client()?;
     let store = common.open_store()?;
     let log = record::stderr_logger(tz);
+    let _lock = match store::RecorderLock::acquire(store.path()) {
+        Ok(lock) => Some(lock),
+        Err(store::LockError::Busy) => {
+            // 由看板启动的(--stop-with-stdin)不用多说: 看板认得这个退出码, 自己会说明
+            if !args.stop_with_stdin {
+                eprintln!(
+                    "错误: 已经有一个录制程序在往 {} 里录了。同一份数据同时只能有一个在录; 想另外录一份, 用 --cache-dir 换个目录。",
+                    store.path().display()
+                );
+            }
+            return Ok(ExitCode::from(EXIT_ALREADY_RECORDING));
+        }
+        Err(store::LockError::Unavailable(reason)) => {
+            log(&format!("[注意] {reason}。录制照常进行, 但请自己确保这个目录只开着一个录制程序"));
+            None
+        }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = stop.clone();
@@ -334,6 +365,19 @@ fn run_record(common: &Common, args: &RecordArgs) -> Outcome<()> {
                 log("收到停止信号, 正在收尾…");
             }
         })?;
+    }
+    if args.stop_with_stdin {
+        let stop = stop.clone();
+        let log = log.clone();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut sink = [0u8; 256];
+            let mut input = std::io::stdin().lock();
+            while matches!(input.read(&mut sink), Ok(count) if count > 0) {}
+            if !stop.swap(true, Ordering::SeqCst) {
+                log("启动录制的程序退出了, 正在收尾…");
+            }
+        });
     }
     log(&format!(
         "开始录制 {} 的订单簿: 开盘后每 {} 秒一次, 存到 {}",
@@ -345,7 +389,7 @@ fn run_record(common: &Common, args: &RecordArgs) -> Outcome<()> {
     let mut recorder = record::Recorder::new(Arc::new(client), Arc::new(Mutex::new(store)), clock, settings, log.clone(), None);
     recorder.run().map_err(|err| Failure(err.0))?;
     log("已停止");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn round_json(round: &StoredRound, tz: &TimeZone) -> serde_json::Value {
@@ -794,7 +838,9 @@ fn build_grid(args: &BacktestArgs) -> Outcome<Grid> {
 
 /// 在一段时间的录制数据上把所有策略跑一遍。策略多的时候分给几个线程。
 fn run_strategies(store: &Store, series: &str, from: i64, to: i64, strategies: Vec<Strategy>, max_stale: i64) -> Outcome<Vec<Report>> {
-    let mut reports: Vec<Report> = strategies.into_iter().map(Report::new).collect();
+    // 只有一个策略时才留着每一笔交易(要列明细); 批量比较只要汇总数字
+    let make = if strategies.len() == 1 { Report::new } else { Report::summary_only };
+    let mut reports: Vec<Report> = strategies.into_iter().map(make).collect();
     let workers = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(8);
     let chunk = reports.len().div_ceil(workers).max(1);
     analyze::for_each_round(store, series, from, to, |replay| {
@@ -863,12 +909,14 @@ fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
     }
 
     let total = reports.len();
-    reports.retain(|report| report.trades.len() as u64 >= args.min_entries.max(1));
+    reports.retain(|report| report.entries() >= args.min_entries.max(1));
     let key = |report: &Report| {
         let metrics = report.metrics();
         if by_roi { metrics.roi().unwrap_or(f64::MIN) } else { metrics.pnl }
     };
-    reports.sort_by(|a, b| key(b).total_cmp(&key(a)));
+    let mut ranked: Vec<(f64, Report)> = reports.into_iter().map(|report| (key(&report), report)).collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let reports: Vec<Report> = ranked.into_iter().map(|(_, report)| report).collect();
     let shown = &reports[..reports.len().min(args.top.max(1))];
     if args.json {
         let items: Vec<_> = shown.iter().map(Report::summary_json).collect();
@@ -1131,17 +1179,18 @@ fn run_export(common: &Common, args: &ExportArgs) -> Outcome<()> {
 pub fn main() -> ExitCode {
     util::load_dotenv(std::path::Path::new(".env"));
     let cli = Cli::parse();
+    let fine = |()| ExitCode::SUCCESS;
     let done = match &cli.command {
         Command::Record(args) => run_record(&cli.common, args),
-        Command::Status(args) => run_status(&cli.common, args),
-        Command::Rounds(args) => run_rounds(&cli.common, args),
-        Command::Show(args) => run_show(&cli.common, args),
-        Command::Analyze(args) => run_analyze(&cli.common, args),
-        Command::Backtest(args) => run_backtest(&cli.common, args),
-        Command::Export(args) => run_export(&cli.common, args),
+        Command::Status(args) => run_status(&cli.common, args).map(fine),
+        Command::Rounds(args) => run_rounds(&cli.common, args).map(fine),
+        Command::Show(args) => run_show(&cli.common, args).map(fine),
+        Command::Analyze(args) => run_analyze(&cli.common, args).map(fine),
+        Command::Backtest(args) => run_backtest(&cli.common, args).map(fine),
+        Command::Export(args) => run_export(&cli.common, args).map(fine),
     };
     match done {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(Failure(message)) => {
             eprintln!("错误: {message}");
             ExitCode::from(1)

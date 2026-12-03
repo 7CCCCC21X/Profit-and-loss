@@ -9,6 +9,7 @@
     { view: 'watch', label: '观察列表' },
     { view: 'rounds', label: '轮次复盘' },
     { view: 'versus', label: '对手方' },
+    { view: 'strategy', label: '策略' },
     { view: 'live', label: '实时监控' }
   ];
   var SPANS = [1, 3, 7, 14, 30];
@@ -119,7 +120,7 @@
     PB.clear(nodes.nav);
     NAV.forEach(function (item) {
       if (item.view === 'live' && !PB.meta.online) return;
-      if (item.view === 'versus' && PB.meta.snapshot) return;
+      if ((item.view === 'versus' || item.view === 'strategy') && PB.meta.snapshot) return;
       var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
       nodes.nav.appendChild(PB.link('/' + item.view, { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
         item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));

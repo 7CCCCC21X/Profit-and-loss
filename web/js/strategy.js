@@ -1,0 +1,523 @@
+// 策略: 录订单簿 -> 看市场定价准不准、盘口有多厚 -> 在录下来的订单簿上回测吃单规则。
+// 数据和计算都来自看板服务后面的 predict-book 程序, 这里只负责问和画。
+(function () {
+  'use strict';
+  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
+  PB.views = PB.views || {};
+
+  var SPANS = [1, 3, 7, 14, 30];
+  var SIDES = [
+    { value: 'favorite', label: '买热门方', title: '卖一价更高(市场认为更可能赢)的一边' },
+    { value: 'underdog', label: '买冷门方', title: '卖一价更低的一边' },
+    { value: 'up', label: '只买 Up' },
+    { value: 'down', label: '只买 Down' },
+    { value: 'momentum', label: '追涨', title: '最近一段时间价格涨了的一边' },
+    { value: 'reversal', label: '抄底', title: '最近一段时间价格跌了的一边' }
+  ];
+  var SIDE_LABEL = {};
+  SIDES.forEach(function (side) { SIDE_LABEL[side.value] = side.label; });
+  var EXIT_LABEL = { settle: '结算', takeProfit: '止盈', stopLoss: '止损', timed: '到点平仓' };
+  var RESULT_LABEL = { up: 'Up', down: 'Down', tie: '平局' };
+  var DEFAULT_FORM = {
+    side: ['favorite'], from: '60', to: '5', min: '0', max: '1', lookback: '30', move: '0.05',
+    stake: '100', latency: '0.5', spread: '', tp: '', sl: '', exit: ''
+  };
+  var LIST = /^\d+(\.\d+)?(,\d+(\.\d+)?){0,19}$/, MAYBE = /^(none|\d+(\.\d+)?)(,(none|\d+(\.\d+)?)){0,19}$/, ONE = /^\d+(\.\d+)?$/;
+
+  var state = { end: null, days: 1, mode: 'ret' };
+  var form = Object.assign({}, DEFAULT_FORM, PB.store.get('strategy-form', {}));
+  if (!Array.isArray(form.side) || !form.side.length) form.side = ['favorite'];
+  var run = null;                 // 最近一次回测: { loading } / { error } / { data }
+  var painter = null;             // 当前页面上负责把回测结果画出来的函数
+  var pager = { page: 1, size: 25 };
+
+  function lab(name, params) { return PB.source.lab(name, params || {}); }
+  function endDay() { return state.end && state.end < PB.today() ? state.end : PB.today(); }
+  function signed(value, digits) {
+    if (value == null || !isFinite(value)) return '–';
+    var text = fmt.num(value, digits == null ? 2 : digits);
+    return value > 0 && !/^0(\.0+)?$/.test(text) ? '+' + text : text;
+  }
+  function money(value) { return h('span', { class: ui.tone(value) }, signed(value)); }
+  function percent(value, digits) { return value == null ? '–' : signed(value * 100, digits == null ? 1 : digits) + '%'; }
+  function clockOf(seconds) { return fmt.clock(seconds, PB.meta.utcOffset); }
+  function dayTime(seconds) { return fmt.dateTime(seconds, PB.meta.utcOffset); }
+  function bytes(size) {
+    if (size == null) return '–';
+    return size >= 1073741824 ? fmt.num(size / 1073741824, 2) + ' GB' : size >= 1048576 ? fmt.num(size / 1048576, 1) + ' MB' : fmt.num(size / 1024, 0) + ' KB';
+  }
+  // 用户填的一串数: 中文逗号、空格都认; "无 / 不设"当作 none
+  function tidy(text) {
+    return String(text == null ? '' : text).replace(/，|、/g, ',').replace(/无|不设/g, 'none').replace(/\s+/g, '').replace(/^,+|,+$/g, '').toLowerCase();
+  }
+
+  // ---------- 录制状态 ----------
+  function recorderCard(recorder, ctx) {
+    var store = recorder.store, refresh = h('button', { class: 'btn small', type: 'button' }, '刷新');
+    refresh.addEventListener('click', function () { ctx.reload(); });
+    var chip;
+    if (store && store.recording) chip = h('span', { class: 'chip ok' }, h('span', { class: 'dot' }), '正在录');
+    else if (recorder.managed && recorder.running) chip = h('span', { class: 'chip busy' }, h('span', { class: 'dot' }), '录制程序已启动, 等第一帧');
+    else chip = h('span', { class: 'chip bad' }, h('span', { class: 'dot' }), '没在录');
+    var card = ui.card('订单簿录制', null);
+    card.querySelector('.card-head').appendChild(h('span', { class: 'head-tools' }, chip, refresh));
+    if (!recorder.available) {
+      card.appendChild(h('div', { class: 'card-body' }, ui.empty('还没有 predict-book 程序', recorder.error || '',
+        h('p', { class: 'note' }, '它负责录订单簿和做回测, 是用 Rust 写的。编译好之后重启看板, 这一页就能用了; 具体步骤见 README 的"订单簿录制与策略分析"。'))));
+      return card;
+    }
+    if (!store || !store.exists) {
+      card.appendChild(h('div', { class: 'card-body' }, ui.empty('还没有录制数据',
+        recorder.error && !/不存在/.test(recorder.error) ? recorder.error
+          : (recorder.managed ? '录制程序刚启动, 过一会儿点"刷新"。' : '启动看板时加上 --record(或设置环境变量 PREDICT_RECORD=1), 看板就会在后台一直录; 也可以单独运行 predict-book record。'),
+        h('p', { class: 'note' }, '录制只读公开的订单簿, 每秒一次。至少录满几轮(每轮 5 分钟), 下面的统计才有内容; 想得出靠谱的结论, 要录上好几天。'))));
+      return card;
+    }
+    card.appendChild(h('div', { class: 'card-body' }, h('div', { class: 'kpis' },
+      ui.kpi('已录轮数', fmt.int(store.rounds), '其中 ' + fmt.int(store.resolved) + ' 轮已结算'),
+      ui.kpi('订单簿帧数', fmt.int(store.frames), store.lastFrameMs ? '最新一帧 ' + fmt.clockSeconds(store.lastFrameMs / 1000, PB.meta.utcOffset) : null),
+      ui.kpi('数据大小', bytes(store.fileBytes), '每天大约 20 ~ 30 MB'),
+      ui.kpi('时间范围', store.firstStart ? dayTime(store.firstStart) : '–', store.lastStart ? '到 ' + dayTime(store.lastStart) : null))));
+    if (!store.recording) {
+      card.appendChild(h('p', { class: 'note card-body' }, recorder.managed
+        ? '看板负责的录制程序现在没有在写数据' + (recorder.exit != null ? '(上次退出代码 ' + recorder.exit + ')' : '') + ', 它会自动重启; 原因见下面的输出。'
+        : '现在没有程序在录。启动看板时加上 --record, 或者单独运行 predict-book record。'));
+    }
+    if (recorder.log && recorder.log.length) {
+      card.appendChild(h('details', { class: 'help card-body' }, h('summary', null, '录制程序最近的输出'),
+        h('pre', { class: 'loglines' }, recorder.log.join('\n'))));
+    }
+    return card;
+  }
+
+  // ---------- 日期范围 ----------
+  function rangeBar(ctx) {
+    var today = PB.today(), end = endDay();
+    var picker = h('input', { class: 'input num', type: 'date', value: end, max: today, 'aria-label': '统计到哪一天' });
+    picker.addEventListener('change', function () {
+      if (!PB.dates.valid(picker.value) || picker.value > today) return;
+      state.end = picker.value < today ? picker.value : null;
+      ctx.reload();
+    });
+    return h('div', { class: 'toolbar' },
+      h('span', { class: 'note' }, '统计范围: 截止到'), picker,
+      ui.seg(SPANS.map(function (count) { return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天' }; }),
+        state.days, function (count) { state.days = +count; ctx.reload(); }, '统计几天'),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'note' }, '下面的定价、盘口和回测都按这个范围算'));
+  }
+
+  // ---------- 定价校准 ----------
+  function heatCell(cell, checkpoint) {
+    if (!cell.n) return h('td', { class: 'heat none' }, '–');
+    var edge = cell.winRate - cell.avgPrice, value = state.mode === 'ret' ? cell.ret : edge;
+    var strength = PB.clamp(Math.abs(value) / (state.mode === 'ret' ? 0.3 : 0.15), 0, 1) * PB.clamp(cell.n / 20, 0.25, 1);
+    var td = h('td', { class: 'heat' + (cell.n < 5 ? ' thin' : ''), tabindex: 0 },
+      h('i', { class: 'heat-fill ' + (value >= 0 ? 'bg-gain' : 'bg-loss'), style: { opacity: (0.06 + 0.4 * strength).toFixed(2) } }),
+      h('span', { class: 'heat-value' }, state.mode === 'ret' ? percent(value) : signed(value * 100, 1)),
+      h('small', null, cell.n + ' 次'));
+    PB.hint(td, function () {
+      return {
+        head: '收盘前 ' + checkpoint + ' 秒 · 卖一价 ' + fmt.price(cell.from, 2) + '~' + fmt.price(cell.to, 2),
+        rows: [
+          { label: '买入机会', value: cell.n + ' 次' },
+          { label: '实际赢了', value: fmt.num(cell.wins, cell.wins % 1 ? 1 : 0) + ' 次 (' + fmt.pct(cell.winRate, 0) + ')' },
+          { label: '平均买入价', value: fmt.price(cell.avgPrice, 3) },
+          { label: '胜率 − 买入价', value: signed(edge * 100, 1) + ' 个百分点', tone: ui.tone(edge) },
+          { label: '每 1 USDT 平均', value: percent(cell.ret) + (cell.retErr != null ? ' ± ' + fmt.num(cell.retErr * 100, 1) + '%' : ''), tone: ui.tone(cell.ret) }
+        ]
+      };
+    });
+    return td;
+  }
+  function calibrationCard(analysis, ctx) {
+    var toggle = ui.seg([
+      { value: 'ret', label: '每 1 USDT 赚多少', title: '按卖一价买入、拿到结算, 扣掉吃单手续费后平均每投入 1 USDT 的盈亏' },
+      { value: 'edge', label: '胜率 − 买入价', title: '实际胜率比买入价高出多少个百分点; 大于 0 才说明价格偏便宜(还没扣手续费)' }
+    ], state.mode, function (mode) { state.mode = mode; ctx.redraw(); }, '显示什么');
+    var card = ui.card('市场定价准不准', '已结算 ' + fmt.int(analysis.resolved) + ' 轮 · Up ' + analysis.up + ' / Down ' + analysis.down + (analysis.ties ? ' / 平局 ' + analysis.ties : ''));
+    card.appendChild(h('div', { class: 'toolbar' }, toggle, h('span', { class: 'spacer' }),
+      h('span', { class: 'note' }, '行: 当时的卖一价 · 列: 距收盘还有多久 · 每一轮每个方向只算一次')));
+    if (!analysis.resolved) {
+      card.appendChild(h('div', { class: 'card-body' }, ui.empty('这段时间还没有已结算的轮次', '录制满一轮并结算之后, 这里才有数。')));
+      return card;
+    }
+    var head = h('tr', null, h('th', { class: 'left', scope: 'col' }, '卖一价'));
+    analysis.calibration.forEach(function (column) { head.appendChild(h('th', { class: 'num', scope: 'col' }, '前 ' + column.secondsLeft + ' 秒')); });
+    var body = h('tbody');
+    for (var bucket = analysis.buckets - 1; bucket >= 0; bucket--) {
+      var first = analysis.calibration[0].cells[bucket];
+      var row = h('tr', null, h('th', { scope: 'row', class: 'nowrap' }, fmt.price(first.from, 2) + ' ~ ' + fmt.price(first.to, 2)));
+      for (var index = 0; index < analysis.calibration.length; index++) {
+        row.appendChild(heatCell(analysis.calibration[index].cells[bucket], analysis.calibration[index].secondsLeft));
+      }
+      body.appendChild(row);
+    }
+    card.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'tbl heat-table' }, h('thead', null, head), body)));
+    card.appendChild(h('div', { class: 'card-body' },
+      ui.legend([{ cls: 'bg-gain', label: '买了划算(颜色越深越明显)' }, { cls: 'bg-loss', label: '买了吃亏' }]),
+      h('p', { class: 'note' }, '次数少于 5 的格子数字是灰的: 样本太少, 别当真。' +
+        (analysis.resolved < 200 ? '目前一共只有 ' + analysis.resolved + ' 轮已结算的数据, 整张表的波动都还很大, 多录几天再下结论。' : ''))));
+    return card;
+  }
+
+  // ---------- 盘口厚度 ----------
+  function liquidityCard(analysis) {
+    var rows = analysis.liquidity.filter(function (row) { return row.samples > 0; });
+    var columns = [
+      { title: '距收盘', align: 'left', cls: 'nowrap', cell: function (row) { return row.secondsLeft + ' 秒'; } },
+      { title: '价差', align: 'num', tip: '卖一价 − 买一价的中位数', cell: function (row) { return fmt.price(row.spread, 3); } },
+      { title: '卖一量(份)', align: 'num', cell: function (row) { return row.top == null ? '–' : fmt.int(row.top); } },
+      { title: '0.02 以内(份)', align: 'num', tip: '卖一价往上 0.02 以内一共挂了多少份', cell: function (row) { return row.depth2c == null ? '–' : fmt.int(row.depth2c); } },
+      { title: '0.05 以内(份)', align: 'num', cell: function (row) { return row.depth5c == null ? '–' : fmt.int(row.depth5c); } }
+    ];
+    ((rows[0] || analysis.liquidity[0] || {}).slip || []).forEach(function (slot, position) {
+      columns.push({
+        title: '吃 ' + fmt.num(slot.budget, 0) + ' U 多付', align: 'num', tip: '一次吃单买这么多, 成交均价比卖一价高出多少(只算吃得满的时候)',
+        cell: function (row) {
+          var item = row.slip[position];
+          return fmt.price(item.slip, 4) + (item.short >= 0.005 ? ' (' + fmt.pct(item.short, 0) + ' 吃不满)' : '');
+        }
+      });
+    });
+    columns.push({ title: '没卖盘', align: 'num', tip: '这个方向根本没有人挂卖单的比例(快收盘时赢面大的一边常常这样)', cell: function (row) { return fmt.pct(row.noAsk, 0); } });
+    var card = ui.card('盘口有多厚', '各时刻的中位数, 两个方向都算');
+    card.appendChild(rows.length ? ui.table({ columns: columns, rows: rows })
+      : h('div', { class: 'card-body' }, ui.empty('这段时间没有录到订单簿')));
+    return card;
+  }
+
+  // ---------- 回测 ----------
+  function field(label, key, placeholder, tip) {
+    var input = h('input', { class: 'input num', type: 'text', value: form[key], placeholder: placeholder || '', title: tip || null, autocomplete: 'off', spellcheck: 'false', inputmode: 'decimal' });
+    input.addEventListener('input', function () { form[key] = input.value; });
+    return h('div', { class: 'form-row' }, h('label', null, label), input);
+  }
+  function request() {
+    var params = { date: endDay(), days: state.days, side: form.side.join(',') }, problem = null;
+    function take(key, name, pattern, optional) {
+      var text = tidy(form[key]);
+      if (!text) { if (!optional) problem = problem || name + '还没填'; return; }
+      if (!pattern.test(text)) { problem = problem || name + '的写法不对: 应当是数字, 多个用逗号隔开'; return; }
+      params[key] = text;
+    }
+    if (!form.side.length) problem = '至少选一个方向';
+    take('from', '进场窗口的开始', LIST); take('to', '进场窗口的结束', LIST);
+    take('min', '卖一价下限', LIST); take('max', '卖一价上限', LIST);
+    take('lookback', '回看秒数', LIST); take('move', '价格变动', LIST);
+    take('stake', '每次投入', ONE); take('latency', '下单延迟', ONE);
+    take('spread', '价差上限', ONE, true);
+    take('tp', '止盈', MAYBE, true); take('sl', '止损', MAYBE, true); take('exit', '到点平仓', MAYBE, true);
+    return { params: params, problem: problem };
+  }
+  function shortStrategy(strategy) {
+    var parts = [SIDE_LABEL[strategy.side] || strategy.side, '前 ' + strategy.from + '~' + strategy.to + ' 秒',
+      '价 ' + fmt.price(strategy.minPrice, 2) + '~' + fmt.price(strategy.maxPrice, 2)];
+    if (strategy.side === 'momentum' || strategy.side === 'reversal') parts.push(strategy.lookback + ' 秒变动 ≥ ' + fmt.price(strategy.minMove, 2));
+    if (strategy.takeProfit != null) parts.push('止盈 ' + fmt.price(strategy.takeProfit, 2));
+    if (strategy.stopLoss != null) parts.push('止损 ' + fmt.price(strategy.stopLoss, 2));
+    if (strategy.exitAt != null) parts.push('前 ' + strategy.exitAt + ' 秒平仓');
+    return parts.join(' · ');
+  }
+  function adopt(strategy) {       // 把批量比较里的一组参数填回表单
+    form.side = [strategy.side];
+    form.from = String(strategy.from); form.to = String(strategy.to);
+    form.min = String(strategy.minPrice); form.max = String(strategy.maxPrice);
+    form.lookback = String(strategy.lookback); form.move = String(strategy.minMove);
+    form.tp = strategy.takeProfit == null ? '' : String(strategy.takeProfit);
+    form.sl = strategy.stopLoss == null ? '' : String(strategy.stopLoss);
+    form.exit = strategy.exitAt == null ? '' : String(strategy.exitAt);
+  }
+
+  function gridResult(data, start) {
+    var box = h('div');
+    box.appendChild(h('p', { class: 'note card-body' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组有成交, 按盈亏从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。'));
+    box.appendChild(ui.table({
+      rows: data.results,
+      columns: [
+        { title: '#', align: 'num', cell: function (row, index) { return index + 1; } },
+        { title: '策略', align: 'left', cls: 'nowrap', cell: function (row) { return shortStrategy(row.strategy); } },
+        { title: '次数', align: 'num', cell: function (row) { return fmt.int(row.entries); } },
+        { title: '胜率', align: 'num', cell: function (row) { return fmt.pct(row.winRate, 0); } },
+        { title: '盈亏', align: 'num', cell: function (row) { return money(row.pnl); } },
+        { title: '收益率', align: 'num', cell: function (row) { return h('span', { class: ui.tone(row.roi) }, percent(row.roi)); } },
+        { title: '最大回撤', align: 'num', cell: function (row) { return fmt.num(row.maxDrawdown, 2); } },
+        { title: '前半段', align: 'num', tip: '按时间先后把交易对半分, 前一半的盈亏', cell: function (row) { return money(row.firstHalf); } },
+        { title: '后半段', align: 'num', cell: function (row) { return money(row.secondHalf); } },
+        { title: '', align: 'left', cls: 'nowrap', cell: function (row) {
+          var button = h('button', { class: 'btn small', type: 'button' }, '看明细');
+          button.addEventListener('click', function () { adopt(row.strategy); start(true); });
+          return button;
+        } }
+      ]
+    }));
+    box.appendChild(h('p', { class: 'note card-body' }, '从很多组参数里挑出来的最好成绩, 多半有运气成分。前半段、后半段都赚, 而且次数够多的, 才值得再看。'));
+    return box;
+  }
+  function singleResult(data, repaint) {
+    var box = h('div');
+    box.appendChild(h('p', { class: 'note card-body' }, data.strategy.text));
+    if (!data.entries) {
+      box.appendChild(h('div', { class: 'card-body' }, ui.empty('一笔都没成交',
+        data.rounds + ' 轮数据里: ' + data.noSignal + ' 轮没出现信号, ' + data.unfilled + ' 轮有信号但没成交, ' + data.unresolved + ' 轮还没结算。可以放宽价格区间或进场窗口再试。')));
+      return box;
+    }
+    box.appendChild(h('div', { class: 'card-body' }, h('div', { class: 'kpis' },
+      ui.kpi('盈亏', signed(data.pnl), '投入 ' + fmt.num(data.cost, 2) + ' · 手续费 ' + fmt.num(data.fees, 2), { tone: ui.tone(data.pnl) }),
+      ui.kpi('收益率', percent(data.roi), '盈亏 ÷ 投入', { tone: ui.tone(data.roi) }),
+      ui.kpi('进场 / 胜率', fmt.int(data.entries) + ' 次 · ' + fmt.pct(data.winRate, 1), '平均买入价 ' + fmt.price(data.avgPrice, 3)),
+      ui.kpi('单笔平均', signed(data.mean), data.stdErr != null ? '± ' + fmt.num(data.stdErr, 2) + ' (标准误)' : '只有一笔', { tone: ui.tone(data.mean) }),
+      ui.kpi('最大回撤', fmt.num(data.maxDrawdown, 2), '最好 ' + signed(data.best) + ' · 最差 ' + signed(data.worst)),
+      ui.kpi('前半段 / 后半段', signed(data.firstHalf) + ' / ' + signed(data.secondHalf), '按时间先后对半分'))));
+    box.appendChild(h('p', { class: 'note card-body' }, data.rounds + ' 轮有录制: ' + data.noSignal + ' 轮没出现信号, ' + data.unfilled + ' 轮有信号但没成交, ' + data.unresolved + ' 轮还没结算。' +
+      (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '')));
+
+    var total = 0, points = data.trades.map(function (trade, index) { total += trade.pnl; return [index + 1, total]; });
+    box.appendChild(h('div', { class: 'card-body' }, h('h3', { class: 'sub-title' }, '累计盈亏(USDT)'), PB.charts.line(h('div'), {
+      series: [{ name: '累计盈亏', cls: 'accent', points: [[0, 0]].concat(points) }], height: 200, zero: true, area: true, label: '累计盈亏',
+      yFormat: function (value) { return fmt.num(value, 0); }, valueFormat: function (value) { return signed(value); },
+      xFormat: function (value) { return value % 1 ? '' : '第 ' + value + ' 笔'; },
+      head: function (x) { var trade = data.trades[x - 1]; return trade ? '第 ' + x + ' 笔 · ' + dayTime(trade.round) + ' 轮' : '开始'; },
+      extra: function (index) { var trade = data.trades[index - 1]; return trade ? [{ label: '这一笔', value: signed(trade.pnl), tone: ui.tone(trade.pnl) }] : []; }
+    })));
+
+    if (data.days.length > 1) {
+      box.appendChild(ui.table({
+        rows: data.days,
+        columns: [
+          { title: '日期', align: 'left', cls: 'nowrap', cell: function (row) { return row.day; } },
+          { title: '次数', align: 'num', cell: function (row) { return fmt.int(row.entries); } },
+          { title: '胜率', align: 'num', cell: function (row) { return fmt.pct(row.entries ? row.wins / row.entries : null, 0); } },
+          { title: '投入', align: 'num', cell: function (row) { return fmt.num(row.cost, 2); } },
+          { title: '盈亏', align: 'num', cell: function (row) { return money(row.pnl); } },
+          { title: '收益率', align: 'num', cell: function (row) { return h('span', { class: ui.tone(row.roi) }, percent(row.roi)); } }
+        ]
+      }));
+    }
+    var shown = data.trades.slice().reverse();
+    box.appendChild(ui.table({
+      rows: shown.slice((pager.page - 1) * pager.size, pager.page * pager.size),
+      onRow: function (trade) { PB.go('/strategy/' + trade.round); },
+      columns: [
+        { title: '轮次', align: 'left', cls: 'nowrap', cell: function (trade) { return PB.link('/strategy/' + trade.round, { title: '回放这一轮的订单簿' }, dayTime(trade.round)); } },
+        { title: '方向', align: 'left', cls: 'nowrap', cell: function (trade) { return trade.side; } },
+        { title: '成交时刻', align: 'num', cell: function (trade) { return fmt.clockSeconds(trade.entryMs / 1000, PB.meta.utcOffset); } },
+        { title: '均价', align: 'num', cell: function (trade) { return fmt.price(trade.entryPrice, 3); } },
+        { title: '投入', align: 'num', cell: function (trade) { return fmt.num(trade.cost, 2); } },
+        { title: '份数', align: 'num', cell: function (trade) { return fmt.num(trade.shares, 2); } },
+        { title: '出场', align: 'left', cls: 'nowrap', cell: function (trade) { return (EXIT_LABEL[trade.exit] || trade.exit) + (trade.exitPrice != null ? ' ' + fmt.price(trade.exitPrice, 3) : ''); } },
+        { title: '结果', align: 'left', cls: 'nowrap', cell: function (trade) { return RESULT_LABEL[trade.result] || '–'; } },
+        { title: '盈亏', align: 'num', cell: function (trade) { return money(trade.pnl); } }
+      ]
+    }));
+    box.appendChild(ui.pager(shown.length, pager, repaint));
+    return box;
+  }
+
+  function backtestCard(data) {
+    var card = ui.card('回测吃单策略', '按规则进场 → 按当时录到的盘口逐档成交 → 扣手续费 → 持有到结算或中途平仓');
+    var checks = h('div', { class: 'checks', role: 'group', 'aria-label': '买哪一边' });
+    SIDES.forEach(function (side) {
+      var box = h('input', { type: 'checkbox' });
+      box.checked = form.side.indexOf(side.value) >= 0;
+      box.addEventListener('change', function () {
+        form.side = SIDES.map(function (item) { return item.value; }).filter(function (value) {
+          return value === side.value ? box.checked : form.side.indexOf(value) >= 0;
+        });
+      });
+      checks.appendChild(h('label', { title: side.title || null }, box, side.label));
+    });
+    card.appendChild(checks);
+    card.appendChild(h('div', { class: 'form-grid' },
+      field('进场: 距收盘多少秒开始', 'from', '60'),
+      field('进场: 到距收盘多少秒为止', 'to', '5'),
+      field('卖一价不低于', 'min', '0'),
+      field('卖一价不高于(也是限价)', 'max', '1'),
+      field('每次投入(USDT)', 'stake', '100'),
+      field('下单延迟(秒)', 'latency', '0.5', '决定下单到订单到达交易所要多久; 成交按那之后的订单簿算'),
+      field('价差不超过', 'spread', '不限'),
+      field('止盈: 高出买入价多少', 'tp', '不设'),
+      field('止损: 低于买入价多少', 'sl', '不设'),
+      field('距收盘多少秒强制平仓', 'exit', '持有到结算'),
+      field('追涨 / 抄底: 和多少秒前比', 'lookback', '30'),
+      field('追涨 / 抄底: 至少变动', 'move', '0.05')));
+    var button = h('button', { class: 'btn primary', type: 'button' }, '开始回测');
+    var reset = h('button', { class: 'btn', type: 'button' }, '恢复默认');
+    var box = h('div');
+    function paint() {
+      PB.clear(box);
+      button.disabled = !!(run && run.loading);
+      if (!run) return;
+      if (run.loading) box.appendChild(h('p', { class: 'note card-body' }, '正在算…'));
+      else if (run.error) box.appendChild(h('div', { class: 'card-body' }, ui.empty('没能算出来', run.error)));
+      else box.appendChild(run.data.results ? gridResult(run.data, start) : singleResult(run.data, paint));
+      PB.charts.flush();
+    }
+    painter = paint;
+    function start(refill) {
+      var asked = request();
+      if (asked.problem) { run = { error: asked.problem }; paint(); return; }
+      PB.store.set('strategy-form', form);
+      var mine = run = { loading: true };
+      pager.page = 1;
+      if (refill) data.ctx.redraw(); else paint();       // 表单被改写了("看明细"): 整页重画, 让输入框跟上
+      // 结果回来时只重画结果那一块, 不动用户可能正在改的输入框
+      lab('backtest', asked.params).then(function (reply) {
+        if (run === mine) { run = { data: reply }; if (painter) painter(); }
+      }, function (error) {
+        if (run === mine) { run = { error: error.message }; if (painter) painter(); }
+      });
+    }
+    button.addEventListener('click', function () { start(false); });
+    reset.addEventListener('click', function () { form = Object.assign({}, DEFAULT_FORM, { side: ['favorite'] }); run = null; data.ctx.redraw(); });
+    card.appendChild(h('div', { class: 'toolbar' }, button, reset,
+      h('span', { class: 'note' }, '一个格子里填多个值(逗号隔开)就是批量比较, 例如进场开始填 240,120,60; 止盈止损里想把"不设"也算一组就写 none')));
+    card.appendChild(box);
+    card.appendChild(h('div', { class: 'card-body' }, ui.help('这个回测算的是什么、不算什么', [
+      ['进场', '进场窗口里, 第一次出现"要买的那一边卖一价落在价格区间内"的时刻下单; 每轮最多进一次。'],
+      ['成交', '订单过了"下单延迟"才到, 按那之后录到的第一帧订单簿从卖一价开始逐档吃, 不超过限价, 吃不满就只成交一部分。'],
+      ['手续费', '按平台公式: 费率 × min(价格, 1 − 价格) × 份数, 买入时从到手的份数里扣, 卖出时从拿回的钱里扣。'],
+      ['没算的', '只模拟吃单。挂单(做市)要知道排在队列第几位, 光靠订单簿快照回测不了; 你自己的单对盘口的影响也没有算。'],
+      ['别太当真', '录制是每秒一帧, 两帧之间的变化看不到; 数据少的时候结果主要是运气。']
+    ])));
+    paint();
+    return card;
+  }
+
+  // ---------- 已录的轮次 ----------
+  function roundsCard(rounds, end) {
+    var card = ui.card('已录的轮次', end + ' · 点一行回放这一轮的订单簿');
+    var rows = (rounds || []).slice().reverse();
+    card.appendChild(rows.length ? ui.table({
+      rows: rows,
+      onRow: function (round) { PB.go('/strategy/' + round.start); },
+      columns: [
+        { title: '轮次', align: 'left', cls: 'nowrap', cell: function (round) { return PB.link('/strategy/' + round.start, null, clockOf(round.start)); } },
+        { title: '帧数', align: 'num', cell: function (round) { return round.frames == null ? '录制中' : fmt.int(round.frames); } },
+        { title: '最长缺口(秒)', align: 'num', tip: '开盘到收盘之间, 最长有多久没录到新的一帧', cell: function (round) { return round.gapMs == null ? '–' : fmt.num(round.gapMs / 1000, 1); } },
+        { title: '结果', align: 'left', cls: 'nowrap', cell: function (round) { return RESULT_LABEL[round.result] || '未结算'; } },
+        { title: '开始价', align: 'num', cell: function (round) { return round.startPrice == null ? '–' : fmt.num(round.startPrice, 2); } },
+        { title: '结束价', align: 'num', cell: function (round) { return round.endPrice == null ? '–' : fmt.num(round.endPrice, 2); } }
+      ]
+    }) : h('div', { class: 'card-body' }, ui.empty('这一天没有录到轮次')));
+    return card;
+  }
+
+  // ---------- 单轮回放 ----------
+  function ladderBox(reply) {
+    var ladder = reply.ladder, depth = 12, digits = reply.round.precision || 2;
+    if (!ladder) return h('p', { class: 'note' }, '这一秒没有录到订单簿。');
+    var asks = ladder.asks.slice(0, depth), bids = ladder.bids.slice(0, depth);
+    function shares(levels) { return PB.sum(levels, function (level) { return level[1]; }); }
+    var top = Math.max(shares(asks), shares(bids), 1);
+    function rows(levels, side) {
+      var total = 0;
+      if (!levels.length) return [h('div', { class: 'ladder-row none' }, side === 'ask' ? '没有卖盘' : '没有买盘')];
+      return levels.map(function (level) {
+        total += level[1];
+        return h('div', { class: 'ladder-row ' + side },
+          h('i', { class: 'depth', style: { width: (total / top * 100).toFixed(1) + '%' } }),
+          h('span', { class: 'price' }, fmt.price(level[0], digits)),
+          h('span', null, fmt.num(level[1], 0)), h('span', null, fmt.num(level[0] * level[1], 0)), h('span', null, fmt.num(total, 0)));
+      });
+    }
+    var bid = bids[0], ask = asks[0];
+    // 卖盘在上(离成交价最近的在最下面), 买盘在下
+    return h('div', { class: 'ladder' },
+      h('div', { class: 'ladder-head' }, h('span', null, 'Up 价格'), h('span', null, '份数'), h('span', { title: '价格 × 份数' }, '金额'),
+        h('span', { title: '从最优价到这一档一共多少份; 底色的长度就是它' }, '累计份数')),
+      rows(asks, 'ask').reverse(),
+      h('div', { class: 'ladder-mid' },
+        h('span', null, '价差 ', h('b', { class: 'num' }, bid && ask ? fmt.price(ask[0] - bid[0], digits) : '–')),
+        h('span', null, '买 Up 要付 ', h('b', { class: 'num' }, ask ? fmt.price(ask[0], digits) : '–')),
+        h('span', null, '买 Down 要付(1 − Up 买一) ', h('b', { class: 'num' }, bid ? fmt.price(1 - bid[0], digits) : '–'))),
+      rows(bids, 'bid'));
+  }
+  function drawReplay(root, data) {
+    var round = data.replay.round, series = data.replay.series || [];
+    root.appendChild(h('div', { class: 'page-head' }, h('div', null,
+      h('h1', null, dayTime(round.start) + ' 轮 · 订单簿回放'),
+      h('div', { class: 'sub' }, '结果: ' + (RESULT_LABEL[round.result] || '未结算') +
+        (round.startPrice != null && round.endPrice != null ? ' · BTC ' + fmt.num(round.startPrice, 2) + ' → ' + fmt.num(round.endPrice, 2) : '') +
+        ' · ' + (round.frames == null ? '还在录' : fmt.int(round.frames) + ' 帧'))),
+      PB.link('/strategy', { class: 'btn' }, '‹ 回到策略')));
+    if (!series.length) { root.appendChild(h('div', { class: 'card' }, ui.empty('这一轮没有录到订单簿'))); return; }
+    function line(key) { return series.filter(function (point) { return point[key] != null; }).map(function (point) { return [point.t, point[key]]; }); }
+    var first = series[0].t, last = series[series.length - 1].t, length = round.end - round.start;
+    var chart = ui.card('Up 的买一价和卖一价', '横轴是开盘后的秒数(负数是开盘前); 两条线之间就是价差');
+    chart.appendChild(h('div', { class: 'card-body' },
+      ui.legend([{ cls: 'bg-loss', label: 'Up 卖一(买 Up 要付的价)', line: true }, { cls: 'bg-gain', label: 'Up 买一(卖 Up 能拿的价)', line: true }]),
+      PB.charts.line(h('div'), {
+        series: [{ name: 'Up 卖一', cls: 'loss', points: line('ask') }, { name: 'Up 买一', cls: 'gain', points: line('bid') }],
+        height: 280, yDomain: [0, 1], yTicks: [0, 0.25, 0.5, 0.75, 1], xDomain: [first, last], label: 'Up 的买一价和卖一价',
+        yFormat: function (value) { return fmt.price(value, 2); },
+        xFormat: function (value) { return value + ' 秒'; },
+        head: function (x) { return (x < 0 ? '开盘前 ' + (-x) : '开盘后第 ' + x) + ' 秒' + (x > length ? '(已收盘)' : ''); },
+        extra: function (index, x) {
+          var point = series.filter(function (item) { return item.t === x; })[0];
+          return point ? [{ label: '卖一量', value: point.askSize == null ? '–' : fmt.num(point.askSize, 0) + ' 份' },
+            { label: '买一量', value: point.bidSize == null ? '–' : fmt.num(point.bidSize, 0) + ' 份' },
+            { label: '0.05 内卖盘', value: fmt.num(point.askDepth, 0) + ' 份' }, { label: '0.05 内买盘', value: fmt.num(point.bidDepth, 0) + ' 份' }] : [];
+        }
+      })));
+    root.appendChild(chart);
+
+    var at = PB.clamp(Math.round(length / 2), first, last), token = 0;
+    var slider = h('input', { type: 'range', class: 'slider', min: first, max: last, step: 1, value: at, 'aria-label': '看开盘后第几秒的订单簿' });
+    var readout = h('b', { class: 'num' }), box = h('div', { class: 'card-body' });
+    function label() { readout.textContent = (at < 0 ? '开盘前 ' + (-at) + ' 秒' : '开盘后第 ' + at + ' 秒') + ' · ' + fmt.clockSeconds(round.start + at, PB.meta.utcOffset); }
+    function fetchLadder() {
+      var mine = ++token;
+      lab('replay', { start: round.start, at: at }).then(function (reply) {
+        if (mine === token && box.isConnected) PB.clear(box).appendChild(ladderBox(reply));
+      }, function (error) {
+        if (mine === token && box.isConnected) PB.clear(box).appendChild(h('p', { class: 'note' }, /没有录到/.test(error.message) ? '这一秒没有录到订单簿。' : error.message));
+      });
+    }
+    var lazy = PB.debounce(fetchLadder, 150);
+    slider.addEventListener('input', function () { at = +slider.value; label(); lazy(); });
+    var book = ui.card('某一秒的完整订单簿', '拖动滑块选时间; 每边显示最靠近成交价的 12 档');
+    book.appendChild(h('div', { class: 'toolbar' }, slider, readout));
+    book.appendChild(box);
+    root.appendChild(book);
+    label();
+    box.appendChild(ladderBox(data.replay));
+  }
+
+  // ---------- 视图 ----------
+  PB.views.strategy = {
+    title: '策略',
+    ownsRefresh: true,
+    load: function (ctx) {
+      if (/^\d{9,12}$/.test(ctx.arg)) {
+        // 顺带要一轮正中间那一秒的完整订单簿; 那一秒没录到就只要走势
+        var start = +ctx.arg;
+        return lab('replay', { start: start, at: Math.round(PB.meta.interval / 2) }).then(null, function () {
+          return lab('replay', { start: start });
+        }).then(function (reply) { return { replay: reply }; });
+      }
+      return lab('recorder').then(function (recorder) {
+        var end = endDay();
+        if (!recorder.store || !recorder.store.exists) return { recorder: recorder, end: end };
+        return Promise.all([lab('calibration', { date: end, days: state.days }), lab('recorded', { date: end, days: 1 })]).then(function (parts) {
+          return { recorder: recorder, end: end, analysis: parts[0], rounds: parts[1].rounds };
+        });
+      });
+    },
+    draw: function (root, data, ctx) {
+      if (data.replay) { drawReplay(root, data); return; }
+      data.ctx = ctx;
+      root.appendChild(h('div', { class: 'page-head' }, h('div', null, h('h1', null, '策略'),
+        h('div', { class: 'sub' }, '把订单簿录下来 → 看市场定价准不准、盘口有多厚 → 在录下来的订单簿上回测吃单规则'))));
+      var stack = h('div', { class: 'stack' }, recorderCard(data.recorder, ctx));
+      if (data.analysis) {
+        stack.appendChild(h('div', { class: 'card' }, rangeBar(ctx)));
+        stack.appendChild(calibrationCard(data.analysis, ctx));
+        stack.appendChild(liquidityCard(data.analysis));
+        stack.appendChild(backtestCard(data));
+        stack.appendChild(roundsCard(data.rounds, data.end));
+      }
+      root.appendChild(stack);
+    }
+  };
+})();

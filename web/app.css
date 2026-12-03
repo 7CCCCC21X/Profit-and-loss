@@ -434,6 +434,33 @@ details.help dd { margin: 0; }
 .inline-edit:focus { border-color: var(--accent); background: var(--surface); outline: 0; }
 
 /* ---------- 窄屏 ---------- */
+/* ---------- 策略页 ---------- */
+.card-body { margin-top: 10px; }
+.card > .toolbar { padding: 0 0 10px; }
+.card > .toolbar:last-child { padding-bottom: 0; }
+.head-tools { display: inline-flex; align-items: center; gap: 8px; }
+.sub-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.heat-table th[scope="row"] { text-align: left; font-variant-numeric: tabular-nums; }
+.heat-table td.heat { position: relative; min-width: 84px; line-height: 1.25; }
+.heat .heat-fill { position: absolute; inset: 2px; border-radius: 4px; }
+.heat .heat-value, .heat small { position: relative; }
+.heat .heat-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+.heat small { display: block; color: var(--text-2); font-size: 11px; }
+.heat.thin .heat-value { color: var(--text-2); font-weight: 400; }
+.tbl td.heat.none { color: var(--text-2); text-align: center; }
+.tbl tbody tr:hover td.heat { background: none; }
+.form-grid { display: grid; gap: 10px 14px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin-bottom: 12px; }
+.form-grid .form-row { margin-bottom: 0; }
+.form-grid .input { width: 100%; }
+.checks { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; font-size: 13px; }
+.checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.loglines {
+  margin: 8px 0 0; padding: 10px 12px; background: var(--surface-2); border-radius: 8px; color: var(--text);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 240px; overflow-y: auto;
+}
+.slider { flex: 1; min-width: 200px; accent-color: var(--accent); }
+
 @media (max-width: 1100px) {
   .cols-main, .cols-3 { grid-template-columns: minmax(0, 1fr); }
   .search input { width: 170px; }

@@ -456,7 +456,10 @@ pub struct Report {
     pub unfilled: u64,
     /// 因为还没结算而没法算的轮数
     pub unresolved: u64,
+    /// 每一笔交易。只要汇总的报告(`Report::summary_only`)不留, 这里是空的
     pub trades: Vec<Trade>,
+    tally: Tally,
+    keep_trades: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -490,47 +493,92 @@ impl Metrics {
     }
 }
 
-pub fn metrics_of(trades: &[Trade]) -> Metrics {
-    let mut metrics = Metrics::default();
-    if trades.is_empty() {
-        return metrics;
-    }
-    let mut moments = crate::analyze::Moments::default();
-    let (mut running, mut peak) = (0.0f64, 0.0f64);
-    let mut price_weight = 0.0;
-    metrics.best = f64::MIN;
-    metrics.worst = f64::MAX;
-    let half = trades.len() / 2;
-    for (index, trade) in trades.iter().enumerate() {
-        metrics.entries += 1;
-        if trade.pnl > 0.0 {
-            metrics.wins += 1;
-        }
-        metrics.cost += trade.cost;
-        metrics.pnl += trade.pnl;
-        metrics.fees += trade.fee;
-        price_weight += trade.entry_price * trade.cost;
-        moments.add(trade.pnl);
-        running += trade.pnl;
-        peak = peak.max(running);
-        metrics.max_drawdown = metrics.max_drawdown.max(peak - running);
-        metrics.best = metrics.best.max(trade.pnl);
-        metrics.worst = metrics.worst.min(trade.pnl);
-        if index < half {
-            metrics.first_half += trade.pnl;
+/// 边跑边累计的汇总: 一笔交易来了就记一笔, 不用把交易本身留着。
+/// 批量比较几百组参数、又是很多天的数据时, 每组都留着全部交易会占掉几百 MB 内存。
+#[derive(Clone, Debug, Default)]
+struct Tally {
+    entries: u64,
+    wins: u64,
+    cost: f64,
+    pnl: f64,
+    fees: f64,
+    price_weight: f64,
+    moments: crate::analyze::Moments,
+    peak: f64,
+    max_drawdown: f64,
+    best: f64,
+    worst: f64,
+    /// 每一笔的盈亏, 按时间先后("前半段 / 后半段"要等全部跑完才知道从哪里分)
+    pnls: Vec<f64>,
+}
+
+impl Tally {
+    fn add(&mut self, trade: &Trade) {
+        if self.entries == 0 {
+            self.best = trade.pnl;
+            self.worst = trade.pnl;
         } else {
-            metrics.second_half += trade.pnl;
+            self.best = self.best.max(trade.pnl);
+            self.worst = self.worst.min(trade.pnl);
+        }
+        self.entries += 1;
+        if trade.pnl > 0.0 {
+            self.wins += 1;
+        }
+        self.cost += trade.cost;
+        self.pnl += trade.pnl;
+        self.fees += trade.fee;
+        self.price_weight += trade.entry_price * trade.cost;
+        self.moments.add(trade.pnl);
+        self.peak = self.peak.max(self.pnl);
+        self.max_drawdown = self.max_drawdown.max(self.peak - self.pnl);
+        self.pnls.push(trade.pnl);
+    }
+
+    fn metrics(&self) -> Metrics {
+        if self.entries == 0 {
+            return Metrics::default();
+        }
+        let (first, second) = self.pnls.split_at(self.pnls.len() / 2);
+        Metrics {
+            entries: self.entries,
+            wins: self.wins,
+            cost: self.cost,
+            pnl: self.pnl,
+            fees: self.fees,
+            avg_price: if self.cost > 0.0 { self.price_weight / self.cost } else { 0.0 },
+            mean: self.moments.mean().unwrap_or(0.0),
+            std_err: self.moments.std_err(),
+            max_drawdown: self.max_drawdown,
+            best: self.best,
+            worst: self.worst,
+            first_half: first.iter().sum(),
+            second_half: second.iter().sum(),
         }
     }
-    metrics.avg_price = if metrics.cost > 0.0 { price_weight / metrics.cost } else { 0.0 };
-    metrics.mean = moments.mean().unwrap_or(0.0);
-    metrics.std_err = moments.std_err();
-    metrics
+}
+
+pub fn metrics_of(trades: &[Trade]) -> Metrics {
+    let mut tally = Tally::default();
+    for trade in trades {
+        tally.add(trade);
+    }
+    tally.metrics()
 }
 
 impl Report {
     pub fn new(strategy: Strategy) -> Report {
-        Report { strategy, rounds: 0, no_signal: 0, unfilled: 0, unresolved: 0, trades: Vec::new() }
+        Report { strategy, rounds: 0, no_signal: 0, unfilled: 0, unresolved: 0, trades: Vec::new(), tally: Tally::default(), keep_trades: true }
+    }
+
+    /// 只要汇总数字、不留每一笔交易的报告(批量比较时用)。
+    pub fn summary_only(strategy: Strategy) -> Report {
+        Report { keep_trades: false, ..Report::new(strategy) }
+    }
+
+    /// 进场了多少次。
+    pub fn entries(&self) -> u64 {
+        self.tally.entries
     }
 
     pub fn add(&mut self, replay: &Replay, max_stale_ms: i64) {
@@ -539,12 +587,17 @@ impl Report {
             RoundRun::NoSignal => self.no_signal += 1,
             RoundRun::Unfilled => self.unfilled += 1,
             RoundRun::Unresolved => self.unresolved += 1,
-            RoundRun::Trade(trade) => self.trades.push(trade),
+            RoundRun::Trade(trade) => {
+                self.tally.add(&trade);
+                if self.keep_trades {
+                    self.trades.push(trade);
+                }
+            }
         }
     }
 
     pub fn metrics(&self) -> Metrics {
-        metrics_of(&self.trades)
+        self.tally.metrics()
     }
 
     pub fn summary_json(&self) -> Value {
@@ -950,6 +1003,33 @@ mod tests {
 
         let empty = metrics_of(&[]);
         assert_eq!((empty.entries, empty.win_rate(), empty.roi()), (0, None, None));
+        assert_eq!(empty, Metrics::default());
+        assert_eq!(metrics_of(&report.trades), metrics);
+    }
+
+    #[test]
+    fn summary_only_reports_give_the_same_numbers_without_keeping_trades() {
+        let mut full = Report::new(Strategy::default());
+        let mut slim = Report::summary_only(Strategy::default());
+        let results = [RoundResult::Down, RoundResult::Up, RoundResult::Up, RoundResult::Down, RoundResult::Up];
+        for (index, result) in results.into_iter().enumerate() {
+            let round = replay(START + index as i64 * 300, Some(result), 1000, |_| (60 + index as u16 * 5, 62 + index as u16 * 5));
+            full.add(&round, STALE);
+            slim.add(&round, STALE);
+        }
+        assert_eq!((full.trades.len(), full.entries()), (5, 5));
+        assert_eq!((slim.trades.len(), slim.entries()), (0, 5));
+        assert_eq!(slim.metrics(), full.metrics());
+        assert_eq!(slim.summary_json(), full.summary_json());
+        let metrics = slim.metrics();
+        assert_eq!(metrics.wins, 3);
+        // 5 笔对半分: 前 2 笔(一输一赢)和后 3 笔
+        assert!((metrics.first_half - (full.trades[0].pnl + full.trades[1].pnl)).abs() < 1e-9);
+        assert!((metrics.first_half + metrics.second_half - metrics.pnl).abs() < 1e-9);
+        // 累计盈亏从没高过 0, 最低点在第 4 笔之后: 回撤就是前 4 笔合计亏掉的
+        let lowest: f64 = full.trades[..4].iter().map(|trade| trade.pnl).sum();
+        assert!(lowest < -100.0 && (metrics.max_drawdown + lowest).abs() < 1e-9);
+        assert!((metrics.best - full.trades[1].pnl).abs() < 1e-12 && (metrics.worst + 100.0).abs() < 1e-9);
     }
 
     #[test]
