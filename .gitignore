@@ -17,3 +17,6 @@ cache/
 
 # 网页看板的观察列表(里面是你关注的地址和备注)
 watchlist.json
+
+# Rust 编译产物
+target/

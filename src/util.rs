@@ -1,0 +1,245 @@
+//! 零碎的公用部分: 时区与时间显示、.env、表格。
+
+use std::fmt::Write as _;
+
+use jiff::tz::{Offset, TimeZone};
+use jiff::Timestamp;
+
+pub const DEFAULT_TZ: &str = "Asia/Shanghai";
+
+/// 支持 IANA 名称(Asia/Shanghai)以及 UTC、UTC+8、+08:00 这类固定偏移。
+pub fn parse_tz(name: &str) -> Result<TimeZone, String> {
+    let text = name.trim();
+    if text.is_empty() {
+        return Err("时区不能为空".into());
+    }
+    let upper = text.to_ascii_uppercase();
+    if matches!(upper.as_str(), "UTC" | "GMT" | "Z") {
+        return Ok(TimeZone::UTC);
+    }
+    let rest = upper.strip_prefix("UTC").or_else(|| upper.strip_prefix("GMT")).unwrap_or(&upper).trim_start();
+    if let Some(sign) = rest.chars().next().filter(|first| matches!(first, '+' | '-')) {
+        let digits = &rest[1..];
+        let (hours, minutes) = match digits.split_once(':') {
+            Some((hours, minutes)) => (hours, minutes),
+            None if digits.len() > 2 => digits.split_at(digits.len() - 2),
+            None => (digits, "0"),
+        };
+        let parsed = (hours.parse::<i32>(), minutes.parse::<i32>());
+        if let (Ok(hours), Ok(minutes)) = parsed {
+            let numeric = hours.to_string().len() <= 2 && (0..60).contains(&minutes);
+            let seconds = hours * 3600 + minutes * 60;
+            if numeric && (0..=14 * 3600).contains(&seconds) {
+                let offset = Offset::from_seconds(if sign == '-' { -seconds } else { seconds })
+                    .map_err(|_| format!("时区偏移超出范围: {name}"))?;
+                return Ok(TimeZone::fixed(offset));
+            }
+            return Err(format!("时区偏移超出范围: {name}"));
+        }
+    }
+    TimeZone::get(text).map_err(|_| format!("无法识别时区 {name:?}: 可以用 Asia/Shanghai 这样的名称, 或 UTC+8 这种写法"))
+}
+
+/// Unix 秒 -> 给定时区里的 `YYYY-MM-DD`。
+pub fn day_of(seconds: i64, tz: &TimeZone) -> String {
+    format_time(seconds * 1000, tz, "%Y-%m-%d")
+}
+
+/// 毫秒时间戳按 strftime 格式显示。
+pub fn format_time(ms: i64, tz: &TimeZone, pattern: &str) -> String {
+    match Timestamp::from_millisecond(ms) {
+        Ok(moment) => moment.to_zoned_datetime(tz.clone()).strftime(pattern).to_string(),
+        Err(_) => "?".into(),
+    }
+}
+
+/// 某一天(`YYYY-MM-DD`)在给定时区里从几点到几点(Unix 秒, 左闭右开)。
+pub fn day_range(day: &str, tz: &TimeZone) -> Result<(i64, i64), String> {
+    let date: jiff::civil::Date = day.trim().parse().map_err(|_| format!("日期格式应为 YYYY-MM-DD: {day:?}"))?;
+    let bad = |_| format!("日期超出范围: {day:?}");
+    let start = date.to_zoned_datetime(tz.clone()).map_err(bad)?;
+    let end = date.tomorrow().map_err(bad)?.to_zoned_datetime(tz.clone()).map_err(bad)?;
+    Ok((start.timestamp().as_second(), end.timestamp().as_second()))
+}
+
+/// `today`、`yesterday` 或 `YYYY-MM-DD` -> 日期串。
+pub fn resolve_day(text: &str, now: i64, tz: &TimeZone) -> Result<String, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "today" | "今天" => Ok(day_of(now, tz)),
+        "yesterday" | "昨天" => shift_day(&day_of(now, tz), -1),
+        other => {
+            other.parse::<jiff::civil::Date>().map_err(|_| format!("日期格式应为 YYYY-MM-DD: {text:?}"))?;
+            Ok(other.to_string())
+        }
+    }
+}
+
+/// 日期往前(负数)或往后挪几天。
+pub fn shift_day(day: &str, days: i64) -> Result<String, String> {
+    let date: jiff::civil::Date = day.parse().map_err(|_| format!("日期格式应为 YYYY-MM-DD: {day:?}"))?;
+    date.checked_add(jiff::Span::new().try_days(days).map_err(|_| "天数超出范围".to_string())?)
+        .map(|shifted| shifted.to_string())
+        .map_err(|_| format!("日期超出范围: {day:?}"))
+}
+
+pub fn now_ms() -> i64 {
+    Timestamp::now().as_millisecond()
+}
+
+/// 读取 .env(KEY=VALUE), 不覆盖已有的环境变量。返回读到并设置的变量名。
+pub fn load_dotenv(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut set = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let key = key.strip_prefix("export ").map(str::trim).unwrap_or(key);
+        let value = value.trim().trim_matches(|quote| quote == '\'' || quote == '"');
+        if !key.is_empty() && std::env::var_os(key).is_none() {
+            // 只在程序刚启动、还没有别的线程时调用
+            unsafe { std::env::set_var(key, value) };
+            set.push(key.to_string());
+        }
+    }
+    set
+}
+
+/// 显示宽度: 中日韩文字和全角符号占两格。
+pub fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            let code = ch as u32;
+            let wide = (0x1100..=0x115f).contains(&code)
+                || (0x2e80..=0xa4cf).contains(&code)
+                || (0xac00..=0xd7a3).contains(&code)
+                || (0xf900..=0xfaff).contains(&code)
+                || (0xfe30..=0xfe4f).contains(&code)
+                || (0xff00..=0xff60).contains(&code)
+                || (0xffe0..=0xffe6).contains(&code)
+                || (0x20000..=0x3fffd).contains(&code);
+            if wide { 2 } else { 1 }
+        })
+        .sum()
+}
+
+/// 把若干行排成对齐的表格。`right` 里列出要右对齐的列。
+pub fn render_table(header: &[&str], rows: &[Vec<String>], right: &[usize]) -> String {
+    let columns = header.len();
+    let mut widths: Vec<usize> = header.iter().map(|cell| display_width(cell)).collect();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate().take(columns) {
+            widths[index] = widths[index].max(display_width(cell));
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cells: Vec<&str>| {
+        let mut text = String::new();
+        for (index, cell) in cells.iter().enumerate() {
+            let pad = " ".repeat(widths[index].saturating_sub(display_width(cell)));
+            if index > 0 {
+                text.push_str("  ");
+            }
+            if right.contains(&index) {
+                let _ = write!(text, "{pad}{cell}");
+            } else {
+                let _ = write!(text, "{cell}{pad}");
+            }
+        }
+        out.push_str(text.trim_end());
+        out.push('\n');
+    };
+    line(header.to_vec());
+    line(widths.iter().map(|_| "").collect::<Vec<_>>());
+    for row in rows {
+        let mut cells: Vec<&str> = row.iter().map(String::as_str).take(columns).collect();
+        cells.resize(columns, "");
+        line(cells);
+    }
+    // 表头下面那一行换成横线
+    let rule: String = widths.iter().map(|width| "-".repeat(*width)).collect::<Vec<_>>().join("  ");
+    let mut lines: Vec<&str> = out.lines().collect();
+    if lines.len() > 1 {
+        lines[1] = &rule;
+    }
+    lines.join("\n") + "\n"
+}
+
+/// 字节数 -> `12.3 MB` 这样的写法。
+pub fn human_bytes(bytes: u64) -> String {
+    let value = bytes as f64;
+    if value >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", value / 1024.0 / 1024.0 / 1024.0)
+    } else if value >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", value / 1024.0 / 1024.0)
+    } else if value >= 1024.0 {
+        format!("{:.0} KB", value / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_zones() {
+        let shanghai = parse_tz("Asia/Shanghai").unwrap();
+        assert_eq!(day_of(1_796_286_900, &shanghai), "2026-12-03");
+        assert_eq!(format_time(1_796_286_900_000, &shanghai, "%Y-%m-%d %H:%M:%S"), "2026-12-03 16:35:00");
+        for name in ["UTC+8", "utc+08:00", "+08:00", "+0800", "GMT+8", "+8"] {
+            let tz = parse_tz(name).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(format_time(1_796_286_900_000, &tz, "%H:%M"), "16:35", "{name}");
+        }
+        assert_eq!(format_time(1_796_286_900_000, &parse_tz("UTC").unwrap(), "%H:%M"), "08:35");
+        assert_eq!(format_time(1_796_286_900_000, &parse_tz("-03:30").unwrap(), "%H:%M"), "05:05");
+        assert_eq!(format_time(1_796_286_900_000, &parse_tz("America/New_York").unwrap(), "%H:%M"), "03:35");
+        for bad in ["", "Mars/Olympus", "+25", "UTC+8:99", "+abc"] {
+            assert!(parse_tz(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn days() {
+        let shanghai = parse_tz("Asia/Shanghai").unwrap();
+        let (from, to) = day_range("2026-12-03", &shanghai).unwrap();
+        assert_eq!(to - from, 86400);
+        assert_eq!(day_of(from, &shanghai), "2026-12-03");
+        assert_eq!(day_of(from - 1, &shanghai), "2026-12-02");
+        assert_eq!(day_of(to, &shanghai), "2026-12-04");
+        // 夏令时切换的那天不是 24 小时
+        let new_york = parse_tz("America/New_York").unwrap();
+        let (from, to) = day_range("2026-03-08", &new_york).unwrap();
+        assert_eq!(to - from, 23 * 3600);
+        assert!(day_range("2026-13-01", &shanghai).is_err());
+        assert_eq!(resolve_day("today", 1_796_286_900, &shanghai).unwrap(), "2026-12-03");
+        assert_eq!(resolve_day("yesterday", 1_796_286_900, &shanghai).unwrap(), "2026-12-02");
+        assert_eq!(resolve_day(" 2026-11-30 ", 0, &shanghai).unwrap(), "2026-11-30");
+        assert!(resolve_day("12/03", 0, &shanghai).is_err());
+        assert_eq!(shift_day("2026-12-01", -1).unwrap(), "2026-11-30");
+        assert_eq!(shift_day("2026-12-31", 1).unwrap(), "2027-01-01");
+    }
+
+    #[test]
+    fn tables_align_wide_characters() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("结果 Up"), 7);
+        let table = render_table(
+            &["时间", "帧数", "结果"],
+            &[vec!["16:35".into(), "301".into(), "Up".into()], vec!["16:40".into(), "7".into(), "平局".into()]],
+            &[1],
+        );
+        assert_eq!(table, "时间   帧数  结果\n-----  ----  ----\n16:35   301  Up\n16:40     7  平局\n");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(35 * 1024 * 1024), "35.0 MB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+}

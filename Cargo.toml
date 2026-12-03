@@ -1,0 +1,26 @@
+[package]
+name = "predict-book"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Predict 订单簿录制与策略分析"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "predict-book"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.5", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
