@@ -104,6 +104,7 @@ pub fn sum_round(result: &RoundResult, totals: &mut Totals, spelling: &mut HashM
     }
 }
 
+#[cfg(test)]
 pub fn sum_rounds<'a>(results: impl IntoIterator<Item = &'a RoundResult>) -> (Totals, HashMap<String, String>) {
     let (mut totals, mut spelling) = (Totals::new(), HashMap::new());
     for result in results {
@@ -139,6 +140,7 @@ pub fn traders_of(totals: &Totals, spelling: &HashMap<String, String>) -> Vec<Tr
 }
 
 /// 把若干轮的结果按地址(不区分大小写)加总成排行榜的各行。
+#[cfg(test)]
 pub fn aggregate<'a>(results: impl IntoIterator<Item = &'a RoundResult>) -> Vec<Trader> {
     let (totals, spelling) = sum_rounds(results);
     traders_of(&totals, &spelling)
@@ -168,7 +170,6 @@ pub struct Board {
     pub uncached_rounds: i64,
     /// 已统计的最后一轮的开始时间
     pub last_start: Option<i64>,
-    pub fetched_rounds: i64,
     /// 小写地址 -> 昵称
     pub names: HashMap<String, String>,
 }
@@ -663,6 +664,7 @@ impl Default for Options {
 
 /// 接口从哪来: 现成的(测试), 或者按地址和 Key 现连。
 pub enum Source<'a> {
+    #[cfg_attr(not(test), allow(dead_code))] // 只有测试里才给现成的
     Ready(&'a dyn Api),
     Connect { base_url: String, api_key: Option<String> },
 }
@@ -780,7 +782,7 @@ pub fn run(
     let ended: Vec<i64> = slots.iter().copied().filter(|start| (start + interval + SETTLE_MARGIN) as f64 <= now_ts).collect();
     let todo: Vec<i64> = ended.iter().copied().filter(|start| !cached.contains(start)).collect();
     let mut waiting = (slots.len() - ended.len()) as i64;
-    let (mut uncached, mut failed, mut fetched) = (0, 0, 0);
+    let (mut uncached, mut failed) = (0, 0);
     let mut absent = 0; // 本次发现不存在、但还没到写入缓存时限的轮次
 
     // 3. 拉取还没缓存的轮次, 算完一轮存一轮(中途中断也不会白拉)
@@ -791,7 +793,7 @@ pub fn run(
         log(&format!("需要拉取 {} 轮(已缓存 {} 轮), {} 路并行…", todo.len(), cached.len(), options.workers));
         let job = Sync { cache, api, series, interval, rebate_rate: &rebate_rate, now_ts, workers };
         let report = sync_rounds(&job, &todo, Some(&mut log), None, stop)?;
-        (fetched, failed, absent) = (report.fetched, report.failed, report.absent);
+        (failed, absent) = (report.failed, report.absent);
         waiting += report.open;
     }
 
@@ -820,7 +822,6 @@ pub fn run(
         failed_rounds: failed,
         uncached_rounds: uncached,
         last_start: settled_starts.iter().copied().max(),
-        fetched_rounds: fetched,
         names: HashMap::new(),
     };
 

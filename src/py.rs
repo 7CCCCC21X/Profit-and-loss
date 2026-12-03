@@ -132,6 +132,47 @@ pub fn floor_div(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Python 的 `str.isspace()` 认的空白: Unicode 的空白字符, 外加 \x1c ~ \x1f 这四个分隔符。
+pub fn is_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+/// Python 的 `text.strip()`。
+pub fn strip(text: &str) -> &str {
+    text.trim_matches(is_space)
+}
+
+/// Python 的 `" ".join(text.split())`: 两头的空白去掉, 中间连着的空白并成一个空格。
+pub fn squeeze(text: &str) -> String {
+    text.split(is_space).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Python 的 `text[:count]`: 按字符数截取。
+pub fn head(text: &str, count: usize) -> &str {
+    match text.char_indices().nth(count) {
+        Some((position, _)) => &text[..position],
+        None => text,
+    }
+}
+
+/// Python(3.12 起)的 `sum(一串浮点数)`: 带补偿的求和(Neumaier), 比一个个直接相加准。
+pub fn float_sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut total, mut carry) = (0.0f64, 0.0f64);
+    for x in values {
+        let t = total + x;
+        if total.abs() >= x.abs() {
+            carry += (total - t) + x;
+        } else {
+            carry += (x - t) + total;
+        }
+        total = t;
+    }
+    if carry != 0.0 && carry.is_finite() {
+        total += carry;
+    }
+    total
+}
+
 /// Python 的 `str(value)`: 把接口里的一个值当文字用(字符串原样, 数字按 Python 的写法)。
 pub fn text_of(value: &Value) -> String {
     match value {
@@ -140,7 +181,11 @@ pub fn text_of(value: &Value) -> String {
         Value::Bool(false) => "False".into(),
         Value::Number(number) => number_text(number),
         Value::String(text) => text.clone(),
-        other => dumps(other, Json::SPACED),
+        Value::Array(items) => format!("[{}]", items.iter().map(repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => {
+            let items: Vec<String> = map.iter().map(|(key, value)| format!("{}: {}", repr_str(key), repr(value))).collect();
+            format!("{{{}}}", items.join(", "))
+        }
     }
 }
 
@@ -407,6 +452,34 @@ pub fn int_of(value: &Value) -> Option<i64> {
         Value::Bool(flag) => Some(i64::from(*flag)),
         _ => None,
     }
+}
+
+/// Python 的 `int(文字)`: 两头的空白不算, 可以带正负号, 数字之间可以夹下划线。
+/// 大到 64 位放不下的数截到两头(Python 里是任意大的整数, 反正都会被后面的范围检查拦下)。
+pub fn parse_int(text: &str) -> Option<i64> {
+    let text = strip(text);
+    let (negative, digits) = match text.as_bytes().first()? {
+        b'+' => (false, &text[1..]),
+        b'-' => (true, &text[1..]),
+        _ => (false, text),
+    };
+    let bytes = digits.as_bytes();
+    if !bytes.first()?.is_ascii_digit() || !bytes.last()?.is_ascii_digit() {
+        return None;
+    }
+    let mut value: i64 = 0;
+    let mut after_underscore = false;
+    for &byte in bytes {
+        match byte {
+            b'_' if !after_underscore => after_underscore = true,
+            b'0'..=b'9' => {
+                after_underscore = false;
+                value = value.saturating_mul(10).saturating_add(i64::from(byte - b'0'));
+            }
+            _ => return None,
+        }
+    }
+    Some(if negative { -value } else { value })
 }
 
 /// Python 的 `float(文字)`: 两头的空白不算, 认 `1e5`、`.5`、`inf`、`nan` 这些写法, 数字之间可以夹下划线。

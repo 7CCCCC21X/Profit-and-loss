@@ -83,11 +83,14 @@ impl Clock for SystemClock {
 
 pub type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// 日志里的一行: 前面带上现在的时间。
+pub fn stamped(tz: &TimeZone, message: &str) -> String {
+    format!("[{}] {message}", format_time(crate::util::now_ms(), tz, "%m-%d %H:%M:%S"))
+}
+
 /// 带时间的日志, 写到标准错误。
 pub fn stderr_logger(tz: TimeZone) -> Logger {
-    Arc::new(move |message: &str| {
-        eprintln!("[{}] {message}", format_time(crate::util::now_ms(), &tz, "%m-%d %H:%M:%S"));
-    })
+    Arc::new(move |message: &str| eprintln!("{}", stamped(&tz, message)))
 }
 
 /// 一轮录完之后的小结。

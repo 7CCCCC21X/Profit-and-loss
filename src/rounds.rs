@@ -35,7 +35,8 @@ pub const FIELDS: [&str; 21] = [
     "buy_pre", "buy_p1", "buy_p2", "buy_p3", "buy_p4", "buy_p5", // 各时间段的买入金额
 ];
 
-/// [`FIELDS`] 里各项的位置。
+/// [`FIELDS`] 里各项的位置(整张表都列在这儿, 不是每一项都单独用得上)。
+#[allow(dead_code)]
 pub mod f {
     pub const PNL: usize = 0;
     pub const MAKER_VOLUME: usize = 1;
@@ -68,7 +69,8 @@ pub const SUM_FIELDS: [&str; 25] = [
     "buy_pre", "buy_p1", "buy_p2", "buy_p3", "buy_p4", "buy_p5",
 ];
 
-/// [`SUM_FIELDS`] 里各项的位置。
+/// [`SUM_FIELDS`] 里各项的位置(整张表都列在这儿, 不是每一项都单独用得上)。
+#[allow(dead_code)]
 pub mod s {
     pub const PNL: usize = 0;
     pub const ROUNDS: usize = 1;
@@ -164,13 +166,6 @@ pub fn add_record(total: &mut [i64], values: &[i64], win: Option<i64>) {
     }
 }
 
-/// 把另一份 SUM_FIELDS 合计(比如另一天的)加进来。
-pub fn merge_totals(total: &mut [i64], other: &[i64]) {
-    for (slot, value) in total[..SUM_FIELDS.len()].iter_mut().zip(&other[..SUM_FIELDS.len()]) {
-        *slot += value;
-    }
-}
-
 pub fn total_buy(total: &[i64]) -> i64 {
     total[s::BUY_A] + total[s::BUY_B]
 }
@@ -247,6 +242,7 @@ impl RoundResult {
         }
     }
 
+    #[cfg(test)]
     pub fn slug(&self) -> String {
         format!("{}-{}", self.series, self.start)
     }
@@ -408,17 +404,26 @@ impl RoundBook {
         }
     }
 
+    /// 一条成交事件的标识(去重用)。
+    pub fn key(event: &Value) -> String {
+        event_key(&[
+            &event["transactionHash"],
+            &event["settlementId"],
+            &event["taker"]["hash"],
+            &event["executedAt"],
+            &event["amountFilled"],
+        ])
+    }
+
+    /// 这条成交事件记过了吗。
+    pub fn has(&self, event: &Value) -> bool {
+        self.seen.contains(&Self::key(event))
+    }
+
     /// 记一条成交事件; 重复的事件返回 `false`。
     pub fn add(&mut self, event: &Value) -> Res<bool> {
         let taker = &event["taker"];
-        let key = event_key(&[
-            &event["transactionHash"],
-            &event["settlementId"],
-            &taker["hash"],
-            &event["executedAt"],
-            &event["amountFilled"],
-        ]);
-        if !self.seen.insert(key) {
+        if !self.seen.insert(Self::key(event)) {
             return Ok(false);
         }
         let market = &event["market"];
@@ -552,7 +557,7 @@ impl RoundBook {
 }
 
 /// 接口里的价格(数字或数字写成的字符串) -> 浮点数; 读不出来、不是有限的数都当作没有。
-fn price(value: &Value) -> Value {
+pub fn price(value: &Value) -> Value {
     match float_of(value) {
         Some(number) if number.is_finite() => Value::from(number),
         _ => Value::Null,
@@ -673,7 +678,8 @@ pub const PAIR_FIELDS: [&str; 8] = [
     "t_last",
 ];
 
-/// [`PAIR_FIELDS`] 里各项的位置。
+/// [`PAIR_FIELDS`] 里各项的位置(整张表都列在这儿, 不是每一项都单独用得上)。
+#[allow(dead_code)]
 pub mod p {
     pub const FILLS: usize = 0;
     pub const TAKER_USD: usize = 1;

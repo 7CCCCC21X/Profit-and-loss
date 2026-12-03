@@ -74,7 +74,7 @@ struct Replay {
 
 impl Http for Replay {
     fn get(&self, url: &str, headers: &[(&str, String)], _timeout: f64) -> Result<HttpReply, String> {
-        let mut problem = |text: String| self.problems.lock().unwrap().push(text);
+        let problem = |text: String| self.problems.lock().unwrap().push(text);
         if !headers.iter().any(|(name, value)| *name == "x-api-key" && value == "test-key") {
             problem(format!("请求没带 API Key: {url}"));
         }

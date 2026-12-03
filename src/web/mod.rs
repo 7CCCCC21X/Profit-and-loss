@@ -1,0 +1,389 @@
+//! 网页看板: 在本机起一个网页服务, 用浏览器复盘每天的盈亏排行、看某个地址是怎么交易的、
+//! 盯住关注的地址(包括正在进行的这一轮)。数据来自排行榜的本地缓存, 还没缓存的轮次在后台自动拉取。
+//!
+//! API Key 只留在这个服务进程里, 不会发给浏览器。
+
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+
+use jiff::civil::Date;
+use serde_json::Value;
+
+use crate::api::ApiError;
+use crate::error::Error;
+use crate::py::{self, dumps, Json};
+use crate::rounds::{FIELDS, PAIR_FIELDS, SUM_FIELDS};
+
+pub mod app;
+pub mod assets;
+pub mod engine;
+pub mod flags;
+pub mod http;
+pub mod lab;
+pub mod live;
+pub mod orderbook;
+pub mod routes;
+pub mod run;
+pub mod snapshot;
+pub mod sync;
+pub mod versus;
+pub mod watch;
+
+pub const APP_VERSION: &str = "1.1";
+pub const DEFAULT_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PORT: u16 = 8787;
+/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算
+pub const DAY_VERSION: i64 = 1;
+/// 一轮结束后过这么多秒就去拉(比命令行更积极; 还没结算的过一会儿再试)
+pub const WEB_MARGIN: i64 = 60;
+/// 没拿到结果的轮次过多久再试
+pub const RETRY_SOON: f64 = 30.0;
+/// 结束很久还拿不到结果的轮次过多久再试
+pub const RETRY_LATER: f64 = 300.0;
+/// 实时监控每隔几秒拉一次正在进行的这一轮
+pub const LIVE_POLL: f64 = 4.0;
+/// 有成交还没被接口写全时, 隔多久再问一次(秒)
+pub const LIVE_RETRY: f64 = 1.0;
+/// 一笔成交的挂单明细一直不全, 最多等多久就照现有的记(秒)
+pub const LIVE_PATIENCE: f64 = 10.0;
+/// 页面多久没来问实时数据就停止轮询
+pub const LIVE_LINGER: f64 = 30.0;
+/// 一轮还剩这么多秒时, 开始预先拉下一轮盘前的成交(换轮时页面不用等)
+pub const LIVE_AHEAD: i64 = 20;
+/// 一次请求最多查多少个地址
+pub const MAX_ADDRESSES: usize = 60;
+/// 观察列表最多多少个地址
+pub const MAX_WATCH: usize = 300;
+/// 请求体上限
+pub const MAX_BODY: usize = 256 * 1024;
+/// 实时成交里, 单笔金额达到多少 USDT 算大单
+pub const BIG_FILL: i64 = 500;
+/// "聪明钱"取最近盈利最多的多少个地址
+pub const SMART_COUNT: usize = 30;
+/// 订单簿每隔几秒拉一次
+pub const BOOK_POLL: f64 = 1.0;
+/// 页面多久没来问订单簿就停止轮询
+pub const BOOK_LINGER: f64 = 10.0;
+/// 订单簿每一边最多留多少档
+pub const BOOK_LEVELS: usize = 200;
+/// 页面第一次来问盘口时, 最多等这么久让第一份盘口拉回来
+pub const BOOK_FIRST_WAIT: f64 = 1.5;
+/// 查对手方时, 一次请求最多同时拉多少轮
+pub const VERSUS_BATCH: usize = 24;
+/// 查对手方的一次请求最多等几秒(没拉完的下次请求接着拿)
+pub const VERSUS_WAIT: f64 = 2.5;
+/// 某一轮没拉下来, 过多少秒再试
+pub const VERSUS_RETRY: f64 = 20.0;
+/// 一次请求最多问多少个地址是不是 API 用户
+pub const MAX_FLAGS: usize = 400;
+/// 一次最多导入多少条 API 用户查询结果
+pub const MAX_FLAG_ITEMS: usize = 5000;
+
+/// 一轮的概况, 顺序即按天汇总里 rounds 每一行的顺序
+pub const ROUND_FIELDS: [&str; 18] = [
+    "start", "win", "startPrice", "endPrice", "volume", "fees", "accounts", "events",
+    "buyA", "buyB", "sharesA", "sharesB", "best", "bestPnl", "worst", "worstPnl", "path", "flow",
+];
+
+/// 排行榜的一行: 地址 + 合计 + 最后一次成交所在轮次的开始时间
+pub fn row_fields() -> Vec<&'static str> {
+    let mut fields = vec!["address"];
+    fields.extend(SUM_FIELDS);
+    fields.push("last");
+    fields
+}
+
+/// 一个地址在一轮里的记录: 开始时间 + 各项数据
+pub fn record_fields() -> Vec<&'static str> {
+    let mut fields = vec!["start"];
+    fields.extend(FIELDS);
+    fields
+}
+
+/// PAIR_FIELDS 里前这么多项可以逐项相加
+pub const PAIR_SUMS: usize = crate::rounds::p::EDGE + 1;
+
+/// 一个对手在一天里的合计: 地址、遇到的轮数、可相加的几项、最近一笔成交的时间(Unix 秒)
+pub fn versus_fields() -> Vec<&'static str> {
+    let mut fields = vec!["address", "rounds"];
+    fields.extend(&PAIR_FIELDS[..PAIR_SUMS]);
+    fields.push("last");
+    fields
+}
+
+/// 和某一个对手在一轮里的往来
+pub fn meeting_fields() -> Vec<&'static str> {
+    let mut fields = vec!["start"];
+    fields.extend(PAIR_FIELDS);
+    fields
+}
+
+/// 网址里 `?` 后面的参数: 名字 -> 值(同一个名字给了几次的话, 取最后一次)。
+pub type Params = std::collections::HashMap<String, String>;
+
+/// 接口客户端, 几个后台线程共用。
+pub type SharedApi = Arc<dyn crate::client::Api + Send + Sync>;
+
+/// 现在几点(Unix 秒, 带小数)。测试里换成假的钟。
+pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+/// 往运行窗口里写一行。
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| crate::clock::now_micros() as f64 / 1e6)
+}
+
+/// 什么也不往外写的记录器。
+#[cfg(test)]
+pub fn silent() -> Log {
+    Arc::new(|_| {})
+}
+
+/// 一个请求办不成的几种情形, 对应不同的状态码。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fail {
+    /// 请求参数不对(400)
+    Bad(String),
+    /// 设了访问密码, 这个请求没带对(401)
+    Unauthorized(String),
+    /// 这个请求不允许(403)
+    Forbidden(String),
+    /// 要的东西不存在(404)
+    NotFound(String),
+    /// Predict 的接口报错(502)
+    Api(ApiError),
+    /// 服务自己出了问题(500): 细节只记在运行窗口里, 不发给浏览器
+    Internal(String),
+    /// 对方中途断开了, 或者请求体迟迟不发完: 不回答, 直接关连接
+    Gone,
+}
+
+pub type Out<T> = Result<T, Fail>;
+
+impl Fail {
+    pub fn bad(message: impl Into<String>) -> Fail {
+        Fail::Bad(message.into())
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Fail {
+        Fail::NotFound(message.into())
+    }
+
+    pub fn internal(message: impl std::fmt::Display) -> Fail {
+        Fail::Internal(message.to_string())
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::Bad(message)
+            | Fail::Unauthorized(message)
+            | Fail::Forbidden(message)
+            | Fail::NotFound(message)
+            | Fail::Internal(message) => f.write_str(message),
+            Fail::Api(err) => write!(f, "{err}"),
+            Fail::Gone => f.write_str("连接断开了"),
+        }
+    }
+}
+
+impl From<Error> for Fail {
+    fn from(err: Error) -> Fail {
+        match err {
+            Error::Api(err) => Fail::Api(err),
+            other => Fail::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<ApiError> for Fail {
+    fn from(err: ApiError) -> Fail {
+        Fail::Api(err)
+    }
+}
+
+/// JSON 写成一行再用 gzip 压缩。
+pub fn gz_json(data: &Value, level: u32) -> Vec<u8> {
+    gzip(dumps(data, Json::COMPACT).as_bytes(), level)
+}
+
+pub fn gzip(raw: &[u8], level: u32) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3 + 32), flate2::Compression::new(level));
+    let _ = encoder.write_all(raw);
+    encoder.finish().unwrap_or_default()
+}
+
+pub fn gunzip(packed: &[u8]) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(packed.len() * 4);
+    flate2::read::MultiGzDecoder::new(packed).read_to_end(&mut raw).map_err(|err| format!("解压失败: {err}"))?;
+    Ok(raw)
+}
+
+/// 正则里的 `$` 也认"结尾换行之前": 这里把结尾的那一个换行去掉再看。
+fn before_final_newline(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
+/// `0x` 开头、后面 40 位十六进制字符。
+pub fn is_address(text: &str) -> bool {
+    let body = before_final_newline(text).as_bytes();
+    body.len() == 42 && body.starts_with(b"0x") && body[2..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// 页面传来的日期(`YYYY-MM-DD`)。
+pub fn parse_iso_day(text: &str) -> Out<Date> {
+    let body = before_final_newline(text).as_bytes();
+    let shaped = body.len() == 10
+        && body.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return Err(Fail::bad("日期要写成 YYYY-MM-DD"));
+    }
+    let day: Date = text.parse().ok().filter(|day: &Date| day.year() >= 1).ok_or_else(|| Fail::bad(format!("日期不对: {text}")))?;
+    if !(2000..=2200).contains(&day.year()) {
+        return Err(Fail::bad(format!("日期超出范围: {text}")));
+    }
+    Ok(day)
+}
+
+/// 请求里的日期可能不是字符串(JSON 里写成了别的): 先按 Python 的 `str(值 or "")` 变成文字。
+pub fn parse_iso_day_value(value: &Value) -> Out<Date> {
+    parse_iso_day(&py::text_or_empty(value))
+}
+
+/// 校验一组地址, 去重(不区分大小写)后返回。
+pub fn clean_addresses(values: &Value, limit: usize) -> Out<Vec<String>> {
+    let Some(values) = values.as_array() else {
+        return Err(Fail::bad("地址应当放在一个列表里"));
+    };
+    let mut seen: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+    for value in values {
+        let whole = py::text_or_empty(value);
+        let text = py::strip(&whole);
+        if text.is_empty() {
+            continue;
+        }
+        if !is_address(text) {
+            return Err(Fail::bad(format!("不是合法的地址: {}", py::head(text, 60))));
+        }
+        seen.entry(text.to_lowercase()).or_insert_with(|| text.to_string());
+        if seen.len() > limit {
+            return Err(Fail::bad(format!("一次最多 {limit} 个地址")));
+        }
+    }
+    Ok(seen.into_values().collect())
+}
+
+/// Python 的 `datetime.fromtimestamp(秒)`: 小数部分四舍六入五成双到整微秒。
+pub fn micros_of(seconds: f64) -> i64 {
+    let whole = seconds.trunc();
+    let mut micros = py::round_int((seconds - whole) * 1e6);
+    let mut whole = whole as i64;
+    if micros >= 1_000_000 {
+        whole += 1;
+        micros -= 1_000_000;
+    } else if micros < 0 {
+        whole -= 1;
+        micros += 1_000_000;
+    }
+    whole * 1_000_000 + micros
+}
+
+/// 启动一个后台线程。看板的各个线程都用 28 位有效数字算账: Python 版里只有主线程设成了 60 位,
+/// 其余线程用的是 decimal 默认的 28 位, 这里照做, 算出来的数才会逐位相同(见 dec::THREAD_PREC)。
+pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name(name.to_string()).spawn(move || {
+        crate::dec::set_precision(crate::dec::THREAD_PREC);
+        work();
+    })
+}
+
+/// 可以被叫醒、也可以被要求停下的"等一会儿"。
+#[derive(Default)]
+pub struct Signal {
+    state: std::sync::Mutex<(bool, bool)>, // (被叫醒了, 该停了)
+    changed: std::sync::Condvar,
+}
+
+impl Signal {
+    pub fn new() -> Signal {
+        Signal::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, bool)> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 叫醒正在等的线程(没有线程在等的话, 下一次等会立刻返回)。
+    pub fn wake(&self) {
+        self.lock().0 = true;
+        self.changed.notify_all();
+    }
+
+    /// 要求停下: 从此所有的等待都立刻返回。
+    pub fn stop(&self) {
+        let mut state = self.lock();
+        *state = (true, true);
+        self.changed.notify_all();
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.lock().1
+    }
+
+    /// 把"被叫醒了"的记号清掉。
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        if !state.1 {
+            state.0 = false;
+        }
+    }
+
+    /// 最多等 seconds 秒; 被叫醒或被要求停下时提前返回。返回是不是该停了。
+    pub fn wait(&self, seconds: f64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0));
+        let mut state = self.lock();
+        while !state.0 && !state.1 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        state.1
+    }
+
+    /// 最多等 seconds 秒, 只有被要求停下才提前返回(不理会"叫醒")。返回是不是该停了。
+    pub fn pause(&self, seconds: f64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0));
+        let mut state = self.lock();
+        while !state.1 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        state.1
+    }
+}
+
+/// 跑一段代码; 它意外中断了(panic, 代码里意料之外的毛病)就把原因当成错误交回来。
+/// 后台线程和网页请求都靠它兜底: 不能因为一处意外, 线程就没了、页面上的数就一直停在那里。
+pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|panic| {
+        let detail = panic.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+        detail.unwrap_or_else(|| "代码意外中断了".into())
+    })
+}
+
+/// 锁被别的线程弄"中毒"了(那个线程出了意外)也照常用: 看板不能因为一次意外就整个停摆。
+pub fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests;

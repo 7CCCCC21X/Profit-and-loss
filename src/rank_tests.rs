@@ -5,7 +5,7 @@ use serde_json::json;
 use super::*;
 use crate::cache::DB_FILE;
 use crate::fixtures::*;
-use crate::rounds::{exposure, merge_totals};
+use crate::rounds::exposure;
 use crate::store::tests::TempDir;
 
 fn rate() -> Dec {
@@ -96,15 +96,12 @@ fn sum_rounds_keeps_what_the_dashboard_needs() {
     assert_eq!(spelling[ME], ME);
     assert_eq!((total_buy(&totals[ME]), total_sell(&totals[ME])), (usd("64"), usd("8")));
     assert_eq!(totals.keys().collect::<Vec<_>>(), [ME, OTHER, ME2], "按第一次出现的先后");
-    // 接着往已有的合计里加(看板增量更新用), 以及两份合计相加(多天合并用)
+    // 接着往已有的合计里加(看板增量更新用)
     let more = round_of(4, State::Settled, Some(0), &[(&recased(ME), rec(usd("5"), &[("buy_a", usd("5")), ("buy_shares_a", usd("9"))]))]);
     sum_round(&more, &mut totals, &mut spelling);
     assert_eq!(totals[ME][s::PNL], usd("30"));
     assert_eq!(totals[ME][s::DIR_WINS], 3);
     assert_eq!(spelling[ME], ME, "写法以第一次见到的为准");
-    let mut merged = totals[ME].clone();
-    merge_totals(&mut merged, &totals[OTHER]);
-    assert_eq!((merged[s::PNL], merged[s::ROUNDS]), (usd("17"), 6));
     assert_eq!(exposure(&rec(0, &[("buy_shares_a", 5), ("sell_shares_a", 7), ("buy_shares_b", 1)])), -3);
 }
 

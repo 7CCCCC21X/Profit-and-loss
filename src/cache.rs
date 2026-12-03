@@ -233,6 +233,7 @@ pub fn find_records<A: AsRef<str>>(blob: &[u8], addresses: &[A]) -> Res<IndexMap
 }
 
 /// 从一轮的压缩明细里只取某个地址的那条记录(不区分大小写), 没有则返回 `None`。
+#[cfg(test)]
 pub fn find_record(blob: &[u8], address: &str) -> Res<Option<Vec<i64>>> {
     Ok(find_records(blob, &[address])?.swap_remove(&address.to_lowercase()))
 }
@@ -253,6 +254,7 @@ impl Cache {
     }
 
     /// 只放在内存里的缓存(测试用)。
+    #[cfg(test)]
     pub fn memory() -> Res<Cache> {
         Cache::prepare(Connection::open_in_memory().map_err(db_error)?)
     }
@@ -384,7 +386,8 @@ impl Cache {
         Ok(())
     }
 
-    /// 这些开始时间里已缓存的轮次: 开始时间 -> 这一轮。
+    /// 这些开始时间里已缓存的轮次: 开始时间 -> 这一轮(测试用: 一次全放进内存)。
+    #[cfg(test)]
     pub fn load_rounds(&self, series: &str, starts: &[i64]) -> Res<IndexMap<i64, RoundResult>> {
         let mut rounds = IndexMap::new();
         self.each_round(series, starts, |result| {

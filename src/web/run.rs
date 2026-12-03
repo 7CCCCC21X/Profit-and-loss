@@ -1,0 +1,349 @@
+//! `predict web`: 按命令行参数把看板搭起来, 然后启动服务(或者导出一份离线快照)。
+
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+
+use jiff::civil::Date;
+
+use crate::api::{self, ApiError};
+use crate::cache::{self, Cache};
+use crate::cli::Common;
+use crate::clock::{self, shift_date};
+use crate::dec::Dec;
+use crate::error::{Error, Res};
+use crate::rank;
+
+use super::app::{App, Parts};
+use super::assets::Assets;
+use super::engine::Engine;
+use super::http::{Refusal, Server, PASSWORD_ENV};
+use super::lab::Lab;
+use super::watch::Watchlist;
+use super::{system_clock, Clock, Fail, Log, SharedApi};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub host: String,
+    pub port: u16,
+    /// --public-url 和环境变量 PREDICT_PUBLIC_URL 里写的地址
+    pub public_urls: Vec<String>,
+    /// 启动后自动用浏览器打开
+    pub open: bool,
+    pub tz: String,
+    pub series: String,
+    pub cache_dir: PathBuf,
+    pub watchlist: PathBuf,
+    pub offline: bool,
+    pub no_api_check: bool,
+    /// 自动补拉今天往前几天; 0 只拉今天, -1 不自动拉
+    pub backfill: i64,
+    pub workers: i64,
+    /// 要不要顺带在后台录订单簿
+    pub record: bool,
+    /// 不启动服务, 把看板和数据导出成一个离线网页文件
+    pub export: Option<PathBuf>,
+    /// 配合 export: 快照的最后一天
+    pub date: String,
+    /// 配合 export: 快照包含几天
+    pub days: i64,
+    /// 配合 export: 每天盈亏最多的前后各多少个地址带逐轮明细
+    pub detail_top: i64,
+    /// 配合 export: 快照里不带观察列表和备注
+    pub no_watchlist: bool,
+    pub api_key: Option<String>,
+    pub testnet: bool,
+    pub base_url: Option<String>,
+    pub maker_rebate_bps: Option<i64>,
+    /// 显示每一个网页请求
+    pub verbose: bool,
+    /// 页面文件从这个目录读, 而不是用打进程序里的那一份
+    pub web_dir: Option<PathBuf>,
+    /// 访问密码(环境变量 PREDICT_WEB_PASSWORD)
+    pub password: Option<String>,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            host: super::DEFAULT_HOST.into(),
+            port: super::DEFAULT_PORT,
+            public_urls: Vec::new(),
+            open: false,
+            tz: clock::DEFAULT_TZ.into(),
+            series: api::DEFAULT_SERIES.into(),
+            cache_dir: PathBuf::from("cache"),
+            watchlist: PathBuf::from("watchlist.json"),
+            offline: false,
+            no_api_check: false,
+            backfill: 1,
+            workers: rank::DEFAULT_WORKERS,
+            record: false,
+            export: None,
+            date: "today".into(),
+            days: 1,
+            detail_top: 20,
+            no_watchlist: false,
+            api_key: None,
+            testnet: false,
+            base_url: None,
+            maker_rebate_bps: None,
+            verbose: false,
+            web_dir: None,
+            password: None,
+        }
+    }
+}
+
+impl Options {
+    fn base_url(&self) -> String {
+        match (&self.base_url, self.testnet) {
+            (Some(url), _) if !url.is_empty() => url.clone(),
+            (_, true) => api::TESTNET_URL.to_string(),
+            (_, false) => api::MAINNET_URL.to_string(),
+        }
+    }
+
+    /// 能不能录订单簿: 离线模式、导出快照时不录; 主网没有 API Key 也录不了。
+    fn can_record(&self) -> bool {
+        let filled = |text: &Option<String>| text.as_deref().is_some_and(|text| !text.is_empty());
+        !self.offline && self.export.is_none() && (filled(&self.api_key) || self.testnet || filled(&self.base_url))
+    }
+}
+
+/// 命令没办成: 给用户看的一行话, 和退出码。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Halt {
+    pub line: String,
+    pub code: u8,
+}
+
+impl From<Error> for Halt {
+    fn from(err: Error) -> Halt {
+        Halt { line: err.line(), code: err.exit_code() }
+    }
+}
+
+impl From<Fail> for Halt {
+    fn from(fail: Fail) -> Halt {
+        match fail {
+            Fail::Api(err) => Error::Api(err).into(),
+            Fail::Bad(message) => Error::Usage(message).into(),
+            other => Halt { line: format!("错误: {other}"), code: 1 },
+        }
+    }
+}
+
+impl From<std::io::Error> for Halt {
+    fn from(err: std::io::Error) -> Halt {
+        Halt { line: format!("错误: {err}"), code: 1 }
+    }
+}
+
+fn internal(fail: Fail) -> Error {
+    match fail {
+        Fail::Api(err) => Error::Api(err),
+        other => Error::usage(other.to_string()),
+    }
+}
+
+/// 按命令行参数把看板搭起来。`api` 可以传入现成的接口客户端(测试用)。
+pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, now: Clock, log: Log) -> Res<App> {
+    let zone = clock::resolve_zone(&options.tz).map_err(Error::usage)?;
+    let series = crate::py::strip(&options.series);
+    if series.is_empty() || series.contains(',') {
+        return Err(Error::usage("--series 只能指定一个系列"));
+    }
+    if options.workers < 1 {
+        return Err(Error::usage("--workers 至少为 1"));
+    }
+    let workers = usize::try_from(options.workers).unwrap_or(usize::MAX);
+    let mut api = api;
+    let mut no_key: Option<Error> = None;
+    if api.is_none() && !options.offline {
+        match rank::build_client(&options.base_url(), options.api_key.clone(), options.workers) {
+            Ok(client) => api = Some(Arc::new(client)),
+            Err(err @ Error::Usage(_)) => no_key = Some(err), // 没有 API Key: 只看缓存
+            Err(other) => return Err(other),
+        }
+    }
+    let settings = {
+        let client = api.as_deref();
+        let mut connect = || -> Res<()> { Ok(()) };
+        let mut load = || -> Res<(i64, i64, i64)> {
+            match client {
+                Some(client) => rank::load_series_info(client, series),
+                None => Err(Error::Api(ApiError::network("接口客户端没有建好"))),
+            }
+        };
+        let online: Option<&mut dyn FnMut() -> Res<()>> = if client.is_some() { Some(&mut connect) } else { None };
+        rank::series_settings(&cache, series, now(), online, &mut load, false)
+    };
+    let (interval, offset, mut rebate_bps) = match (settings, no_key) {
+        (Ok(settings), _) => settings,
+        // 缓存还是空的, 又没有 Key: 该提示的是去配 Key
+        (Err(Error::Usage(_)), Some(no_key)) => return Err(no_key),
+        (Err(err), _) => return Err(err),
+    };
+    if let Some(bps) = options.maker_rebate_bps {
+        rebate_bps = bps;
+    }
+    let rebate_rate = Dec::from(rebate_bps.max(0)) / Dec::from(10000);
+    let engine = Arc::new(Engine::new(cache, series, zone.clone(), interval, offset, now));
+    let watchlist = Watchlist::open(Some(&options.watchlist)).map_err(Error::usage)?;
+    // 订单簿录制和策略分析: 和看板用同一个数据目录、同一个时区
+    let common = Common {
+        series: series.to_string(),
+        cache_dir: Some(options.cache_dir.clone().into_os_string()),
+        tz: zone.label.clone(),
+        api_key: options.api_key.clone(),
+        testnet: options.testnet,
+        base_url: options.base_url.clone().filter(|url| !url.is_empty()),
+        help: None,
+    };
+    let lab = Arc::new(Lab::new(common, options.record && options.can_record(), log.clone()));
+    let assets = match &options.web_dir {
+        Some(folder) => Assets::Folder(folder.clone()),
+        None => Assets::Embedded,
+    };
+    Ok(App::new(Parts {
+        engine,
+        watchlist,
+        api,
+        rebate_rate,
+        workers,
+        auto_days: options.backfill,
+        assets,
+        log,
+        api_check: !options.no_api_check,
+        poster: None,
+        lab,
+    }))
+}
+
+/// 导出快照: 先把这几天还没缓存的轮次补齐, 再把页面和数据写成一个文件。
+pub fn export_snapshot(options: &Options, app: &App, log: &Log) -> Result<(), Halt> {
+    let Some(path) = &options.export else {
+        return Ok(());
+    };
+    let engine = &app.engine;
+    if !(1..=14).contains(&options.days) {
+        return Err(Error::usage("--days 应当在 1 到 14 之间").into());
+    }
+    let last = rank::parse_day(&options.date, engine.today())?;
+    let days: Option<Vec<Date>> = (0..options.days).rev().map(|back| shift_date(last, -back)).collect();
+    let days = days.ok_or_else(|| Error::usage("日期超出了能表示的范围"))?;
+    if let (Some(syncer), Some(api)) = (&app.syncer, &app.api) {
+        for day in &days {
+            let todo = syncer.pending(*day, false).map_err(internal)?;
+            if todo.is_empty() {
+                continue;
+            }
+            log(&format!("{day}: 需要拉取 {} 轮…", todo.len()));
+            let job = rank::Sync {
+                cache: &engine.cache,
+                api: api.as_ref(),
+                series: &engine.series,
+                interval: engine.interval,
+                rebate_rate: &app.rebate_rate,
+                now_ts: engine.now(),
+                workers: app.workers,
+            };
+            let mut say = |message: &str| log(message);
+            rank::sync_rounds(&job, &todo, Some(&mut say), None, None)?;
+        }
+    }
+    let detail_top = usize::try_from(options.detail_top.max(0)).unwrap_or(0);
+    let page = app.snapshot(&days, detail_top, !options.no_watchlist)?;
+    std::fs::write(path, &page)?;
+    log(&format!(
+        "快照已写入 {}({:.1} MB), 用浏览器直接打开即可",
+        path.display(),
+        page.len() as f64 / 1024.0 / 1024.0
+    ));
+    Ok(())
+}
+
+/// 用系统默认的浏览器打开一个地址(打不开就算了)。地址作为单独的参数交给系统的打开命令, 不经过 shell。
+fn open_browser(url: &str) {
+    let (program, lead): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(target_os = "windows") {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else {
+        ("xdg-open", &[])
+    };
+    let _ = std::process::Command::new(program)
+        .args(lead)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+pub fn run(options: &Options) -> Result<(), Halt> {
+    let log: Log = Arc::new(|message: &str| eprintln!("{message}"));
+    let cache_path = options.cache_dir.join(cache::DB_FILE);
+    let cache = Arc::new(Cache::open(&cache_path)?);
+    let app = Arc::new(make_app(options, cache, None, system_clock(), log.clone())?);
+    if options.export.is_some() {
+        return export_snapshot(options, &app, &log);
+    }
+    let server = Server::open(&options.host, options.port, app.clone(), &options.public_urls, options.password.as_deref(), options.verbose)
+        .map_err(|refusal| match refusal {
+            Refusal::Usage(message) => Halt::from(Error::Usage(message)),
+            Refusal::Io(err) => Halt::from(err),
+        })?;
+    let url = server.url();
+    log(&format!("看板已启动: {url}   (按 Ctrl+C 退出)"));
+    log(&format!("系列 {} · 按 {} 划分每一天 · 缓存 {}", app.engine.series, app.engine.zone.label, cache_path.display()));
+    if app.api.is_none() {
+        log("[注意] 没有 API Key 或处于离线模式: 只能看已经缓存的日期, 没有实时监控");
+    } else if options.backfill >= 0 {
+        let span = if options.backfill == 0 { "今天".to_string() } else { format!("今天和之前 {} 天", options.backfill) };
+        log(&format!("后台会自动补拉{span}还没缓存的轮次"));
+    }
+    if app.lab.record {
+        log(&format!("后台在录订单簿(相当于 predict book record), 存到 {}; \"策略\"页面里看", app.lab.store_path().display()));
+    } else if options.record {
+        log("[注意] 要求了录订单簿, 但没法录: 没有 API Key 或处于离线模式");
+    }
+    let gate = &server.site.gate;
+    if !gate.allowed_origins.is_empty() {
+        let shown: Vec<String> = gate.allowed_origins.iter().map(|origin| format!("{origin}/")).collect();
+        log(&format!("对外的地址(经反向代理): {}", shown.join("、")));
+    }
+    if gate.password_digest.is_some() {
+        log(&format!("已设置访问密码({PASSWORD_ENV}): 打开页面时浏览器会问, 用户名随便填。密码是明文传的, 只应该在 HTTPS 后面用"));
+    } else if gate.allowed_hosts.is_none() || !gate.allowed_origins.is_empty() {
+        log(&format!(
+            "[注意] 看板对外开放了, 但没有设访问密码: 能连上的人都能打开它、修改观察列表、触发数据拉取。\
+             请设置环境变量 {PASSWORD_ENV}, 或者在前面加一层访问控制(反向代理的密码、IP 白名单、VPN)"
+        ));
+    }
+
+    // Ctrl-C(或者容器要停了)时, 主线程从这里醒过来收尾
+    let (interrupted, interrupts) = mpsc::channel::<()>();
+    {
+        let interrupted = interrupted.clone();
+        // 装不上就算了: 那样 Ctrl-C 按系统默认的办, 直接结束进程
+        let _ = ctrlc::set_handler(move || {
+            let _ = interrupted.send(());
+        });
+    }
+    app.start();
+    if options.open {
+        open_browser(&url);
+    }
+    let server = Arc::new(server);
+    {
+        let server = server.clone();
+        super::spawn("predict-accept", move || server.serve())?;
+    }
+    let _ = interrupts.recv();
+    drop(interrupted);
+    log("正在退出…");
+    (server.stopper())();
+    app.stop();
+    Ok(())
+}

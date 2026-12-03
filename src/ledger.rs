@@ -224,6 +224,18 @@ pub fn taker_notional(taker: &Value, makers: &[Value]) -> Res<Option<Dec>> {
     Ok(Some(notional))
 }
 
+/// 挂单明细写全了吗: 各笔挂单的数量加起来够得上吃单方的数量。
+///
+/// 接口里一笔成交刚出现的那一两秒, makers 可能只写了一部分(实测约一秒后补齐, 吃单方那一腿不变);
+/// 写全了的事件两边分毫不差。
+pub fn makers_complete(taker: &Value, makers: &[Value]) -> Res<bool> {
+    let mut total = Dec::zero();
+    for maker in makers {
+        total += from_wei(&maker["amount"])?;
+    }
+    Ok(from_wei(&taker["amount"])? - total <= *DUST)
+}
+
 /// 一条成交事件里每笔挂单拿到的返佣, 与 makers 一一对应: (数量, 对应的吃单方成交价)。
 ///
 /// 返佣以吃单方的手续费币种发放: 对方买入时是对方那个方向的份额, 对方卖出时是 USDT。

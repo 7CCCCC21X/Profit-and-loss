@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use clap::{Args, Subcommand};
 use jiff::tz::TimeZone;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::analyze::{self, Analysis, Replay};
 use crate::backtest::{self, Grid, Report, SideRule, Strategy};
@@ -231,7 +232,8 @@ impl Common {
         Ok(util::parse_tz(&self.tz)?)
     }
 
-    fn db_path(&self) -> PathBuf {
+    /// 录下来的订单簿存在哪个文件里。
+    pub fn db_path(&self) -> PathBuf {
         self.data_dir().join(store::DB_FILE)
     }
 
@@ -277,7 +279,47 @@ fn milliseconds(seconds: f64, name: &str, min: f64, max: f64) -> Outcome<i64> {
 /// `record` 发现已经有别的录制程序在录同一份数据时的退出码(网页看板据此知道不用重启, 等着接手就行)。
 const EXIT_ALREADY_RECORDING: u8 = 3;
 
-fn run_record(common: &Common, args: &RecordArgs) -> Outcome<ExitCode> {
+/// 一次录制是怎么结束的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordEnd {
+    /// 被要求停下, 正常收尾了
+    Stopped,
+    /// 已经有别的录制程序在录同一份数据
+    Busy,
+}
+
+impl RecordEnd {
+    /// 命令行上对应的退出码(网页看板据此知道不用重启, 等着接手就行)。
+    pub fn exit_code(self) -> u8 {
+        match self {
+            RecordEnd::Stopped => 0,
+            RecordEnd::Busy => EXIT_ALREADY_RECORDING,
+        }
+    }
+}
+
+/// 录制的主体: 一直录到 `stop` 被置位。日志一行行交给 `log`。看板在后台录的时候就是在自己的进程里调这个。
+///
+/// `quiet_busy`: 发现已经有别的录制程序时不用多说(调用方自己会说明)。
+pub fn record_until(
+    common: &Common,
+    args: &RecordArgs,
+    stop: Arc<AtomicBool>,
+    log: record::Logger,
+    quiet_busy: bool,
+) -> Result<RecordEnd, String> {
+    record_session(common, args, stop, log, quiet_busy, || Ok(())).map_err(|Failure(message)| message)
+}
+
+/// `locked`: 确认没有别的录制程序、真要开始录了的时候调一下(命令行在这时才去接停止信号)。
+fn record_session(
+    common: &Common,
+    args: &RecordArgs,
+    stop: Arc<AtomicBool>,
+    log: record::Logger,
+    quiet_busy: bool,
+    locked: impl FnOnce() -> Outcome<()>,
+) -> Outcome<RecordEnd> {
     let tz = common.tz()?;
     let settings = record::Settings {
         series: common.series.clone(),
@@ -286,51 +328,27 @@ fn run_record(common: &Common, args: &RecordArgs) -> Outcome<ExitCode> {
         lead_interval_ms: milliseconds(args.lead_interval, "--lead-interval", 0.2, 600.0)?,
         tail_ms: milliseconds(args.tail, "--tail", 0.0, 120.0)?,
         keep_days: args.keep_days,
-        tz: tz.clone(),
+        tz,
     };
     let client = common.client()?;
     let store = common.open_store()?;
-    let log = record::stderr_logger(tz);
     let _lock = match store::RecorderLock::acquire(store.path()) {
         Ok(lock) => Some(lock),
         Err(store::LockError::Busy) => {
-            // 由看板启动的(--stop-with-stdin)不用多说: 看板认得这个退出码, 自己会说明
-            if !args.stop_with_stdin {
+            if !quiet_busy {
                 eprintln!(
                     "错误: 已经有一个录制程序在往 {} 里录了。同一份数据同时只能有一个在录; 想另外录一份, 用 --cache-dir 换个目录。",
                     store.path().display()
                 );
             }
-            return Ok(ExitCode::from(EXIT_ALREADY_RECORDING));
+            return Ok(RecordEnd::Busy);
         }
         Err(store::LockError::Unavailable(reason)) => {
             log(&format!("[注意] {reason}。录制照常进行, 但请自己确保这个目录只开着一个录制程序"));
             None
         }
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        let log = log.clone();
-        ctrlc::set_handler(move || {
-            if !stop.swap(true, Ordering::SeqCst) {
-                log("收到停止信号, 正在收尾…");
-            }
-        })?;
-    }
-    if args.stop_with_stdin {
-        let stop = stop.clone();
-        let log = log.clone();
-        std::thread::spawn(move || {
-            use std::io::Read as _;
-            let mut sink = [0u8; 256];
-            let mut input = std::io::stdin().lock();
-            while matches!(input.read(&mut sink), Ok(count) if count > 0) {}
-            if !stop.swap(true, Ordering::SeqCst) {
-                log("启动录制的程序退出了, 正在收尾…");
-            }
-        });
-    }
+    locked()?;
     log(&format!(
         "开始录制 {} 的订单簿: 开盘后每 {} 秒一次, 存到 {}",
         settings.series,
@@ -341,7 +359,40 @@ fn run_record(common: &Common, args: &RecordArgs) -> Outcome<ExitCode> {
     let mut recorder = record::Recorder::new(Arc::new(client), Arc::new(Mutex::new(store)), clock, settings, log.clone(), None);
     recorder.run().map_err(|err| Failure(err.0))?;
     log("已停止");
-    Ok(ExitCode::SUCCESS)
+    Ok(RecordEnd::Stopped)
+}
+
+fn run_record(common: &Common, args: &RecordArgs) -> Outcome<ExitCode> {
+    let log = record::stderr_logger(common.tz()?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (stop, log, with_stdin) = (stop.clone(), log.clone(), args.stop_with_stdin);
+        move || -> Outcome<()> {
+            {
+                let (stop, log) = (stop.clone(), log.clone());
+                ctrlc::set_handler(move || {
+                    if !stop.swap(true, Ordering::SeqCst) {
+                        log("收到停止信号, 正在收尾…");
+                    }
+                })?;
+            }
+            if with_stdin {
+                std::thread::spawn(move || {
+                    use std::io::Read as _;
+                    let mut sink = [0u8; 256];
+                    let mut input = std::io::stdin().lock();
+                    while matches!(input.read(&mut sink), Ok(count) if count > 0) {}
+                    if !stop.swap(true, Ordering::SeqCst) {
+                        log("启动录制的程序退出了, 正在收尾…");
+                    }
+                });
+            }
+            Ok(())
+        }
+    };
+    // 由别的程序启动的(--stop-with-stdin)发现已经有人在录时不用多说: 对方认得这个退出码, 自己会说明
+    let end = record_session(common, args, stop, log, args.stop_with_stdin, watch)?;
+    Ok(ExitCode::from(end.exit_code()))
 }
 
 fn round_json(round: &StoredRound, tz: &TimeZone) -> serde_json::Value {
@@ -364,43 +415,57 @@ fn round_json(round: &StoredRound, tz: &TimeZone) -> serde_json::Value {
     })
 }
 
-fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
-    let tz = common.tz()?;
-    let path = common.db_path();
-    if !path.exists() {
-        if args.json {
-            println!("{}", json!({"exists": false, "path": path.display().to_string(), "series": common.series}));
-        } else {
-            println!("还没有录制数据({} 不存在)。运行 predict book record 开始录制。", path.display());
-        }
-        return Ok(());
+/// 录了多少数据、录制器是不是还在跑: (有没有数据文件时的 JSON, 没有数据文件时为 None 的统计)。
+struct StoreStatus {
+    totals: store::Totals,
+    age_ms: Option<i64>,
+    recording: bool,
+}
+
+fn store_status(common: &Common) -> Outcome<Option<StoreStatus>> {
+    if !common.db_path().exists() {
+        return Ok(None);
     }
     let store = common.open_store()?;
     let totals = store.totals(&common.series)?;
-    let now_ms = util::now_ms();
-    let age_ms = totals.last_frame_ms.map(|last| now_ms - last);
+    let age_ms = totals.last_frame_ms.map(|last| util::now_ms() - last);
     // 录制器每隔几秒至少会写一帧; 半分钟没有新帧就当它没在跑
     let recording = age_ms.is_some_and(|age| age < 30_000);
+    Ok(Some(StoreStatus { totals, age_ms, recording }))
+}
+
+fn status_value(common: &Common) -> Outcome<Value> {
+    let path = common.db_path();
+    let Some(StoreStatus { totals, age_ms, recording }) = store_status(common)? else {
+        return Ok(json!({"exists": false, "path": path.display().to_string(), "series": common.series}));
+    };
+    Ok(json!({
+        "exists": true,
+        "path": path.display().to_string(),
+        "series": common.series,
+        "rounds": totals.rounds,
+        "resolved": totals.resolved,
+        "frames": totals.frames,
+        "firstStart": totals.first_start,
+        "lastStart": totals.last_start,
+        "lastFrameMs": totals.last_frame_ms,
+        "lastFrameAgeMs": age_ms,
+        "recording": recording,
+        "fileBytes": totals.file_bytes,
+    }))
+}
+
+fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
     if args.json {
-        println!(
-            "{}",
-            json!({
-                "exists": true,
-                "path": path.display().to_string(),
-                "series": common.series,
-                "rounds": totals.rounds,
-                "resolved": totals.resolved,
-                "frames": totals.frames,
-                "firstStart": totals.first_start,
-                "lastStart": totals.last_start,
-                "lastFrameMs": totals.last_frame_ms,
-                "lastFrameAgeMs": age_ms,
-                "recording": recording,
-                "fileBytes": totals.file_bytes,
-            })
-        );
+        println!("{}", status_value(common)?);
         return Ok(());
     }
+    let tz = common.tz()?;
+    let path = common.db_path();
+    let Some(StoreStatus { totals, age_ms, recording }) = store_status(common)? else {
+        println!("还没有录制数据({} 不存在)。运行 predict book record 开始录制。", path.display());
+        return Ok(());
+    };
     println!("数据文件: {}({})", path.display(), human_bytes(totals.file_bytes));
     println!("系列: {}", common.series);
     match (totals.first_start, totals.last_start) {
@@ -434,17 +499,28 @@ fn date_window(date: &str, days: u32, tz: &TimeZone) -> Outcome<(i64, i64)> {
     Ok((util::day_range(&first, tz)?.0, util::day_range(&last, tz)?.1))
 }
 
-fn run_rounds(common: &Common, args: &RoundsArgs) -> Outcome<()> {
+/// 某几天录到的轮次: (时区, 起, 止, 轮次)。
+fn recorded_rounds(common: &Common, args: &RoundsArgs) -> Outcome<(TimeZone, i64, i64, Vec<StoredRound>)> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let (from, to) = date_window(&args.date, args.days, &tz)?;
     store.finish_stale_rounds(&common.series, util::now_ms() / 1000 - 60)?;
     let rounds = store.rounds(&common.series, from, to)?;
+    Ok((tz, from, to, rounds))
+}
+
+fn rounds_value(common: &Common, args: &RoundsArgs) -> Outcome<Value> {
+    let (tz, from, to, rounds) = recorded_rounds(common, args)?;
+    let items: Vec<_> = rounds.iter().map(|round| round_json(round, &tz)).collect();
+    Ok(json!({"series": common.series, "from": from, "to": to, "rounds": items}))
+}
+
+fn run_rounds(common: &Common, args: &RoundsArgs) -> Outcome<()> {
     if args.json {
-        let items: Vec<_> = rounds.iter().map(|round| round_json(round, &tz)).collect();
-        println!("{}", json!({"series": common.series, "from": from, "to": to, "rounds": items}));
+        println!("{}", rounds_value(common, args)?);
         return Ok(());
     }
+    let (tz, _, _, rounds) = recorded_rounds(common, args)?;
     if rounds.is_empty() {
         println!("这段时间没有录到轮次。");
         return Ok(());
@@ -552,39 +628,67 @@ fn opt<T>(value: Option<T>, show: impl Fn(T) -> String) -> String {
     value.map(show).unwrap_or_else(|| "-".into())
 }
 
-fn run_show(common: &Common, args: &ShowArgs) -> Outcome<()> {
+/// 要回放的那一轮, 连同回放要用的几个数。
+struct Shown {
+    tz: TimeZone,
+    replay: Replay,
+    max_stale: i64,
+    /// 开盘前多少秒就开始录了
+    lead: i64,
+}
+
+fn load_shown(common: &Common, args: &ShowArgs) -> Outcome<Shown> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let max_stale = stale_ms(args.max_stale)?;
     let round = find_round(&store, &common.series, &args.round, &tz)?;
     let replay = load_replay(&store, round)?;
-    let scale = replay.scale();
-    let length = replay.round.end - replay.round.start;
     let lead = ((replay.start_ms() - replay.snaps[0].recv_ms) / 1000).clamp(0, 3600);
-    let ladder = match args.at {
-        Some(second) => Some(
-            replay
-                .at(replay.start_ms() + second * 1000, max_stale)
+    Ok(Shown { tz, replay, max_stale, lead })
+}
+
+/// `--at`: 开盘后第几秒的那一份完整订单簿。
+fn ladder_at(shown: &Shown, at: Option<i64>) -> Outcome<Option<&store::Snapshot>> {
+    match at {
+        Some(second) => Ok(Some(
+            shown
+                .replay
+                .at(shown.replay.start_ms() + second * 1000, shown.max_stale)
                 .ok_or_else(|| Failure(format!("开盘后第 {second} 秒没有录到订单簿。")))?,
-        ),
-        None => None,
-    };
+        )),
+        None => Ok(None),
+    }
+}
+
+fn show_value(common: &Common, args: &ShowArgs) -> Outcome<Value> {
+    let shown = load_shown(common, args)?;
+    let ladder = ladder_at(&shown, args.at)?;
+    let mut body = json!({
+        "round": round_json(&shown.replay.round, &shown.tz),
+        "series": analyze::series_json(&shown.replay, shown.max_stale, shown.lead, 10),
+    });
+    if let (Some(second), Some(snap)) = (args.at, ladder) {
+        body["at"] = json!(second);
+        body["ladder"] = analyze::ladder_json(&snap.book, shown.replay.scale());
+        body["ladderMs"] = json!(snap.recv_ms);
+    }
+    Ok(body)
+}
+
+fn run_show(common: &Common, args: &ShowArgs) -> Outcome<()> {
     if args.json {
-        let mut body = json!({
-            "round": round_json(&replay.round, &tz),
-            "series": analyze::series_json(&replay, max_stale, lead, 10),
-        });
-        if let (Some(second), Some(snap)) = (args.at, ladder) {
-            body["at"] = json!(second);
-            body["ladder"] = analyze::ladder_json(&snap.book, scale);
-            body["ladderMs"] = json!(snap.recv_ms);
-        }
-        println!("{body}");
+        println!("{}", show_value(common, args)?);
         return Ok(());
     }
+    let shown = load_shown(common, args)?;
+    let ladder = ladder_at(&shown, args.at)?;
+    let Shown { tz, replay, max_stale, lead } = &shown;
+    let (max_stale, lead) = (*max_stale, *lead);
+    let scale = replay.scale();
+    let length = replay.round.end - replay.round.start;
     println!(
         "{} 轮  {}  结果: {}  {} 帧",
-        format_time(replay.start_ms(), &tz, "%Y-%m-%d %H:%M"),
+        format_time(replay.start_ms(), tz, "%Y-%m-%d %H:%M"),
         replay.round.title,
         opt(replay.round.result, |result| result.label().to_string()),
         replay.snaps.len(),
@@ -648,7 +752,20 @@ fn time_span(first: Option<i64>, last: Option<i64>, tz: &TimeZone) -> String {
     }
 }
 
-fn run_analyze(common: &Common, args: &AnalyzeArgs) -> Outcome<()> {
+/// 给了期限又没在期限内算完时报的错(只有看板在进程内调用时才会给期限)。
+const TIMED_OUT: &str = "没在限定的时间里算完";
+
+/// 逐轮过一遍录制数据; 过了 `deadline` 还没过完就报 [`TIMED_OUT`]。
+fn visit_rounds(store: &Store, series: &str, from: i64, to: i64, deadline: Option<Instant>, visit: impl FnMut(Replay)) -> Outcome<()> {
+    let in_time = || deadline.is_none_or(|deadline| Instant::now() < deadline);
+    match analyze::for_each_round_while(store, series, from, to, in_time, visit)? {
+        Some(_) => Ok(()),
+        None => Err(Failure(TIMED_OUT.into())),
+    }
+}
+
+/// 定价统计: (时区, 起, 止, 统计结果)。
+fn analysis_of(common: &Common, args: &AnalyzeArgs, deadline: Option<Instant>) -> Outcome<(TimeZone, i64, i64, Analysis)> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let (from, to) = args.window.range(&tz)?;
@@ -668,15 +785,25 @@ fn run_analyze(common: &Common, args: &AnalyzeArgs) -> Outcome<()> {
     }
     let spec = analyze::Spec { checkpoints, buckets: args.buckets, max_stale_ms: stale_ms(args.window.max_stale)?, budgets };
     let mut analysis = Analysis::new(spec);
-    analyze::for_each_round(&store, &common.series, from, to, |replay| analysis.add(&replay))?;
+    visit_rounds(&store, &common.series, from, to, deadline, |replay| analysis.add(&replay))?;
+    Ok((tz, from, to, analysis))
+}
+
+fn analyze_value(common: &Common, args: &AnalyzeArgs, deadline: Option<Instant>) -> Outcome<Value> {
+    let (_, from, to, analysis) = analysis_of(common, args, deadline)?;
+    let mut body = analysis.to_json();
+    body["series"] = json!(common.series);
+    body["from"] = json!(from);
+    body["to"] = json!(to);
+    Ok(body)
+}
+
+fn run_analyze(common: &Common, args: &AnalyzeArgs) -> Outcome<()> {
     if args.json {
-        let mut body = analysis.to_json();
-        body["series"] = json!(common.series);
-        body["from"] = json!(from);
-        body["to"] = json!(to);
-        println!("{body}");
+        println!("{}", analyze_value(common, args, None)?);
         return Ok(());
     }
+    let (tz, _, _, analysis) = analysis_of(common, args, None)?;
     if analysis.rounds == 0 {
         println!("这段时间没有录到订单簿。");
         return Ok(());
@@ -789,13 +916,20 @@ fn build_grid(args: &BacktestArgs) -> Outcome<Grid> {
 }
 
 /// 在一段时间的录制数据上把所有策略跑一遍。策略多的时候分给几个线程。
-fn run_strategies(store: &Store, series: &str, from: i64, to: i64, strategies: Vec<Strategy>, max_stale: i64) -> Outcome<Vec<Report>> {
+fn run_strategies(
+    store: &Store,
+    series: &str,
+    (from, to): (i64, i64),
+    strategies: Vec<Strategy>,
+    max_stale: i64,
+    deadline: Option<Instant>,
+) -> Outcome<Vec<Report>> {
     // 只有一个策略时才留着每一笔交易(要列明细); 批量比较只要汇总数字
     let make = if strategies.len() == 1 { Report::new } else { Report::summary_only };
     let mut reports: Vec<Report> = strategies.into_iter().map(make).collect();
     let workers = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(8);
     let chunk = reports.len().div_ceil(workers).max(1);
-    analyze::for_each_round(store, series, from, to, |replay| {
+    visit_rounds(store, series, from, to, deadline, |replay| {
         if reports.len() < 16 || workers == 1 {
             for report in reports.iter_mut() {
                 report.add(&replay, max_stale);
@@ -820,7 +954,54 @@ fn money(value: f64) -> String {
     format!("{value:+.2}")
 }
 
-fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
+/// 一次回测的结果。
+struct Tested {
+    tz: TimeZone,
+    from: i64,
+    to: i64,
+    /// 有录制的轮数
+    rounds: u64,
+    /// 一共比较了多少组参数
+    total: usize,
+    by_roi: bool,
+    /// 只有一组参数时就是它那一份(带每笔交易); 批量比较时是有成交的那些, 从好到差
+    reports: Vec<Report>,
+}
+
+impl Tested {
+    fn single(&self) -> bool {
+        self.total == 1
+    }
+
+    /// 批量比较时显示的那几组。
+    fn shown(&self, args: &BacktestArgs) -> &[Report] {
+        &self.reports[..self.reports.len().min(args.top.max(1))]
+    }
+
+    fn json(&self, common: &Common, args: &BacktestArgs) -> Value {
+        if let (true, Some(report)) = (self.single(), self.reports.first()) {
+            let mut body = report.summary_json();
+            body["series"] = json!(common.series);
+            body["from"] = json!(self.from);
+            body["to"] = json!(self.to);
+            body["trades"] = report.trades.iter().map(backtest::trade_json).collect();
+            body["days"] = days_json(report, &self.tz);
+            return body;
+        }
+        let items: Vec<_> = self.shown(args).iter().map(Report::summary_json).collect();
+        json!({
+            "series": common.series,
+            "from": self.from,
+            "to": self.to,
+            "rounds": self.rounds,
+            "combinations": self.total,
+            "qualified": self.reports.len(),
+            "results": items,
+        })
+    }
+}
+
+fn backtest_of(common: &Common, args: &BacktestArgs, deadline: Option<Instant>) -> Outcome<Tested> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let (from, to) = args.window.range(&tz)?;
@@ -831,53 +1012,48 @@ fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
         "roi" => true,
         other => return Err(Failure(format!("--sort 不认识 {other:?}: 可以是 pnl 或 roi"))),
     };
-    let single = strategies.len() == 1;
-    if args.csv.is_some() && !single {
+    let total = strategies.len();
+    if args.csv.is_some() && total != 1 {
         return Err(Failure("--csv 只在单个策略时可用(每个参数只给一个值)".into()));
     }
-    let mut reports = run_strategies(&store, &common.series, from, to, strategies, max_stale)?;
+    let mut reports = run_strategies(&store, &common.series, (from, to), strategies, max_stale, deadline)?;
     let rounds = reports.first().map(|report| report.rounds).unwrap_or(0);
+    if total != 1 {
+        reports.retain(|report| report.entries() >= args.min_entries.max(1));
+        let key = |report: &Report| {
+            let metrics = report.metrics();
+            if by_roi { metrics.roi().unwrap_or(f64::MIN) } else { metrics.pnl }
+        };
+        let mut ranked: Vec<(f64, Report)> = reports.into_iter().map(|report| (key(&report), report)).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        reports = ranked.into_iter().map(|(_, report)| report).collect();
+    }
+    Ok(Tested { tz, from, to, rounds, total, by_roi, reports })
+}
 
-    if single {
-        let report = &reports[0];
+fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
+    let tested = backtest_of(common, args, None)?;
+    let (tz, rounds, total, by_roi) = (&tested.tz, tested.rounds, tested.total, tested.by_roi);
+    if let (true, Some(report)) = (tested.single(), tested.reports.first()) {
         if let Some(path) = &args.csv {
-            write_trades_csv(path, report, &tz)?;
+            write_trades_csv(path, report, tz)?;
         }
         if args.json {
-            let mut body = report.summary_json();
-            body["series"] = json!(common.series);
-            body["from"] = json!(from);
-            body["to"] = json!(to);
-            body["trades"] = report.trades.iter().map(backtest::trade_json).collect();
-            body["days"] = days_json(report, &tz);
-            println!("{body}");
+            println!("{}", tested.json(common, args));
             return Ok(());
         }
-        print_report(report, &tz, args.trades);
+        print_report(report, tz, args.trades);
         if let Some(path) = &args.csv {
             println!("\n每笔交易已写入 {}", path.display());
         }
         return Ok(());
     }
-
-    let total = reports.len();
-    reports.retain(|report| report.entries() >= args.min_entries.max(1));
-    let key = |report: &Report| {
-        let metrics = report.metrics();
-        if by_roi { metrics.roi().unwrap_or(f64::MIN) } else { metrics.pnl }
-    };
-    let mut ranked: Vec<(f64, Report)> = reports.into_iter().map(|report| (key(&report), report)).collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let reports: Vec<Report> = ranked.into_iter().map(|(_, report)| report).collect();
-    let shown = &reports[..reports.len().min(args.top.max(1))];
     if args.json {
-        let items: Vec<_> = shown.iter().map(Report::summary_json).collect();
-        println!(
-            "{}",
-            json!({"series": common.series, "from": from, "to": to, "rounds": rounds, "combinations": total, "qualified": reports.len(), "results": items})
-        );
+        println!("{}", tested.json(common, args));
         return Ok(());
     }
+    let reports = &tested.reports;
+    let shown = tested.shown(args);
     println!("数据: {} 轮; 比较了 {} 组参数, 其中 {} 组有成交, 按{}从高到低显示前 {} 组\n", rounds, total, reports.len(), if by_roi { "收益率" } else { "盈亏" }, shown.len());
     let rows: Vec<Vec<String>> = shown
         .iter()
@@ -1126,6 +1302,30 @@ fn run_export(common: &Common, args: &ExportArgs) -> Outcome<()> {
     out.flush()?;
     println!("导出了 {rounds} 轮、{frames} 帧到 {}", args.out.display());
     Ok(())
+}
+
+/// 进程内调用只读命令没成的两种情形。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonError {
+    /// 命令行上会显示成"错误: ..."的那句话
+    Failed(String),
+    /// 给了期限, 没在期限内算完
+    TimedOut,
+}
+
+/// 只读命令(status / rounds / show / analyze / backtest)加 `--json` 时输出的那份 JSON, 不打印, 直接返回。
+///
+/// 网页看板在自己的进程里调这个。`deadline`: 费时的分析最晚算到什么时候。
+pub fn json_value(common: &Common, command: &BookCommand, deadline: Option<Instant>) -> Result<Value, JsonError> {
+    let done = match command {
+        BookCommand::Status(_) => status_value(common),
+        BookCommand::Rounds(args) => rounds_value(common, args),
+        BookCommand::Show(args) => show_value(common, args),
+        BookCommand::Analyze(args) => analyze_value(common, args, deadline),
+        BookCommand::Backtest(args) => backtest_of(common, args, deadline).map(|tested| tested.json(common, args)),
+        BookCommand::Record(_) | BookCommand::Export(_) => Err(Failure("这个命令没有 JSON 结果".into())),
+    };
+    done.map_err(|Failure(message)| if message == TIMED_OUT { JsonError::TimedOut } else { JsonError::Failed(message) })
 }
 
 pub fn run(common: &Common, command: &BookCommand) -> ExitCode {

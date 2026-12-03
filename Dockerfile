@@ -9,6 +9,8 @@ FROM rust:1-slim-bookworm AS book
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# 页面文件会被打进程序里(predict web 用), 编译时要在
+COPY web ./web
 RUN cargo build --release --locked
 
 

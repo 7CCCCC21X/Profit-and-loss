@@ -49,11 +49,13 @@ impl Query {
         }
     }
 
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<&str> {
         self.0.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
     /// 全部参数, 按加入的顺序。
+    #[cfg(test)]
     pub fn pairs(&self) -> &[(String, String)] {
         &self.0
     }
@@ -187,6 +189,7 @@ impl Throttle {
     }
 
     /// 换掉时钟和"等待"的做法(测试用)。
+    #[cfg(test)]
     pub fn with_clock(
         mut self,
         clock: impl Fn() -> f64 + Send + Sync + 'static,
@@ -250,7 +253,8 @@ impl<H: Http> Http for Throttled<H> {
 pub trait Api: Sync {
     fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError>;
 
-    /// 到现在一共发了多少次请求(含重试)。
+    /// 到现在一共发了多少次请求(含重试; 测试里核对用)。
+    #[cfg(test)]
     fn requests(&self) -> u64 {
         0
     }
@@ -287,11 +291,13 @@ impl PredictClient {
     }
 
     /// 换掉"等待"的做法(测试里用来记下等了多久而不真的等)。
+    #[cfg(test)]
     pub fn with_sleep(mut self, sleep: impl Fn(f64) + Send + Sync + 'static) -> PredictClient {
         self.sleep = Box::new(sleep);
         self
     }
 
+    #[cfg(test)]
     pub fn with_retries(mut self, max_retries: u32) -> PredictClient {
         self.max_retries = max_retries;
         self
@@ -410,6 +416,7 @@ impl Api for PredictClient {
         Err(fail(0, "请求失败".into()))
     }
 
+    #[cfg(test)]
     fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }

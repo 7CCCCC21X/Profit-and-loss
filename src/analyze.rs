@@ -77,17 +77,22 @@ impl Replay {
     }
 }
 
-/// 逐轮读出一段时间里的录制数据, 交给 `visit`。一次只在内存里放一轮。
-pub fn for_each_round(
+/// 逐轮读出一段时间里的录制数据, 交给 `visit`, 返回一共读了几轮。一次只在内存里放一轮。
+/// 每读一轮之前先问一下 `keep_going`: 它说不了就停下, 返回 `None`。
+pub fn for_each_round_while(
     store: &Store,
     series: &str,
     from: i64,
     to: i64,
+    keep_going: impl Fn() -> bool,
     mut visit: impl FnMut(Replay),
-) -> crate::store::Result<usize> {
+) -> crate::store::Result<Option<usize>> {
     let rounds = store.rounds(series, from, to)?;
     let mut count = 0;
     for round in rounds {
+        if !keep_going() {
+            return Ok(None);
+        }
         let snaps = store.snapshots(round.market_id)?;
         if snaps.is_empty() {
             continue;
@@ -95,7 +100,7 @@ pub fn for_each_round(
         count += 1;
         visit(Replay::new(round, snaps));
     }
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// 用卖一价买 1 USDT 的某个方向, 持有到结算, 净赚多少(已扣吃单手续费)。

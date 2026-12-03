@@ -1,0 +1,474 @@
+//! 实时监控的测试: 正在进行的这一轮里, 观察的地址和聪明钱的持仓、资金流向、逐笔成交; 换轮时怎么交接;
+//! 以及后台线程只在有页面看着的时候才去拉。
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::support::*;
+use crate::web::live::LiveTracker;
+use crate::web::{spawn, LIVE_AHEAD, LIVE_PATIENCE};
+
+/// 第一轮的市场(还没结算)。
+fn open_market() -> Value {
+    make_market(1, MIDNIGHT, None)
+}
+
+/// 每个测试的开场: 第一轮进行到第 100 秒, 接口里这一轮还没有成交。
+struct Desk {
+    bench: Bench,
+    api: Arc<Remote>,
+    tracker: LiveTracker,
+}
+
+impl Desk {
+    fn new(name: &str) -> Desk {
+        let bench = Bench::new(name);
+        bench.clock.set((MIDNIGHT + 100) as f64);
+        let api = Arc::new(Remote(RwLock::new(FakeApi::new().round(MIDNIGHT, Vec::new()))));
+        let tracker = LiveTracker::new(bench.engine(), api.clone(), rate());
+        Desk { bench, api, tracker }
+    }
+
+    /// 第一轮又成交了这几笔(按时间先后给)。
+    fn push(&self, events: Vec<Value>) {
+        let api = self.api.0.read().unwrap();
+        let mut rounds = api.rounds.lock().unwrap();
+        rounds.entry(slug_of(MIDNIGHT)).or_default().splice(0..0, events.into_iter().rev()); // 接口是新的在前
+    }
+
+    /// 接口里某一轮的成交换成这些。
+    fn set_round(&self, start: i64, events: Vec<Value>) {
+        self.api.0.read().unwrap().set_round(start, events);
+    }
+
+    /// 给页面的数据: watch 是观察列表, smart 是聪明钱。
+    fn view(&self, watch: &[&str], smart: &[Value]) -> Value {
+        let watch: Vec<String> = watch.iter().map(|address| address.to_string()).collect();
+        self.tracker.view(&watch, smart).unwrap()
+    }
+
+    /// 假接口收到的每一次请求: (路径, 参数), 按先后。
+    fn calls(&self) -> Vec<(String, HashMap<String, String>)> {
+        let calls = self.api.0.read().unwrap().calls();
+        calls.into_iter().map(|(path, params)| (path, params.into_iter().collect())).collect()
+    }
+
+    /// 另一个监控(还没开始跑), 每 pause 秒轮一次。
+    fn spare(&self, pause: f64) -> LiveTracker {
+        let mut tracker = LiveTracker::new(self.bench.engine(), self.api.clone(), rate());
+        tracker.pause = pause;
+        tracker
+    }
+}
+
+/// 在后台线程里跑着的监控。测试结束时(哪怕是断言没过)让它停下。
+struct Running {
+    tracker: Arc<LiveTracker>,
+    thread: JoinHandle<()>,
+}
+
+impl Running {
+    /// 放到后台线程里跑(和看板启动时一样)。
+    fn start(tracker: LiveTracker) -> Running {
+        let tracker = Arc::new(tracker);
+        let thread = {
+            let tracker = tracker.clone();
+            spawn("predict-live", move || tracker.run()).unwrap()
+        };
+        Running { tracker, thread }
+    }
+
+    /// 线程有没有在 seconds 秒之内结束。
+    fn ends_within(&self, seconds: f64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.thread.is_finished()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.tracker.stop();
+    }
+}
+
+/// 这一轮里某个地址的持仓。
+fn position<'a>(info: &'a Value, address: &str) -> &'a Value {
+    let listed = info["positions"].as_array().unwrap();
+    listed.iter().find(|item| item["address"] == address).unwrap_or_else(|| panic!("没有列出 {address} 的持仓"))
+}
+
+/// 列表里每一项的这几个字段。
+fn columns(items: &Value, names: &[&str]) -> Vec<Value> {
+    items.as_array().unwrap().iter().map(|item| names.iter().map(|name| item[*name].clone()).collect()).collect()
+}
+
+#[test]
+fn positions_flows_and_fills_of_the_running_round() {
+    let desk = Desk::new("live-positions");
+    desk.push(vec![
+        taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10)), // 观察的地址买 Up
+        taker_buy_from(open_market(), STRANGER, DOWN, "1500", "0.4", OTHER2, &iso(MIDNIGHT + 20)), // 路人的大单
+        taker_buy_from(open_market(), ME2, DOWN, "10", "0.4", OTHER2, &iso(MIDNIGHT + 30)), // 路人的小单
+    ]);
+    desk.tracker.poll().unwrap();
+    let view = desk.view(&[ME], &[json!({"address": OTHER2, "pnl": 5, "rounds": 3})]);
+    assert_eq!(json!([view["enabled"], view["interval"], view["error"], view["prev"]]), json!([true, 300, null, null]));
+    let info = &view["round"];
+    assert_eq!(json!([info["start"], info["end"], info["primed"], info["win"]]), json!([MIDNIGHT, MIDNIGHT + 300, true, null]));
+    assert_eq!(json!([info["events"], info["accounts"], info["startPrice"], info["endPrice"]]), json!([3, 5, 100000.5, null]));
+    assert_eq!(info["outcomes"], json!(["Up", "Down"]));
+    assert_eq!(info["price"], json!(0.6)); // 最近的成交是 Down @0.4, 折成 Up 的价格
+    assert_eq!(info["priceAt"], json!((MIDNIGHT + 30) as f64)); // 页面会标出这个价格是多久以前的成交
+    assert_eq!(info["path"], json!([[10, 0.5], [20, 0.6], [30, 0.6]]));
+    assert_eq!(info["volume"], json!(usd("50") + usd("600") + usd("4")));
+
+    let listed: BTreeSet<&str> = info["positions"].as_array().unwrap().iter().filter_map(|item| item["address"].as_str()).collect();
+    assert_eq!(listed, BTreeSet::from([ME, OTHER2])); // 只列观察的和聪明钱
+    let mine = position(info, ME);
+    assert_eq!(json!([mine["group"], mine["sharesA"], mine["sharesB"], mine["cash"]]), json!(["watch", usd("98"), 0, -usd("50")]));
+    assert_eq!(
+        json!([mine["buyA"], mine["buySharesA"], mine["fills"], mine["first"], mine["last"]]),
+        json!([usd("50"), usd("100"), 1, 10, 10])
+    );
+    let smart = position(info, OTHER2);
+    assert_eq!(json!([smart["group"], smart["sellB"], smart["fills"]]), json!(["smart", usd("604"), 2]));
+    assert!(smart["sharesB"].as_i64().unwrap() < 0); // 它是卖出 Down 的一方
+
+    assert_eq!(info["flow"]["watch"], json!([usd("50"), 0, 0, 0]));
+    assert_eq!(info["flow"]["smart"], json!([0, 0, 0, usd("604")]));
+    assert_eq!(info["flow"]["all"], json!([usd("50"), usd("604"), usd("50"), usd("604")]));
+    assert_eq!(info["taker"], json!([usd("50"), usd("604"), 0, 0]));
+
+    // 新的在前: 观察的、聪明钱的, 以及路人的大单
+    assert_eq!(columns(&info["fills"], &["address", "group", "side", "buy", "usd", "maker"]), [
+        json!([OTHER2, "smart", 1, false, usd("4"), true]),
+        json!([OTHER2, "smart", 1, false, usd("600"), true]),
+        json!([STRANGER, null, 1, true, usd("600"), false]),
+        json!([ME, "watch", 0, true, usd("50"), false]),
+    ]);
+    let oldest = info["fills"].as_array().unwrap().last().unwrap();
+    assert_eq!(oldest["t"], json!(10.0));
+    assert_eq!(oldest["price"], json!(0.5));
+    assert_eq!(oldest["shares"], json!(usd("100")));
+}
+
+#[test]
+fn selling_before_the_round_ends() {
+    let desk = Desk::new("live-selling");
+    desk.push(vec![
+        taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10)), // 到手 98 份(手续费 2 份)
+        // 第 50 秒把 40 份 Up 按 0.6 卖给 OTHER2 的买单: 吃单卖出, 手续费 0.02 × 0.4 × 40 = 0.32 USDT
+        make_match_at(
+            open_market(),
+            leg(ME, "sell", UP, "40", "0.6", &d("0.32")),
+            vec![free(OTHER2, "buy", UP, "40", "0.6")],
+            &iso(MIDNIGHT + 50),
+        ),
+    ]);
+    desk.tracker.poll().unwrap();
+    let info = desk.view(&[ME, OTHER2], &[])["round"].clone();
+    let mine = position(&info, ME);
+    assert_eq!(
+        json!([mine["sharesA"], mine["sharesB"], mine["buyA"], mine["sellA"], mine["fills"]]),
+        json!([usd("58"), 0, usd("50"), usd("24"), 2])
+    );
+    assert_eq!(mine["cash"], json!(usd("24") - usd("0.32") - usd("50"))); // 页面上"若 Up 赢" = 现金流 + 手里的 Up 份额
+    assert_eq!(json!([mine["first"], mine["last"]]), json!([10, 50]));
+    let other = position(&info, OTHER2); // 挂单买入: 返佣是吃单手续费的 25%, 以 USDT 返
+    assert_eq!(json!([other["sharesA"], other["buyA"], other["cash"]]), json!([usd("40"), usd("24"), usd("0.08") - usd("24")]));
+    assert_eq!(info["taker"], json!([usd("50"), 0, usd("24"), 0])); // 主动买 Up 50, 主动卖 Up 24
+    assert_eq!(info["flow"]["watch"], json!([usd("74"), 0, usd("24"), 0]));
+    assert_eq!(info["volume"], json!(usd("74")));
+    assert_eq!(json!([info["price"], info["path"]]), json!([0.6, [[10, 0.5], [50, 0.6]]]));
+    assert_eq!(columns(&info["fills"], &["address", "buy", "maker", "usd"]), [
+        json!([OTHER2, true, true, usd("24")]),
+        json!([ME, false, false, usd("24")]),
+        json!([ME, true, false, usd("50")]),
+    ]);
+}
+
+#[test]
+fn later_polls_only_ask_for_new_trades_and_never_double_count() {
+    let desk = Desk::new("live-later-polls");
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    desk.tracker.poll().unwrap();
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "50", "0.6", &iso(MIDNIGHT + 40))]);
+    desk.tracker.poll().unwrap(); // 假接口每次都把全部成交返回, 重复的应当被去掉
+    desk.tracker.poll().unwrap();
+    let requests: Vec<_> = desk.calls().into_iter().filter(|(path, _)| path == "/orders/matches").map(|(_, params)| params).collect();
+    assert!(!requests[0].contains_key("executedAfter"));
+    assert_eq!(requests[1]["executedAfter"], ((MIDNIGHT + 10) * 1000 - 2000).to_string());
+    assert_eq!(requests[2]["executedAfter"], ((MIDNIGHT + 40) * 1000 - 2000).to_string());
+    let info = desk.view(&[ME], &[])["round"].clone();
+    assert_eq!(json!([info["events"], info["positions"][0]["fills"], info["positions"][0]["buyA"]]), json!([2, 2, usd("80")]));
+    assert_eq!(info["fills"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn previous_round_is_kept_and_gets_its_result() {
+    let desk = Desk::new("live-previous");
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    desk.tracker.poll().unwrap();
+    desk.bench.clock.set((MIDNIGHT + 300 + 20) as f64); // 下一轮开始了
+    desk.set_round(MIDNIGHT + 300, Vec::new());
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "10", "0.9", &iso(MIDNIGHT + 299))]); // 收盘前最后一笔, 上次没拉到
+    desk.tracker.poll().unwrap();
+    let view = desk.view(&[ME], &[]);
+    assert_eq!(view["round"]["start"], json!(MIDNIGHT + 300));
+    assert_eq!(view["round"]["positions"], json!([]));
+    let previous = &view["prev"];
+    assert_eq!(json!([previous["start"], previous["win"], previous["positions"][0]["fills"]]), json!([MIDNIGHT, null, 2]));
+    assert_eq!(json!([previous["fills"], previous["path"]]), json!([[], []])); // 上一轮只带持仓, 不带逐笔
+
+    settle(&desk.bench.cache, MIDNIGHT, &Trade { winner: Some("Down"), ..Trade::default() }); // 后台同步把上一轮结算进了缓存
+    assert_eq!(desk.view(&[ME], &[])["prev"]["win"], json!(1));
+
+    desk.bench.clock.set((MIDNIGHT + 900 + 5) as f64); // 隔了一轮才回来: 不把更早的那轮当成"上一轮"
+    desk.set_round(MIDNIGHT + 900, Vec::new());
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[ME], &[])["prev"], Value::Null);
+}
+
+#[test]
+fn settled_market_reports_the_winner() {
+    let desk = Desk::new("live-settled");
+    desk.push(vec![taker_buy_at(make_market(1, MIDNIGHT, Some("Up")), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    desk.tracker.poll().unwrap();
+    let info = desk.view(&[ME], &[])["round"].clone();
+    assert_eq!(json!([info["win"], info["endPrice"]]), json!([0, 100100.5]));
+}
+
+#[test]
+fn tracker_only_polls_while_a_page_is_watching() {
+    let desk = Desk::new("live-watching");
+    let mut tracker = desk.spare(0.01);
+    tracker.linger = 30.0;
+    let running = Running::start(tracker);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(desk.calls().is_empty()); // 没有页面在看: 不请求接口
+    running.tracker.touch();
+    assert!(eventually(|| !desk.calls().is_empty()));
+    running.tracker.stop();
+    assert!(running.ends_within(5.0));
+}
+
+#[test]
+fn api_errors_are_shown_not_raised() {
+    let desk = Desk::new("live-errors");
+    desk.api.0.write().unwrap().fail.insert(slug_of(MIDNIGHT), 502);
+    let tracker = desk.spare(0.01);
+    tracker.touch();
+    let running = Running::start(tracker);
+    // 出错原因记在私有的字段里: 从给页面的数据里看
+    let error = || running.tracker.view(&[], &[]).unwrap()["error"].clone();
+    eventually(|| !error().is_null());
+    assert!(error().as_str().is_some_and(|reason| reason.contains("boom")), "{}", error());
+}
+
+#[test]
+fn fills_say_who_was_on_the_other_side() {
+    let desk = Desk::new("live-peers");
+    desk.push(vec![
+        // ME 一笔吃到两个人的卖单: 对手记被吃得最多的那一个, 另外说明一共几个
+        make_match_at(
+            open_market(),
+            leg(ME, "buy", UP, "30", "0.5", &d("0.6")),
+            vec![free(OTHER, "sell", UP, "10", "0.5"), free(OTHER2, "sell", UP, "20", "0.5")],
+            &iso(MIDNIGHT + 10),
+        ),
+        taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", ME, &iso(MIDNIGHT + 20)), // ME 的挂单被路人吃掉
+        make_match_at(open_market(), free(ME, "buy", UP, "5", "0.5"), vec![free(ME, "sell", UP, "5", "0.5")], &iso(MIDNIGHT + 30)), // 吃到自己的挂单
+    ]);
+    desk.tracker.poll().unwrap();
+    let fills = desk.view(&[ME, OTHER], &[])["round"]["fills"].clone();
+    assert_eq!(columns(&fills, &["t", "address", "maker", "peer", "peers"]), [
+        json!([30.0, ME, true, ME, 1]),
+        json!([30.0, ME, false, ME, 1]),
+        json!([20.0, ME, true, STRANGER, 1]), // 挂单成交: 对手就是吃单的那个人
+        json!([10.0, OTHER, true, ME, 1]),
+        json!([10.0, ME, false, OTHER2, 2]),
+    ]);
+}
+
+#[test]
+fn next_round_is_loaded_shortly_before_it_starts() {
+    let desk = Desk::new("live-ahead");
+    let upcoming = MIDNIGHT + 300;
+    let early = taker_buy_at(make_market(2, upcoming, None), ME, UP, "100", "0.5", &iso(upcoming - 15)); // 开盘前就有成交
+    desk.set_round(upcoming, vec![early]);
+    desk.tracker.poll().unwrap(); // 离收盘还远: 只拉这一轮
+    assert_eq!(desk.calls().into_iter().map(|(_, params)| params["categoryId"].clone()).collect::<Vec<_>>(), [slug_of(MIDNIGHT)]);
+
+    desk.bench.clock.set((upcoming - LIVE_AHEAD) as f64); // 快收盘了: 顺便把下一轮盘前的成交拉好
+    desk.tracker.poll().unwrap();
+    desk.tracker.poll().unwrap();
+    let asked: Vec<_> = desk.calls().into_iter().map(|(_, params)| params).filter(|params| params["categoryId"] == slug_of(upcoming)).collect();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked[0].contains_key("executedAfter"));
+    assert_eq!(asked[1]["executedAfter"], ((upcoming - 15) * 1000 - 2000).to_string());
+    assert_eq!(desk.view(&[ME], &[])["round"]["start"], json!(MIDNIGHT)); // 页面上还是这一轮
+
+    desk.bench.clock.set((upcoming + 1) as f64); // 换轮: 预先拉好的直接接上, 不用从头拉
+    desk.api.0.read().unwrap().calls.lock().unwrap().clear();
+    desk.tracker.poll().unwrap();
+    let view = desk.view(&[ME], &[]);
+    assert_eq!(json!([view["round"]["start"], view["round"]["primed"], view["round"]["events"]]), json!([upcoming, true, 1]));
+    assert_eq!(view["round"]["positions"][0]["first"], json!(-15));
+    assert_eq!(view["prev"]["start"], json!(MIDNIGHT));
+    let incremental = [("categoryId".to_string(), slug_of(upcoming)), ("executedAfter".to_string(), ((upcoming - 15) * 1000 - 2000).to_string())];
+    assert_eq!(desk.calls(), [("/orders/matches".to_string(), HashMap::from(incremental))]);
+    // "预先拉着的下一轮"是私有的, 看不到它清空了没有: 它是整个交给"这一轮"的(所以上面只有一次增量请求), 不会另外留着一份
+}
+
+#[test]
+fn a_failed_look_ahead_does_not_disturb_the_running_round() {
+    let desk = Desk::new("live-ahead-failed");
+    let upcoming = MIDNIGHT + 300;
+    desk.api.0.write().unwrap().fail.insert(slug_of(upcoming), 502);
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    desk.bench.clock.set((upcoming - 5) as f64);
+    desk.tracker.poll().unwrap(); // 下一轮没拉成: 不报错, 这一轮照常
+    assert_eq!(desk.view(&[ME], &[])["round"]["events"], json!(1));
+    desk.api.0.write().unwrap().fail.clear();
+    desk.set_round(upcoming, Vec::new());
+    desk.bench.clock.set((upcoming + 1) as f64);
+    desk.tracker.poll().unwrap();
+    let info = desk.view(&[ME], &[])["round"].clone();
+    assert_eq!(json!([info["start"], info["primed"], info["events"]]), json!([upcoming, true, 0]));
+    assert_eq!(json!([info["price"], info["priceAt"]]), json!([null, null]));
+}
+
+/// ME 一笔吃单买 100 份 Up, 同时吃到 OTHER 的 60 份和 OTHER2 的 40 份。
+/// 返回 (接口刚写出来时的样子: 挂单方只写了第一个, 写全以后的样子)。
+fn slow_trade(second: i64) -> (Value, Value) {
+    let taker = leg(ME, "buy", UP, "100", "0.5", &d("2"));
+    let makers = vec![free(OTHER, "sell", UP, "60", "0.5"), free(OTHER2, "sell", UP, "40", "0.5")];
+    let whole = make_match_at(open_market(), taker, makers, &iso(MIDNIGHT + second));
+    let mut partial = whole.clone();
+    partial["makers"].as_array_mut().unwrap().truncate(1);
+    (partial, whole)
+}
+
+/// 各次拉成交的请求带的参数, 按先后。
+fn asked(desk: &Desk) -> Vec<HashMap<String, String>> {
+    desk.calls().into_iter().filter(|(path, _)| path == "/orders/matches").map(|(_, params)| params).collect()
+}
+
+#[test]
+fn a_trade_still_being_written_waits_until_it_is_whole() {
+    // 接口里一笔成交刚出现的那一两秒, 挂单方可能只写了一部分: 这时候就记, 后写出来的那几腿就漏了
+    let desk = Desk::new("live-partial");
+    let early = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    let (partial, whole) = slow_trade(50);
+    let late = taker_buy_from(open_market(), ME2, UP, "20", "0.5", OTHER, &iso(MIDNIGHT + 52));
+    desk.set_round(MIDNIGHT, vec![late.clone(), partial, early.clone()]); // 接口是新的在前
+    desk.tracker.poll().unwrap();
+    let round = desk.view(&[], &[])["round"].clone();
+    assert_eq!(round["events"], 1); // 没写全的那一笔先不记; 比它新的也等着, 先后顺序不能乱
+    assert_eq!(round["flow"]["all"], json!([0, usd("4"), 0, usd("4")]));
+
+    desk.set_round(MIDNIGHT, vec![late, whole, early]); // 接口把它写全了
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap();
+    // 再问的时候没有越过等着的那一笔: 还是从最早记下的那一笔往回两秒问起
+    assert_eq!(asked(&desk)[1]["executedAfter"], ((MIDNIGHT + 40) * 1000 - 2000).to_string());
+    let round = desk.view(&[ME], &[])["round"].clone();
+    assert_eq!(round["events"], 3);
+    // 买 Up: ME 50 + ME2 10; 买 Down: 路人 4; 卖 Up: OTHER 30 + 10, OTHER2 20; 卖 Down: OTHER 4
+    assert_eq!(round["flow"]["all"], json!([usd("60"), usd("4"), usd("60"), usd("4")]));
+    assert_eq!(position(&round, ME)["sharesA"], usd("98")); // 100 份扣掉 2 份手续费
+    // 再轮一次: 都记过了, 不会重复
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[], &[])["round"]["events"], 3);
+}
+
+#[test]
+fn a_waiting_trade_is_asked_for_again_even_when_newer_ones_were_recorded() {
+    // 接口给的先后和成交时间不完全一致的时候(这里差了 3 秒), 排在前头的那一笔照常记;
+    // 可是再问的时候不能只从它往回两秒问起, 不然等着的那一笔就再也拿不到写全的了
+    let desk = Desk::new("live-partial-order");
+    let (partial, _) = slow_trade(50);
+    let newer = taker_buy_from(open_market(), ME2, UP, "20", "0.5", OTHER, &iso(MIDNIGHT + 53));
+    desk.set_round(MIDNIGHT, vec![partial, newer]); // 接口本该新的在前, 这里旧的那笔反倒排在前头
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[], &[])["round"]["events"], 1);
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!(asked(&desk)[1]["executedAfter"], ((MIDNIGHT + 50) * 1000 - 2000).to_string());
+}
+
+#[test]
+fn a_trade_that_never_becomes_whole_is_recorded_as_it_is_after_a_while() {
+    let desk = Desk::new("live-partial-forever");
+    let (partial, whole) = slow_trade(50);
+    desk.set_round(MIDNIGHT, vec![partial]);
+    let events = |desk: &Desk| desk.view(&[], &[])["round"]["events"].clone();
+    desk.tracker.poll().unwrap();
+    assert_eq!(events(&desk), 0);
+    desk.bench.clock.advance(LIVE_PATIENCE - 1.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!(events(&desk), 0); // 还在等
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap(); // 等够了: 不能因为一笔怪成交, 后面的就永远不记
+    let round = desk.view(&[], &[])["round"].clone();
+    assert_eq!(round["events"], 1);
+    assert_eq!(round["flow"]["all"], json!([usd("50"), 0, usd("30"), 0])); // 吃单方按均价记, 挂单方只有写出来的那一个
+    // 记过以后接口才补全: 不会再记一遍
+    desk.set_round(MIDNIGHT, vec![whole]);
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
+    let round = desk.view(&[], &[])["round"].clone();
+    assert_eq!((&round["events"], &round["flow"]["all"]), (&json!(1), &json!([usd("50"), 0, usd("30"), 0])));
+}
+
+#[test]
+fn the_last_trades_of_a_round_are_caught_up_until_they_are_whole() {
+    let desk = Desk::new("live-partial-end");
+    let first = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    desk.set_round(MIDNIGHT, vec![first.clone()]);
+    desk.tracker.poll().unwrap();
+    // 收盘前最后一秒的一笔: 换轮后去补拉的时候, 接口还没把它写全
+    let (partial, whole) = slow_trade(299);
+    desk.set_round(MIDNIGHT, vec![partial, first.clone()]);
+    desk.bench.clock.set((MIDNIGHT + 300 + 9) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[], &[])["prev"]["events"], 1);
+    desk.set_round(MIDNIGHT, vec![whole, first]);
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap(); // 上一次没补齐, 这一次接着补
+    let previous = desk.view(&[], &[])["prev"].clone();
+    assert_eq!(previous["events"], 2);
+    assert_eq!(previous["flow"]["all"], json!([usd("50"), usd("4"), usd("50"), usd("4")]));
+    // 补齐以后就不再去拉上一轮了
+    let of_first_round = |desk: &Desk| asked(desk).iter().filter(|params| params["categoryId"] == slug_of(MIDNIGHT)).count();
+    let before = of_first_round(&desk);
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!(of_first_round(&desk), before);
+}
+
+#[test]
+fn an_unexpected_crash_is_shown_and_the_thread_goes_on() {
+    let desk = Desk::new("live-crash");
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    let wire = Tripwire::new(desk.api.clone());
+    let mut tracker = LiveTracker::new(desk.bench.engine(), wire.clone(), rate());
+    tracker.pause = 0.01;
+    tracker.touch();
+    let running = Running::start(tracker);
+    let view = || running.tracker.view(&[], &[]).unwrap();
+    assert!(eventually(|| !view()["error"].is_null()));
+    let error = view()["error"].clone();
+    assert!(error.as_str().is_some_and(|reason| reason.starts_with("实时数据出错") && reason.contains("意料之外")), "{error}");
+    // 毛病过去以后, 线程还在, 接着干
+    wire.disarm();
+    assert!(eventually(|| view()["round"]["events"] == 1 && view()["error"].is_null()), "{}", view());
+}

@@ -412,6 +412,7 @@ impl Default for Options {
 
 /// 接口从哪来: 现成的(测试), 或者按地址和 Key 现连。
 pub enum Source<'a> {
+    #[cfg_attr(not(test), allow(dead_code))] // 只有测试里才给现成的
     Ready(&'a dyn Api),
     Connect { base_url: String, api_key: Option<String> },
 }

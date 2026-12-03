@@ -1,0 +1,345 @@
+//! 对手方的测试: 一个地址一天里和谁成交过、和某一个对手逐轮的往来; 按需一批批去拉, 拉过的只读缓存;
+//! 没拉成的轮次怎么告诉页面、什么时候再试。
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+
+use jiff::civil::Date;
+use serde_json::{json, Value};
+
+use super::support::*;
+use crate::rounds::p;
+use crate::web::versus::Versus;
+use crate::web::{meeting_fields, versus_fields, SharedApi, VERSUS_RETRY};
+
+/// ME 在第一轮(7 号市场)的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。
+fn pair_events(winner: Option<&'static str>) -> Vec<Value> {
+    let market = || make_market(7, MIDNIGHT, winner);
+    vec![
+        taker_buy_at(market(), ME, UP, "100", "0.5", &at(60)), // 吃 OTHER 的卖单
+        make_match_at(market(), leg(ME, "buy", UP, "100", "0.6", &d("1.2")), vec![free(OTHER2, "buy", DOWN, "100", "0.4")], &at(70)), // 互补撮合
+        make_match_at(
+            market(),
+            leg(ME, "sell", UP, "30", "0.7", &d("0.1")), // 一笔吃到两个人的买单
+            vec![free(OTHER, "buy", UP, "10", "0.72"), free(OTHER2, "buy", UP, "20", "0.69")],
+            &at(80),
+        ),
+        make_match_at(market(), leg(ME2, "buy", DOWN, "40", "0.25", &d("0.5")), vec![free(ME, "sell", DOWN, "40", "0.25")], &at(100)), // ME 的挂单被 ME2 吃掉
+        taker_buy_from(market(), ME2, UP, "5", "0.5", OTHER2, &at(90)), // 和 ME 无关
+    ]
+}
+
+/// 每个测试的开场: 12 月 3 日的头两轮, 排行榜的缓存里有, 接口也查得到它们的成交。
+struct Desk {
+    bench: Bench,
+    api: Arc<Remote>,
+    /// 开始时间 -> 排行榜缓存这一轮时的成交
+    events: HashMap<i64, Vec<Value>>,
+}
+
+impl Desk {
+    fn new(name: &str) -> Desk {
+        let mut desk = Desk { bench: Bench::new(name), api: Arc::new(Remote(RwLock::new(FakeApi::new()))), events: HashMap::new() };
+        desk.add_round(MIDNIGHT, pair_events(Some("Up"))); // ME 和 OTHER、OTHER2、ME2 都成交过
+        // ME 买了 OTHER 的 100 份 Up, 结果 Down 赢
+        desk.add_round(MIDNIGHT + 300, round_events(MIDNIGHT + 300, &Trade { winner: Some("Down"), ..Trade::default() }));
+        desk
+    }
+
+    /// 排行榜的缓存里有这一轮, 接口也查得到这一轮的成交。
+    fn add_round(&mut self, start: i64, events: Vec<Value>) {
+        settle_events(&self.bench.cache, start, events.clone());
+        self.set_round(start, events.clone());
+        self.events.insert(start, events);
+    }
+
+    /// 接口里某一轮的成交换成这些(排行榜的缓存不动)。
+    fn set_round(&self, start: i64, events: Vec<Value>) {
+        self.api.0.read().unwrap().set_round(start, events);
+    }
+
+    /// 从现在起, 拉这一轮的成交一律报错。
+    fn fail(&self, start: i64, status: u16) {
+        self.api.0.write().unwrap().fail.insert(slug_of(start), status);
+    }
+
+    /// 接口恢复正常。
+    fn heal(&self) {
+        self.api.0.write().unwrap().fail.clear();
+    }
+
+    /// 联网的对手方看板: 两个线程去拉, 页面每问一次最多等 10 秒。
+    fn versus(&self) -> Board {
+        self.board(Some(self.api.clone()))
+    }
+
+    /// 没联网的: 只有缓存可读。
+    fn offline(&self) -> Board {
+        self.board(None)
+    }
+
+    /// 一块新的看板(相当于看板重启了一次), 用给的接口。
+    fn board(&self, api: Option<SharedApi>) -> Board {
+        let lines = Lines::default();
+        let mut versus = Versus::new(self.bench.engine(), api, 2, lines.log());
+        versus.wait = 10.0;
+        Board { versus, lines }
+    }
+
+    /// 假接口收到的每一次请求: (路径, 参数)。
+    fn calls(&self) -> Vec<(String, Vec<(String, String)>)> {
+        self.api.0.read().unwrap().calls()
+    }
+
+    /// 路径以 prefix 开头的请求有几次。
+    fn count(&self, prefix: &str) -> usize {
+        self.api.0.read().unwrap().count(prefix)
+    }
+
+    /// 各次请求是替哪个地址拉的(signerAddress 参数)。
+    fn signers(&self) -> Vec<Option<String>> {
+        let signer = |params: Vec<(String, String)>| params.into_iter().find(|(key, _)| key == "signerAddress").map(|(_, value)| value);
+        self.calls().into_iter().map(|(_, params)| signer(params)).collect()
+    }
+}
+
+/// 一块对手方看板, 连同它在运行窗口里说的话。测试结束时(哪怕是断言没过)让它的线程收工。
+struct Board {
+    versus: Versus,
+    lines: Lines,
+}
+
+impl Board {
+    /// 这个地址在某一天的对手方。
+    fn on(&self, date: Date, address: &str) -> Value {
+        self.versus.day(date, address, None, false).unwrap()
+    }
+
+    /// 这个地址在 12 月 3 日的对手方。
+    fn day(&self, address: &str) -> Value {
+        self.on(day(), address)
+    }
+
+    /// 同上, 但页面只是来看进度的。
+    fn brief(&self, address: &str) -> Value {
+        self.versus.day(day(), address, None, true).unwrap()
+    }
+
+    /// 这个地址在 12 月 3 日和某一个对手逐轮的往来。
+    fn peer(&self, address: &str, peer: &str) -> Value {
+        self.versus.day(day(), address, Some(peer), false).unwrap()
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        self.versus.stop();
+    }
+}
+
+/// 页面拿到的明细。
+fn rows(info: &Value) -> &Vec<Value> {
+    info["rows"].as_array().unwrap_or_else(|| panic!("没有带明细: {info}"))
+}
+
+/// 每一行明细的前几项。
+fn heads(info: &Value, count: usize) -> Vec<Value> {
+    rows(info).iter().map(|line| Value::from(&line.as_array().unwrap()[..count])).collect()
+}
+
+/// 页面看到的出错原因(没有就是空的)。
+fn reason(info: &Value) -> &str {
+    info["error"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn counterparties_of_a_day() {
+    let desk = Desk::new("versus-day");
+    let board = desk.versus();
+    let info = board.day(ME);
+    assert_eq!(json!([info["date"], info["address"], info["online"]]), json!(["2026-12-03", ME, true]));
+    assert_eq!(
+        json!([info["rounds"], info["done"], info["pending"], info["failed"], info["mismatch"], info["error"]]),
+        json!([2, 2, 0, 0, 0, null])
+    );
+    assert_eq!(info["fields"], json!(versus_fields()));
+    // 成交额大的在前
+    // 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间
+    let expected = json!([
+        [OTHER, 2, 3, usd("107.2"), 0, usd("100"), usd("210"), usd("47.2") - usd("50"), MIDNIGHT + 360],
+        [OTHER2, 1, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), MIDNIGHT + 80],
+        [ME2, 1, 1, 0, usd("10"), 0, usd("40"), usd("10"), MIDNIGHT + 100],
+    ]);
+    assert_eq!(info["rows"], expected);
+
+    // 这些轮次里这个地址自己的合计(页面拿它和上面的数字对账)
+    let ranking = desk.bench.day_data(&desk.bench.engine());
+    let mine = ranking["rows"].as_array().unwrap().iter().find(|line| line[0] == ME).unwrap();
+    assert_eq!(info["covered"]["volume"], json!(usd("141") + usd("50")));
+    let traded = |line: &Value| line[versus("taker_usd")].as_i64().unwrap() + line[versus("maker_usd")].as_i64().unwrap();
+    assert_eq!(info["covered"]["volume"], json!(rows(&info).iter().map(traded).sum::<i64>()));
+    assert_eq!(
+        json!([info["covered"]["pnl"], info["covered"]["fees"], info["covered"]["rebates"]]),
+        json!([mine[row("pnl")], mine[row("fees")], mine[row("rebates")]])
+    );
+    assert_eq!(desk.signers(), [Some(ME.to_string()), Some(ME.to_string())]); // 只要它自己的成交
+
+    let again = board.day(&recased(ME)); // 地址大小写无所谓; 拉过的轮次不再请求接口
+    assert_eq!(json!([again["rows"], again["done"]]), json!([info["rows"], 2]));
+    assert_eq!(desk.versus().day(ME)["rows"], info["rows"]); // 重启以后也是直接读缓存
+    assert_eq!(desk.count("/orders/matches"), 2);
+}
+
+#[test]
+fn one_counterparty_round_by_round() {
+    let desk = Desk::new("versus-peer");
+    let board = desk.versus();
+    let info = board.peer(ME, &recased(OTHER));
+    assert_eq!(json!([info["peer"], info["fields"], info["done"]]), json!([recased(OTHER), meeting_fields(), 2]));
+    let expected = json!([
+        [MIDNIGHT, 2, usd("57.2"), 0, usd("50"), usd("110"), usd("47.2"), 60, 80],
+        [MIDNIGHT + 300, 1, usd("50"), 0, usd("50"), usd("100"), -usd("50"), 60, 60],
+    ]);
+    assert_eq!(info["rows"], expected);
+    assert_eq!(board.peer(ME, ME2)["rows"], json!([[MIDNIGHT, 1, 0, usd("10"), 0, usd("40"), usd("10"), 100, 100]]));
+    assert_eq!(board.peer(ME, STRANGER)["rows"], json!([]));
+    // 从对手那边看同一天: 输赢正好相反
+    let theirs = board.peer(OTHER, ME);
+    let edges: Vec<Value> = rows(&theirs).iter().map(|line| line[1 + p::EDGE].clone()).collect();
+    assert_eq!(edges, [json!(-usd("47.2")), json!(usd("50"))]);
+}
+
+#[test]
+fn address_without_trades() {
+    let desk = Desk::new("versus-no-trades");
+    let info = desk.versus().day(STRANGER);
+    assert_eq!(
+        json!([info["rounds"], info["done"], info["pending"], info["failed"], info["rows"], info["error"]]),
+        json!([0, 0, 0, 0, [], null])
+    );
+    assert_eq!(info["covered"], json!({"volume": 0, "pnl": 0, "fees": 0, "rebates": 0}));
+    let other_day = desk.versus().on(day().yesterday().unwrap(), ME);
+    assert_eq!(json!([other_day["rounds"], other_day["rows"]]), json!([0, []]));
+    assert!(desk.calls().is_empty());
+}
+
+#[test]
+fn rounds_are_fetched_a_batch_at_a_time() {
+    let mut desk = Desk::new("versus-batches");
+    desk.add_round(MIDNIGHT + 600, round_events(MIDNIGHT + 600, &Trade { winner: Some("Up"), ..Trade::default() }));
+    let mut board = desk.versus();
+    board.versus.batch = 1;
+    let first = board.brief(ME); // 页面只是来看进度的: 没拉完就不带明细
+    assert_eq!(
+        json!([first["rounds"], first["done"], first["pending"], first["failed"], first["rows"]]),
+        json!([3, 1, 2, 0, null])
+    );
+    assert_eq!(first["covered"]["volume"], json!(usd("141")));
+    let second = board.day(ME); // 要明细: 先给已经拉到的
+    assert_eq!(json!([second["done"], second["pending"]]), json!([2, 1]));
+    assert_eq!(heads(&second, 2), [json!([OTHER, 2]), json!([OTHER2, 1]), json!([ME2, 1])]);
+    let third = board.brief(ME);
+    assert_eq!(json!([third["done"], third["pending"], third["error"]]), json!([3, 0, null]));
+    assert_eq!(heads(&third, 3)[0], json!([OTHER, 3, 4])); // 拉完了: 只问进度也带上明细
+    assert_eq!(desk.count("/orders/matches"), 3);
+}
+
+#[test]
+fn offline_board_only_shows_what_was_fetched_before() {
+    let desk = Desk::new("versus-offline");
+    let offline = desk.offline();
+    let info = offline.day(ME);
+    assert_eq!(
+        json!([info["online"], info["rounds"], info["done"], info["pending"], info["failed"], info["rows"], info["error"]]),
+        json!([false, 2, 0, 0, 2, [], null])
+    );
+    desk.versus().day(ME); // 联网的时候查过一次
+    let info = desk.offline().day(ME);
+    assert_eq!(json!([info["online"], info["done"], info["failed"], rows(&info).len()]), json!([false, 2, 0, 3]));
+    offline.versus.stop(); // 没有线程在跑也能正常关掉
+}
+
+#[test]
+fn failed_rounds_are_reported_and_retried_later() {
+    let desk = Desk::new("versus-failed");
+    desk.fail(MIDNIGHT, 500);
+    let board = desk.versus();
+    let info = board.day(ME);
+    assert_eq!(json!([info["done"], info["pending"], info["failed"], info["error"]]), json!([1, 0, 1, "boom"]));
+    assert_eq!(heads(&info, 2), [json!([OTHER, 1])]); // 拉到的那一轮照样给
+    board.day(ME);
+    assert_eq!(desk.count("/orders/matches"), 2); // 刚失败过: 先不重试
+    desk.heal();
+    desk.bench.clock.advance(VERSUS_RETRY + 1.0);
+    let info = board.day(ME);
+    assert_eq!(json!([info["done"], info["pending"], info["failed"], info["error"]]), json!([2, 0, 0, null]));
+    assert_eq!(desk.count("/orders/matches"), 3);
+}
+
+#[test]
+fn rejected_api_key_stops_the_fetching() {
+    let desk = Desk::new("versus-rejected");
+    desk.fail(MIDNIGHT, 401);
+    desk.fail(MIDNIGHT + 300, 401);
+    let board = desk.versus();
+    let info = board.brief(ME);
+    assert_eq!(
+        json!([info["done"], info["pending"], info["failed"], info["error"], info["rows"]]),
+        json!([0, 0, 2, "boom", []])
+    );
+    desk.heal();
+    desk.bench.clock.advance(VERSUS_RETRY + 1.0);
+    board.day(ME);
+    board.day(OTHER);
+    assert_eq!(desk.count("/orders/matches"), 2); // Key 不被接受: 不再一轮轮去试(重启看板后才会再试)
+}
+
+#[test]
+fn unsettled_answers_and_crashes_are_failures_not_data() {
+    let desk = Desk::new("versus-unsettled");
+    desk.set_round(MIDNIGHT, pair_events(None)); // 接口这时说这一轮还没结算: 输赢算不出来, 不能存
+    let board = desk.versus();
+    let info = board.day(ME);
+    assert_eq!(json!([info["done"], info["failed"]]), json!([1, 1]));
+    assert!(reason(&info).contains("还没有结算"), "{info}");
+    let mut stored: Vec<i64> = desk.bench.cache.get_pairs(SERIES, ME, &[MIDNIGHT, MIDNIGHT + 300]).unwrap().keys().copied().collect();
+    stored.sort_unstable();
+    assert_eq!(stored, [MIDNIGHT + 300]);
+
+    desk.set_round(MIDNIGHT, Vec::new()); // 接口什么都没返回: 也不能当成"这一轮没有对手"
+    desk.bench.clock.advance(VERSUS_RETRY + 1.0);
+    let info = board.day(ME);
+    assert_eq!(json!([info["done"], info["failed"]]), json!([1, 1]));
+    assert!(reason(&info).contains("没有返回"), "{info}");
+
+    // 代码里意料之外的毛病(这里是接口那一层一问就中断): 算没拉成, 不会一直卡在"正在拉"
+    let crashed = desk.board(Some(Tripwire::new(Arc::new(FakeApi::new()))));
+    let info = crashed.day(OTHER2);
+    assert_eq!(json!([info["rounds"], info["done"], info["failed"]]), json!([1, 0, 1]));
+    assert!(reason(&info).contains("处理出错"), "{info}");
+    // 详情记在运行窗口里(这边没有异常的类名, 看中断时留下的那句话)
+    assert!(crashed.lines.all().iter().any(|line| line.contains("意料之外")), "{}", crashed.lines.joined());
+}
+
+#[test]
+fn trades_that_no_longer_match_the_board_are_flagged() {
+    let desk = Desk::new("versus-mismatch");
+    let late = taker_buy_from(make_market(1001, MIDNIGHT + 300, Some("Down")), ME, DOWN, "10", "0.4", OTHER2, &iso(MIDNIGHT + 390));
+    let mut events = desk.events[&(MIDNIGHT + 300)].clone();
+    events.push(late);
+    desk.set_round(MIDNIGHT + 300, events); // 排行榜缓存这一轮时还没有这一笔
+    let info = desk.versus().day(ME);
+    assert_eq!(json!([info["done"], info["mismatch"], info["error"]]), json!([2, 1, null]));
+    let met: BTreeMap<&str, i64> = rows(&info).iter().map(|line| (line[0].as_str().unwrap(), line[1].as_i64().unwrap())).collect();
+    assert_eq!(met, BTreeMap::from([(OTHER, 2), (OTHER2, 2), (ME2, 1)]));
+}
+
+#[test]
+fn stopping_cancels_the_rest() {
+    let desk = Desk::new("versus-stopping");
+    let board = desk.versus();
+    board.versus.stop();
+    let info = board.day(ME); // 正在退出: 不再去拉, 也不报错
+    assert_eq!(json!([info["done"], info["rows"]]), json!([0, []]));
+    assert!(desk.calls().is_empty());
+}

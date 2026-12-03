@@ -1,4 +1,4 @@
-//! 命令行入口: `predict pnl | rank | book …`, 以及各个子命令共用的选项。
+//! 命令行入口: `predict pnl | rank | web | book …`, 以及各个子命令共用的选项。
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -11,10 +11,12 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::bookcli::{self, BookCommand};
 use crate::error::Error;
-use crate::{api, pnl, rank, util};
+use crate::{api, pnl, rank, util, web};
 
 pub const HELP_TEMPLATE: &str = "{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}";
 const KEY_NOTE: &str = "API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里)。";
+const WEB_NOTE: &str = "API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里), 只留在本机, 不会发给浏览器。\
+对外开放时, 设置环境变量 PREDICT_WEB_PASSWORD 可以给看板加一个访问密码。";
 
 #[derive(Parser)]
 #[command(
@@ -93,6 +95,9 @@ enum Command {
     /// 每日盈利地址排行榜(已结算的轮次会缓存到本地)
     #[command(help_template = HELP_TEMPLATE, next_help_heading = "选项", after_help = KEY_NOTE)]
     Rank(RankArgs),
+    /// 网页看板: 排行榜复盘、地址画像、观察列表、轮次复盘、实时监控、策略分析
+    #[command(help_template = HELP_TEMPLATE, next_help_heading = "选项", after_help = WEB_NOTE)]
+    Web(WebArgs),
     /// 录订单簿, 在录下来的数据上做策略分析
     #[command(
         help_template = HELP_TEMPLATE,
@@ -281,6 +286,153 @@ pub fn parse_rank(argv: &[String]) -> Result<rank::Options, String> {
     }
 }
 
+#[derive(Args)]
+struct WebArgs {
+    /// 监听地址, 默认 127.0.0.1(只有本机能访问)。改成 0.0.0.0 后, 能连到这个端口的人都能打开
+    #[arg(long, default_value = web::DEFAULT_HOST, hide_default_value = true, value_name = "HOST")]
+    host: String,
+    /// 端口
+    #[arg(long, default_value_t = web::DEFAULT_PORT, value_name = "PORT")]
+    port: u16,
+    /// 放在反向代理(域名、HTTPS)后面时, 网页实际打开的地址, 例如 https://board.example.com; 可以写多次,
+    /// 也可以写在环境变量 PREDICT_PUBLIC_URL 里(多个用逗号隔开)
+    #[arg(long = "public-url", value_name = "URL")]
+    public_url: Vec<String>,
+    /// 启动后自动用浏览器打开
+    #[arg(long)]
+    open: bool,
+    /// 观察列表保存在哪个文件
+    #[arg(long, default_value = "watchlist.json", value_name = "FILE")]
+    watchlist: PathBuf,
+    /// 只用缓存, 不请求接口(没有实时监控)
+    #[arg(long)]
+    offline: bool,
+    /// 不自动查"是不是 API 用户"(这个标记查的是 predict.fun 网站自己的接口); 仍然可以手动导入
+    #[arg(long)]
+    no_api_check: bool,
+    /// 自动补拉今天往前 N 天还没缓存的轮次; 0 只拉今天, -1 不自动拉
+    #[arg(long, default_value_t = 1, value_name = "N", allow_negative_numbers = true)]
+    backfill: i64,
+    /// 同时拉取几轮
+    #[arg(long, default_value_t = rank::DEFAULT_WORKERS, value_name = "N", allow_negative_numbers = true)]
+    workers: i64,
+    /// 顺带在后台录订单簿(给"策略"页面用), 也可以设环境变量 PREDICT_RECORD=1
+    #[arg(long)]
+    record: bool,
+    /// 以前用来指明 predict-book 程序在哪; 现在录制和分析都在这个程序里, 用不着了(留着是为了旧的启动命令还能用)
+    #[arg(long, value_name = "FILE", hide = true)]
+    book_bin: Option<String>,
+    /// 不启动服务, 把看板和数据导出成一个离线网页文件
+    #[arg(long, value_name = "FILE")]
+    export: Option<PathBuf>,
+    /// 配合 --export: 快照的最后一天, today(默认)、yesterday、YYYY-MM-DD 或 -N
+    #[arg(long, default_value = "today", hide_default_value = true, value_name = "DAY", allow_hyphen_values = true)]
+    date: String,
+    /// 配合 --export: 快照包含几天
+    #[arg(long, default_value_t = 1, value_name = "N", allow_negative_numbers = true)]
+    days: i64,
+    /// 配合 --export: 每天盈亏最多的前后各 K 个地址带逐轮明细
+    #[arg(long, default_value_t = 20, value_name = "K", allow_negative_numbers = true)]
+    detail_top: i64,
+    /// 配合 --export: 快照里不带观察列表和备注
+    #[arg(long)]
+    no_watchlist: bool,
+    /// 挂单返佣占吃单手续费的万分比; 默认从接口读取
+    #[arg(long, value_name = "BPS", allow_negative_numbers = true)]
+    maker_rebate_bps: Option<i64>,
+    /// 显示每一个网页请求
+    #[arg(long)]
+    verbose: bool,
+    /// 页面文件(HTML / CSS / JS)从这个目录读, 而不是用打进程序里的那一份; 改页面的时候用
+    #[arg(long, value_name = "DIR")]
+    web_dir: Option<PathBuf>,
+}
+
+/// 读一个环境变量(测试里换成假的)。
+type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn real_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// 环境变量是不是设成了"开": 1 / true / yes / on。
+fn switched_on(value: Option<String>) -> bool {
+    matches!(crate::py::strip(&value.unwrap_or_default()).to_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
+    // --public-url 和环境变量 PREDICT_PUBLIC_URL(容器里改启动命令不方便, 多个用逗号或空格隔开)合在一起
+    let listed = env(web::http::PUBLIC_URL_ENV).unwrap_or_default().replace(',', " ");
+    let mut public_urls = args.public_url.clone();
+    public_urls.extend(listed.split(crate::py::is_space).filter(|url| !url.is_empty()).map(String::from));
+    web::run::Options {
+        host: args.host.clone(),
+        port: args.port,
+        public_urls,
+        open: args.open,
+        tz: common.tz.clone(),
+        series: common.series.clone(),
+        cache_dir: common.data_dir(),
+        watchlist: args.watchlist.clone(),
+        offline: args.offline,
+        no_api_check: args.no_api_check,
+        backfill: args.backfill,
+        workers: args.workers,
+        record: args.record || switched_on(env("PREDICT_RECORD")),
+        export: args.export.clone(),
+        date: args.date.clone(),
+        days: args.days,
+        detail_top: args.detail_top,
+        no_watchlist: args.no_watchlist,
+        api_key: common.api_key.clone(),
+        testnet: common.testnet,
+        base_url: common.base_url.clone(),
+        maker_rebate_bps: args.maker_rebate_bps,
+        verbose: args.verbose,
+        web_dir: args.web_dir.clone(),
+        // 密码只从环境变量里读: 不做成命令行选项, 免得留在命令历史和进程列表里
+        password: env(web::http::PASSWORD_ENV),
+    }
+}
+
+fn run_web(common: &Common, args: &WebArgs) -> ExitCode {
+    match web::run::run(&web_options(common, args, &real_env)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(halt) => {
+            eprintln!("{}", halt.line);
+            ExitCode::from(halt.code)
+        }
+    }
+}
+
+/// 测试用: 把 `predict web` 后面的参数解析成选项。`env`: 这次运行"看到"的环境变量(只管看板自己读的那几个;
+/// API Key、数据目录、时区是命令行解析那一层读的, 测试里用选项给)。
+#[cfg(test)]
+pub fn parse_web(argv: &[&str], env: &[(&str, &str)]) -> Result<web::run::Options, String> {
+    let full = ["predict", "web"].into_iter().chain(argv.iter().copied());
+    let cli = Cli::try_parse_from(full).map_err(|err| err.to_string())?;
+    let lookup = |name: &str| env.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
+    match &cli.command {
+        Command::Web(args) => Ok(web_options(&cli.common, args, &lookup)),
+        _ => Err("不是 web 命令".into()),
+    }
+}
+
+/// 把 `predict book <命令> <选项…>` 解析成命令。网页看板在自己的进程里调订单簿的命令时用:
+/// 选项的写法、默认值都和命令行上完全一样。
+pub fn parse_book(command: &str, options: &[String]) -> Result<BookCommand, String> {
+    let full = ["predict", "book", command].into_iter().map(String::from).chain(options.iter().cloned());
+    let cli = Cli::try_parse_from(full).map_err(|err| {
+        let text = err.to_string();
+        let first = text.lines().next().unwrap_or_default();
+        format!("参数不对: {}", first.strip_prefix("error: ").unwrap_or(first))
+    })?;
+    match cli.command {
+        Command::Book { command } => Ok(command),
+        _ => Err("不是订单簿的命令".into()),
+    }
+}
+
 /// 按下 Ctrl-C 之后怎么办: 把返回的标志置位, 让正在做的事自己收尾、报"已中断"、以 130 退出;
 /// 过了 `grace` 还没退出, 或者又按了一次, 就直接说这句话并退出。
 fn on_interrupt(message: impl Into<String>, grace: Duration) -> Arc<AtomicBool> {
@@ -324,6 +476,7 @@ pub fn main() -> ExitCode {
     let done = match &cli.command {
         Command::Pnl(args) => run_pnl(&cli.common, args),
         Command::Rank(args) => run_rank(&cli.common, args),
+        Command::Web(args) => return run_web(&cli.common, args),
         Command::Book { command } => return bookcli::run(&cli.common, command),
     };
     match done {

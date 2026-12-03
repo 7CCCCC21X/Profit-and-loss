@@ -21,6 +21,7 @@ mod record;
 mod rounds;
 mod store;
 mod util;
+mod web;
 
 fn main() -> std::process::ExitCode {
     cli::main()

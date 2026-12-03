@@ -39,7 +39,8 @@ pub fn set_precision(digits: u64) {
     PRECISION.with(|cell| cell.set(digits.max(1)));
 }
 
-/// 在 `digits` 位精度下执行 `f`, 结束后恢复原来的精度。
+/// 在 `digits` 位精度下执行 `f`, 结束后恢复原来的精度(测试用)。
+#[cfg(test)]
 pub fn with_precision<T>(digits: u64, f: impl FnOnce() -> T) -> T {
     struct Restore(u64);
     impl Drop for Restore {

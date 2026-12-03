@@ -1,0 +1,602 @@
+//! 数据: 按天汇总、地址明细、单轮明细。只读缓存, 不发网络请求; 多个线程可以同时用。
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use jiff::civil::Date;
+use serde_json::{json, Value};
+
+use crate::cache::{decode_stats, find_records, Cache, RawRound};
+use crate::clock::{shift_date, Zone};
+use crate::error::Res;
+use crate::py;
+use crate::rank::day_slots;
+use crate::rounds::{add_record, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
+
+use super::{gunzip, gz_json, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, ROUND_FIELDS, SMART_COUNT};
+
+/// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
+pub type Stamp = (i64, String, i64);
+
+/// 一天的看板数据: (数据签名, gzip 压缩的 JSON)。
+pub type Payload = (String, Arc<Vec<u8>>);
+
+/// 一天的排行榜数据。合计放在内存里, 每多结算一轮就把这一轮加进去, 不用整天重算。
+#[derive(Default)]
+pub struct DayBoard {
+    /// 小写地址 -> SUM_FIELDS 合计 + 最后成交的那一轮
+    totals: IndexMap<String, Vec<i64>>,
+    spelling: HashMap<String, String>,
+    /// 开始时间 -> ROUND_FIELDS
+    rounds: BTreeMap<i64, Value>,
+    missing: BTreeSet<i64>,
+    /// 已经加进来的轮次 -> 当时的写入标记
+    pub stamps: HashMap<i64, Stamp>,
+    rendered: Option<Payload>,
+}
+
+/// `值 or 默认` 之后取第 index 项。
+fn item_or(value: Option<&Value>, index: usize, fallback: [Value; 2]) -> Value {
+    match value.filter(|value| py::truthy(value)) {
+        Some(value) => value.get(index).cloned().unwrap_or(Value::Null),
+        None => fallback[index].clone(),
+    }
+}
+
+impl DayBoard {
+    /// 把缓存里的一轮(Cache::raw_rounds 的一行)加进来。
+    pub fn absorb(&mut self, row: &RawRound, stamp: Stamp) -> Res<()> {
+        let start = row.start;
+        if self.stamps.contains_key(&start) {
+            return Ok(());
+        }
+        self.stamps.insert(start, stamp);
+        match State::parse(&row.state) {
+            Some(State::Missing) => {
+                self.missing.insert(start);
+                return Ok(());
+            }
+            Some(State::Settled) => {}
+            _ => return Ok(()),
+        }
+        let meta = row.meta()?;
+        let win = win_of(&meta);
+        let width = SUM_FIELDS.len();
+        for (address, values) in decode_stats(row.data.as_deref())? {
+            let key = address.to_lowercase();
+            let total = match self.totals.entry(key) {
+                indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
+                indexmap::map::Entry::Vacant(entry) => {
+                    self.spelling.insert(entry.key().clone(), address);
+                    entry.insert(vec![0; width + 1])
+                }
+            };
+            add_record(total, &values, win);
+            if start > total[width] {
+                total[width] = start;
+            }
+        }
+        let field = |name: &str| meta.get(name).cloned().unwrap_or(Value::Null);
+        let number = |name: &str| meta.get(name).cloned().unwrap_or_else(|| json!(0));
+        let pair = |name: &str, index: usize, fallback: [Value; 2]| item_or(meta.get(name), index, fallback);
+        let nothing = || [Value::Null, json!(0)];
+        let zeros = || [json!(0), json!(0)];
+        self.rounds.insert(
+            start,
+            json!([
+                start,
+                field("win"),
+                field("startPrice"),
+                field("endPrice"),
+                number("volume"),
+                number("fees"),
+                row.accounts,
+                row.events,
+                pair("buy", 0, zeros()),
+                pair("buy", 1, zeros()),
+                pair("shares", 0, zeros()),
+                pair("shares", 1, zeros()),
+                pair("best", 0, nothing()),
+                pair("best", 1, nothing()),
+                pair("worst", 0, nothing()),
+                pair("worst", 1, nothing()),
+                field("path"),
+                field("flow"),
+            ]),
+        );
+        Ok(())
+    }
+
+    /// 排行榜的全部行, 按净盈亏从高到低; 盈亏相同时成交额大的在前(与命令行的排名一致)。
+    pub fn rows(&self) -> Vec<Value> {
+        let mut order: Vec<(&String, &Vec<i64>)> = self.totals.iter().collect();
+        let volume = |total: &[i64]| total[s::BUY_A] + total[s::SELL_A] + total[s::BUY_B] + total[s::SELL_B];
+        order.sort_by(|(left_key, left), (right_key, right)| {
+            (Reverse(left[s::PNL]), Reverse(volume(left)), left_key).cmp(&(Reverse(right[s::PNL]), Reverse(volume(right)), right_key))
+        });
+        order
+            .into_iter()
+            .map(|(key, total)| {
+                let mut row = Vec::with_capacity(total.len() + 1);
+                row.push(Value::from(self.spelling.get(key).map(String::as_str).unwrap_or(key.as_str())));
+                row.extend(total.iter().map(|value| Value::from(*value)));
+                Value::Array(row)
+            })
+            .collect()
+    }
+}
+
+/// 一个地址在某一天的逐轮记录, 以及已经查过哪些轮次(新结算的轮次只需要补查)。
+#[derive(Default)]
+struct AddressDay {
+    /// 查过的轮次 -> 当时的写入标记
+    done: HashMap<i64, Stamp>,
+    rows: BTreeMap<i64, Vec<i64>>,
+}
+
+/// 已经算进去的轮次里, 有没有哪一轮后来被删掉或重新拉取过(那就不能接着往上加, 得从头再算)。
+fn stale(done: &HashMap<i64, Stamp>, stamps: &HashMap<i64, Stamp>) -> bool {
+    done.iter().any(|(start, stamp)| stamps.get(start) != Some(stamp))
+}
+
+/// 一天的数据签名: 缓存里这一天的轮次有任何增减、重拉, 签名都会变。
+fn signature(settled: i64, missing: i64, newest: i64, serial: i64) -> String {
+    format!("{DAY_VERSION}.{CACHE_VERSION}.{settled}.{missing}.{newest}.{serial}")
+}
+
+/// 和 signature(span_stats(...)) 算出来一样, 只是从逐轮的写入标记来算。
+fn stamps_signature(stamps: &HashMap<i64, Stamp>) -> String {
+    let count = |state: State| stamps.values().filter(|stamp| stamp.1 == state.as_str()).count() as i64;
+    signature(
+        count(State::Settled),
+        count(State::Missing),
+        stamps.values().map(|stamp| stamp.2).max().unwrap_or(0),
+        stamps.values().map(|stamp| stamp.0).max().unwrap_or(0),
+    )
+}
+
+/// 一天的概况。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DayInfo {
+    pub date: Date,
+    pub total: usize,
+    pub settled: i64,
+    pub missing: i64,
+    pub ended: usize,
+    pub complete: bool,
+    pub signature: String,
+}
+
+impl DayInfo {
+    pub fn json(&self) -> Value {
+        json!({
+            "date": self.date.to_string(),
+            "total": self.total,
+            "settled": self.settled,
+            "missing": self.missing,
+            "ended": self.ended,
+            "complete": self.complete,
+            "signature": self.signature,
+        })
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+pub struct Engine {
+    pub cache: Arc<Cache>,
+    pub series: String,
+    pub zone: Zone,
+    pub interval: i64,
+    pub offset: i64,
+    pub clock: Clock,
+    slot_cache: Mutex<HashMap<Date, Arc<Vec<i64>>>>,
+    /// 没收齐的日期的合计, 最近用过的排在后面
+    boards: Mutex<IndexMap<Date, Shared<DayBoard>>>,
+    day_locks: Mutex<HashMap<Date, Shared<()>>>,
+    /// (日期, 小写地址) -> 逐轮记录, 最近用过的排在后面
+    address_cache: Mutex<IndexMap<(Date, String), AddressDay>>,
+    top_cache: Mutex<HashMap<String, Arc<Vec<Value>>>>,
+}
+
+impl Engine {
+    pub fn new(cache: Arc<Cache>, series: &str, zone: Zone, interval: i64, offset: i64, clock: Clock) -> Engine {
+        Engine {
+            cache,
+            series: series.to_string(),
+            zone,
+            interval,
+            offset,
+            clock,
+            slot_cache: Mutex::default(),
+            boards: Mutex::default(),
+            day_locks: Mutex::default(),
+            address_cache: Mutex::default(),
+            top_cache: Mutex::default(),
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    // -- 时间 --------------------------------------------------------------- //
+    pub fn today(&self) -> Date {
+        self.zone.date_of(micros_of(self.now()))
+    }
+
+    pub fn day_of(&self, start: i64) -> Date {
+        self.zone.date_of(start.saturating_mul(1_000_000))
+    }
+
+    pub fn slots(&self, day: Date) -> Out<Arc<Vec<i64>>> {
+        let mut cache = locked(&self.slot_cache);
+        if let Some(slots) = cache.get(&day) {
+            return Ok(slots.clone());
+        }
+        if cache.len() > 400 {
+            cache.clear();
+        }
+        let slots = Arc::new(day_slots(day, &self.zone, self.interval, self.offset)?);
+        cache.insert(day, slots.clone());
+        Ok(slots)
+    }
+
+    /// 这一天零点时, 本地时间比 UTC 快多少秒。
+    pub fn utc_offset(&self, day: Date) -> i64 {
+        let civil = jiff::tz::TimeZone::UTC
+            .to_ambiguous_zoned_datetime(day.at(0, 0, 0, 0))
+            .compatible()
+            .map(|zoned| zoned.timestamp().as_second())
+            .unwrap_or(0);
+        match self.zone.day_start_plus(day, 0) {
+            Some(start) => civil - start.div_euclid(1_000_000),
+            None => 0,
+        }
+    }
+
+    /// when 这一刻正在进行的那一轮的开始时间。
+    pub fn round_start(&self, when: f64) -> i64 {
+        py::floor_div(when - self.offset as f64, self.interval as f64) as i64 * self.interval + self.offset
+    }
+
+    // -- 每天的概况 --------------------------------------------------------- //
+    pub fn day_info(&self, day: Date) -> Out<DayInfo> {
+        let slots = self.slots(day)?;
+        let (settled, missing, newest, serial) = match (slots.first(), slots.last()) {
+            (Some(first), Some(last)) => self.cache.span_stats(&self.series, *first, *last)?,
+            _ => (0, 0, 0, 0),
+        };
+        let now = self.now();
+        Ok(DayInfo {
+            date: day,
+            total: slots.len(),
+            settled,
+            missing,
+            ended: slots.iter().filter(|start| (**start + self.interval) as f64 <= now).count(),
+            complete: !slots.is_empty() && settled + missing == slots.len() as i64,
+            signature: signature(settled, missing, newest, serial),
+        })
+    }
+
+    /// 缓存里有数据的日期(从最早有数据的那天到今天, 最多 limit 天), 从早到晚。
+    pub fn available_days(&self, limit: i64) -> Out<Vec<Date>> {
+        let today = self.today();
+        let mut first = today;
+        if let Some((earliest, _)) = self.cache.settled_span(&self.series)? {
+            first = first.min(self.day_of(earliest));
+        }
+        if let Some(floor) = shift_date(today, -(limit - 1)) {
+            first = first.max(floor);
+        }
+        let mut days = Vec::new();
+        let mut day = first;
+        while day <= today {
+            days.push(day);
+            match shift_date(day, 1) {
+                Some(next) => day = next,
+                None => break,
+            }
+        }
+        Ok(days)
+    }
+
+    // -- 按天汇总 ----------------------------------------------------------- //
+    fn day_lock(&self, day: Date) -> Shared<()> {
+        let mut locks = locked(&self.day_locks);
+        if let Some(lock) = locks.get(&day) {
+            return lock.clone();
+        }
+        if locks.len() > 400 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks.entry(day).or_default().clone()
+    }
+
+    /// 某一天的全部看板数据: (数据签名, gzip 压缩的 JSON)。
+    ///
+    /// 收齐的日期算一次就存进缓存库, 以后直接取; 没收齐的日期合计留在内存里, 新结算一轮加一轮。
+    pub fn day_payload(&self, day: Date) -> Out<Payload> {
+        let slots = self.slots(day)?;
+        let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else {
+            return Err(Fail::not_found("这一天没有轮次"));
+        };
+        let day_lock = self.day_lock(day);
+        let _one_at_a_time = locked(&day_lock);
+        let (settled, missing, newest, serial) = self.cache.span_stats(&self.series, first, last)?;
+        let current = signature(settled, missing, newest, serial);
+        let mut shared = locked(&self.boards).get(&day).cloned();
+        if let Some(board) = &shared {
+            if let Some(rendered) = locked(board).rendered.as_ref().filter(|rendered| rendered.0 == current) {
+                return Ok(rendered.clone()); // 没有新数据
+            }
+        }
+        if settled + missing == slots.len() as i64 {
+            if let Some((stored, payload)) = self.cache.get_day(&self.series, first, last)? {
+                if stored == current {
+                    locked(&self.boards).shift_remove(&day);
+                    return Ok((stored, Arc::new(payload)));
+                }
+            }
+        }
+        let mut finished: Option<(Shared<DayBoard>, Payload, bool)> = None;
+        for _ in 0..5 {
+            // 汇总期间缓存可能又被改写(后台在拉新的轮次), 以实际加进来的为准
+            let stamps = self.cache.round_stamps(&self.series, first, last)?;
+            let reusable = shared.take().filter(|board| !stale(&locked(board).stamps, &stamps));
+            // 第一次算; 或者算过的轮次后来被删掉、重拉过 —— 从头再算
+            let holder = reusable.unwrap_or_default();
+            shared = Some(holder.clone());
+            let mut board = locked(&holder);
+            let mut todo: Vec<i64> = stamps.keys().filter(|start| !board.stamps.contains_key(start)).copied().collect();
+            todo.sort_unstable();
+            for batch in todo.chunks(100) {
+                for row in self.cache.raw_rounds(&self.series, batch, true)? {
+                    if let Some(stamp) = stamps.get(&row.start) {
+                        board.absorb(&row, stamp.clone())?;
+                    }
+                }
+            }
+            if self.cache.round_stamps(&self.series, first, last)? == board.stamps {
+                let signature = stamps_signature(&board.stamps);
+                let payload = Arc::new(self.render_day(day, &slots, &board, &signature));
+                let rendered = (signature, payload);
+                board.rendered = Some(rendered.clone());
+                let whole = board.stamps.len() == slots.len();
+                drop(board);
+                finished = Some((holder, rendered, whole));
+                break;
+            }
+        }
+        let Some((holder, rendered, whole)) = finished else {
+            return Err(Fail::internal("缓存正在被频繁改写, 请稍后再试"));
+        };
+        let mut boards = locked(&self.boards);
+        if whole {
+            self.cache.save_day(&self.series, first, last, &rendered.0, &rendered.1)?;
+            boards.shift_remove(&day);
+        } else {
+            boards.shift_remove(&day);
+            boards.insert(day, holder);
+            while boards.len() > 3 {
+                boards.shift_remove_index(0);
+            }
+        }
+        Ok(rendered)
+    }
+
+    fn render_day(&self, day: Date, slots: &[i64], board: &DayBoard, signature: &str) -> Vec<u8> {
+        gz_json(
+            &json!({
+                "date": day.to_string(),
+                "signature": signature,
+                "utcOffset": self.utc_offset(day),
+                "interval": self.interval,
+                "first": slots[0],
+                "slots": slots.len(),
+                "settled": board.rounds.len(),
+                "missing": board.missing.iter().collect::<Vec<_>>(),
+                "complete": board.stamps.len() == slots.len(),
+                "roundFields": ROUND_FIELDS,
+                "rounds": board.rounds.values().collect::<Vec<_>>(),
+                "fields": row_fields(),
+                "rows": board.rows(),
+            }),
+            5,
+        )
+    }
+
+    pub fn day_data(&self, day: Date) -> Out<Value> {
+        let (_, payload) = self.day_payload(day)?;
+        let raw = gunzip(&payload).map_err(Fail::internal)?;
+        serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))
+    }
+
+    // -- 地址明细 ----------------------------------------------------------- //
+    /// 这些地址在某一天每一轮的记录: 小写地址 -> [[开始时间, ...FIELDS], ...](按时间先后)。
+    pub fn address_days(&self, day: Date, addresses: &[String]) -> Out<IndexMap<String, Vec<Vec<i64>>>> {
+        let slots = self.slots(day)?;
+        let mut keys: Vec<String> = Vec::new();
+        for address in addresses {
+            let key = address.to_lowercase();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else {
+            return Ok(keys.into_iter().map(|key| (key, Vec::new())).collect());
+        };
+        let mut cache = locked(&self.address_cache);
+        let stamps: HashMap<i64, Stamp> = self
+            .cache
+            .round_stamps(&self.series, first, last)?
+            .into_iter()
+            .filter(|(_, stamp)| stamp.1 == State::Settled.as_str())
+            .collect();
+        let mut entries: Vec<AddressDay> = keys
+            .iter()
+            .map(|key| {
+                // 没查过; 或者查过的轮次后来被删掉、重拉过
+                cache.shift_remove(&(day, key.clone())).filter(|entry| !stale(&entry.done, &stamps)).unwrap_or_default()
+            })
+            .collect();
+        let mut todo: BTreeSet<i64> = BTreeSet::new();
+        for entry in &entries {
+            todo.extend(stamps.keys().filter(|start| !entry.done.contains_key(start)));
+        }
+        let ordered: Vec<i64> = todo.into_iter().collect();
+        let mut outcome = Ok(());
+        'batches: for batch in ordered.chunks(100) {
+            let rows = match self.cache.raw_rounds(&self.series, batch, true) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    outcome = Err(err);
+                    break;
+                }
+            };
+            for row in rows {
+                let Some(blob) = row.data.as_deref().filter(|blob| !blob.is_empty()) else {
+                    continue;
+                };
+                let Some(stamp) = stamps.get(&row.start).filter(|_| row.state == State::Settled.as_str()) else {
+                    continue;
+                };
+                let wanted: Vec<usize> = (0..keys.len()).filter(|index| !entries[*index].done.contains_key(&row.start)).collect();
+                let names: Vec<&str> = wanted.iter().map(|index| keys[*index].as_str()).collect();
+                let mut found = match find_records(blob, &names) {
+                    Ok(found) => found,
+                    Err(err) => {
+                        outcome = Err(err);
+                        break 'batches;
+                    }
+                };
+                for index in wanted {
+                    entries[index].done.insert(row.start, stamp.clone());
+                    if let Some(values) = found.swap_remove(&keys[index]) {
+                        entries[index].rows.insert(row.start, values);
+                    }
+                }
+            }
+        }
+        let result = keys
+            .iter()
+            .zip(&entries)
+            .map(|(key, entry)| {
+                let rows = entry
+                    .rows
+                    .iter()
+                    .map(|(start, values)| std::iter::once(*start).chain(values.iter().copied()).collect())
+                    .collect();
+                (key.clone(), rows)
+            })
+            .collect();
+        for (key, entry) in keys.into_iter().zip(entries.drain(..)) {
+            cache.insert((day, key), entry);
+        }
+        while cache.len() > 240 {
+            cache.shift_remove_index(0);
+        }
+        outcome?;
+        Ok(result)
+    }
+
+    // -- 单轮明细 ----------------------------------------------------------- //
+    pub fn round_detail(&self, start: i64) -> Out<Value> {
+        let rows = self.cache.raw_rounds(&self.series, &[start], true)?;
+        let Some(row) = rows.first().filter(|row| row.state == State::Settled.as_str()) else {
+            return Err(Fail::not_found("这一轮还没有结算, 或不在缓存里"));
+        };
+        let mut records: Vec<(String, Vec<i64>)> = decode_stats(row.data.as_deref())?.into_iter().collect();
+        records.sort_by_cached_key(|(address, values)| (Reverse(values.first().copied().unwrap_or(0)), address.to_lowercase()));
+        let day = self.day_of(start);
+        let mut fields = vec!["address"];
+        fields.extend(FIELDS);
+        Ok(json!({
+            "start": start,
+            "date": day.to_string(),
+            "utcOffset": self.utc_offset(day),
+            "interval": self.interval,
+            "marketId": row.market_id,
+            "result": row.result,
+            "events": row.events,
+            "accounts": row.accounts,
+            "meta": Value::Object(row.meta()?),
+            "fields": fields,
+            "rows": records
+                .into_iter()
+                .map(|(address, values)| {
+                    let mut record = Vec::with_capacity(values.len() + 1);
+                    record.push(Value::from(address));
+                    record.extend(values.into_iter().map(Value::from));
+                    Value::Array(record)
+                })
+                .collect::<Vec<_>>(),
+            "partial": false,
+        }))
+    }
+
+    /// 某一轮的结果(0 = 方向 a 胜, 1 = 方向 b 胜, 2 = 平局); 还没结算或不在缓存里返回 null。
+    pub fn round_win(&self, start: i64) -> Out<Value> {
+        let rows = self.cache.raw_rounds(&self.series, &[start], false)?;
+        let Some(row) = rows.first().filter(|row| row.state == State::Settled.as_str()) else {
+            return Ok(Value::Null);
+        };
+        Ok(row.meta()?.get("win").cloned().unwrap_or(Value::Null))
+    }
+
+    // -- 最近最赚钱的地址 --------------------------------------------------- //
+    /// 这几天合计盈利最多的地址(至少参与 min_rounds 轮), 实时监控里当作"聪明钱"来盯。
+    pub fn top_addresses(&self, days: &[Date], count: usize, min_rounds: i64) -> Out<Arc<Vec<Value>>> {
+        let mut key = String::new();
+        for day in days {
+            key.push_str(&format!("{day}={};", self.day_info(*day)?.signature));
+        }
+        key.push_str(&format!("{count};{min_rounds}"));
+        if let Some(cached) = locked(&self.top_cache).get(&key) {
+            return Ok(cached.clone());
+        }
+        let mut merged: IndexMap<String, (String, i64, i64)> = IndexMap::new();
+        let (pnl_at, rounds_at) = (1 + s::PNL, 1 + s::ROUNDS);
+        for day in days {
+            let data = self.day_data(*day)?;
+            for row in data["rows"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                let Some(address) = row[0].as_str() else {
+                    continue;
+                };
+                let (pnl, rounds) = (row[pnl_at].as_i64().unwrap_or(0), row[rounds_at].as_i64().unwrap_or(0));
+                match merged.entry(address.to_lowercase()) {
+                    indexmap::map::Entry::Occupied(mut entry) => {
+                        let current = entry.get_mut();
+                        current.1 += pnl;
+                        current.2 += rounds;
+                    }
+                    indexmap::map::Entry::Vacant(entry) => {
+                        entry.insert((address.to_string(), pnl, rounds));
+                    }
+                }
+            }
+        }
+        let mut best: Vec<(String, (String, i64, i64))> =
+            merged.into_iter().filter(|(_, item)| item.2 >= min_rounds && item.1 > 0).collect();
+        best.sort_by(|(left_key, left), (right_key, right)| (Reverse(left.1), left_key).cmp(&(Reverse(right.1), right_key)));
+        let result: Arc<Vec<Value>> = Arc::new(
+            best.into_iter()
+                .take(count)
+                .map(|(_, (address, pnl, rounds))| json!({"address": address, "pnl": pnl, "rounds": rounds}))
+                .collect(),
+        );
+        let mut cache = locked(&self.top_cache);
+        if cache.len() > 8 {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+        Ok(result)
+    }
+
+    /// "聪明钱": 最近三天合计盈利最多的地址。
+    pub fn smart_addresses(&self, days: &[Date]) -> Out<Arc<Vec<Value>>> {
+        self.top_addresses(days, SMART_COUNT, 3)
+    }
+}

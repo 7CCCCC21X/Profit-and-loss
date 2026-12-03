@@ -1,0 +1,305 @@
+//! 对手方: 一个地址的每一笔成交是和谁做的。
+//!
+//! 排行榜的缓存里只有每个地址自己的账, 没有"和谁成交"。所以这里按需去拉: 只拉这个地址参与过的
+//! 轮次里它自己的成交, 算好以后存进缓存, 以后直接读。页面一次次来问, 每次最多同时拉 batch 轮、
+//! 最多等 wait 秒; 页面不问了, 也就不再拉了。
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use indexmap::IndexMap;
+use jiff::civil::Date;
+use serde_json::{json, Value};
+
+use crate::api::ApiError;
+use crate::error::{Error, Res};
+use crate::rounds::{f, fetch_pairs, p, record_volume, same_trades};
+
+use super::engine::Engine;
+use super::{guarded, locked, meeting_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
+
+type Slot = (String, i64);
+
+struct Task {
+    address: String,
+    start: i64,
+    cached: Vec<i64>,
+}
+
+#[derive(Default)]
+struct State {
+    /// 正在拉(或排着队等着拉)的
+    flying: HashSet<Slot>,
+    /// 没拉成的 -> (什么时候可以再试, 原因)
+    failed: HashMap<Slot, (f64, String)>,
+    /// 接口不认 API Key: 不再尝试
+    blocked: Option<String>,
+    queue: VecDeque<Task>,
+    workers: usize,
+    idle: usize,
+}
+
+struct Inner {
+    engine: Arc<Engine>,
+    api: Option<SharedApi>,
+    log: Log,
+    max_workers: usize,
+    state: Mutex<State>,
+    /// 有一轮拉完了(不管成没成)
+    landed: Condvar,
+    /// 有新的活了, 或者该收工了
+    queued: Condvar,
+    closed: AtomicBool,
+}
+
+pub struct Versus {
+    inner: Arc<Inner>,
+    pub batch: usize,
+    pub wait: f64,
+}
+
+impl Inner {
+    fn fetch(&self, api: &SharedApi, task: &Task) {
+        let engine = &self.engine;
+        let slot: Slot = (task.address.to_lowercase(), task.start);
+        let attempt = || -> Res<()> {
+            let result = fetch_pairs(api.as_ref(), &engine.series, task.start, &task.address, engine.interval, Some(&self.closed))?;
+            if result.events == 0 {
+                // 排行榜的缓存里它这一轮明明有成交: 没拿到就是没拉成, 不能当成"没有对手"存下来
+                return Err(ApiError::network("接口没有返回这个地址在这一轮的成交").into());
+            }
+            if !result.settled {
+                return Err(ApiError::network("接口里这一轮还没有结算结果").into());
+            }
+            let ok = same_trades(result.record.as_deref(), Some(&task.cached));
+            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now())
+        };
+        // 拉的过程中代码意外中断了也算没拉成: 不然这一轮会一直算"正在拉", 这个线程也就没了
+        let outcome = guarded(attempt).unwrap_or_else(|detail| Err(Error::Usage(detail)));
+        let retry_at = engine.now() + VERSUS_RETRY;
+        if let Err(Error::Usage(message)) = &outcome {
+            (self.log)(&format!("[注意] 拉取对手方数据时出错: {message}"));
+        }
+        let mut state = locked(&self.state);
+        match outcome {
+            Ok(()) => {
+                state.failed.remove(&slot);
+            }
+            Err(Error::Cancelled(_)) => {}
+            Err(Error::Api(err)) => {
+                if matches!(err.status, 401 | 403) {
+                    state.blocked = Some(err.to_string());
+                }
+                state.failed.insert(slot.clone(), (retry_at, err.to_string()));
+            }
+            Err(Error::Usage(message)) => {
+                state.failed.insert(slot.clone(), (retry_at, format!("处理出错: {message}")));
+            }
+        }
+        state.flying.remove(&slot);
+        drop(state);
+        self.landed.notify_all();
+    }
+
+    fn work(&self, api: SharedApi) {
+        loop {
+            let task = {
+                let mut state = locked(&self.state);
+                loop {
+                    if self.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(task) = state.queue.pop_front() {
+                        break task;
+                    }
+                    state.idle += 1;
+                    state = self.queued.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.idle -= 1;
+                }
+            };
+            self.fetch(&api, &task);
+        }
+    }
+}
+
+impl Versus {
+    /// `api` 为 `None`(离线)时只读缓存里已有的对手方数据。
+    pub fn new(engine: Arc<Engine>, api: Option<SharedApi>, workers: usize, log: Log) -> Versus {
+        Versus {
+            inner: Arc::new(Inner {
+                engine,
+                api,
+                log,
+                max_workers: workers.clamp(1, 6),
+                state: Mutex::default(),
+                landed: Condvar::new(),
+                queued: Condvar::new(),
+                closed: AtomicBool::new(false),
+            }),
+            batch: VERSUS_BATCH,
+            wait: VERSUS_WAIT,
+        }
+    }
+
+    pub fn stop(&self) {
+        self.inner.closed.store(true, Ordering::Relaxed);
+        locked(&self.inner.state).queue.clear();
+        self.inner.queued.notify_all();
+        self.inner.landed.notify_all();
+    }
+
+    /// 排一轮去拉(调用时已经拿着 state 的锁)。
+    fn submit(&self, state: &mut State, api: &SharedApi, task: Task) {
+        state.queue.push_back(task);
+        if state.idle == 0 && state.workers < self.inner.max_workers {
+            let (inner, api) = (self.inner.clone(), api.clone());
+            if super::spawn("predict-versus", move || inner.work(api)).is_ok() {
+                state.workers += 1;
+            }
+        }
+        self.inner.queued.notify_one();
+    }
+
+    /// 某个地址在某一天的对手方。
+    ///
+    /// peer 给了的话, 改为返回它和这一个对手逐轮的往来。brief 为真时, 还没拉完就先不带明细(页面只要进度)。
+    pub fn day(&self, day: Date, address: &str, peer: Option<&str>, brief: bool) -> Out<Value> {
+        let inner = &self.inner;
+        let engine = &inner.engine;
+        let cache = &engine.cache;
+        let key = address.to_lowercase();
+        let cached: BTreeMap<i64, Vec<i64>> = engine
+            .address_days(day, &[address.to_string()])?
+            .swap_remove(&key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|record| !record.is_empty())
+            .map(|record| (record[0], record[1..].to_vec()))
+            .collect();
+        let starts: Vec<i64> = cached.keys().copied().collect();
+        let mut have = cache.get_pairs(&engine.series, &key, &starts)?;
+        let absent = |have: &IndexMap<i64, _>| -> Vec<i64> { starts.iter().copied().filter(|start| !have.contains_key(start)).collect() };
+        let mut missing = absent(&have);
+        if let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty()) {
+            let now = engine.now();
+            let mut waiting: Vec<Slot> = Vec::new();
+            let mut state = locked(&inner.state);
+            if state.blocked.is_none() && !inner.closed.load(Ordering::Relaxed) {
+                for start in &missing {
+                    let slot: Slot = (key.clone(), *start);
+                    if !state.flying.contains(&slot) {
+                        if waiting.len() >= self.batch || state.failed.get(&slot).is_some_and(|(retry_at, _)| *retry_at > now) {
+                            continue;
+                        }
+                        state.flying.insert(slot.clone());
+                        self.submit(&mut state, api, Task { address: address.to_string(), start: *start, cached: cached[start].clone() });
+                    }
+                    waiting.push(slot);
+                }
+            }
+            if !waiting.is_empty() {
+                let deadline = Instant::now() + Duration::from_secs_f64(self.wait.clamp(0.0, 600.0));
+                while waiting.iter().any(|slot| state.flying.contains(slot)) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    state = inner.landed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                }
+                drop(state);
+                have = cache.get_pairs(&engine.series, &key, &starts)?;
+                missing = absent(&have);
+            }
+        }
+
+        let now = engine.now();
+        let online = inner.api.is_some();
+        let (blocked, cooling, error) = {
+            let state = locked(&inner.state);
+            let blocked = state.blocked.clone().filter(|reason| !reason.is_empty());
+            let cooling: Vec<i64> = missing
+                .iter()
+                .copied()
+                .filter(|start| {
+                    let slot: Slot = (key.clone(), *start);
+                    !state.flying.contains(&slot) && state.failed.get(&slot).is_some_and(|(retry_at, _)| *retry_at > now)
+                })
+                .collect();
+            let first_failure = cooling.first().and_then(|start| state.failed.get(&(key.clone(), *start))).map(|(_, reason)| reason.clone());
+            let error = blocked.clone().or(first_failure);
+            (blocked, cooling, error)
+        };
+        let pending = if online && blocked.is_none() { missing.len() - cooling.len() } else { 0 };
+        let (mut volume, mut pnl, mut fees, mut rebates) = (0i64, 0i64, 0i64, 0i64);
+        for start in have.keys() {
+            let Some(record) = cached.get(start) else {
+                continue;
+            };
+            volume += record_volume(record);
+            pnl += record[f::PNL];
+            fees += record[f::FEES];
+            rebates += record[f::REBATES];
+        }
+        let mut info = json!({
+            "date": day.to_string(),
+            "address": address,
+            "online": online,
+            "rounds": starts.len(),            // 这一天它参与过的已结算轮数
+            "done": have.len(),                // 其中对手方数据已经有了的
+            "pending": pending,                // 还在拉 / 马上会拉的
+            "failed": missing.len() - pending, // 暂时拉不了的(出错了在等重试, 或者没有 API Key)
+            "mismatch": have.values().filter(|(ok, _)| !ok).count(), // 明细和缓存里的记录对不上的轮数
+            "error": if missing.is_empty() { None } else { error },
+            "covered": {"volume": volume, "pnl": pnl, "fees": fees, "rebates": rebates}, // 这些轮次里这个地址自己的合计
+        });
+        if let Some(peer) = peer {
+            let peer_key = peer.to_lowercase();
+            let mut order: Vec<(&i64, &(bool, IndexMap<String, Vec<i64>>))> = have.iter().collect();
+            order.sort_by_key(|(start, _)| **start);
+            let mut rows: Vec<Value> = Vec::new();
+            for (start, (_, pairs)) in order {
+                for (other, values) in pairs {
+                    if other.to_lowercase() == peer_key {
+                        rows.push(std::iter::once(*start).chain(values.iter().copied()).collect());
+                    }
+                }
+            }
+            info["peer"] = json!(peer);
+            info["fields"] = json!(meeting_fields());
+            info["rows"] = Value::Array(rows);
+            return Ok(info);
+        }
+        info["fields"] = json!(versus_fields());
+        if brief && pending != 0 {
+            info["rows"] = Value::Null;
+            return Ok(info);
+        }
+        // 小写地址 -> (写法, 遇到的轮数, 可相加的几项, 最近一笔成交的时间)
+        let mut totals: IndexMap<String, (String, i64, [i64; PAIR_SUMS], i64)> = IndexMap::new();
+        for (start, (_, pairs)) in &have {
+            for (other, values) in pairs {
+                let row = totals.entry(other.to_lowercase()).or_insert_with(|| (other.clone(), 0, [0; PAIR_SUMS], 0));
+                row.1 += 1;
+                for (slot, value) in row.2.iter_mut().zip(values) {
+                    *slot += value;
+                }
+                row.3 = row.3.max(start + values.get(p::T_LAST).copied().unwrap_or(0));
+            }
+        }
+        let mut rows: Vec<(String, (String, i64, [i64; PAIR_SUMS], i64))> = totals.into_iter().collect();
+        rows.sort_by_cached_key(|(lower, row)| (Reverse(row.2[p::TAKER_USD] + row.2[p::MAKER_USD]), lower.clone()));
+        info["rows"] = rows
+            .into_iter()
+            .map(|(_, (other, rounds, sums, last))| {
+                let mut row = vec![Value::from(other), Value::from(rounds)];
+                row.extend(sums.into_iter().map(Value::from));
+                row.push(Value::from(last));
+                Value::Array(row)
+            })
+            .collect();
+        Ok(info)
+    }
+}

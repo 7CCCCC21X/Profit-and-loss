@@ -1,0 +1,537 @@
+//! 实时监控: 盯住正在进行的这一轮。
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use serde_json::{json, Map, Value};
+
+use crate::client::{paginate, Query, PAGE_SIZE};
+use crate::dec::Dec;
+use crate::error::{Error, Res};
+use crate::ledger::{from_wei, makers_complete, outcome_payouts, taker_notional, Market};
+use crate::py::{self, float_sum, round_int, round_places};
+use crate::rounds::{event_seconds, micro, price, RoundBook};
+
+use super::engine::Engine;
+use super::{guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY};
+
+/// 市场的各个方向的名字, 按 indexSet 从小到大(涨跌市场里是 Up、Down)。
+pub fn outcome_names(market: Option<&Market>) -> Vec<String> {
+    let mut outcomes: Vec<(i64, String)> = market
+        .iter()
+        .flat_map(|market| &market.outcomes)
+        .filter(|outcome| !outcome.index_set.is_null())
+        .map(|outcome| (py::int_of(&outcome.index_set).unwrap_or(0), py::text_or_empty(&outcome.name)))
+        .collect();
+    outcomes.sort_by_key(|(index, _)| *index);
+    outcomes.into_iter().map(|(_, name)| name).collect()
+}
+
+/// 一笔成交里的一腿。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub seq: usize,
+    /// 距开盘秒数
+    pub offset: f64,
+    /// 小写地址
+    pub signer: String,
+    /// 方向: 0 / 1
+    pub side: usize,
+    pub buying: bool,
+    pub price: f64,
+    pub shares: i64,
+    pub usd: i64,
+    pub is_maker: bool,
+    /// 对手的小写地址: 挂单的对手是吃单方; 吃单的对手是被吃到的挂单里最大的那个
+    pub peer: String,
+    /// 对手有几个
+    pub peers: usize,
+}
+
+/// 正在进行(或刚结束)的一轮: 边拉边记账。
+pub struct LiveRound {
+    pub start: i64,
+    pub interval: i64,
+    pub book: RoundBook,
+    pub fills: Vec<Fill>,
+    /// (距开盘秒数, 方向 a 的价格, 份额)
+    pub ticks: Vec<(f64, f64, f64)>,
+    pub last_ms: i64,
+    /// 第一次已经把之前的成交全部拉过了
+    pub primed: bool,
+    /// 结束后已经补拉过最后一次
+    pub finished: bool,
+    pub polled_at: f64,
+    /// 挂单明细还没写全、正等着的那一笔成交
+    stalled: Option<Stalled>,
+}
+
+/// 接口里刚出现、挂单明细还没写全的一笔成交: 先不记, 等它写全。
+struct Stalled {
+    key: String,
+    /// 第一次见到它没写全是什么时候
+    since: f64,
+    /// 它的成交时间(毫秒)
+    at_ms: i64,
+}
+
+fn makers_of(event: &Value) -> &[Value] {
+    event["makers"].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn lower_signer(leg: &Value) -> String {
+    py::text_or_empty(&leg["signer"]).to_lowercase()
+}
+
+impl LiveRound {
+    pub fn new(start: i64, interval: i64, rebate_rate: Dec) -> LiveRound {
+        LiveRound {
+            start,
+            interval,
+            book: RoundBook::new(start, rebate_rate, interval),
+            fills: Vec::new(),
+            ticks: Vec::new(),
+            last_ms: 0,
+            primed: false,
+            finished: false,
+            polled_at: 0.0,
+            stalled: None,
+        }
+    }
+
+    /// 把一批成交按时间先后记下来(`fresh` 是接口的顺序: 新的在前)。
+    ///
+    /// 遇到挂单明细还没写全的就停在那里, 它和比它新的都留给下一次(顺序不能乱); 一笔成交等了
+    /// LIVE_PATIENCE 秒还是那样, 就照现在的样子记。
+    pub fn absorb(&mut self, fresh: &[Value], now: f64) -> Res<()> {
+        let mut stalled = None;
+        for event in fresh.iter().rev() {
+            if self.book.has(event) {
+                continue;
+            }
+            if !makers_complete(&event["taker"], makers_of(event))? {
+                let key = RoundBook::key(event);
+                let since = self.stalled.as_ref().filter(|known| known.key == key).map_or(now, |known| known.since);
+                if now - since < LIVE_PATIENCE {
+                    let at_ms = (event_seconds(&event["executedAt"])? * 1000.0) as i64;
+                    stalled = Some(Stalled { key, since, at_ms });
+                    break;
+                }
+            }
+            self.add(event)?;
+        }
+        self.stalled = stalled;
+        Ok(())
+    }
+
+    /// 有一笔成交在等接口把它写全。
+    pub fn waiting(&self) -> bool {
+        self.stalled.is_some()
+    }
+
+    /// 下一次从哪一刻之后的成交问起(毫秒, 0 = 从头): 最新记下的那一笔, 但不越过正等着的那一笔。
+    fn resume_ms(&self) -> i64 {
+        self.stalled.as_ref().map_or(self.last_ms, |stalled| self.last_ms.min(stalled.at_ms))
+    }
+
+    pub fn add(&mut self, event: &Value) -> Res<bool> {
+        if !self.book.add(event)? {
+            return Ok(false);
+        }
+        let Ok((side_a, _)) = self.book.sides() else {
+            return Ok(true);
+        };
+        let moment = event_seconds(&event["executedAt"])?;
+        self.last_ms = self.last_ms.max((moment * 1000.0) as i64);
+        let offset = round_places(moment - self.start as f64, 1);
+        let taker = &event["taker"];
+        let makers = makers_of(event);
+        let taker_key = lower_signer(taker);
+        let maker_keys: HashSet<String> = makers.iter().map(lower_signer).filter(|key| !key.is_empty()).collect();
+        let mut biggest: Option<(&Value, Dec)> = None;
+        for maker in makers {
+            let amount = from_wei(&maker["amount"])?;
+            if biggest.as_ref().is_none_or(|(_, most)| amount > *most) {
+                biggest = Some((maker, amount)); // 一样大的取排在前面的那个
+            }
+        }
+        let taker_peer = (biggest.map(|(maker, _)| lower_signer(maker)).unwrap_or_default(), maker_keys.len());
+        let legs = std::iter::once((taker, taker_notional(taker, makers)?, false)).chain(makers.iter().map(|maker| (maker, None, true)));
+        for (leg, notional, is_maker) in legs {
+            let signer = lower_signer(leg);
+            let index = &leg["outcome"]["indexSet"];
+            let shares = from_wei(&leg["amount"])?;
+            if signer.is_empty() || index.is_null() || !shares.is_positive() {
+                continue;
+            }
+            let notional = match notional {
+                Some(notional) => notional,
+                None => &shares * from_wei(&leg["price"])?,
+            };
+            let quoted = &notional / &shares;
+            let index = py::int_of(index).ok_or_else(|| Error::usage(format!("方向编号不是整数: {}", py::repr(index))))?;
+            let side = if index == side_a { 0 } else { 1 };
+            let buying = py::text_or_empty(&leg["quoteType"]).to_lowercase() == "bid";
+            let (peer, peers) = if is_maker { (taker_key.clone(), 1) } else { taker_peer.clone() };
+            self.fills.push(Fill {
+                seq: self.fills.len() + 1,
+                offset,
+                signer,
+                side,
+                buying,
+                price: round_places(quoted.to_f64(), 4),
+                shares: micro(&shares)?,
+                usd: micro(&notional)?,
+                is_maker,
+                peer,
+                peers,
+            });
+            if !is_maker {
+                let as_side_a = if side == 0 { quoted } else { Dec::one() - quoted };
+                self.ticks.push((offset, as_side_a.to_f64(), shares.to_f64()));
+            }
+        }
+        Ok(true)
+    }
+
+    /// 方向 a 的成交均价, 每 step 秒一个点(只算开盘后的成交)。
+    pub fn path(&self, step: i64) -> Vec<Value> {
+        let mut buckets: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+        for &(offset, quoted, shares) in &self.ticks {
+            if offset < 0.0 {
+                continue;
+            }
+            let capped = offset.min(self.interval as f64 - 0.001);
+            let bucket = py::floor_div(capped, step as f64) as i64 * step;
+            let slot = buckets.entry(bucket).or_insert((0.0, 0.0));
+            slot.0 += quoted * shares;
+            slot.1 += shares;
+        }
+        buckets.into_iter().map(|(bucket, (value, weight))| json!([bucket, round_places(value / weight, 4)])).collect()
+    }
+
+    fn newest(&self) -> Option<f64> {
+        self.ticks.iter().map(|tick| tick.0).reduce(f64::max)
+    }
+
+    /// 最新一笔成交的时间(Unix 秒); 还没有成交时是 None。
+    pub fn last_at(&self) -> Option<f64> {
+        self.newest().map(|newest| round_places(self.start as f64 + newest, 1))
+    }
+
+    pub fn last_price(&self) -> Option<f64> {
+        let newest = self.newest()?;
+        let recent: Vec<&(f64, f64, f64)> = self.ticks.iter().filter(|tick| tick.0 >= newest - 3.0).collect();
+        let total = float_sum(recent.iter().map(|tick| tick.2));
+        (total != 0.0).then(|| round_places(float_sum(recent.iter().map(|tick| tick.1 * tick.2)) / total, 4))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Current,
+    Prev,
+    Upcoming,
+}
+
+#[derive(Default)]
+struct Tracks {
+    round: Option<LiveRound>,
+    prev: Option<LiveRound>,
+    /// 快收盘时预先拉着的下一轮
+    upcoming: Option<LiveRound>,
+}
+
+impl Tracks {
+    fn slot(&mut self, slot: Slot) -> Option<&mut LiveRound> {
+        match slot {
+            Slot::Current => self.round.as_mut(),
+            Slot::Prev => self.prev.as_mut(),
+            Slot::Upcoming => self.upcoming.as_mut(),
+        }
+    }
+}
+
+pub struct LiveTracker {
+    engine: Arc<Engine>,
+    api: SharedApi,
+    rebate_rate: Dec,
+    pub pause: f64,
+    pub linger: f64,
+    tracks: Mutex<Tracks>,
+    wanted_until: Mutex<f64>,
+    error: Mutex<Option<String>>,
+    signal: Signal,
+}
+
+impl LiveTracker {
+    pub fn new(engine: Arc<Engine>, api: SharedApi, rebate_rate: Dec) -> LiveTracker {
+        LiveTracker {
+            engine,
+            api,
+            rebate_rate,
+            pause: LIVE_POLL,
+            linger: LIVE_LINGER,
+            tracks: Mutex::default(),
+            wanted_until: Mutex::new(0.0),
+            error: Mutex::new(None),
+            signal: Signal::new(),
+        }
+    }
+
+    /// 页面来问实时数据了: 接下来一段时间保持轮询。
+    pub fn touch(&self) {
+        *locked(&self.wanted_until) = self.engine.now() + self.linger;
+    }
+
+    fn fetch(&self, slot: Slot) -> Res<()> {
+        let Some((start, primed, last_ms)) = locked(&self.tracks).slot(slot).map(|target| (target.start, target.primed, target.resume_ms())) else {
+            return Ok(());
+        };
+        let mut query = Query::new().with("categoryId", format!("{}-{start}", self.engine.series));
+        if primed && last_ms != 0 {
+            query.set("executedAfter", last_ms - 2000); // 往回多要两秒, 重复的会被去掉
+        }
+        let fresh: Vec<Value> = paginate(self.api.as_ref(), "/orders/matches", query, PAGE_SIZE).collect::<Result<_, _>>()?;
+        let mut tracks = locked(&self.tracks);
+        let Some(target) = tracks.slot(slot) else {
+            return Ok(());
+        };
+        target.absorb(&fresh, self.engine.now())?;
+        if let Some(newest) = fresh.first() {
+            let snapshot = Market::slim(&newest["market"]);
+            if target.book.market.as_ref().is_none_or(|known| py::equal(&snapshot.id, &known.id)) {
+                target.book.market = Some(snapshot); // 用最新的市场快照(是否已结算以它为准)
+            }
+        }
+        target.primed = true;
+        target.polled_at = self.engine.now();
+        Ok(())
+    }
+
+    pub fn poll(&self) -> Res<()> {
+        let engine = &self.engine;
+        let now = engine.now();
+        let start = engine.round_start(now);
+        let fresh = |start: i64| LiveRound::new(start, engine.interval, self.rebate_rate.clone());
+        let (catch_up, ahead) = {
+            let mut tracks = locked(&self.tracks);
+            if tracks.round.as_ref().is_none_or(|round| round.start != start) {
+                let previous = tracks.round.take();
+                tracks.prev = previous.filter(|previous| previous.start == start - engine.interval);
+                let ready = tracks.upcoming.take().filter(|upcoming| upcoming.start == start);
+                tracks.round = Some(ready.unwrap_or_else(|| fresh(start)));
+            }
+            let ahead = now >= (start + engine.interval - LIVE_AHEAD) as f64;
+            if ahead && tracks.upcoming.as_ref().is_none_or(|upcoming| upcoming.start != start + engine.interval) {
+                tracks.upcoming = Some(fresh(start + engine.interval));
+            }
+            let catch_up =
+                tracks.prev.as_ref().is_some_and(|previous| !previous.finished && now >= (previous.start + engine.interval + 8) as f64);
+            (catch_up, ahead)
+        };
+        if catch_up {
+            self.fetch(Slot::Prev)?; // 上一轮收盘后再补拉一次, 把最后几秒的成交补齐
+            if let Some(previous) = locked(&self.tracks).prev.as_mut() {
+                previous.finished = !previous.waiting(); // 还有一笔没写全: 下一次接着补
+            }
+        }
+        self.fetch(Slot::Current)?;
+        if ahead {
+            // 下一轮开盘前就有成交了: 先拉好, 换轮的那一刻页面上马上有数据。没拉成不要紧, 换轮以后照常拉
+            match self.fetch(Slot::Upcoming) {
+                Err(Error::Api(_)) => {}
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
+    /// 后台线程的主循环。
+    pub fn run(&self) {
+        while !self.signal.stopped() {
+            if self.engine.now() < *locked(&self.wanted_until) {
+                let error = match guarded(|| self.poll()) {
+                    Ok(Ok(())) => None,
+                    Ok(Err(Error::Api(err))) => Some(err.to_string()),
+                    Ok(Err(other)) => Some(format!("实时数据出错: {other}")),
+                    Err(detail) => Some(format!("实时数据出错: {detail}")),
+                };
+                *locked(&self.error) = error;
+            }
+            // 有成交在等接口写全: 不用等到下一个整拍, 很快再问一次
+            let waiting = locked(&self.tracks).round.as_ref().is_some_and(LiveRound::waiting);
+            if self.signal.pause(if waiting { self.pause.min(LIVE_RETRY) } else { self.pause }) {
+                break;
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        self.signal.stop();
+    }
+
+    // -- 给页面的数据 ------------------------------------------------------- //
+    pub fn view(&self, watch: &[String], smart: &[Value]) -> Out<Value> {
+        let mut groups: IndexMap<String, &'static str> = IndexMap::new();
+        for item in smart {
+            groups.insert(py::text_of(&item["address"]).to_lowercase(), "smart");
+        }
+        for address in watch {
+            groups.insert(address.to_lowercase(), "watch"); // 既在观察列表又是聪明钱的算观察
+        }
+        let (current, mut previous) = {
+            let tracks = locked(&self.tracks);
+            let current = tracks.round.as_ref().map(|round| describe(round, &groups, false)).transpose()?;
+            let previous = tracks.prev.as_ref().map(|round| describe(round, &groups, true)).transpose()?;
+            (current, previous)
+        };
+        if let Some(previous) = previous.as_mut() {
+            let win = self.engine.round_win(previous["start"].as_i64().unwrap_or(0))?;
+            if !win.is_null() {
+                previous.insert("win".into(), win);
+            }
+        }
+        Ok(json!({
+            "enabled": true,
+            "now": self.engine.now(),
+            "error": *locked(&self.error),
+            "interval": self.engine.interval,
+            "round": current,
+            "prev": previous,
+            "smart": smart,
+        }))
+    }
+}
+
+fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: bool) -> Res<Map<String, Value>> {
+    let book = &target.book;
+    let market = book.market.as_ref();
+    let payouts = market.and_then(outcome_payouts);
+    let field = |pick: fn(&Market) -> &Value| market.map(pick).cloned().unwrap_or(Value::Null);
+    let info = json!({
+        "start": target.start,
+        "end": target.start + target.interval,
+        "title": market.map(|market| market.title.as_str()).unwrap_or(""),
+        "marketId": field(|market| &market.id),
+        "startPrice": price(&field(|market| &market.start_price)),
+        "endPrice": if payouts.is_some() { price(&field(|market| &market.end_price)) } else { Value::Null },
+        "outcomes": outcome_names(market),
+        "events": book.count(),
+        "accounts": book.seats.len(),
+        "primed": target.primed,
+        "polledAt": target.polled_at,
+        "win": null,
+        "price": target.last_price(),
+        "priceAt": target.last_at(), // 上面这个价格是哪一刻的成交(成交数据比盘口慢几秒, 页面会标出来)
+        "positions": [],
+        "flow": {},
+        "taker": [0, 0, 0, 0],
+        "volume": 0,
+        "fills": [],
+        "path": [],
+    });
+    let Value::Object(mut info) = info else {
+        return Ok(Map::new());
+    };
+    let Ok((side_a, side_b)) = book.sides() else {
+        return Ok(info);
+    };
+    if let Some(payouts) = &payouts {
+        let won = |side: i64| payouts.iter().any(|(index, payout)| *index == side && payout.is_positive());
+        let (won_a, won_b) = (won(side_a), won(side_b));
+        info.insert("win".into(), json!(if won_a == won_b { 2 } else if won_a { 0 } else { 1 }));
+    }
+
+    // 买 a, 买 b, 卖 a, 卖 b(USDT)
+    let pairs = [(side_a, true), (side_b, true), (side_a, false), (side_b, false)];
+    let mut flow: IndexMap<&str, [i64; 4]> = ["all", "watch", "smart"].into_iter().map(|name| (name, [0; 4])).collect();
+    for (key, seat) in &book.seats {
+        let mut amounts = [0i64; 4];
+        for (slot, (index, buying)) in amounts.iter_mut().zip(pairs) {
+            *slot = micro(&seat.activity.usd_of(index, buying))?;
+        }
+        for name in [Some("all"), groups.get(key).copied()].into_iter().flatten() {
+            if let Some(total) = flow.get_mut(name) {
+                for (slot, amount) in total.iter_mut().zip(amounts) {
+                    *slot += amount;
+                }
+            }
+        }
+    }
+    info.insert("flow".into(), json!(flow));
+    info.insert("volume".into(), json!(micro(&Dec::sum(&book.path_volume))?));
+    let mut taker = [0i64; 4]; // 吃单一侧: 买 a, 买 b, 卖 a, 卖 b(USDT) —— 看主动成交在推哪一边
+    for fill in target.fills.iter().filter(|fill| !fill.is_maker) {
+        taker[if fill.buying { 0 } else { 2 } + fill.side] += fill.usd;
+    }
+    info.insert("taker".into(), json!(taker));
+
+    let mut positions: Vec<(i64, Value)> = Vec::new();
+    for (key, group) in groups {
+        let Some(seat) = book.seats.get(key) else {
+            continue;
+        };
+        let (ledger, activity) = (&seat.book, &seat.activity);
+        let held = |side: i64| ledger.shares.iter().find(|(index, _)| *index == side).map(|(_, shares)| shares.clone()).unwrap_or_default();
+        let (buy_a, buy_b) = (micro(&activity.usd_of(side_a, true))?, micro(&activity.usd_of(side_b, true))?);
+        let (sell_a, sell_b) = (micro(&activity.usd_of(side_a, false))?, micro(&activity.usd_of(side_b, false))?);
+        positions.push((
+            buy_a + buy_b + sell_a + sell_b,
+            json!({
+                "address": seat.spelling,
+                "group": group,
+                "sharesA": micro(&held(side_a))?,
+                "sharesB": micro(&held(side_b))?,
+                "cash": micro(&ledger.cash_flow())?,
+                "buyA": buy_a,
+                "buySharesA": micro(&activity.shares_of(side_a, true))?,
+                "buyB": buy_b,
+                "buySharesB": micro(&activity.shares_of(side_b, true))?,
+                "sellA": sell_a,
+                "sellB": sell_b,
+                "fills": ledger.fills,
+                "first": round_int(activity.first.unwrap_or(0.0)),
+                "last": round_int(activity.last.unwrap_or(0.0)),
+            }),
+        ));
+    }
+    positions.sort_by_key(|(traded, _)| std::cmp::Reverse(*traded));
+    info.insert("positions".into(), Value::Array(positions.into_iter().map(|(_, position)| position).collect()));
+    if brief {
+        return Ok(info);
+    }
+
+    info.insert("path".into(), Value::Array(target.path(5)));
+    let tracked: Vec<&Fill> = target.fills.iter().filter(|fill| groups.contains_key(&fill.signer)).collect();
+    let large: Vec<&Fill> =
+        target.fills.iter().filter(|fill| fill.usd >= BIG_FILL * 1_000_000 && !groups.contains_key(&fill.signer)).collect();
+    let mut shown: Vec<&Fill> = Vec::new();
+    shown.extend(&tracked[tracked.len().saturating_sub(80)..]);
+    shown.extend(&large[large.len().saturating_sub(40)..]);
+    shown.sort_by_key(|fill| std::cmp::Reverse(fill.seq));
+    let spelled = |key: &str| book.seats.get(key).map(|seat| seat.spelling.clone()).unwrap_or_else(|| key.to_string());
+    let fills: Vec<Value> = shown
+        .into_iter()
+        .map(|fill| {
+            let peer = spelled(&fill.peer);
+            json!({
+                "seq": fill.seq,
+                "t": fill.offset,
+                "address": spelled(&fill.signer),
+                "group": groups.get(&fill.signer),
+                "side": fill.side,
+                "buy": fill.buying,
+                "price": fill.price,
+                "shares": fill.shares,
+                "usd": fill.usd,
+                "maker": fill.is_maker,
+                "peer": if peer.is_empty() { Value::Null } else { Value::from(peer) },
+                "peers": fill.peers,
+            })
+        })
+        .collect();
+    info.insert("fills".into(), Value::Array(fills));
+    Ok(info)
+}

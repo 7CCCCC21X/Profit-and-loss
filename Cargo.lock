@@ -698,18 +698,23 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 name = "predict"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "clap",
  "ctrlc",
  "flate2",
+ "idna",
  "indexmap",
  "jiff",
  "memchr",
  "num-bigint",
  "num-integer",
  "num-traits",
+ "percent-encoding",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
  "ureq",
 ]
 
