@@ -11,3 +11,6 @@ venv/
 *.csv
 
 .DS_Store
+
+# 排行榜的本地缓存
+cache/
