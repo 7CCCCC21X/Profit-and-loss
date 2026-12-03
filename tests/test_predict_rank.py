@@ -105,15 +105,36 @@ class SettleTests(unittest.TestCase):
         self.assertEqual((result.state, result.result, result.market_id, result.events), (pr.SETTLED, "Up", 7, 2))
         self.assertEqual(set(result.stats), {ME, OTHER, ME2, OTHER2})
         self.assertEqual(result.slug, slug_of(MIDNIGHT))
-        # ME: 花 50 买到 98 份 Up, Up 胜 -> +48; 成交额 50, 手续费 2 份 × 0.5 = 1
-        self.assertEqual(result.stats[ME], [usd(48), usd(50), 0, usd(1), 0, 1])
-        # OTHER: 收 50, 欠 100 份 Up(结算 -100), 外加 0.5 份 Up 返佣 -> -49.5; 全部是挂单成交
-        self.assertEqual(result.stats[OTHER], [usd("-49.5"), usd(50), usd(50), 0, usd("0.25"), 1])
+        # 每个地址的数据依次是: 盈亏, 成交额, 挂单成交额, 手续费, 返佣, 成交笔数, 买入额, 卖出额
+        # ME: 花 50 买到 98 份 Up, Up 胜 -> +48; 成交额 50 全是买入, 手续费 2 份 × 0.5 = 1
+        self.assertEqual(result.stats[ME], [usd(48), usd(50), 0, usd(1), 0, 1, usd(50), 0])
+        # OTHER: 收 50, 欠 100 份 Up(结算 -100), 外加 0.5 份 Up 返佣 -> -49.5; 全部是挂单卖出
+        self.assertEqual(result.stats[OTHER], [usd("-49.5"), usd(50), usd(50), 0, usd("0.25"), 1, 0, usd(50)])
         # ME2: 花 60 买 100 份 Up, 手续费 1.333333 份 -> 100 - 1.333333 - 60
         self.assertEqual(result.stats[ME2][0], usd("38.666667"))
-        # OTHER2: 花 40 买的 Down 归零, 拿到 0.333333 份 Up 返佣
+        self.assertEqual(result.stats[ME2][6:], [usd(60), 0])
+        # OTHER2: 花 40 买的 Down 归零, 拿到 0.333333 份 Up 返佣; 互补撮合里挂单方也是买入
         self.assertEqual(result.stats[OTHER2][0], usd("-39.666667"))
         self.assertEqual(result.stats[OTHER2][2], usd(40))
+        self.assertEqual(result.stats[OTHER2][6:], [usd(40), 0])
+
+    def test_buying_and_selling_within_a_round(self):
+        market = make_market(7, MIDNIGHT, "Down")
+        events = [   # 成交按时间倒序: ME 先以 0.50 买入 100 份 Up, 到期前以 0.60 卖掉其中 98 份(手里就这么多)
+            make_match(market, leg(ME, "sell", UP, 98, "0.6", D("0.02") * D("0.4") * 98),
+                       [leg(OTHER2, "buy", UP, 98, "0.6")]),
+            taker_buy(market, ME, UP, 100, "0.5"),
+        ]
+        result = self.fetch(events)
+        pnl, volume, maker_volume, fees, rebates, fills, buy, sell = result.stats[ME]
+        # 买入花 50; 卖出成交 58.8, 扣 0.784 USDT 手续费; 到期时已清仓, Up 输了也不影响
+        self.assertEqual((buy, sell, volume), (usd(50), usd("58.8"), usd("108.8")))
+        self.assertEqual(pnl, usd("58.8") - usd("0.784") - usd(50))
+        self.assertEqual((fees, fills, maker_volume), (usd(1) + usd("0.784"), 2, 0))
+        self.assertEqual(result.stats[OTHER][6:], [0, usd(50)])           # 只卖出
+        self.assertEqual(result.stats[OTHER2][6:], [usd("58.8"), 0])      # 只买入
+        for values in result.stats.values():
+            self.assertEqual(values[6] + values[7], values[1])            # 买入额 + 卖出额 = 成交额
 
     def test_market_wide_pnl_is_minus_the_fees_kept_by_the_platform(self):
         market = make_market(7, MIDNIGHT, "Down")
@@ -132,7 +153,7 @@ class SettleTests(unittest.TestCase):
         result = pr.fetch_round(api, SERIES, MIDNIGHT, D(0))
         self.assertEqual(result.result, pp.TIE_LABEL)
         self.assertEqual(result.stats[ME][0], usd(-1))          # 98 份 × 0.5 - 50
-        self.assertEqual(result.stats[OTHER], [0, usd(50), usd(50), 0, 0, 1])   # 收 50, 欠 100 份 × 0.5
+        self.assertEqual(result.stats[OTHER], [0, usd(50), usd(50), 0, 0, 1, 0, usd(50)])   # 收 50, 欠 100 份 × 0.5
 
     def test_only_the_newest_snapshot_decides_whether_a_round_is_settled(self):
         # 成交按时间倒序返回: 第一条带的快照最新。最新快照未结算 -> 这一轮还不能算
@@ -182,7 +203,7 @@ class CacheTests(unittest.TestCase):
         self.addCleanup(self.cache.close)
 
     def test_round_trip(self):
-        result = pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 3, {ME: [1, 2, 3, 4, 5, 6], OTHER: [-1, 2, 2, 0, 0, 1]})
+        result = pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 3, {ME: [1, 2, 3, 4, 5, 6, 2, 0], OTHER: [-1, 2, 2, 0, 0, 1, 0, 2]})
         self.cache.save_round(result, 1000)
         self.cache.save_round(pr.RoundResult(SERIES, MIDNIGHT + 300, pr.MISSING), 1000)
         self.cache.save_round(pr.RoundResult("other-series", MIDNIGHT + 600, pr.SETTLED, 8, "Down", 1, {}), 1000)
@@ -200,8 +221,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.cache.cached_starts(SERIES, starts), {MIDNIGHT + 300})
 
     def test_saving_again_replaces_and_old_versions_are_ignored(self):
-        self.cache.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 1, {ME: [1, 1, 1, 1, 1, 1]}), 1)
-        self.cache.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 2, {ME: [2, 2, 2, 2, 2, 2]}), 2)
+        self.cache.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 1, {ME: [1, 1, 1, 1, 1, 1, 1, 0]}), 1)
+        self.cache.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 2, {ME: [2, 2, 2, 2, 2, 2, 2, 0]}), 2)
         self.assertEqual(self.cache.load_rounds(SERIES, [MIDNIGHT])[MIDNIGHT].events, 2)
         self.cache.db.execute("UPDATE rounds SET version = ?", (pr.CACHE_VERSION + 1,))
         self.assertEqual(self.cache.load_rounds(SERIES, [MIDNIGHT]), {})
@@ -220,10 +241,16 @@ class CacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "nested", "rank.sqlite3")
             first = pr.Cache(path)
-            first.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 1, {ME: [5, 1, 0, 0, 0, 1]}), 1)
+            stats = {ME: [5, 1, 0, 0, 0, 1, 1, 0]}
+            first.save_round(pr.RoundResult(SERIES, MIDNIGHT, pr.SETTLED, 7, "Up", 1, stats), 1)
+            first.save_round(pr.RoundResult(SERIES, MIDNIGHT + 300, pr.SETTLED, 8, "Up", 1, stats), 1)
+            first.db.execute("UPDATE rounds SET version = ? WHERE start = ?", (pr.CACHE_VERSION - 1, MIDNIGHT + 300))
+            first.db.commit()
             first.close()
             second = pr.Cache(path)
-            self.assertEqual(second.load_rounds(SERIES, [MIDNIGHT])[MIDNIGHT].stats, {ME: [5, 1, 0, 0, 0, 1]})
+            self.assertEqual(second.load_rounds(SERIES, [MIDNIGHT])[MIDNIGHT].stats, stats)
+            # 旧版本算的轮次缺字段, 打开缓存时直接清掉, 之后会重新拉取
+            self.assertEqual(second.db.execute("SELECT start FROM rounds").fetchall(), [(MIDNIGHT,)])
             second.close()
 
 
@@ -281,17 +308,20 @@ class ThrottleTests(unittest.TestCase):
 class RankingTests(unittest.TestCase):
     def test_aggregate_and_rank(self):
         results = [
-            pr.RoundResult(SERIES, 1, pr.SETTLED, stats={ME: [usd(10), usd(100), usd(40), usd(2), usd(1), 3],
-                                                          OTHER: [usd(-12), usd(100), usd(60), 0, 0, 3]}),
-            pr.RoundResult(SERIES, 2, pr.SETTLED, stats={ME.upper().replace("0X", "0x"): [usd(-4), usd(50), 0, usd(1), 0, 1],
-                                                          ME2: [usd(6), usd(20), 0, 0, 0, 1],
-                                                          OTHER2: [0, usd(5), 0, 0, 0, 1]}),
-            pr.RoundResult(SERIES, 3, pr.OPEN, stats={ME: [usd(999), 0, 0, 0, 0, 1]}),       # 未结算的不计
+            pr.RoundResult(SERIES, 1, pr.SETTLED, stats={
+                ME: [usd(10), usd(100), usd(40), usd(2), usd(1), 3, usd(70), usd(30)],
+                OTHER: [usd(-12), usd(100), usd(60), 0, 0, 3, usd(100), 0]}),
+            pr.RoundResult(SERIES, 2, pr.SETTLED, stats={
+                ME.upper().replace("0X", "0x"): [usd(-4), usd(50), 0, usd(1), 0, 1, usd(10), usd(40)],
+                ME2: [usd(6), usd(20), 0, 0, 0, 1, usd(20), 0],
+                OTHER2: [0, usd(5), 0, 0, 0, 1, 0, usd(5)]}),
+            pr.RoundResult(SERIES, 3, pr.OPEN, stats={ME: [usd(999), 0, 0, 0, 0, 1, 0, 0]}),     # 未结算的不计
         ]
         traders = pr.aggregate(results)
         me = traders[ME.lower()]
         self.assertEqual((me.pnl, me.volume, me.maker_volume, me.fees, me.rebates, me.fills),
                          (usd(6), usd(150), usd(40), usd(3), usd(1), 4))
+        self.assertEqual((me.buy, me.sell), (usd(80), usd(70)))
         self.assertEqual((me.rounds, me.wins, me.losses), (2, 1, 1))
         self.assertEqual(me.win_rate, D("0.5"))
         self.assertEqual(me.margin, D(6) / 150)
@@ -389,6 +419,12 @@ class RunTests(unittest.TestCase):
         self.assertEqual([line.split()[1] for line in top], [ME2, OTHER, ME, OTHER2])
         self.assertEqual([line.split()[2] for line in top], ["-", "bob", "alice", "-"])
         self.assertEqual([line.split()[3] for line in top], ["+4.80", "+0.50", "-2.00", "-4.95"])
+        header = lines[lines.index("盈利榜 Top 4") + 1].split()
+        self.assertEqual(header[6:9], ["成交额", "买入额", "卖出额"])
+        # 成交额 / 买入额 / 卖出额: ME2 只买了 5; OTHER 两轮各挂单卖出 50; ME 两轮各买 50; OTHER2 挂单卖出 5
+        self.assertEqual([line.split()[6:9] for line in top],
+                         [["5.00", "5.00", "0.00"], ["100.00", "0.00", "100.00"],
+                          ["100.00", "100.00", "0.00"], ["5.00", "0.00", "5.00"]])
         self.assertIn("亏损榜 Top 2", out)
         self.assertIn("指定地址", out)
         self.assertIn(f"{'0x' + 'ee' * 20}: 所选日期在已结算的轮次里没有成交", out)
@@ -448,12 +484,14 @@ class RunTests(unittest.TestCase):
             self.assertEqual((data["ranking"][0]["address"], data["ranking"][0]["pnl"]), (ME2, 4.8))
             self.assertIsNone(data["ranking"][0]["name"])          # 查不到昵称
             self.assertEqual(data["marketVolume"], 105.0)
+            self.assertEqual((data["ranking"][0]["buyVolume"], data["ranking"][0]["sellVolume"]), (5.0, 0.0))
             with open(path, encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual([row["address"] for row in rows], [ME2, OTHER, ME, OTHER2])     # CSV 里是全部地址
             self.assertEqual([row["name"] for row in rows], ["", "bob", "", ""])           # 昵称只查榜上显示的那几个
             self.assertEqual(rows[2]["pnl"], "-2.0")
             self.assertEqual(rows[2]["rounds"], "2")
+            self.assertEqual((rows[1]["volume"], rows[1]["buyVolume"], rows[1]["sellVolume"]), ("100.0", "0.0", "100.0"))
         _, out, _ = self.run_cli(["--json", "--all", "--top", "1", "--quiet"], self.today_api())
         self.assertEqual(len(json.loads(out)["ranking"]), 4)
 
@@ -471,7 +509,7 @@ class RunTests(unittest.TestCase):
         yesterday = MIDNIGHT - 86400
         for start in pr.day_slots(dt.date(2026, 12, 2), CST, 300):
             state = pr.SETTLED if start == yesterday else pr.MISSING
-            stats = {ME: [usd(48), usd(50), 0, usd(1), 0, 1]} if start == yesterday else {}
+            stats = {ME: [usd(48), usd(50), 0, usd(1), 0, 1, usd(50), 0]} if start == yesterday else {}
             self.cache.save_round(pr.RoundResult(SERIES, start, state, 1, "Up", 1, stats), 1)
         self.cache.save_series_info(SERIES, 300, 0, 2500, self.NOW.timestamp())
         saved = os.environ.pop("PREDICT_API_KEY", None)

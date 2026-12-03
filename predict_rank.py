@@ -44,7 +44,7 @@ import predict_pnl as pp
 
 DEFAULT_TOP = 20
 DEFAULT_WORKERS = 8
-CACHE_VERSION = 1          # 计算方法或存储格式变了就加 1, 旧缓存会自动重算
+CACHE_VERSION = 2          # 计算方法或存储格式变了就加 1, 旧缓存会自动重算
 SETTLE_MARGIN = 120        # 一轮结束后至少过这么多秒才去拉, 等结算和接口入库
 MISSING_AFTER = 3600       # 结束这么久之后还查不到的轮次, 认定为不存在并记入缓存
 SERIES_INFO_TTL = 86400    # 系列信息(轮长、返佣比例)缓存多久
@@ -55,8 +55,8 @@ SETTLED = "settled"        # 已结算, 结果已定, 可以缓存
 OPEN = "open"              # 已结束但还没结算, 下次再拉
 MISSING = "missing"        # 这个时间点没有这一轮
 
-# 缓存里每个地址在一轮中的数据, 顺序即存储顺序
-FIELDS = ("pnl", "volume", "maker_volume", "fees", "rebates", "fills")
+# 缓存里每个地址在一轮中的数据, 顺序即存储顺序。buy + sell = volume
+FIELDS = ("pnl", "volume", "maker_volume", "fees", "rebates", "fills", "buy", "sell")
 
 
 def micro(value: Decimal) -> int:
@@ -202,6 +202,8 @@ def fetch_round(
             micro(book.fees),
             micro(book.rebates),
             book.fills,
+            micro(book.buy_cost),
+            micro(book.sell_proceeds),
         ]
     result = pp.RoundPnl(market).result
     return RoundResult(series, start, SETTLED, market_id, result, count, stats)
@@ -247,6 +249,8 @@ class Cache:
             );
             """
         )
+        # 旧版本算出来的轮次缺少现在要用的字段, 读不了, 留着只占地方; 用到时会重新拉取
+        self.db.execute("DELETE FROM rounds WHERE version <> ?", (CACHE_VERSION,))
         self.db.commit()
 
     def close(self) -> None:
@@ -398,7 +402,9 @@ class Throttle:
 class Trader:
     address: str
     pnl: int = 0             # 以下金额均为百万分之一 USDT
-    volume: int = 0
+    volume: int = 0          # 成交额 = 买入额 + 卖出额
+    buy: int = 0             # 买入额: 买入花掉的 USDT
+    sell: int = 0            # 卖出额: 卖出的成交金额(未扣手续费)
     maker_volume: int = 0
     fees: int = 0
     rebates: int = 0
@@ -432,9 +438,11 @@ def aggregate(results: Iterable[RoundResult]) -> Dict[str, Trader]:
             trader = traders.get(key)
             if trader is None:
                 trader = traders[key] = Trader(address)
-            pnl, volume, maker_volume, fees, rebates, fills = values
+            pnl, volume, maker_volume, fees, rebates, fills, buy, sell = values
             trader.pnl += pnl
             trader.volume += volume
+            trader.buy += buy
+            trader.sell += sell
             trader.maker_volume += maker_volume
             trader.fees += fees
             trader.rebates += rebates
@@ -518,6 +526,8 @@ def _row(position: int, trader: Trader, names: Mapping[str, str]) -> List[str]:
         str(trader.rounds),
         pp.fmt_pct(trader.win_rate),
         fmt_usd(trader.volume),
+        fmt_usd(trader.buy),
+        fmt_usd(trader.sell),
         pp.fmt_pct(trader.margin),
         pp.fmt_pct(trader.maker_share),
         fmt_usd(trader.fees),
@@ -525,7 +535,9 @@ def _row(position: int, trader: Trader, names: Mapping[str, str]) -> List[str]:
     ]
 
 
-HEADERS = ["排名", "地址", "昵称", "净盈亏", "轮数", "胜率", "成交额", "利润率", "挂单占比", "手续费", "返佣"]
+HEADERS = [
+    "排名", "地址", "昵称", "净盈亏", "轮数", "胜率", "成交额", "买入额", "卖出额", "利润率", "挂单占比", "手续费", "返佣",
+]
 
 
 def render_rows(rows: Sequence[Tuple[int, Trader]], names: Mapping[str, str]) -> str:
@@ -602,6 +614,8 @@ def trader_to_dict(position: int, trader: Trader, names: Mapping[str, str]) -> D
         "losses": trader.losses,
         "winRate": number(trader.win_rate),
         "volume": float(from_micro(trader.volume)),
+        "buyVolume": float(from_micro(trader.buy)),
+        "sellVolume": float(from_micro(trader.sell)),
         "makerVolume": float(from_micro(trader.maker_volume)),
         "margin": number(trader.margin),
         "fees": float(from_micro(trader.fees)),
