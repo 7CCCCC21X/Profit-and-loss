@@ -116,6 +116,7 @@ python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出�
 | :-- | :-- |
 | `--port N` | 端口, 默认 8787 |
 | `--host ADDR` | 监听地址, 默认 `127.0.0.1`(只有本机能访问), 见下面的安全说明 |
+| `--public-url URL` | 放在反向代理(域名、HTTPS)后面时, 网页实际打开的地址, 例如 `https://board.example.com`; 可以写多次。见下面"部署到服务器" |
 | `--open` | 启动后自动用浏览器打开 |
 | `--backfill N` | 自动补拉今天往前 N 天还没缓存的轮次, 默认 1(今天和昨天); 0 只拉今天, -1 完全不自动拉 |
 | `--offline` | 只用缓存, 不请求接口(也就没有实时监控和订单簿, 对手方只能看以前查过的) |
@@ -127,11 +128,83 @@ python3 predict_web.py --export board.html --days 3   # 不启动服务, 导出�
 | `--export FILE` | 不启动服务, 导出离线快照; 配合 `--date`(最后一天)、`--days`(几天, 最多 14)、`--detail-top`、`--no-watchlist` |
 | `--series` | 市场系列, 默认 `btc-updown-5m` |
 
+### 部署到服务器
+
+看板就是一个 Python 进程, 部署时要填的只有这几项:
+
+| 项目 | 填什么 |
+| :-- | :-- |
+| 运行环境 | Python 3.9 及以上。没有第三方依赖, 安装命令、构建命令都留空; 它不是 WSGI 应用, 不能用 gunicorn、uwsgi 启动 |
+| 代码 | 整个仓库(三个 `.py` 和 `web/` 目录要放在一起) |
+| 启动命令 | 见下面三种方式; 端口默认 8787, 用 `--port` 改 |
+| 环境变量 | `PREDICT_API_KEY`(必填, 填在平台的环境变量里, 或者写进启动目录下的 `.env`); `PREDICT_TZ`(可选, 默认 `Asia/Shanghai`) |
+| 要保留的数据 | 缓存目录(默认是脚本旁边的 `cache/`, 每天约 17 MB)和观察列表 `watchlist.json`。容器、托管平台重新部署时会清空磁盘, 要挂一块持久化的盘, 再用环境变量 `PREDICT_CACHE_DIR=/data/cache` 和参数 `--watchlist /data/watchlist.json` 指过去 |
+| 访问地址 | 必须是域名(或 IP:端口)的根路径, 不能放在 `/board/` 这样的子路径下 |
+| 机器大小 | 最小的规格就够: 实测常驻内存 60 ~ 100 MB, 拉取数据时约 110 MB, 导出 3 天快照时峰值约 160 MB |
+
+**一、有域名和 HTTPS, 前面放 nginx / 宝塔 / Caddy 这类反向代理(推荐)**。看板只监听本机, 启动时告诉它网页实际的地址:
+
+```bash
+python3 predict_web.py --public-url https://board.example.com
+```
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_set_header Host $host;
+    auth_basic "board";                              # 访问密码 —— 看板自己没有登录
+    auth_basic_user_file /etc/nginx/board.htpasswd;
+}
+```
+
+密码文件这样生成(会提示输入密码): `printf '用户名:%s\n' "$(openssl passwd -apr1)" > board.htpasswd`。
+没写 `--public-url` 的话, 页面会显示"不接受这个 Host", 或者能打开但保存、拉取时提示"不接受来自其他网页的请求"。
+
+**二、按"启动命令 + 环境变量"部署的托管平台, 或者 Docker**。要监听所有地址; 托管平台把 8787 换成它分配的端口(通常写成 `--port $PORT`):
+
+```bash
+python3 predict_web.py --host 0.0.0.0 --port 8787
+```
+
+这类平台的入口一般会把域名原样转发过来, 不用写 `--public-url`(保存时如果提示"不接受来自其他网页的请求", 再把它加上)。
+**这样部署出来的网址谁都能打开**, 而看板没有登录 —— 要在平台或前面的网关上加访问控制。
+
+**三、不要域名, 只有自己用: SSH 隧道**。服务器上照常启动(默认只监听本机), 在自己电脑上执行下面这一行,
+然后打开 `http://127.0.0.1:8787/`。两边的端口要一样; 服务器不用对外开任何端口, 也不用另设密码。
+
+```bash
+ssh -N -L 8787:127.0.0.1:8787 用户名@服务器地址
+```
+
+要让它在服务器上常驻, 用 systemd(`/etc/systemd/system/predict-board.service`, 路径换成自己的):
+
+```ini
+[Unit]
+Description=Predict board
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/Profit-and-loss
+ExecStart=/usr/bin/python3 predict_web.py --public-url https://board.example.com
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+API Key 写在 `WorkingDirectory` 下的 `.env` 里(`chmod 600 .env`)。建议在 `[Service]` 里再加一行 `User=某个普通用户`,
+不用 root 跑(这个用户要能写 `cache/` 和 `watchlist.json`)。另外两点:
+
+- 页面只用普通的短请求(没有 WebSocket、长连接), 反向代理用默认的超时设置就行。
+- "是不是 API 用户"的自动查询在云服务器上多半会被 predict.fun 拒绝, 这时页面会改由浏览器去试, 还不行就手动导入(见上文)。
+
 ### 看板的安全说明
 
 - 看板默认只监听 `127.0.0.1`, 只有运行脚本的这台电脑能打开。**它没有登录功能**: 如果用 `--host 0.0.0.0`
-  对外开放, 同一网络里的任何人都能看到看板、修改观察列表、触发数据拉取(消耗你的接口额度)。
-  只建议在自己信任的网络里这样用; 想在手机上看, 更稳妥的做法是导出快照。
+  对外开放, 能连到这个端口的任何人(服务器有公网 IP 时就是所有人)都能看到看板、修改观察列表、触发数据拉取(消耗你的接口额度)。
+  只建议在自己信任的网络里这样用; 放到服务器上时在前面加访问控制(见上面"部署到服务器"); 想在手机上看, 更稳妥的做法是导出快照。
+- 修改类的请求(保存观察列表、拉取数据等)只接受看板自己的页面发来的: 浏览器带的来源必须和请求的 Host 是同一个地址,
+  或者是 `--public-url` 写明的地址。只监听本机时还会检查 Host, 别的网页没法借你的浏览器读到看板的数据。
 - API Key 只在运行脚本的这台电脑上使用, 不会发给浏览器, 快照文件里也没有。
 - 页面不加载任何外部资源, 断网也能看已经缓存的数据。地址昵称来自平台, 页面只把它们当纯文本显示。
 - 页面唯一会直接连接的外部地址是 `graphql.predict.fun`, 而且只在看板服务查 API 用户标记被拒绝之后才会去连

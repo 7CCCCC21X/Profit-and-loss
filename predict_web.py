@@ -1801,6 +1801,8 @@ PAGE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 's
             f"connect-src 'self' {GRAPHQL_ORIGIN}; "
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 STATIC_RE = re.compile(r"^/(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+\.(?:html|css|js|svg)$")
+HOSTNAME_RE = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$")
+PROXY_HINT = "看板放在反向代理后面时, 启动参数要加 --public-url 写上网页实际打开的地址"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -1861,19 +1863,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # -- 检查 --------------------------------------------------------------- #
     def check_host(self) -> None:
-        """只在本机监听时, Host 必须是本机地址 —— 防止恶意网页通过 DNS 重绑定读到这里的数据。"""
+        """只在本机监听时, Host 必须是本机地址(或 --public-url 写明的地址) —— 防止恶意网页通过 DNS 重绑定读到这里的数据。"""
         allowed = self.server.allowed_hosts  # type: ignore[attr-defined]
         if allowed is not None and (self.headers.get("Host") or "").lower() not in allowed:
-            raise Forbidden("不接受这个 Host")
+            raise Forbidden(f"不接受这个 Host({PROXY_HINT})")
+
+    def check_origin(self) -> None:
+        """浏览器给 POST 带的来源必须是看板自己的页面: 主机就是这次请求的 Host, 或者是 --public-url 写明的地址。
+        协议不限 —— 页面经过 HTTPS 反向代理打开时来源是 https 的, 而到这里的请求是 http。"""
+        origin = (self.headers.get("Origin") or "").lower()
+        if not origin:
+            return
+        host = (self.headers.get("Host") or "").lower()
+        if origin not in (f"http://{host}", f"https://{host}") \
+                and origin not in self.server.allowed_origins:  # type: ignore[attr-defined]
+            raise Forbidden(f"不接受来自其他网页的请求({PROXY_HINT})")
 
     def read_json(self) -> Any:
         """读 POST 的 JSON。必须是 application/json(别的网站的表单发不出这种请求), 来源也必须是本页面。"""
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             raise BadRequest("请求体必须是 application/json")
-        origin = self.headers.get("Origin")
-        if origin and origin.lower() not in (f"http://{(self.headers.get('Host') or '').lower()}",):
-            raise Forbidden("不接受来自其他网页的请求")
+        self.check_origin()
         if self.headers.get("Transfer-Encoding"):
             raise BadRequest("不支持分块传输的请求体")
         try:
@@ -2049,13 +2060,20 @@ class Server(http.server.ThreadingHTTPServer):
     # Windows 上打开这个选项会让两个程序同时占住同一个端口, 请求不知道会落到哪一个
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, address: Tuple[str, int], app: App) -> None:
+    def __init__(self, address: Tuple[str, int], app: App, public_urls: Sequence[str] = ()) -> None:
+        public = [public_origin(url) for url in public_urls]   # 写错了就直接报错, 不要先把端口占上
         super().__init__(address, Handler)
         self.app = app
         host, port = self.server_address[0], self.server_address[1]
         self.allowed_hosts: Optional[Set[str]] = None
         if is_loopback(str(host)):
             self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        # 放在反向代理后面时: 浏览器带来的来源是对外的地址, 代理转发过来的 Host 也可能是它
+        self.allowed_origins: Set[str] = set()
+        for origin, hosts in public:
+            self.allowed_origins.add(origin)
+            if self.allowed_hosts is not None:
+                self.allowed_hosts |= hosts
 
 
 def is_loopback(host: str) -> bool:
@@ -2065,6 +2083,40 @@ def is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+def public_origin(url: str) -> Tuple[str, Set[str]]:
+    """--public-url: 看板放在反向代理后面时, 网页实际打开的地址, 例如 https://board.example.com。
+
+    返回浏览器会带来的来源(Origin), 和反向代理可能转发过来的几种 Host 写法(带端口的、不带端口的)。
+    """
+    problem = ValueError(f"--public-url 应当像 https://board.example.com 这样, 只写到域名(和端口)为止"
+                         f" —— 看板只能放在根路径下: {url!r}")
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        scheme, host, port = parts.scheme.lower(), (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        raise problem from None
+    if scheme not in ("http", "https") or parts.username is not None or parts.password is not None \
+            or parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise problem
+    if not host.isascii():   # 中文域名: 浏览器发过来的是转写后的 xn-- 形式
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            raise problem from None
+    if ":" in host:
+        try:
+            host = f"[{ipaddress.IPv6Address(host).compressed}]"
+        except ValueError:
+            raise problem from None
+    elif not HOSTNAME_RE.match(host):
+        raise problem
+    default = 443 if scheme == "https" else 80
+    if port is None:
+        port = default
+    origin = f"{scheme}://{host}" + ("" if port == default else f":{port}")
+    return origin, {host, f"{host}:{port}"}
 
 
 # --------------------------------------------------------------------------- #
@@ -2077,8 +2129,10 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里), 只留在本机, 不会发给浏览器。",
     )
     parser.add_argument("--host", default=DEFAULT_HOST,
-                        help=f"监听地址, 默认 {DEFAULT_HOST}(只有本机能访问)。改成 0.0.0.0 会让局域网里的人都能打开")
+                        help=f"监听地址, 默认 {DEFAULT_HOST}(只有本机能访问)。改成 0.0.0.0 后, 能连到这个端口的人都能打开")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"端口, 默认 {DEFAULT_PORT}")
+    parser.add_argument("--public-url", action="append", metavar="URL",
+                        help="放在反向代理(域名、HTTPS)后面时, 网页实际打开的地址, 例如 https://board.example.com; 可以写多次")
     parser.add_argument("--open", action="store_true", help="启动后自动用浏览器打开")
     parser.add_argument("--tz", default=os.environ.get("PREDICT_TZ", pp.DEFAULT_TZ),
                         help=f"按哪个时区划分每一天, 默认 {pp.DEFAULT_TZ}; 也可写 UTC、UTC+8")
@@ -2170,7 +2224,7 @@ def run(args: argparse.Namespace) -> int:
         if args.export:
             return export_snapshot(args, app, log)
         try:
-            server = Server((args.host, args.port), app)
+            server = Server((args.host, args.port), app, args.public_url or ())
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
                 raise ValueError(f"端口 {args.port} 已经被占用(是不是已经开着一个看板?), 可以换一个: --port {args.port + 1}") from exc
@@ -2184,8 +2238,12 @@ def run(args: argparse.Namespace) -> int:
             log("[注意] 没有 API Key 或处于离线模式: 只能看已经缓存的日期, 没有实时监控")
         elif args.backfill >= 0:
             log("后台会自动补拉" + ("今天" if args.backfill == 0 else f"今天和之前 {args.backfill} 天") + "还没缓存的轮次")
+        if server.allowed_origins:
+            log("对外的地址(经反向代理): " + "、".join(f"{origin}/" for origin in sorted(server.allowed_origins)))
         if server.allowed_hosts is None:
-            log("[注意] 监听的不是本机地址: 同一网络里的人都能打开这个看板、修改观察列表、触发数据拉取")
+            log("[注意] 监听的不是本机地址: 能连到这个端口的人都能打开这个看板、修改观察列表、触发数据拉取")
+        if server.allowed_hosts is None or server.allowed_origins:
+            log("[注意] 看板自己没有登录: 对外开放前, 请在前面加一层访问控制(反向代理的密码、IP 白名单、VPN)")
         app.start()
         if args.open:
             import webbrowser

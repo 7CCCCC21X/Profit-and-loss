@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1221,25 +1222,30 @@ class HttpCase(WebCase):
         settle(self.cache, MIDNIGHT + 300, winner="Down")
         self.watch_path = os.path.join(self.folder, "watchlist.json")
         self.app = self.make_app()
-        self.server = pw.Server(("127.0.0.1", 0), self.app)
+        self.addCleanup(self.app.stop)
+        self.server = self.serve()
         self.port = self.server.server_address[1]
-        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+
+    def serve(self, host="127.0.0.1", public_urls=()):
+        server = pw.Server((host, 0), self.app, public_urls)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 5)
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
-        self.addCleanup(self.app.stop)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
 
     def make_app(self, client=None):
         self.graph = FakeGraph()                                   # 测试里绝不去连真的 predict.fun
         return pw.App(self.engine(), pw.Watchlist(self.watch_path), client, RATE, workers=2, auto_days=-1,
                       log=lambda message: None, flag_transport=self.graph)
 
-    def request(self, method, path, body=None, headers=None, host=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+    def request(self, method, path, body=None, headers=None, host=None, port=None):
+        port = port or self.port
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
-            connection.putheader("Host", host or f"127.0.0.1:{self.port}")
+            connection.putheader("Host", host or f"127.0.0.1:{port}")
             payload = None
             if body is not None:
                 payload = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
@@ -1373,7 +1379,10 @@ class HttpTests(HttpCase):
         refused = [
             ({"Content-Type": "text/plain"}, 400), ({"Content-Type": "application/x-www-form-urlencoded"}, 400), ({"Content-Type": ""}, 400),
             ({"Content-Type": "application/json", "Origin": "http://evil.example"}, 403),
-            ({"Content-Type": "application/json", "Origin": f"https://127.0.0.1:{self.port}"}, 403),
+            ({"Content-Type": "application/json", "Origin": "https://evil.example"}, 403),
+            ({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port + 1}"}, 403),
+            ({"Content-Type": "application/json", "Origin": f"http://localhost:{self.port}"}, 403),    # 和这次请求的 Host 不是同一个
+            ({"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}.evil.example"}, 403),
             ({"Content-Type": "application/json", "Origin": "null"}, 403),
         ]
         for headers, expected in refused:
@@ -1385,6 +1394,59 @@ class HttpTests(HttpCase):
         status, _, _ = self.request("POST", "/api/watchlist", body=b"x" * (pw.MAX_BODY + 1), headers={"Content-Type": "application/json"})
         self.assertEqual(status, 400)
         self.assertEqual(self.get_json("/api/watchlist"), {"items": items})        # 这些请求一个都没生效
+
+    def test_behind_an_https_proxy_that_passes_the_host_along(self):
+        """托管平台、带 Host 转发的反向代理: 页面是 https 的, 到看板的请求是 http, Host 是对外的域名。"""
+        port = self.serve("0.0.0.0").server_address[1]
+        items = [{"address": ME, "label": "", "note": "", "addedAt": 5}]
+        for host, origin in (("board.example", "https://board.example"), ("board.example:8443", "https://board.example:8443"),
+                             ("Board.Example", "https://board.example"), ("board.example", "http://board.example")):
+            saved = self.post_json("/api/watchlist", {"items": items}, headers={"Origin": origin}, host=host, port=port)
+            self.assertEqual(saved, {"items": items}, (host, origin))
+        self.assertEqual(self.request("GET", "/", host="board.example", port=port)[0], 200)
+        for host, origin in (("board.example", "https://evil.example"), ("board.example", "https://board.example:8443"),
+                             ("board.example", "https://board.example.evil.example"), ("board.example", "null")):
+            status, _, body = self.request("POST", "/api/watchlist", body={"items": []}, host=host, port=port,
+                                           headers={"Content-Type": "application/json", "Origin": origin})
+            self.assertEqual(status, 403, (host, origin))
+            self.assertIn("--public-url", json.loads(body)["error"])               # 提示里说了该怎么配
+        self.assertEqual(self.get_json("/api/watchlist"), {"items": items})
+
+    def test_public_url_names_the_address_the_page_is_opened_at(self):
+        """只监听本机、前面放反向代理: 用 --public-url 写明网页实际的地址。"""
+        local = f"127.0.0.1:{self.port}"
+        status, _, body = self.request("GET", "/", host="board.example")           # 没写的时候, 转发过来的域名不认
+        self.assertEqual(status, 403)
+        self.assertIn("--public-url", json.loads(body)["error"])
+        status, _, body = self.request("POST", "/api/watchlist", body={"items": []},   # 代理把 Host 换成了本机地址: 来源对不上
+                                       headers={"Content-Type": "application/json", "Origin": "https://board.example"})
+        self.assertEqual(status, 403)
+
+        server = self.serve(public_urls=["https://Board.Example/", "http://10.0.0.5:8080"])
+        port = server.server_address[1]
+        local = f"127.0.0.1:{port}"
+        self.assertEqual(server.allowed_origins, {"https://board.example", "http://10.0.0.5:8080"})
+        items = [{"address": ME, "label": "", "note": "", "addedAt": 5}]
+        accepted = [
+            ("board.example", "https://board.example"),       # 代理把原来的 Host 转发过来(nginx: proxy_set_header Host $host)
+            ("board.example:443", "https://board.example"),
+            (local, "https://board.example"),                 # 代理没有转发 Host(nginx 的默认行为)
+            ("10.0.0.5:8080", "http://10.0.0.5:8080"),
+            ("10.0.0.5", "http://10.0.0.5:8080"),             # $host 不带端口
+            (local, f"http://{local}"),                       # 在服务器本机直接打开, 照旧
+        ]
+        for host, origin in accepted:
+            self.assertEqual(self.request("GET", "/api/meta", host=host, port=port)[0], 200, host)
+            saved = self.post_json("/api/watchlist", {"items": items}, headers={"Origin": origin}, host=host, port=port)
+            self.assertEqual(saved, {"items": items}, (host, origin))
+        for host in ("evil.example", "board.example.evil.example", "board.example:8443", "10.0.0.6:8080"):
+            self.assertEqual(self.request("GET", "/api/meta", host=host, port=port)[0], 403, host)
+        for host, origin in ((local, "https://evil.example"), (local, "http://board.example"), ("board.example", "https://evil.example"),
+                             (local, "https://board.example:8443"), (local, "http://10.0.0.5"), (local, "null")):
+            status, _, _ = self.request("POST", "/api/watchlist", body={"items": []}, host=host, port=port,
+                                        headers={"Content-Type": "application/json", "Origin": origin})
+            self.assertEqual(status, 403, (host, origin))
+        self.assertEqual(self.get_json("/api/watchlist"), {"items": items})
 
     def test_refused_post_does_not_leave_its_body_on_the_connection(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -1805,6 +1867,46 @@ class CliTests(WebCase):
             server = pw.Server((host, 0), app)
             self.addCleanup(server.server_close)
             self.assertIsNone(server.allowed_hosts)                  # 对外监听时不限制 Host(启动时会提醒风险)
+
+    def test_public_url(self):
+        self.assertIsNone(self.args().public_url)
+        self.assertEqual(self.args("--public-url", "https://a.example", "--public-url", "https://b.example").public_url,
+                         ["https://a.example", "https://b.example"])
+        good = {
+            "https://board.example": ("https://board.example", {"board.example", "board.example:443"}),
+            " HTTPS://Board.Example:443/ ": ("https://board.example", {"board.example", "board.example:443"}),
+            "http://board.example": ("http://board.example", {"board.example", "board.example:80"}),
+            "https://board.example:8443": ("https://board.example:8443", {"board.example", "board.example:8443"}),
+            "http://10.0.0.5:8787/": ("http://10.0.0.5:8787", {"10.0.0.5", "10.0.0.5:8787"}),
+            "http://[2001:DB8:0:0::1]:9000": ("http://[2001:db8::1]:9000", {"[2001:db8::1]", "[2001:db8::1]:9000"}),
+            "https://例子.测试": ("https://xn--fsqu00a.xn--0zwm56d", {"xn--fsqu00a.xn--0zwm56d", "xn--fsqu00a.xn--0zwm56d:443"}),
+        }
+        for url, expected in good.items():
+            self.assertEqual(pw.public_origin(url), expected, url)
+        bad = ["", "board.example", "//board.example", "ftp://board.example", "javascript:alert(1)", "https://",
+               "https://board.example/predict",          # 看板只能放在根路径下
+               "https://board.example/?a=1", "https://board.example/#x", "https://user:secret@board.example",
+               "https://board.example:99999", "https://board.example:port", "https://*.example", "https://a b.example",
+               "https://[::1", "https://[nope]"]
+        for url in bad:
+            with self.assertRaises(ValueError, msg=url):
+                pw.public_origin(url)
+
+        app = pw.App(self.engine(), pw.Watchlist(None))
+        with socket.socket() as probe:                   # 地址写错时不应该先把端口占上
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with self.assertRaises(ValueError) as caught:
+            pw.Server(("127.0.0.1", port), app, ["https://board.example/predict"])
+        self.assertIn("--public-url", str(caught.exception))
+        server = pw.Server(("127.0.0.1", port), app, ["https://board.example"])
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.allowed_hosts, {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}",
+                                                "board.example", "board.example:443"})
+        outside = pw.Server(("0.0.0.0", 0), app, ["https://board.example"])
+        self.addCleanup(outside.server_close)
+        self.assertIsNone(outside.allowed_hosts)
+        self.assertEqual(outside.allowed_origins, {"https://board.example"})
 
     def test_app_from_arguments(self):
         api = FakeApi(interval=300, rebate_bps=2500)
