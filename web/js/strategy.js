@@ -268,7 +268,8 @@
       ui.kpi('进场 / 胜率', fmt.int(data.entries) + ' 次 · ' + fmt.pct(data.winRate, 1), '平均买入价 ' + fmt.price(data.avgPrice, 3)),
       ui.kpi('单笔平均', signed(data.mean), data.stdErr != null ? '± ' + fmt.num(data.stdErr, 2) + ' (标准误)' : '只有一笔', { tone: ui.tone(data.mean) }),
       ui.kpi('最大回撤', fmt.num(data.maxDrawdown, 2), '最好 ' + signed(data.best) + ' · 最差 ' + signed(data.worst)),
-      ui.kpi('前半段 / 后半段', signed(data.firstHalf) + ' / ' + signed(data.secondHalf), '按时间先后对半分'))));
+      ui.kpi('前半段盈亏', signed(data.firstHalf), '后半段 ' + signed(data.secondHalf),
+        { tone: ui.tone(data.firstHalf), title: '把交易按时间先后对半分, 两段各自的盈亏。只有一段赚钱的策略, 多半靠的是运气' }))));
     box.appendChild(h('p', { class: 'note card-body' }, data.rounds + ' 轮有录制: ' + data.noSignal + ' 轮没出现信号, ' + data.unfilled + ' 轮有信号但没成交, ' + data.unresolved + ' 轮还没结算。' +
       (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '')));
 
