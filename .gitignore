@@ -1,0 +1,13 @@
+# 密钥与本地配置
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 导出的统计结果
+*.csv
+
+.DS_Store
