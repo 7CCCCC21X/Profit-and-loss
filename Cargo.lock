@@ -703,6 +703,7 @@ dependencies = [
  "flate2",
  "indexmap",
  "jiff",
+ "memchr",
  "num-bigint",
  "num-integer",
  "num-traits",

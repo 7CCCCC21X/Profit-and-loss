@@ -618,7 +618,8 @@ pub struct Ledger {
     seen_activity: HashSet<String>,
 }
 
-fn event_key(parts: &[&Value]) -> String {
+/// 认出同一条事件用的键(翻页、重复拉取时同一条事件可能出现两次)。
+pub fn event_key(parts: &[&Value]) -> String {
     let mut key = String::new();
     for part in parts {
         key.push_str(&part.to_string());

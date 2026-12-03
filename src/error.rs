@@ -10,6 +10,8 @@ pub enum Error {
     Usage(String),
     /// 接口报错, 或者重试后仍然请求失败。退出码 1
     Api(ApiError),
+    /// 被中止了(用户按了 Ctrl-C, 或者程序要退出)。里面是当时在做的事。退出码 130
+    Cancelled(String),
 }
 
 pub type Res<T> = Result<T, Error>;
@@ -24,6 +26,7 @@ impl Error {
         match self {
             Error::Usage(message) => format!("错误: {message}"),
             Error::Api(err) => format!("接口错误: {err}"),
+            Error::Cancelled(_) => "已中断(已算完的轮次都存进缓存了, 重新运行会接着拉)".to_string(),
         }
     }
 
@@ -31,6 +34,7 @@ impl Error {
         match self {
             Error::Usage(_) => 2,
             Error::Api(_) => 1,
+            Error::Cancelled(_) => 130,
         }
     }
 }
@@ -40,6 +44,7 @@ impl fmt::Display for Error {
         match self {
             Error::Usage(message) => f.write_str(message),
             Error::Api(err) => f.write_str(&err.message),
+            Error::Cancelled(what) => write!(f, "已中断: {what}"),
         }
     }
 }

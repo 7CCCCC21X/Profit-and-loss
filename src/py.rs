@@ -409,6 +409,87 @@ pub fn int_of(value: &Value) -> Option<i64> {
     }
 }
 
+/// Python 的 `float(文字)`: 两头的空白不算, 认 `1e5`、`.5`、`inf`、`nan` 这些写法, 数字之间可以夹下划线。
+pub fn parse_float(text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(|ch: char| ch.is_whitespace()) {
+        return None;
+    }
+    if !text.contains('_') {
+        return text.parse().ok();
+    }
+    let bytes = text.as_bytes();
+    let between_digits = |position: usize| {
+        position > 0
+            && position + 1 < bytes.len()
+            && bytes[position - 1].is_ascii_digit()
+            && bytes[position + 1].is_ascii_digit()
+    };
+    if !(0..bytes.len()).all(|position| bytes[position] != b'_' || between_digits(position)) {
+        return None;
+    }
+    text.replace('_', "").parse().ok()
+}
+
+/// Python 的 `float(值)`: 数字原样, 布尔值是 1 / 0, 字符串按数字读; 其余(包括 null)读不出来。
+pub fn float_of(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
+        Value::String(text) => parse_float(text),
+        _ => None,
+    }
+}
+
+/// Python 的 `a == b`(接口返回的两个值): 数字按大小比(1 和 1.0 相等, true 和 1 相等), 其余要类型和内容都一样。
+pub fn equal(a: &Value, b: &Value) -> bool {
+    fn number(value: &Value) -> Option<(Option<i128>, f64)> {
+        match value {
+            Value::Bool(flag) => Some((Some(i128::from(*flag)), f64::from(u8::from(*flag)))),
+            Value::Number(number) => {
+                let whole = number.as_i64().map(i128::from).or_else(|| number.as_u64().map(i128::from));
+                Some((whole, number.as_f64().unwrap_or(f64::NAN)))
+            }
+            _ => None,
+        }
+    }
+    match (number(a), number(b)) {
+        (Some((Some(left), _)), Some((Some(right), _))) => return left == right,
+        (Some((_, left)), Some((_, right))) => return left == right,
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::String(left), Value::String(right)) => left == right,
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(left, right)| equal(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| equal(value, other)))
+        }
+        _ => false,
+    }
+}
+
+/// Python 的 `f"{n:,}"`: 整数每三位加一个逗号。
+pub fn group_int(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let lead = digits.len() % 3;
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if value < 0 {
+        out.push('-');
+    }
+    for (position, ch) in digits.chars().enumerate() {
+        if position > 0 && position % 3 == lead {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// 对齐输出一张表, 最后一行不带换行。`rows` 里的 `None` 是一条分隔线; `left` 里列出左对齐的列, 其余右对齐。
 pub fn render_table(headers: &[&str], rows: &[Option<Vec<String>>], left: &[usize]) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|cell| display_width(cell)).collect();

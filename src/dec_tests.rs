@@ -64,13 +64,40 @@ fn every_operation_matches_python_decimal() {
     assert_eq!(check_vectors(include_str!("testdata/dec_vectors.tsv")), 1500);
 }
 
-/// 想多核对一些时: 用 Python 另外生成一份大的对照数据, 把路径放进 DEC_VECTORS 再跑这个测试。
+/// 后台线程用的 28 位精度下也一样(对照数据是 Python 在 28 位精度下算的)。
+#[test]
+fn every_operation_matches_python_decimal_at_28_digits() {
+    let checked = with_precision(THREAD_PREC, || check_vectors(include_str!("testdata/dec_vectors_28.tsv")));
+    assert_eq!(checked, 1200);
+}
+
+/// 想多核对一些时: 用 Python 另外生成一份大的对照数据, 把路径放进 DEC_VECTORS(60 位)或
+/// DEC_VECTORS_28(28 位)再跑这个测试。
 #[test]
 fn extra_vectors_from_a_file_if_given() {
-    if let Some(path) = std::env::var_os("DEC_VECTORS") {
-        let text = std::fs::read_to_string(&path).expect("读不了 DEC_VECTORS 指向的文件");
-        assert!(check_vectors(&text) > 0);
+    for (variable, digits) in [("DEC_VECTORS", PREC), ("DEC_VECTORS_28", THREAD_PREC)] {
+        if let Some(path) = std::env::var_os(variable) {
+            let text = std::fs::read_to_string(&path).expect("读不了对照数据文件");
+            assert!(with_precision(digits, || check_vectors(&text)) > 0);
+        }
     }
+}
+
+#[test]
+fn precision_belongs_to_the_thread_and_is_restored() {
+    assert_eq!(precision(), PREC);
+    let third = with_precision(THREAD_PREC, || {
+        assert_eq!(precision(), THREAD_PREC);
+        s(dec("1") / dec("3"))
+    });
+    assert_eq!(third, format!("0.{}", "3".repeat(28)));
+    assert_eq!(precision(), PREC);
+    // 别的线程不受影响: 各有各的设置, 新线程从 60 位开始
+    set_precision(THREAD_PREC);
+    let other = std::thread::spawn(|| (precision(), s(dec("2") / dec("3")))).join().unwrap();
+    assert_eq!(other, (PREC, format!("0.{}7", "6".repeat(59))));
+    assert_eq!(s(dec("2") / dec("3")), format!("0.{}7", "6".repeat(27)));
+    set_precision(PREC);
 }
 
 #[test]

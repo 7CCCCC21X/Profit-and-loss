@@ -1,128 +1,7 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use serde_json::json;
 
 use super::*;
-use crate::dec::Rounding;
-
-const ME: &str = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-const ME2: &str = "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
-const OTHER: &str = "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-const OTHER2: &str = "0xd4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
-const SERIES: &str = "btc-updown-5m";
-/// 2026-12-02 16:00:00 UTC = 北京时间 12 月 3 日 00:00
-const MIDNIGHT: i64 = 1_796_227_200;
-const UP: i64 = 1;
-const DOWN: i64 = 2;
-
-static COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn serial() -> u64 {
-    COUNTER.fetch_add(1, Ordering::Relaxed)
-}
-
-fn d(text: &str) -> Dec {
-    Dec::parse(text).unwrap_or_else(|| panic!("写法不对: {text}"))
-}
-
-/// 十进制数 -> 18 位小数的整数串(多出来的小数截掉)。
-fn wei(value: &Dec) -> String {
-    let scaled = value * Dec::pow10(18);
-    let mut whole = scaled.quantize(0, Rounding::HalfEven);
-    if whole > scaled {
-        whole -= Dec::one();
-    }
-    whole.to_string()
-}
-
-#[derive(Clone, Copy)]
-struct MarketSpec {
-    id: i64,
-    start: i64,
-    winner: Option<&'static str>,
-    series: &'static str,
-    status: Option<&'static str>,
-}
-
-fn spec() -> MarketSpec {
-    MarketSpec { id: 1001, start: MIDNIGHT, winner: None, series: SERIES, status: None }
-}
-
-fn won(winner: &'static str) -> MarketSpec {
-    MarketSpec { winner: Some(winner), ..spec() }
-}
-
-/// `winner`: None(未结算) / "Up" / "Down" / "tie"。
-fn market(spec: MarketSpec) -> Value {
-    let states = match spec.winner {
-        None => (None, None),
-        Some("Up") => (Some("WON"), Some("LOST")),
-        Some("Down") => (Some("LOST"), Some("WON")),
-        _ => (Some("WON"), Some("WON")),
-    };
-    json!({
-        "id": spec.id,
-        "title": "BTC Up or Down",
-        "status": spec.status.unwrap_or(if spec.winner.is_some() { "RESOLVED" } else { "REGISTERED" }),
-        "categorySlug": format!("{}-{}", spec.series, spec.start),
-        "seriesSlug": spec.series,
-        "feeRateBps": 200,
-        "outcomes": [
-            {"name": "Up", "indexSet": UP, "status": states.0},
-            {"name": "Down", "indexSet": DOWN, "status": states.1},
-        ],
-        "variantData": {"startPrice": 100000.5, "endPrice": 100100.5},
-        "description": "接口里还有很多用不到的字段",
-    })
-}
-
-fn leg(signer: &str, side: &str, outcome: i64, amount: &str, price: &str, fee: &Dec) -> Value {
-    json!({
-        "quoteType": if side == "buy" { "Bid" } else { "Ask" },
-        "amount": wei(&d(amount)),
-        "price": wei(&d(price)),
-        "outcome": {"name": if outcome == UP { "Up" } else { "Down" }, "indexSet": outcome, "status": null},
-        "signer": signer,
-        "hash": format!("0xhash{}", serial()),
-        "fee": {"amount": wei(fee), "type": if side == "buy" { "SHARES" } else { "COLLATERAL" }},
-    })
-}
-
-fn free(signer: &str, side: &str, outcome: i64, amount: &str, price: &str) -> Value {
-    leg(signer, side, outcome, amount, price, &Dec::zero())
-}
-
-fn make_match(market: Value, taker: Value, makers: Vec<Value>) -> Value {
-    let number = serial();
-    json!({
-        "market": market,
-        "amountFilled": taker["amount"],
-        "priceExecuted": taker["price"],
-        "taker": taker,
-        "makers": makers,
-        "transactionHash": format!("0xtx{number}"),
-        "settlementId": number.to_string(),
-        "executedAt": "2026-12-02T16:01:00.000Z",
-    })
-}
-
-fn make_activity(name: &str, market: Value, amount: &str) -> Value {
-    json!({
-        "name": name,
-        "createdAt": "2026-12-02T16:02:00.000Z",
-        "transactionHash": format!("0xact{}", serial()),
-        "amountFilled": wei(&d(amount)),
-        "market": market,
-        "outcome": null,
-    })
-}
-
-/// 吃单买入: 手续费 2% 以份额扣, 对手是同方向的卖单。
-fn taker_buy(market: Value, signer: &str, outcome: i64, amount: &str, price: &str) -> Value {
-    let price_d = d(price);
-    let fee = d("0.02") * price_d.clone().min(Dec::one() - &price_d) * d(amount) / &price_d;
-    make_match(market, leg(signer, "buy", outcome, amount, price, &fee), vec![free(OTHER, "sell", outcome, amount, price)])
-}
+use crate::fixtures::*;
 
 fn ledger_of(addresses: &[&str], rebate_bps: i64) -> Ledger {
     Ledger::new(addresses, &[SERIES], &HashMap::from([(SERIES.to_string(), rebate_bps)]))
@@ -138,10 +17,6 @@ fn share(round: &RoundPnl, index: i64) -> Dec {
 
 fn close(left: &Dec, right: &Dec) -> bool {
     (left - right).abs() < d("0.000000000000001")
-}
-
-fn shanghai() -> Zone {
-    clock::resolve_zone("Asia/Shanghai").unwrap()
 }
 
 #[test]

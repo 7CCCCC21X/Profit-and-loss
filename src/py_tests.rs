@@ -187,3 +187,49 @@ fn chinese_and_fullwidth_characters_take_two_columns() {
     assert_eq!(display_width("한글"), 4);
     assert!(!is_wide('─'));
 }
+
+#[test]
+fn floats_are_read_like_python_float() {
+    assert_eq!(parse_float(" 56909.465 "), Some(56909.465));
+    assert_eq!(parse_float("1e3"), Some(1000.0));
+    assert_eq!(parse_float(".5"), Some(0.5));
+    assert_eq!(parse_float("-1."), Some(-1.0));
+    assert_eq!(parse_float("1_000.5"), Some(1000.5));
+    assert_eq!(parse_float("inf"), Some(f64::INFINITY));
+    assert!(parse_float("NaN").is_some_and(f64::is_nan));
+    for junk in ["", "  ", "abc", "1,5", "0x10", "1 2", "_1", "1_", "1__0", "1_.5", "1e"] {
+        assert_eq!(parse_float(junk), None, "{junk:?}");
+    }
+    assert_eq!(float_of(&json!(3)), Some(3.0));
+    assert_eq!(float_of(&json!("2.5")), Some(2.5));
+    assert_eq!(float_of(&json!(true)), Some(1.0));
+    assert_eq!(float_of(&json!(null)), None);
+    assert_eq!(float_of(&json!([1])), None);
+}
+
+#[test]
+fn values_compare_like_python() {
+    assert!(equal(&json!(1), &json!(1.0)));
+    assert!(equal(&json!(true), &json!(1)));
+    assert!(equal(&json!(7), &json!(7)));
+    assert!(!equal(&json!(7), &json!(8)));
+    assert!(!equal(&json!("7"), &json!(7)));
+    assert!(!equal(&json!(null), &json!(0)));
+    assert!(equal(&json!(null), &json!(null)));
+    assert!(equal(&json!("a"), &json!("a")));
+    assert!(equal(&json!([1, "x"]), &json!([1.0, "x"])));
+    assert!(equal(&json!({"a": 1, "b": 2}), &json!({"b": 2, "a": 1})));
+    assert!(!equal(&json!({"a": 1}), &json!({"a": 1, "b": 2})));
+    assert!(equal(&json!(9007199254740993u64), &json!(9007199254740993u64)));
+    assert!(!equal(&json!(9007199254740993u64), &json!(9007199254740992u64)));
+}
+
+#[test]
+fn integers_get_thousands_separators() {
+    assert_eq!(group_int(0), "0");
+    assert_eq!(group_int(999), "999");
+    assert_eq!(group_int(1000), "1,000");
+    assert_eq!(group_int(1234567), "1,234,567");
+    assert_eq!(group_int(-1234), "-1,234");
+    assert_eq!(group_int(100000), "100,000");
+}

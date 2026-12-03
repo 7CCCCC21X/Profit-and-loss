@@ -5,12 +5,13 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::api::{self, ApiError, USER_AGENT};
-use crate::py::{text_of, truthy};
+use crate::py::{parse_float, text_of, truthy};
 
 /// /orders/matches 与 /account/{address}/activity 的单页上限
 pub const PAGE_SIZE: usize = 150;
@@ -50,6 +51,11 @@ impl Query {
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.0.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+    }
+
+    /// 全部参数, 按加入的顺序。
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.0
     }
 
     /// 拼成 `a=1&b=x+y` 这样的查询串: 字母、数字和 `_.-~` 原样, 空格写成 `+`, 其余按 UTF-8 逐字节写成 %XX。
@@ -142,6 +148,101 @@ impl Http for UreqHttp {
             .read_to_vec()
             .map_err(|err| format!("响应没读完: {err}"))?;
         Ok(HttpReply { status, headers, body })
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// 限流: 多个线程共用一份额度
+// --------------------------------------------------------------------------- //
+type Clock = Box<dyn Fn() -> f64 + Send + Sync>;
+
+/// 按响应头里的剩余额度控制请求节奏。
+///
+/// Predict 的限流是固定窗口(每分钟 N 次), 成交接口和其他接口各算各的额度。额度快用完时,
+/// 让所有线程一起等到下一个窗口, 而不是各自撞上 429 再重试。
+pub struct Throttle {
+    /// 留出的余量, 应不小于同时在途的请求数
+    reserve: f64,
+    clock: Clock,
+    sleep: Sleep,
+    /// 两份额度各自要等到什么时候: [成交接口, 其他接口]
+    resume: Mutex<[f64; 2]>,
+}
+
+/// 进程启动以来过了多少秒(只用来算间隔)。
+fn monotonic() -> f64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
+}
+
+fn real_sleep(seconds: f64) {
+    if seconds.is_finite() && seconds > 0.0 {
+        std::thread::sleep(Duration::from_secs_f64(seconds.min(3600.0)));
+    }
+}
+
+impl Throttle {
+    pub fn new(reserve: i64) -> Throttle {
+        Throttle { reserve: reserve as f64, clock: Box::new(monotonic), sleep: Box::new(real_sleep), resume: Mutex::new([0.0; 2]) }
+    }
+
+    /// 换掉时钟和"等待"的做法(测试用)。
+    pub fn with_clock(
+        mut self,
+        clock: impl Fn() -> f64 + Send + Sync + 'static,
+        sleep: impl Fn(f64) + Send + Sync + 'static,
+    ) -> Throttle {
+        self.clock = Box::new(clock);
+        self.sleep = Box::new(sleep);
+        self
+    }
+
+    /// 这个网址算哪一份额度: 0 = 成交接口, 1 = 其他。
+    pub fn bucket(url: &str) -> usize {
+        usize::from(!url.contains("/v1/orders"))
+    }
+
+    /// 发请求之前: 这份额度还在等下一个窗口的话, 先等。
+    pub fn before(&self, url: &str) {
+        let bucket = Throttle::bucket(url);
+        loop {
+            let delay = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket] - (self.clock)();
+            if delay <= 0.0 || delay.is_nan() {
+                return;
+            }
+            (self.sleep)(delay);
+        }
+    }
+
+    /// 收到回答之后: 额度见底(或者已经被限流)就记下要等到什么时候。
+    pub fn after(&self, url: &str, reply: &HttpReply) {
+        let number = |name: &str| reply.header(name).and_then(parse_float);
+        // 下面两个取大取小和 Python 的 max / min 一样: 后一个数明确更大(更小)才换成它
+        let larger = |a: f64, b: f64| if b > a { b } else { a };
+        let smaller = |a: f64, b: f64| if b < a { b } else { a };
+        let remaining = number("ratelimit-remaining");
+        if reply.status != 429 && remaining.is_none_or(|remaining| remaining > self.reserve) {
+            return;
+        }
+        let wait = smaller(larger(number("ratelimit-reset").unwrap_or(5.0), 0.0), 60.0) + 0.5;
+        let bucket = Throttle::bucket(url);
+        let mut resume = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        resume[bucket] = larger(resume[bucket], (self.clock)() + wait);
+    }
+}
+
+/// 套了限流的传输层: 多个线程共用同一个 [`Throttle`]。
+pub struct Throttled<H: Http> {
+    pub inner: H,
+    pub throttle: Arc<Throttle>,
+}
+
+impl<H: Http> Http for Throttled<H> {
+    fn get(&self, url: &str, headers: &[(&str, String)], timeout: f64) -> Result<HttpReply, String> {
+        self.throttle.before(url);
+        let reply = self.inner.get(url, headers, timeout)?;
+        self.throttle.after(url, &reply);
+        Ok(reply)
     }
 }
 
@@ -440,18 +541,23 @@ pub fn get_maker_rebate_bps(api: &dyn Api, series_slug: &str) -> Result<Option<i
         let Some(first) = payload["data"].as_array().and_then(|rounds| rounds.first()) else {
             continue;
         };
-        let rates = first["tags"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let best = rates
-            .iter()
-            .map(|tag| match &tag["makerRebateBps"] {
-                Value::Number(number) => number.as_f64().unwrap_or(0.0),
-                Value::String(text) => text.trim().parse::<f64>().unwrap_or(0.0),
-                _ => 0.0,
-            })
-            .fold(None, |best: Option<f64>, rate| Some(best.map_or(rate, |best| best.max(rate))));
-        return Ok(Some(best.map_or(0, |rate| rate.trunc() as i64)));
+        return Ok(Some(round_rebate_bps(first)));
     }
     Ok(None)
+}
+
+/// 一轮(接口里的一个分类)的挂单返佣比例: 它的标签里 makerRebateBps 最大的那个, 没有就是 0。
+pub fn round_rebate_bps(round: &Value) -> i64 {
+    let rates = round["tags"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let best = rates
+        .iter()
+        .map(|tag| match &tag["makerRebateBps"] {
+            Value::Number(number) => number.as_f64().unwrap_or(0.0),
+            Value::String(text) => text.trim().parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        })
+        .fold(None, |best: Option<f64>, rate| Some(best.map_or(rate, |best| best.max(rate))));
+    best.map_or(0, |rate| rate.trunc() as i64)
 }
 
 /// 某地址在指定市场里的当前持仓(含已判负的方向)。一次最多查 100 个市场。

@@ -1,0 +1,903 @@
+//! 一轮的账: 把一轮的全部成交拆到每个地址头上, 算出各自的盈亏和交易方式; 以及一个地址和每个对手的往来。
+//!
+//! 记账逻辑与 `ledger.rs`(账户盈亏)完全相同, 只是这里对事件里的每一个地址都记。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
+
+use indexmap::IndexMap;
+use serde_json::{Map, Value};
+
+use crate::client::{paginate, Api, Query, PAGE_SIZE};
+use crate::clock;
+use crate::dec::{Dec, Rounding};
+use crate::error::{Error, Res};
+use crate::ledger::{
+    event_key, fee_token, from_wei, maker_rebates, outcome_payouts, taker_fill_price, taker_notional, Market, Role, RoundPnl,
+};
+use crate::py::{equal, float_of, int_of, repr, repr_str, round_int, round_places, text_of, text_or_empty, truthy};
+
+/// 计算方法或存储格式变了就加 1, 旧缓存会自动重算
+pub const CACHE_VERSION: i64 = 3;
+/// 买入金额按入场时间分成几段: 开盘前 + 把一轮均分成 5 段(5 分钟市场就是每分钟一段)
+pub const PHASES: usize = 6;
+/// 每一轮的价格走势分成几格: 开盘前 + 把一轮均分成 10 格(5 分钟市场就是每 30 秒一格)
+pub const PATH_BUCKETS: usize = 11;
+
+/// 缓存里每个地址在一轮中的数据, 顺序即存储顺序。金额、份额都是百万分之一的整数。
+/// a / b 是这一轮的两个方向(按 indexSet 从小到大, 涨跌市场里 a = Up, b = Down)。
+pub const FIELDS: [&str; 21] = [
+    "pnl", "maker_volume", "fees", "rebates", "fills",
+    "buy_a", "buy_shares_a", "sell_a", "sell_shares_a", // 方向 a: 买入金额/份额, 卖出金额/份额
+    "buy_b", "buy_shares_b", "sell_b", "sell_shares_b", // 方向 b
+    "t_first", "t_last", // 首笔、末笔成交距开盘的秒数(开盘前为负)
+    "buy_pre", "buy_p1", "buy_p2", "buy_p3", "buy_p4", "buy_p5", // 各时间段的买入金额
+];
+
+/// [`FIELDS`] 里各项的位置。
+pub mod f {
+    pub const PNL: usize = 0;
+    pub const MAKER_VOLUME: usize = 1;
+    pub const FEES: usize = 2;
+    pub const REBATES: usize = 3;
+    pub const FILLS: usize = 4;
+    pub const BUY_A: usize = 5;
+    pub const BUY_SHARES_A: usize = 6;
+    pub const SELL_A: usize = 7;
+    pub const SELL_SHARES_A: usize = 8;
+    pub const BUY_B: usize = 9;
+    pub const BUY_SHARES_B: usize = 10;
+    pub const SELL_B: usize = 11;
+    pub const SELL_SHARES_B: usize = 12;
+    pub const T_FIRST: usize = 13;
+    pub const T_LAST: usize = 14;
+    pub const BUY_PRE: usize = 15;
+    pub const BUY_P5: usize = 20;
+}
+
+/// 一个地址在若干轮里的合计(排行榜的一行)。前 7 个是按轮次数出来的, 后面的直接把 [`FIELDS`] 里
+/// 同名的两段(挂单成交额 ~ 各方向买卖, 各时间段买入金额)逐项相加。
+pub const SUM_FIELDS: [&str; 25] = [
+    "pnl", "rounds", "wins", "losses",
+    "gain", // 盈利轮次的盈利合计(亏损合计 = gain - pnl), 用来算盈亏比
+    "dir_rounds", "dir_wins", // 有净方向且分出涨跌的轮数, 其中净方向押对的轮数
+    "maker_volume", "fees", "rebates", "fills",
+    "buy_a", "buy_shares_a", "sell_a", "sell_shares_a",
+    "buy_b", "buy_shares_b", "sell_b", "sell_shares_b",
+    "buy_pre", "buy_p1", "buy_p2", "buy_p3", "buy_p4", "buy_p5",
+];
+
+/// [`SUM_FIELDS`] 里各项的位置。
+pub mod s {
+    pub const PNL: usize = 0;
+    pub const ROUNDS: usize = 1;
+    pub const WINS: usize = 2;
+    pub const LOSSES: usize = 3;
+    pub const GAIN: usize = 4;
+    pub const DIR_ROUNDS: usize = 5;
+    pub const DIR_WINS: usize = 6;
+    pub const MAKER_VOLUME: usize = 7;
+    pub const FEES: usize = 8;
+    pub const REBATES: usize = 9;
+    pub const FILLS: usize = 10;
+    pub const BUY_A: usize = 11;
+    pub const BUY_SHARES_A: usize = 12;
+    pub const SELL_A: usize = 13;
+    pub const SELL_SHARES_A: usize = 14;
+    pub const BUY_B: usize = 15;
+    pub const BUY_SHARES_B: usize = 16;
+    pub const SELL_B: usize = 17;
+    pub const SELL_SHARES_B: usize = 18;
+    pub const BUY_PRE: usize = 19;
+    pub const BUY_P5: usize = 24;
+}
+
+/// FIELDS 里要逐项加进合计的两段, 以及它们在 SUM_FIELDS 里的位置
+const BODY: std::ops::Range<usize> = f::MAKER_VOLUME..f::SELL_SHARES_B + 1;
+const TAIL: std::ops::Range<usize> = f::BUY_PRE..f::BUY_P5 + 1;
+const SUM_BODY: std::ops::Range<usize> = s::MAKER_VOLUME..s::SELL_SHARES_B + 1;
+const SUM_TAIL: std::ops::Range<usize> = s::BUY_PRE..s::BUY_P5 + 1;
+
+static MICRO: LazyLock<Dec> = LazyLock::new(|| Dec::from(1_000_000));
+
+/// 金额(USDT 或份额) -> 缓存里的整数: 百万分之一, 四舍六入五成双。
+pub fn micro(value: &Dec) -> Res<i64> {
+    (value * &*MICRO)
+        .to_integral(Rounding::HalfEven)
+        .to_i64()
+        .ok_or_else(|| Error::usage(format!("数额超出了能表示的范围: {value}")))
+}
+
+pub fn from_micro(value: i64) -> Dec {
+    Dec::from(value) / &*MICRO
+}
+
+/// 一条 FIELDS 记录里的买入额。
+pub fn record_buy(values: &[i64]) -> i64 {
+    values[f::BUY_A] + values[f::BUY_B]
+}
+
+pub fn record_sell(values: &[i64]) -> i64 {
+    values[f::SELL_A] + values[f::SELL_B]
+}
+
+/// 成交额 = 买入额 + 卖出额。
+pub fn record_volume(values: &[i64]) -> i64 {
+    record_buy(values) + record_sell(values)
+}
+
+/// 一条 FIELDS 记录的净方向: 正数 = 净买入方向 a(Up), 负数 = 方向 b(Down), 0 = 两边一样多。
+///
+/// 拆分得到的份额不在成交里, 所以拆分后卖出 Up 的做市地址这里是负数 —— 实际上也确实相当于看跌。
+pub fn exposure(values: &[i64]) -> i64 {
+    (values[f::BUY_SHARES_A] - values[f::SELL_SHARES_A]) - (values[f::BUY_SHARES_B] - values[f::SELL_SHARES_B])
+}
+
+/// 把一个地址一轮的 FIELDS 记录累加进它的 SUM_FIELDS 合计。`win` 是这一轮的结果(0 = a 胜, 1 = b 胜)。
+///
+/// `total` 可以比 SUM_FIELDS 长, 多出来的位置留给调用方自己用。
+pub fn add_record(total: &mut [i64], values: &[i64], win: Option<i64>) {
+    let pnl = values[f::PNL];
+    total[s::PNL] += pnl;
+    total[s::ROUNDS] += 1;
+    if pnl > 0 {
+        total[s::WINS] += 1;
+        total[s::GAIN] += pnl;
+    } else if pnl < 0 {
+        total[s::LOSSES] += 1;
+    }
+    if let Some(win @ (0 | 1)) = win {
+        let lean = exposure(values);
+        if lean != 0 {
+            total[s::DIR_ROUNDS] += 1;
+            if (lean > 0) == (win == 0) {
+                total[s::DIR_WINS] += 1;
+            }
+        }
+    }
+    for (slot, value) in total[SUM_BODY].iter_mut().zip(&values[BODY]) {
+        *slot += value;
+    }
+    for (slot, value) in total[SUM_TAIL].iter_mut().zip(&values[TAIL]) {
+        *slot += value;
+    }
+}
+
+/// 把另一份 SUM_FIELDS 合计(比如另一天的)加进来。
+pub fn merge_totals(total: &mut [i64], other: &[i64]) {
+    for (slot, value) in total[..SUM_FIELDS.len()].iter_mut().zip(&other[..SUM_FIELDS.len()]) {
+        *slot += value;
+    }
+}
+
+pub fn total_buy(total: &[i64]) -> i64 {
+    total[s::BUY_A] + total[s::BUY_B]
+}
+
+pub fn total_sell(total: &[i64]) -> i64 {
+    total[s::SELL_A] + total[s::SELL_B]
+}
+
+// --------------------------------------------------------------------------- //
+// 一轮的盈亏: 把全部成交拆到每个地址头上
+// --------------------------------------------------------------------------- //
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum State {
+    /// 已结算, 结果已定, 可以缓存
+    Settled,
+    /// 已结束但还没结算, 下次再拉
+    Open,
+    /// 这个时间点没有这一轮
+    Missing,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Settled => "settled",
+            State::Open => "open",
+            State::Missing => "missing",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<State> {
+        match text {
+            "settled" => Some(State::Settled),
+            "open" => Some(State::Open),
+            "missing" => Some(State::Missing),
+            _ => None,
+        }
+    }
+}
+
+/// 地址 -> FIELDS 对应的数值, 按第一次出现的先后排。
+pub type Stats = IndexMap<String, Vec<i64>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoundResult {
+    pub series: String,
+    /// 这一轮开始的 Unix 秒
+    pub start: i64,
+    pub state: State,
+    pub market_id: Option<i64>,
+    /// Up / Down / 平局
+    pub result: String,
+    /// 成交事件数
+    pub events: i64,
+    pub stats: Stats,
+    /// 这一轮本身的信息: outcomes(两个方向的名字)、win(0 = a 胜, 1 = b 胜, 2 = 平局)、
+    /// startPrice / endPrice(标的开盘、收盘价)、volume / fees(全场成交额、手续费)、
+    /// buy / shares(两个方向各买入的金额、份额)、path / flow(各时间格里方向 a 的成交均价、成交额)、
+    /// best / worst(盈亏最多的地址)
+    pub meta: Map<String, Value>,
+}
+
+impl RoundResult {
+    pub fn new(series: &str, start: i64, state: State) -> RoundResult {
+        RoundResult {
+            series: series.to_string(),
+            start,
+            state,
+            market_id: None,
+            result: String::new(),
+            events: 0,
+            stats: Stats::new(),
+            meta: Map::new(),
+        }
+    }
+
+    pub fn slug(&self) -> String {
+        format!("{}-{}", self.series, self.start)
+    }
+
+    /// 这一轮的结果: 0 = 方向 a 胜, 1 = 方向 b 胜; 平局或不知道时是 `None`。
+    pub fn win(&self) -> Option<i64> {
+        win_of(&self.meta)
+    }
+}
+
+/// 从一轮的 meta 里读出胜负(只认 0 和 1)。
+pub fn win_of(meta: &Map<String, Value>) -> Option<i64> {
+    let win = meta.get("win")?;
+    [0i64, 1].into_iter().find(|side| equal(win, &Value::from(*side)))
+}
+
+/// 成交时间串(2026-12-03T02:14:52.000Z) -> Unix 秒。
+pub fn event_seconds(value: &Value) -> Res<f64> {
+    let text = text_of(value);
+    let micros = text.strip_suffix('Z').and_then(clock::parse_iso_naive).or_else(|| clock::parse_time(&text));
+    match micros {
+        Some(micros) => Ok(micros as f64 / 1e6),
+        None => Err(Error::usage(format!("无法解析时间: {}", repr_str(&text)))),
+    }
+}
+
+/// 成交距开盘 offset 秒, 落在第几个时间段: 0 = 开盘前, 1..=phases-1 = 一轮的等分(收盘后入账的算最后一段)。
+pub fn phase_of(offset: f64, interval: i64, phases: usize) -> usize {
+    if offset < 0.0 {
+        return 0;
+    }
+    let last = phases as i64 - 1;
+    let step = crate::py::floor_div(offset * last as f64, interval.max(1) as f64);
+    // 浮点数转整数: 太大的数会被截到整数的上限, 反正下面只取到最后一段
+    last.min((step as i64).saturating_add(1)).max(0) as usize
+}
+
+/// 一个地址在一轮里怎么交易的: 分方向的买卖金额和份额、首末成交时间、买入金额的时间分布。
+#[derive(Clone, Debug, Default)]
+pub struct Activity {
+    /// (方向 indexSet, 是否买入) -> USDT
+    pub usd: IndexMap<(i64, bool), Dec>,
+    /// (方向 indexSet, 是否买入) -> 份额
+    pub shares: IndexMap<(i64, bool), Dec>,
+    /// 首笔、末笔成交距开盘的秒数
+    pub first: Option<f64>,
+    pub last: Option<f64>,
+    pub phases: [Dec; PHASES],
+}
+
+impl Activity {
+    pub fn add(&mut self, index: i64, buying: bool, usd: &Dec, shares: &Dec, offset: f64, interval: i64) {
+        let key = (index, buying);
+        *self.usd.entry(key).or_default() += usd;
+        *self.shares.entry(key).or_default() += shares;
+        if self.first.is_none_or(|first| offset < first) {
+            self.first = Some(offset);
+        }
+        if self.last.is_none_or(|last| offset > last) {
+            self.last = Some(offset);
+        }
+        if buying {
+            self.phases[phase_of(offset, interval, PHASES)] += usd;
+        }
+    }
+
+    pub fn usd_of(&self, index: i64, buying: bool) -> Dec {
+        self.usd.get(&(index, buying)).cloned().unwrap_or_default()
+    }
+
+    pub fn shares_of(&self, index: i64, buying: bool) -> Dec {
+        self.shares.get(&(index, buying)).cloned().unwrap_or_default()
+    }
+}
+
+/// 一个地址在这一轮里的全部数据。
+#[derive(Clone, Debug)]
+pub struct Seat {
+    /// 原始写法(第一次见到时的大小写)
+    pub spelling: String,
+    pub book: RoundPnl,
+    pub activity: Activity,
+    /// 挂单成交额; 没当过挂单方是 `None`
+    pub maker_volume: Option<Dec>,
+}
+
+/// 一轮的账: 把成交事件逐条记到每个签名地址头上。
+///
+/// 可以一次喂完(统计已结束的轮次), 也可以边拉边喂(实时监控正在进行的轮次)。
+#[derive(Clone, Debug)]
+pub struct RoundBook {
+    pub start: i64,
+    pub rebate_rate: Dec,
+    pub interval: i64,
+    /// 第一条事件带的市场快照
+    pub market: Option<Market>,
+    /// 小写地址 -> 账, 按第一次出现的先后排
+    pub seats: IndexMap<String, Seat>,
+    seen: HashSet<String>,
+    /// 价格走势: 每一格里成交了多少份、折合方向 a 的价格 × 份额、吃单一侧的成交额
+    pub path_shares: [Dec; PATH_BUCKETS],
+    pub path_value: [Dec; PATH_BUCKETS],
+    pub path_volume: [Dec; PATH_BUCKETS],
+    side_a: Option<i64>,
+}
+
+fn index_set(leg: &Value) -> Res<i64> {
+    int_of(&leg["outcome"]["indexSet"]).ok_or_else(|| Error::usage("成交记录里缺少方向(outcome.indexSet)"))
+}
+
+fn is_bid(leg: &Value) -> bool {
+    text_or_empty(&leg["quoteType"]).to_lowercase() == "bid"
+}
+
+impl RoundBook {
+    pub fn new(start: i64, rebate_rate: Dec, interval: i64) -> RoundBook {
+        RoundBook {
+            start,
+            rebate_rate,
+            interval,
+            market: None,
+            seats: IndexMap::new(),
+            seen: HashSet::new(),
+            path_shares: Default::default(),
+            path_value: Default::default(),
+            path_volume: Default::default(),
+            side_a: None,
+        }
+    }
+
+    /// 已经记了多少条成交事件。
+    pub fn count(&self) -> i64 {
+        self.seen.len() as i64
+    }
+
+    /// 报错时怎么称呼这一轮。
+    fn label(&self) -> String {
+        match &self.market {
+            Some(market) if truthy(&market.category_slug) => text_of(&market.category_slug),
+            _ => "这一轮".into(),
+        }
+    }
+
+    /// 两个方向的 indexSet, 从小到大(涨跌市场里是 Up、Down)。
+    pub fn sides(&self) -> Res<(i64, i64)> {
+        let mut outcomes = Vec::new();
+        for outcome in self.market.iter().flat_map(|market| &market.outcomes) {
+            if !outcome.index_set.is_null() {
+                outcomes.push(
+                    int_of(&outcome.index_set)
+                        .ok_or_else(|| Error::usage(format!("方向编号不是整数: {}", repr(&outcome.index_set))))?,
+                );
+            }
+        }
+        outcomes.sort_unstable();
+        match outcomes.as_slice() {
+            [side_a, side_b] => Ok((*side_a, *side_b)),
+            _ => Err(Error::usage(format!("{} 不是两个方向的市场, 排行榜不支持", self.label()))),
+        }
+    }
+
+    /// 记一条成交事件; 重复的事件返回 `false`。
+    pub fn add(&mut self, event: &Value) -> Res<bool> {
+        let taker = &event["taker"];
+        let key = event_key(&[
+            &event["transactionHash"],
+            &event["settlementId"],
+            &taker["hash"],
+            &event["executedAt"],
+            &event["amountFilled"],
+        ]);
+        if !self.seen.insert(key) {
+            return Ok(false);
+        }
+        let market = &event["market"];
+        match &self.market {
+            None => self.market = Some(Market::slim(market)),
+            // 涨跌系列每一轮只有一个市场; 万一不是, 宁可报错也不要把两个市场的份额混在一起算
+            Some(known) if !equal(&market["id"], &known.id) => {
+                return Err(Error::usage(format!("{} 里有不止一个市场, 排行榜不支持这种系列", self.label())));
+            }
+            Some(_) => {}
+        }
+        let makers: &[Value] = event["makers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let rebates = if self.rebate_rate.is_positive() {
+            maker_rebates(taker, makers, &market["feeRateBps"], &self.rebate_rate)?
+        } else {
+            Vec::new()
+        };
+        let offset = event_seconds(&event["executedAt"])? - self.start as f64;
+
+        let notional = taker_notional(taker, makers)?;
+        self.leg(Role::Taker, taker, offset, notional.clone())?;
+        self.trace(taker, offset, notional)?;
+        for (position, maker) in makers.iter().enumerate() {
+            let Some(seat) = self.leg(Role::Maker, maker, offset, None)? else {
+                continue;
+            };
+            let notional = from_wei(&maker["amount"])? * from_wei(&maker["price"])?;
+            let seat = &mut self.seats[seat];
+            seat.maker_volume = Some(seat.maker_volume.take().unwrap_or_default() + notional);
+            if let Some((amount, taker_price)) = rebates.get(position) {
+                if !amount.is_zero() {
+                    seat.book.apply_rebate(fee_token(taker), index_set(taker)?, amount, taker_price);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// 把一腿成交记到签它的地址头上, 返回这个地址在 `seats` 里的位置; 没有签名地址的腿不记。
+    fn leg(&mut self, role: Role, leg: &Value, offset: f64, notional: Option<Dec>) -> Res<Option<usize>> {
+        let signer = text_or_empty(&leg["signer"]);
+        if signer.is_empty() {
+            return Ok(None);
+        }
+        let key = signer.to_lowercase();
+        let position = match self.seats.get_index_of(&key) {
+            Some(position) => position,
+            None => {
+                let market = self.market.clone().unwrap_or_else(|| Market::slim(&Value::Null));
+                let market_id = int_of(&market.id).unwrap_or(0);
+                let seat = Seat {
+                    spelling: signer,
+                    book: RoundPnl::new(market, market_id, true),
+                    activity: Activity::default(),
+                    maker_volume: None,
+                };
+                self.seats.insert_full(key, seat).0
+            }
+        };
+        let seat = &mut self.seats[position];
+        seat.book.apply_fill(role, leg, 0, notional.clone())?;
+        let shares = from_wei(&leg["amount"])?;
+        let notional = match notional {
+            Some(notional) => notional,
+            None => &shares * from_wei(&leg["price"])?,
+        };
+        seat.activity.add(index_set(leg)?, is_bid(leg), &notional, &shares, offset, self.interval);
+        Ok(Some(position))
+    }
+
+    /// 把这笔成交记进价格走势。买卖方向 b 的成交价是 p, 就相当于方向 a 的价格是 1 - p。
+    fn trace(&mut self, taker: &Value, offset: f64, notional: Option<Dec>) -> Res<()> {
+        let shares = from_wei(&taker["amount"])?;
+        let index = &taker["outcome"]["indexSet"];
+        if !shares.is_positive() || index.is_null() {
+            return Ok(());
+        }
+        let side_a = match self.side_a {
+            Some(side_a) => side_a,
+            None => match self.sides() {
+                Ok((side_a, _)) => *self.side_a.insert(side_a),
+                Err(_) => return Ok(()),
+            },
+        };
+        // 挂单明细和吃单数量对不上时, 退回用吃单腿的均价(和记账时的做法一样)
+        let notional = match notional {
+            Some(notional) => notional,
+            None => &shares * from_wei(&taker["price"])?,
+        };
+        let price = &notional / &shares;
+        let bucket = phase_of(offset, self.interval, PATH_BUCKETS);
+        self.path_shares[bucket] += &shares;
+        let quoted = if index_set(taker)? == side_a { price } else { Dec::one() - price };
+        self.path_value[bucket] += quoted * &shares;
+        self.path_volume[bucket] += notional;
+        Ok(())
+    }
+
+    /// 每一格里方向 a(Up) 的成交均价; 没有成交的格子是 `None`。
+    pub fn price_path(&self) -> Vec<Option<f64>> {
+        self.path_value
+            .iter()
+            .zip(&self.path_shares)
+            .map(|(value, shares)| shares.is_positive().then(|| round_places((value / shares).to_f64(), 4)))
+            .collect()
+    }
+
+    /// 某个地址(小写)在这一轮的数据, 顺序见 [`FIELDS`]; `sides` 是 [`RoundBook::sides`] 的结果。
+    pub fn record(&self, address: &str, sides: (i64, i64)) -> Res<Vec<i64>> {
+        let seat = self.seats.get(address).ok_or_else(|| Error::usage(format!("这一轮里没有地址 {address}")))?;
+        let (book, act) = (&seat.book, &seat.activity);
+        let mut values = Vec::with_capacity(FIELDS.len());
+        values.push(micro(&book.pnl().unwrap_or_default())?);
+        values.push(micro(&seat.maker_volume.clone().unwrap_or_default())?);
+        values.push(micro(&book.fees())?);
+        values.push(micro(&(&book.rebate_usd + &book.rebate_shares_usd))?);
+        values.push(book.fills as i64);
+        for index in [sides.0, sides.1] {
+            for buying in [true, false] {
+                values.push(micro(&act.usd_of(index, buying))?);
+                values.push(micro(&act.shares_of(index, buying))?);
+            }
+        }
+        values.push(round_int(act.first.unwrap_or(0.0)));
+        values.push(round_int(act.last.unwrap_or(0.0)));
+        for amount in &act.phases {
+            values.push(micro(amount)?);
+        }
+        Ok(values)
+    }
+}
+
+/// 接口里的价格(数字或数字写成的字符串) -> 浮点数; 读不出来、不是有限的数都当作没有。
+fn price(value: &Value) -> Value {
+    match float_of(value) {
+        Some(number) if number.is_finite() => Value::from(number),
+        _ => Value::Null,
+    }
+}
+
+/// 拉取一轮的全部成交并算出每个地址的盈亏。
+///
+/// 只统计成交: 拆分/合并不影响已结算轮次的盈亏(1 USDT 换成的一对 Up+Down 结算时
+/// 正好兑回 1 USDT), 所以不需要逐个地址去查。`stop` 被置位时尽快停下, 返回 [`Error::Cancelled`]。
+pub fn fetch_round(
+    api: &dyn Api,
+    series: &str,
+    start: i64,
+    rebate_rate: &Dec,
+    stop: Option<&AtomicBool>,
+    interval: i64,
+) -> Res<RoundResult> {
+    let slug = format!("{series}-{start}");
+    let mut book = RoundBook::new(start, rebate_rate.clone(), interval);
+    for event in paginate(api, "/orders/matches", Query::new().with("categoryId", &slug), PAGE_SIZE) {
+        let event = event?;
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(Error::Cancelled(slug));
+        }
+        book.add(&event)?;
+    }
+
+    if book.market.is_none() {
+        // 没有任何成交: 可能是这一轮不存在, 也可能只是没人交易
+        let category = match api.get(&format!("/categories/{slug}"), &Query::new()) {
+            Ok(mut payload) => payload["data"].take(),
+            Err(err) if err.status == 404 => return Ok(RoundResult::new(series, start, State::Missing)),
+            Err(err) => return Err(err.into()),
+        };
+        match category["markets"].as_array().and_then(|markets| markets.first()) {
+            Some(first) => book.market = Some(Market::slim(first)),
+            None => return Ok(RoundResult::new(series, start, State::Missing)),
+        }
+    }
+    let market = book.market.clone().unwrap_or_else(|| Market::slim(&Value::Null));
+
+    let market_id = match &market.id {
+        Value::Null => None,
+        id => Some(int_of(id).ok_or_else(|| Error::usage(format!("市场编号不是整数: {}", repr(id))))?),
+    };
+    let Some(payouts) = outcome_payouts(&market) else {
+        let mut result = RoundResult::new(series, start, State::Open);
+        result.market_id = market_id;
+        result.events = book.count();
+        return Ok(result);
+    };
+
+    let sides = book.sides()?;
+    let (side_a, side_b) = sides;
+    let name_of = |side: i64| {
+        let found = market.outcomes.iter().rev().find(|outcome| int_of(&outcome.index_set) == Some(side));
+        found.map(|outcome| text_or_empty(&outcome.name)).unwrap_or_default()
+    };
+    let mut stats = Stats::with_capacity(book.seats.len());
+    for (address, seat) in &book.seats {
+        stats.insert(seat.spelling.clone(), book.record(address, sides)?);
+    }
+    let won = |side: i64| payouts.iter().any(|(index, value)| *index == side && value.is_positive());
+    let (won_a, won_b) = (won(side_a), won(side_b));
+    let total = |pick: &dyn Fn(&[i64]) -> i64| stats.values().map(|values| pick(values)).sum::<i64>();
+
+    let mut meta = Map::new();
+    meta.insert("outcomes".into(), Value::from(vec![name_of(side_a), name_of(side_b)]));
+    meta.insert("win".into(), Value::from(if won_a == won_b { 2 } else if won_a { 0 } else { 1 }));
+    meta.insert("startPrice".into(), price(&market.start_price));
+    meta.insert("endPrice".into(), price(&market.end_price));
+    meta.insert("volume".into(), Value::from(total(&|values| record_volume(values) - values[f::MAKER_VOLUME])));
+    meta.insert("fees".into(), Value::from(total(&|values| values[f::FEES])));
+    // 全场在两个方向上各买了多少钱、多少份: 能看出资金往哪边押, 以及这一轮的平均成交价
+    meta.insert("buy".into(), Value::from(vec![total(&|values| values[f::BUY_A]), total(&|values| values[f::BUY_B])]));
+    meta.insert(
+        "shares".into(),
+        Value::from(vec![total(&|values| values[f::BUY_SHARES_A]), total(&|values| values[f::BUY_SHARES_B])]),
+    );
+    // 价格走势: 开盘前 + 十等分, 每格里方向 a 的成交均价和成交额
+    meta.insert("path".into(), Value::from(book.price_path()));
+    let flow: Vec<i64> = book.path_volume.iter().map(micro).collect::<Res<_>>()?;
+    meta.insert("flow".into(), Value::from(flow));
+    let by_pnl = |(address, values): &(&String, &Vec<i64>)| (values[f::PNL], address.to_string());
+    if let (Some(best), Some(worst)) = (stats.iter().max_by_key(by_pnl), stats.iter().min_by_key(by_pnl)) {
+        meta.insert("best".into(), Value::Array(vec![Value::from(best.0.as_str()), Value::from(best.1[f::PNL])]));
+        meta.insert("worst".into(), Value::Array(vec![Value::from(worst.0.as_str()), Value::from(worst.1[f::PNL])]));
+    }
+
+    Ok(RoundResult {
+        series: series.to_string(),
+        start,
+        state: State::Settled,
+        market_id,
+        result: RoundPnl::new(market, market_id.unwrap_or(0), true).result(),
+        events: book.count(),
+        stats,
+        meta,
+    })
+}
+
+// --------------------------------------------------------------------------- //
+// 对手方: 一个地址的每一笔成交是和谁做的
+// --------------------------------------------------------------------------- //
+/// 对手方数据的算法或格式变了就加 1, 存下来的旧数据会重新拉
+pub const PAIR_VERSION: i64 = 1;
+
+/// 一个地址在一轮里和某个对手的往来, 顺序即存储顺序。金额、份额都是百万分之一的整数。
+pub const PAIR_FIELDS: [&str; 8] = [
+    "fills",     // 成交笔数: 吃单的一笔如果吃到几笔挂单, 每笔挂单各算一笔
+    "taker_usd", // 我吃单、对方挂单成交的金额
+    "maker_usd", // 我挂单、对方吃单成交的金额
+    "buy_usd",   // 其中我买入的金额(其余是我卖出的)
+    "shares",    // 成交份额
+    "edge",      // 我对这个对手的输赢: 按结算价算, 不含手续费和返佣; 对方对我的输赢正好相反
+    "t_first",   // 首笔、末笔成交距开盘的秒数
+    "t_last",
+];
+
+/// [`PAIR_FIELDS`] 里各项的位置。
+pub mod p {
+    pub const FILLS: usize = 0;
+    pub const TAKER_USD: usize = 1;
+    pub const MAKER_USD: usize = 2;
+    pub const BUY_USD: usize = 3;
+    pub const SHARES: usize = 4;
+    pub const EDGE: usize = 5;
+    pub const T_FIRST: usize = 6;
+    pub const T_LAST: usize = 7;
+}
+
+/// 和某个对手的往来里, 跟结算无关的那几项: 笔数、吃单金额、挂单金额、首末成交时间。
+#[derive(Clone, Debug)]
+struct Note {
+    fills: i64,
+    taker_usd: Dec,
+    maker_usd: Dec,
+    first: f64,
+    last: f64,
+}
+
+/// 一个地址在一轮里的对手方账。
+///
+/// 每一笔成交都正好有两方: 吃单的一方, 和被它吃到的某一笔挂单。所以这个地址当吃单方时, 对手是
+/// 事件里的每一笔挂单(各按各的数量和价格); 当挂单方时, 对手是吃单方 —— 同一条事件里别的挂单
+/// 和它没有关系。自己吃到自己的挂单(自成交)时, 对手就是它自己。
+///
+/// 两方之间是零和的: 不管是一买一卖, 还是两边各买一个方向(互补撮合)、各卖一个方向, 一方按
+/// 结算价算出来赚的, 正好是另一方亏的。把一个地址对所有对手的输赢加起来, 再扣掉它付的手续费、
+/// 加上它拿的返佣, 就是它这一轮的盈亏。
+#[derive(Clone, Debug)]
+pub struct PairBook {
+    /// 这个地址(小写)
+    pub me: String,
+    pub start: i64,
+    seen: HashSet<String>,
+    spelling: HashMap<String, String>,
+    /// 对手 -> (方向, 是否买入) -> (份额, 金额)
+    cells: IndexMap<String, IndexMap<(i64, bool), (Dec, Dec)>>,
+    notes: HashMap<String, Note>,
+}
+
+impl PairBook {
+    pub fn new(address: &str, start: i64) -> PairBook {
+        PairBook {
+            me: address.to_lowercase(),
+            start,
+            seen: HashSet::new(),
+            spelling: HashMap::new(),
+            cells: IndexMap::new(),
+            notes: HashMap::new(),
+        }
+    }
+
+    /// 记一条成交事件(这个地址没参与的事件不会记下任何东西); 重复的事件返回 `false`。
+    pub fn add(&mut self, event: &Value) -> Res<bool> {
+        let taker = &event["taker"];
+        let key = event_key(&[
+            &event["transactionHash"],
+            &event["settlementId"],
+            &taker["hash"],
+            &event["executedAt"],
+            &event["amountFilled"],
+        ]);
+        if !self.seen.insert(key) {
+            return Ok(false);
+        }
+        let makers: &[Value] = event["makers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let offset = event_seconds(&event["executedAt"])? - self.start as f64;
+        let taker_signer = text_or_empty(&taker["signer"]);
+        if taker_signer.to_lowercase() == self.me {
+            for maker in makers {
+                let shares = from_wei(&maker["amount"])?;
+                let usd = taker_fill_price(taker, maker)? * &shares;
+                self.slice(&text_or_empty(&maker["signer"]), true, taker, shares, usd, offset)?;
+            }
+        }
+        for maker in makers {
+            if text_or_empty(&maker["signer"]).to_lowercase() == self.me {
+                let shares = from_wei(&maker["amount"])?;
+                let usd = &shares * from_wei(&maker["price"])?;
+                self.slice(&taker_signer, false, maker, shares, usd, offset)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// 记一笔: `leg` 是这个地址自己的那一腿, `other` 是对手的地址。
+    fn slice(&mut self, other: &str, as_taker: bool, leg: &Value, shares: Dec, usd: Dec, offset: f64) -> Res<()> {
+        let index = &leg["outcome"]["indexSet"];
+        if other.is_empty() || index.is_null() || !shares.is_positive() {
+            return Ok(());
+        }
+        let index = int_of(index).ok_or_else(|| Error::usage(format!("方向编号不是整数: {}", repr(index))))?;
+        let key = other.to_lowercase();
+        self.spelling.entry(key.clone()).or_insert_with(|| other.to_string());
+        let cell = self.cells.entry(key.clone()).or_default().entry((index, is_bid(leg))).or_default();
+        cell.0 += &shares;
+        cell.1 += &usd;
+        let note = self.notes.entry(key).or_insert_with(|| Note {
+            fills: 0,
+            taker_usd: Dec::zero(),
+            maker_usd: Dec::zero(),
+            first: offset,
+            last: offset,
+        });
+        note.fills += 1;
+        if as_taker {
+            note.taker_usd += usd;
+        } else {
+            note.maker_usd += usd;
+        }
+        if offset < note.first {
+            note.first = offset;
+        }
+        if offset > note.last {
+            note.last = offset;
+        }
+        Ok(())
+    }
+
+    /// 对手地址(原始写法) -> PAIR_FIELDS 对应的数值。`payouts` 是结算后每份各方向兑多少;
+    /// 还没结算时传 `None`, 输赢记 0。
+    pub fn rows(&self, payouts: Option<&[(i64, Dec)]>) -> Res<Stats> {
+        let mut out = Stats::with_capacity(self.cells.len());
+        for (key, cells) in &self.cells {
+            let (Some(note), Some(spelling)) = (self.notes.get(key), self.spelling.get(key)) else {
+                continue;
+            };
+            let (mut buy, mut shares, mut edge) = (Dec::zero(), Dec::zero(), Dec::zero());
+            for ((index, buying), (quantity, usd)) in cells {
+                shares += quantity;
+                if *buying {
+                    buy += usd;
+                }
+                if let Some(payouts) = payouts {
+                    let each = payouts.iter().find(|(known, _)| known == index).map(|(_, value)| value.clone());
+                    let worth = quantity * each.unwrap_or_default();
+                    edge += if *buying { worth - usd } else { usd - worth };
+                }
+            }
+            out.insert(
+                spelling.clone(),
+                vec![
+                    note.fills,
+                    micro(&note.taker_usd)?,
+                    micro(&note.maker_usd)?,
+                    micro(&buy)?,
+                    micro(&shares)?,
+                    micro(&edge)?,
+                    round_int(note.first),
+                    round_int(note.last),
+                ],
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairResult {
+    pub start: i64,
+    pub address: String,
+    /// 对手地址 -> PAIR_FIELDS 对应的数值
+    pub pairs: Stats,
+    /// 这个地址参与的成交事件数
+    pub events: i64,
+    /// 用这些成交重算出来的这个地址的 FIELDS 记录(没有成交时是 `None`)
+    pub record: Option<Vec<i64>>,
+    /// 市场是否已经结算(没结算时 pairs 里的输赢都是 0)
+    pub settled: bool,
+}
+
+/// 拉取某个地址在一轮里参与的全部成交, 算出它和每个对手的往来。
+///
+/// 只拉这个地址自己的成交(接口按 signerAddress 过滤, 它当吃单方或挂单方的都算), 所以比拉整轮快得多。
+pub fn fetch_pairs(
+    api: &dyn Api,
+    series: &str,
+    start: i64,
+    address: &str,
+    interval: i64,
+    stop: Option<&AtomicBool>,
+) -> Res<PairResult> {
+    let slug = format!("{series}-{start}");
+    let mut pairs = PairBook::new(address, start);
+    let mut book = RoundBook::new(start, Dec::zero(), interval);
+    let query = Query::new().with("categoryId", &slug).with("signerAddress", address);
+    for event in paginate(api, "/orders/matches", query, PAGE_SIZE) {
+        let event = event?;
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Err(Error::Cancelled(slug));
+        }
+        if book.add(&event)? {
+            pairs.add(&event)?;
+        }
+    }
+    let payouts = book.market.as_ref().and_then(outcome_payouts);
+    let record = match book.seats.contains_key(&pairs.me) {
+        true => book.sides().and_then(|sides| book.record(&pairs.me, sides)).ok(),
+        false => None,
+    };
+    Ok(PairResult {
+        start,
+        address: address.to_string(),
+        pairs: pairs.rows(payouts.as_deref())?,
+        events: book.count(),
+        record,
+        settled: payouts.is_some(),
+    })
+}
+
+/// 两条 FIELDS 记录的成交是否一致(笔数、各方向买卖的金额和份额; 不比盈亏和返佣, 它们取决于返佣比例)。
+///
+/// 用来核对按地址拉回来的成交和当初拉整轮时算的是不是同一批: 一致就说明这个地址的成交拉全了。
+pub fn same_trades(record: Option<&[i64]>, cached: Option<&[i64]>) -> bool {
+    match (record, cached) {
+        (Some(record), Some(cached)) => {
+            (f::FILLS..=f::SELL_SHARES_B).all(|index| record.get(index).is_some() && record.get(index) == cached.get(index))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "rounds_tests.rs"]
+mod tests;

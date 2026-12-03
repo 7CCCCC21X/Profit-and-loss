@@ -1,9 +1,11 @@
 //! 十进制数。金额和份额都用它算, 不用浮点数。
 //!
-//! 行为和 Python 的 `decimal.Decimal` 在 60 位精度、四舍六入五成双的环境下逐位一致:
-//! 每一步加减乘除的结果都修约到 60 位有效数字, 指数的取法、负零、`str()` 和 `format()` 的写法也一样。
+//! 行为和 Python 的 `decimal.Decimal` 在四舍六入五成双的环境下逐位一致:
+//! 每一步加减乘除的结果都修约到固定的有效数字位数(见 [`precision`]), 指数的取法、负零、
+//! `str()` 和 `format()` 的写法也一样。
 //! 这样从 Python 版本迁过来以后, 同样的成交算出来的每一个数都不会变。
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -13,8 +15,42 @@ use num_bigint::BigUint;
 use num_integer::Integer;
 use num_traits::{One, ToPrimitive, Zero};
 
-/// 有效数字的位数。
+/// 有效数字的位数(没有另外设置的线程都用它)。
 pub const PREC: u64 = 60;
+
+/// 后台线程用的位数。
+///
+/// Python 版只在主线程把精度调到 60 位; 线程池、网页服务这些另开的线程用的是 decimal 模块
+/// 默认的 28 位。排行榜的每一轮都是在线程池里算出来再存进缓存的, 所以要让重算出来的数与
+/// 以前存下来的逐位一致, 这些线程就得照样用 28 位 —— 线程一开始调一次 [`set_precision`]。
+pub const THREAD_PREC: u64 = 28;
+
+thread_local! {
+    static PRECISION: Cell<u64> = const { Cell::new(PREC) };
+}
+
+/// 当前线程每一步运算保留多少位有效数字。
+pub fn precision() -> u64 {
+    PRECISION.with(Cell::get)
+}
+
+/// 设定当前线程的有效数字位数(只影响这个线程此后的运算)。
+pub fn set_precision(digits: u64) {
+    PRECISION.with(|cell| cell.set(digits.max(1)));
+}
+
+/// 在 `digits` 位精度下执行 `f`, 结束后恢复原来的精度。
+pub fn with_precision<T>(digits: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_precision(self.0);
+        }
+    }
+    let _restore = Restore(precision());
+    set_precision(digits);
+    f()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rounding {
@@ -161,20 +197,21 @@ impl Dec {
         self.exp
     }
 
-    /// 修约到 60 位有效数字(每次运算的最后一步)。
+    /// 修约到当前线程的有效数字位数(每次运算的最后一步)。
     fn fix(mut self) -> Dec {
         if self.coef.is_zero() {
             return self;
         }
+        let prec = precision();
         let digits = digits_of(&self.coef);
-        if digits > PREC {
-            let drop = digits - PREC;
+        if digits > prec {
+            let drop = digits - prec;
             let (mut kept, up) = round_off(&self.coef, drop, Rounding::HalfEven);
             self.exp += drop as i64;
             if up {
                 kept += 1u32;
-                if with_pow10(PREC, |bound| &kept == bound) {
-                    kept = pow10(PREC - 1); // 进位后多出一位: 去掉末尾的 0
+                if with_pow10(prec, |bound| &kept == bound) {
+                    kept = pow10(prec - 1); // 进位后多出一位: 去掉末尾的 0
                     self.exp += 1;
                 }
             }
@@ -308,15 +345,16 @@ impl Dec {
     }
 
     fn add_impl(&self, other: &Dec) -> Dec {
+        let prec = precision() as i64;
         let exp = self.exp.min(other.exp);
         match (self.coef.is_zero(), other.coef.is_zero()) {
             (true, true) => return Dec { neg: self.neg && other.neg, coef: BigUint::zero(), exp },
             (true, false) => {
-                let exp = exp.max(other.exp - PREC as i64 - 1);
+                let exp = exp.max(other.exp - prec - 1);
                 return other.rescale(exp, Rounding::HalfEven).fix();
             }
             (false, true) => {
-                let exp = exp.max(self.exp - PREC as i64 - 1);
+                let exp = exp.max(self.exp - prec - 1);
                 return self.rescale(exp, Rounding::HalfEven).fix();
             }
             (false, false) => {}
@@ -325,7 +363,7 @@ impl Dec {
         let (high, low) = if self.exp < other.exp { (other, self) } else { (self, other) };
         let high_len = digits_of(&high.coef) as i64;
         let low_len = digits_of(&low.coef) as i64;
-        let floor = high.exp + (-1).min(high_len - PREC as i64 - 2);
+        let floor = high.exp + (-1).min(high_len - prec - 2);
         let (low_coef, low_exp) = if low_len + low.exp - 1 < floor {
             (BigUint::one(), floor)
         } else {
@@ -361,7 +399,7 @@ impl Dec {
         if self.coef.is_zero() {
             return Some(Dec { neg, coef: BigUint::zero(), exp: self.exp - other.exp });
         }
-        let shift = digits_of(&other.coef) as i64 - digits_of(&self.coef) as i64 + PREC as i64 + 1;
+        let shift = digits_of(&other.coef) as i64 - digits_of(&self.coef) as i64 + precision() as i64 + 1;
         let mut exp = self.exp - other.exp - shift;
         let (mut coef, rest) = if shift >= 0 {
             with_pow10(shift as u64, |unit| (&self.coef * unit).div_rem(&other.coef))

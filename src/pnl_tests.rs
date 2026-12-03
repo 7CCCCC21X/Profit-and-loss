@@ -1,20 +1,14 @@
 use std::collections::VecDeque;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::client::{Http, HttpReply};
+use crate::fixtures::cases;
 
 const ME: &str = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const ME2: &str = "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 const OTHER: &str = "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
-
-/// 对照数据: 每行一个场景, 输入和标准答案(由原先的 Python 版算出)都在里面。
-fn cases(packed: &[u8]) -> Vec<Value> {
-    let mut text = String::new();
-    flate2::read::MultiGzDecoder::new(packed).read_to_string(&mut text).expect("对照数据解不开");
-    text.lines().map(|line| serde_json::from_str(line).expect("对照数据不是 JSON")).collect()
-}
 
 fn strings(value: &Value) -> Vec<String> {
     value.as_array().map(|items| items.iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()

@@ -232,7 +232,7 @@ impl Common {
     }
 
     fn db_path(&self) -> PathBuf {
-        self.cache_dir.clone().unwrap_or_else(|| PathBuf::from("cache")).join(store::DB_FILE)
+        self.data_dir().join(store::DB_FILE)
     }
 
     fn open_store(&self) -> Outcome<Store> {

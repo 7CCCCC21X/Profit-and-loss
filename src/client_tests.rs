@@ -298,3 +298,80 @@ fn positions_are_requested_in_chunks_of_100() {
     assert!(urls[1].contains(&format!("marketIds={}&", joined(100..150))));
     assert!(urls[0].contains("includeLost=true&first=100"));
 }
+
+// --------------------------------------------------------------------------- //
+// 限流
+// --------------------------------------------------------------------------- //
+const ORDERS_URL: &str = "https://api.example.invalid/v1/orders/matches?first=150";
+const OTHER_URL: &str = "https://api.example.invalid/v1/account/0xabc";
+
+/// 一个假时钟: "等待"只是把时间往前拨, 并记下等了多久。
+fn fake_throttle(reserve: i64) -> (Arc<Throttle>, Arc<Mutex<Vec<f64>>>) {
+    let now = Arc::new(Mutex::new(100.0f64));
+    let sleeps: Arc<Mutex<Vec<f64>>> = Arc::default();
+    let (clock_now, sleep_now, log) = (now.clone(), now.clone(), sleeps.clone());
+    let throttle = Throttle::new(reserve).with_clock(
+        move || *clock_now.lock().unwrap(),
+        move |seconds| {
+            log.lock().unwrap().push((seconds * 1000.0).round() / 1000.0);
+            *sleep_now.lock().unwrap() += seconds;
+        },
+    );
+    (Arc::new(throttle), sleeps)
+}
+
+fn limits(status: u16, headers: &[(&str, &str)]) -> HttpReply {
+    reply(status, headers, json!({})).unwrap()
+}
+
+#[test]
+fn throttle_waits_for_the_next_window_when_budget_is_low() {
+    let (throttle, sleeps) = fake_throttle(5);
+    throttle.before(ORDERS_URL);
+    assert!(sleeps.lock().unwrap().is_empty());
+    throttle.after(ORDERS_URL, &limits(200, &[("ratelimit-remaining", "400"), ("ratelimit-reset", "30")]));
+    throttle.before(ORDERS_URL);
+    assert!(sleeps.lock().unwrap().is_empty());
+    throttle.after(ORDERS_URL, &limits(200, &[("ratelimit-remaining", "5"), ("ratelimit-reset", "30")]));
+    throttle.before(OTHER_URL); // 其他接口的额度是另算的
+    assert!(sleeps.lock().unwrap().is_empty());
+    throttle.before(ORDERS_URL);
+    assert_eq!(*sleeps.lock().unwrap(), vec![30.5]);
+    throttle.before(ORDERS_URL); // 窗口已过, 不再等
+    assert_eq!(*sleeps.lock().unwrap(), vec![30.5]);
+}
+
+#[test]
+fn throttle_handles_429_and_missing_headers() {
+    let (throttle, sleeps) = fake_throttle(5);
+    throttle.after(OTHER_URL, &limits(429, &[])); // 没有头信息时保守地等 5 秒
+    throttle.before(OTHER_URL);
+    assert_eq!(*sleeps.lock().unwrap(), vec![5.5]);
+    throttle.after(OTHER_URL, &limits(200, &[])); // 正常响应没有头信息 -> 不限速
+    throttle.after(OTHER_URL, &limits(200, &[("ratelimit-remaining", "abc")]));
+    throttle.before(OTHER_URL);
+    assert_eq!(*sleeps.lock().unwrap(), vec![5.5]);
+    // 等待时间有上下限: 负数当 0, 最多 60 秒
+    throttle.after(OTHER_URL, &limits(200, &[("ratelimit-remaining", "0"), ("ratelimit-reset", "-3")]));
+    throttle.before(OTHER_URL);
+    throttle.after(OTHER_URL, &limits(200, &[("ratelimit-remaining", "0"), ("ratelimit-reset", "900")]));
+    throttle.before(OTHER_URL);
+    assert_eq!(*sleeps.lock().unwrap(), vec![5.5, 0.5, 60.5]);
+    assert_eq!((Throttle::bucket(ORDERS_URL), Throttle::bucket(OTHER_URL)), (0, 1));
+}
+
+#[test]
+fn throttled_transport_paces_every_request() {
+    let (throttle, sleeps) = fake_throttle(5);
+    let sent: Sent = Arc::default();
+    let low = || reply(200, &[("ratelimit-remaining", "0"), ("ratelimit-reset", "2")], json!({}));
+    let inner = FakeHttp { responses: Mutex::new(vec![low(), low(), Err("断了".to_string())].into()), sent: sent.clone() };
+    let http = Throttled { inner, throttle };
+    assert_eq!(http.get(ORDERS_URL, &[], 5.0).unwrap().status, 200);
+    http.get(ORDERS_URL, &[], 5.0).unwrap();
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.5]);
+    // 连不上的请求原样报错(之前那次回答留下的等待照旧)
+    assert_eq!(http.get(ORDERS_URL, &[], 5.0).unwrap_err(), "断了");
+    assert_eq!(*sleeps.lock().unwrap(), vec![2.5, 2.5]);
+}

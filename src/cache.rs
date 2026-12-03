@@ -1,0 +1,652 @@
+//! 本地缓存(SQLite): 每一轮的结果存一行, 地址明细压缩后放在 data 里。
+//!
+//! 已经结算的轮次不会再变, 算完就存下来, 以后再看当天或昨天的排名都直接读缓存。
+//! 表结构和存法与 Python 版完全相同, 所以以前攒下来的缓存文件可以原样接着用。
+//! 所有方法都加了锁, 多个线程可以共用同一个实例。
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use indexmap::IndexMap;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Res};
+use crate::py::{dumps, Json};
+use crate::rounds::{RoundResult, State, Stats, CACHE_VERSION, FIELDS, PAIR_VERSION};
+
+/// 缓存文件的名字(放在数据目录里)
+pub const DB_FILE: &str = "predict_rank.sqlite3";
+/// 昵称缓存多久
+pub const NAME_TTL: i64 = 7 * 86400;
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS rounds (
+        series TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        market_id INTEGER,
+        result TEXT NOT NULL,
+        events INTEGER NOT NULL,
+        accounts INTEGER NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        meta TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (series, start)
+    );
+    CREATE TABLE IF NOT EXISTS series_info (
+        series TEXT PRIMARY KEY,
+        interval INTEGER NOT NULL,
+        offset INTEGER NOT NULL,
+        rebate_bps INTEGER NOT NULL,
+        fetched_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS names (
+        address TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS days (
+        series TEXT NOT NULL,
+        first INTEGER NOT NULL,
+        last INTEGER NOT NULL,
+        signature TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        PRIMARY KEY (series, first, last)
+    );
+    CREATE TABLE IF NOT EXISTS pairs (
+        series TEXT NOT NULL,
+        address TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        version INTEGER NOT NULL,
+        ok INTEGER NOT NULL,
+        events INTEGER NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (series, address, start)
+    );
+    CREATE TABLE IF NOT EXISTS api_users (
+        address TEXT PRIMARY KEY,
+        flag INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL
+    );
+";
+
+fn db_error(err: rusqlite::Error) -> Error {
+    Error::usage(format!("缓存数据库出错: {err}"))
+}
+
+fn data_error(what: &str, err: impl std::fmt::Display) -> Error {
+    Error::usage(format!("缓存里的{what}读不出来: {err}"))
+}
+
+/// 已缓存的一轮, 明细还没解开。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawRound {
+    pub start: i64,
+    /// settled / missing
+    pub state: String,
+    pub market_id: Option<i64>,
+    pub result: String,
+    pub events: i64,
+    pub accounts: i64,
+    /// 这一轮本身的信息(JSON 文本)
+    pub meta: String,
+    /// 压缩的地址明细; 查询时说了不要明细就是 `None`
+    pub data: Option<Vec<u8>>,
+}
+
+impl RawRound {
+    pub fn state(&self) -> State {
+        // 不认识的状态当作"还没结算": 既不计入排名, 也不算不存在
+        State::parse(&self.state).unwrap_or(State::Open)
+    }
+
+    pub fn meta(&self) -> Res<Map<String, Value>> {
+        parse_meta(&self.meta)
+    }
+
+    /// 解开成完整的一轮。
+    pub fn decode(&self, series: &str) -> Res<RoundResult> {
+        Ok(RoundResult {
+            series: series.to_string(),
+            start: self.start,
+            state: self.state(),
+            market_id: self.market_id,
+            result: self.result.clone(),
+            events: self.events,
+            stats: decode_stats(self.data.as_deref())?,
+            meta: self.meta()?,
+        })
+    }
+}
+
+/// 读一轮的 meta。Python 的 json 模块会把"不是数"写成 NaN / Infinity, 标准 JSON 里没有这两个词, 遇到就当作 null。
+pub fn parse_meta(text: &str) -> Res<Map<String, Value>> {
+    let parsed = serde_json::from_str::<Value>(text).or_else(|err| {
+        let mut patched = String::with_capacity(text.len());
+        let (mut in_string, mut escaped) = (false, false);
+        let mut rest = text;
+        while let Some(ch) = rest.chars().next() {
+            if in_string {
+                in_string = escaped || ch != '"';
+                escaped = !escaped && ch == '\\';
+            } else if ch == '"' {
+                in_string = true;
+            } else if let Some(word) = ["-Infinity", "Infinity", "NaN"].into_iter().find(|word| rest.starts_with(word)) {
+                patched.push_str("null");
+                rest = &rest[word.len()..];
+                continue;
+            }
+            patched.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+        serde_json::from_str::<Value>(&patched).map_err(|_| err)
+    });
+    match parsed {
+        Ok(Value::Object(meta)) => Ok(meta),
+        Ok(_) => Ok(Map::new()),
+        Err(err) => Err(data_error("轮次信息", err)),
+    }
+}
+
+fn compress(text: &str) -> Vec<u8> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::with_capacity(text.len() / 3 + 16), flate2::Compression::new(6));
+    let _ = encoder.write_all(text.as_bytes());
+    encoder.finish().unwrap_or_default()
+}
+
+fn decompress(blob: &[u8]) -> Res<Vec<u8>> {
+    let mut raw = Vec::with_capacity(blob.len() * 4);
+    flate2::read::ZlibDecoder::new(blob).read_to_end(&mut raw).map_err(|err| data_error("明细", err))?;
+    Ok(raw)
+}
+
+/// `{"地址":[数, 数, ...], ...}` 写成一行(和 Python 的 `json.dumps(stats, separators=(",", ":"))` 一样)。
+pub(crate) fn stats_json(stats: &Stats) -> String {
+    let mut text = String::with_capacity(stats.len() * 160 + 2);
+    text.push('{');
+    for (position, (address, values)) in stats.iter().enumerate() {
+        if position > 0 {
+            text.push(',');
+        }
+        text.push_str(&dumps(&Value::from(address.as_str()), Json::COMPACT_ASCII));
+        text.push_str(":[");
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            let _ = write!(text, "{value}");
+        }
+        text.push(']');
+    }
+    text.push('}');
+    text
+}
+
+/// 地址明细 -> 存进缓存的那一块压缩数据。
+pub fn encode_stats(stats: &Stats) -> Vec<u8> {
+    compress(&stats_json(stats))
+}
+
+/// 缓存里的一块压缩数据 -> 地址明细(排行榜的每条记录不足 FIELDS 那么多项时补 0)。
+pub fn decode_stats(blob: Option<&[u8]>) -> Res<Stats> {
+    let Some(blob) = blob.filter(|blob| !blob.is_empty()) else {
+        return Ok(Stats::new());
+    };
+    let mut stats: Stats = serde_json::from_slice(&decompress(blob)?).map_err(|err| data_error("明细", err))?;
+    for values in stats.values_mut() {
+        if values.len() < FIELDS.len() {
+            values.resize(FIELDS.len(), 0);
+        }
+    }
+    Ok(stats)
+}
+
+/// 从一轮的压缩明细里只取这些地址的记录, 返回 小写地址 -> 记录(这一轮没有成交的地址不在结果里)。
+///
+/// 比整轮解析快得多: 解压后直接在字节串里找每个地址的键。
+pub fn find_records<A: AsRef<str>>(blob: &[u8], addresses: &[A]) -> Res<IndexMap<String, Vec<i64>>> {
+    let raw = decompress(blob)?;
+    let lowered = raw.to_ascii_lowercase();
+    let mut found = IndexMap::new();
+    for address in addresses {
+        let key = address.as_ref().to_lowercase();
+        let mut needle = Vec::with_capacity(key.len() + 4);
+        needle.push(b'"');
+        needle.extend(key.bytes().filter(u8::is_ascii));
+        needle.extend_from_slice(b"\":[");
+        let Some(position) = memchr::memmem::find(&lowered, &needle) else {
+            continue;
+        };
+        let begin = position + needle.len() - 1;
+        let end = memchr::memchr(b']', &raw[begin..]).ok_or_else(|| data_error("明细", "记录没有结尾"))? + begin;
+        let values: Vec<i64> = serde_json::from_slice(&raw[begin..=end]).map_err(|err| data_error("明细", err))?;
+        found.insert(key, values);
+    }
+    Ok(found)
+}
+
+/// 从一轮的压缩明细里只取某个地址的那条记录(不区分大小写), 没有则返回 `None`。
+pub fn find_record(blob: &[u8], address: &str) -> Res<Option<Vec<i64>>> {
+    Ok(find_records(blob, &[address])?.swap_remove(&address.to_lowercase()))
+}
+
+pub struct Cache {
+    db: Mutex<Connection>,
+}
+
+impl Cache {
+    /// 打开(没有就新建)缓存文件; 上级目录不存在时一并建好。
+    pub fn open(path: &Path) -> Res<Cache> {
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| Error::usage(format!("建不了缓存目录 {}: {err}", parent.display())))?;
+        }
+        let db = Connection::open(path).map_err(|err| Error::usage(format!("打不开缓存 {}: {err}", path.display())))?;
+        Cache::prepare(db)
+    }
+
+    /// 只放在内存里的缓存(测试用)。
+    pub fn memory() -> Res<Cache> {
+        Cache::prepare(Connection::open_in_memory().map_err(db_error)?)
+    }
+
+    fn prepare(db: Connection) -> Res<Cache> {
+        db.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+        let columns: Vec<String> = db
+            .prepare("PRAGMA table_info(rounds)")
+            .and_then(|mut query| query.query_map([], |row| row.get::<_, String>(1))?.collect())
+            .map_err(db_error)?;
+        if !columns.is_empty() && !columns.iter().any(|column| column == "meta") {
+            // 早期版本的表, 里面的数据新代码都用不了
+            db.execute("DROP TABLE rounds", []).map_err(db_error)?;
+        }
+        db.execute_batch(SCHEMA).map_err(db_error)?;
+        // 旧版本算出来的轮次缺少现在要用的字段, 读不了, 留着只占地方; 用到时会重新拉取
+        db.execute("DELETE FROM rounds WHERE version <> ?", [CACHE_VERSION]).map_err(db_error)?;
+        Ok(Cache { db: Mutex::new(db) })
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 直接执行一条 SQL(测试里用来伪造旧数据)。
+    #[cfg(test)]
+    pub fn execute(&self, sql: &str) -> Res<usize> {
+        self.db().execute(sql, []).map_err(db_error)
+    }
+
+    /// 按一条查询把表原样读出来(测试里用来和 Python 版写下的内容逐项对照); 压缩的列解开成文字。
+    #[cfg(test)]
+    pub fn dump(&self, sql: &str) -> Vec<Vec<Value>> {
+        use rusqlite::types::ValueRef;
+        let db = self.db();
+        let mut statement = db.prepare(sql).unwrap();
+        let width = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            (0..width)
+                .map(|index| {
+                    Ok(match row.get_ref(index)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(number) => Value::from(number),
+                        ValueRef::Real(number) => Value::from(number),
+                        ValueRef::Text(text) => Value::from(String::from_utf8_lossy(text).into_owned()),
+                        ValueRef::Blob(blob) => Value::from(String::from_utf8(decompress(blob).unwrap()).unwrap()),
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<Value>>>()
+        });
+        rows.unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    // -- 轮次 --------------------------------------------------------------- //
+    pub fn save_round(&self, result: &RoundResult, now: f64) -> Res<()> {
+        let blob = encode_stats(&result.stats);
+        let meta = dumps(&Value::Object(result.meta.clone()), Json::COMPACT);
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO rounds (series, start, version, state, market_id, result, events, accounts,
+                 fetched_at, data, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    result.series,
+                    result.start,
+                    CACHE_VERSION,
+                    result.state.as_str(),
+                    result.market_id,
+                    result.result,
+                    result.events,
+                    result.stats.len() as i64,
+                    now as i64,
+                    blob,
+                    meta
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// 这些开始时间里已缓存的轮次(版本不符的当作没有), 按时间先后。
+    pub fn raw_rounds(&self, series: &str, starts: &[i64], with_data: bool) -> Res<Vec<RawRound>> {
+        let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
+            return Ok(Vec::new());
+        };
+        let wanted: HashSet<i64> = starts.iter().copied().collect();
+        let column = if with_data { "data" } else { "NULL" };
+        let db = self.db();
+        let mut query = db
+            .prepare_cached(&format!(
+                "SELECT start, state, market_id, result, events, accounts, meta, {column} FROM rounds
+                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start"
+            ))
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                Ok(RawRound {
+                    start: row.get(0)?,
+                    state: row.get(1)?,
+                    market_id: row.get(2)?,
+                    result: row.get(3)?,
+                    events: row.get(4)?,
+                    accounts: row.get(5)?,
+                    meta: row.get(6)?,
+                    data: row.get(7)?,
+                })
+            })
+            .map_err(db_error)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let row = row.map_err(db_error)?;
+            if wanted.contains(&row.start) {
+                found.push(row);
+            }
+        }
+        Ok(found)
+    }
+
+    /// 逐个读出这些开始时间里已缓存的轮次, 按时间先后, 每读出一轮就交给 `each`。
+    ///
+    /// 一轮有上千个地址, 多天合计时轮次很多, 所以分批读、读完即汇总, 不一次全放进内存。
+    pub fn each_round(&self, series: &str, starts: &[i64], mut each: impl FnMut(RoundResult) -> Res<()>) -> Res<()> {
+        let mut ordered = starts.to_vec();
+        ordered.sort_unstable();
+        for batch in ordered.chunks(300) {
+            for row in self.raw_rounds(series, batch, true)? {
+                each(row.decode(series)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 这些开始时间里已缓存的轮次: 开始时间 -> 这一轮。
+    pub fn load_rounds(&self, series: &str, starts: &[i64]) -> Res<IndexMap<i64, RoundResult>> {
+        let mut rounds = IndexMap::new();
+        self.each_round(series, starts, |result| {
+            rounds.insert(result.start, result);
+            Ok(())
+        })?;
+        Ok(rounds)
+    }
+
+    pub fn cached_starts(&self, series: &str, starts: &[i64]) -> Res<HashSet<i64>> {
+        Ok(self.raw_rounds(series, starts, false)?.into_iter().map(|row| row.start).collect())
+    }
+
+    pub fn delete_rounds(&self, series: &str, starts: &[i64]) -> Res<()> {
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        {
+            let mut delete = batch.prepare("DELETE FROM rounds WHERE series = ? AND start = ?").map_err(db_error)?;
+            for start in starts {
+                delete.execute(params![series, start]).map_err(db_error)?;
+            }
+        }
+        batch.commit().map_err(db_error)
+    }
+
+    /// 开始时间在 [first, last] 里的轮次: (已结算几轮, 确认不存在几轮, 最近一次写入的时间, 最大的写入序号)。
+    ///
+    /// 不读明细, 很快。写入序号见 [`Cache::round_stamps`]: 这四个数都没变, 就说明这一段缓存没有变过。
+    pub fn span_stats(&self, series: &str, first: i64, last: i64) -> Res<(i64, i64, i64, i64)> {
+        let db = self.db();
+        let mut query = db
+            .prepare_cached(
+                "SELECT state, COUNT(*), MAX(fetched_at), MAX(rowid) FROM rounds
+                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ? GROUP BY state",
+            )
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?))
+            })
+            .map_err(db_error)?;
+        let (mut settled, mut missing, mut newest, mut serial) = (0, 0, 0, 0);
+        for row in rows {
+            let (state, count, fetched, rowid) = row.map_err(db_error)?;
+            match State::parse(&state) {
+                Some(State::Settled) => settled = count,
+                Some(State::Missing) => missing = count,
+                _ => {}
+            }
+            newest = newest.max(fetched.unwrap_or(0));
+            serial = serial.max(rowid.unwrap_or(0));
+        }
+        Ok((settled, missing, newest, serial))
+    }
+
+    /// 开始时间在 [first, last] 里已缓存的轮次: 开始时间 -> (写入序号, 状态, 写入时间)。
+    ///
+    /// 同一轮每重新写入一次, 写入序号都会变大(SQLite 的 rowid), 所以拿它判断"这一轮是不是被重拉过"。
+    pub fn round_stamps(&self, series: &str, first: i64, last: i64) -> Res<HashMap<i64, (i64, String, i64)>> {
+        let db = self.db();
+        let mut query = db
+            .prepare_cached(
+                "SELECT start, rowid, state, fetched_at FROM rounds
+                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ?",
+            )
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
+            })
+            .map_err(db_error)?;
+        rows.collect::<Result<_, _>>().map_err(db_error)
+    }
+
+    /// 缓存里最早和最晚一轮已结算轮次的开始时间; 一轮都没有时返回 `None`。
+    pub fn settled_span(&self, series: &str) -> Res<Option<(i64, i64)>> {
+        let span: (Option<i64>, Option<i64>) = self
+            .db()
+            .query_row(
+                "SELECT MIN(start), MAX(start) FROM rounds WHERE series = ? AND version = ? AND state = ?",
+                params![series, CACHE_VERSION, State::Settled.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db_error)?;
+        Ok(span.0.zip(span.1))
+    }
+
+    // -- 整天的汇总(网页看板用) --------------------------------------------- //
+    /// 某一天(第一轮和最后一轮的开始时间)存下来的汇总: (当时的数据签名, 内容)。
+    pub fn get_day(&self, series: &str, first: i64, last: i64) -> Res<Option<(String, Vec<u8>)>> {
+        self.db()
+            .query_row(
+                "SELECT signature, payload FROM days WHERE series = ? AND first = ? AND last = ?",
+                params![series, first, last],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    pub fn save_day(&self, series: &str, first: i64, last: i64, signature: &str, payload: &[u8]) -> Res<()> {
+        self.db()
+            .execute("INSERT OR REPLACE INTO days VALUES (?, ?, ?, ?, ?)", params![series, first, last, signature, payload])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    // -- 系列信息 ----------------------------------------------------------- //
+    /// 返回 (轮长秒数, 对齐偏移, 返佣万分比, 保存时间)。
+    pub fn get_series_info(&self, series: &str) -> Res<Option<(i64, i64, i64, i64)>> {
+        self.db()
+            .query_row("SELECT interval, offset, rebate_bps, fetched_at FROM series_info WHERE series = ?", [series], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .map_err(db_error)
+    }
+
+    pub fn save_series_info(&self, series: &str, interval: i64, offset: i64, rebate_bps: i64, now: f64) -> Res<()> {
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO series_info VALUES (?, ?, ?, ?, ?)",
+                params![series, interval, offset, rebate_bps, now as i64],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    // -- 昵称 --------------------------------------------------------------- //
+    /// 这些地址里昵称还没过期的: 小写地址 -> 昵称(查过但没有昵称的是空串)。
+    pub fn get_names<A: AsRef<str>>(&self, addresses: &[A], now: f64) -> Res<HashMap<String, String>> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT name, fetched_at FROM names WHERE address = ?").map_err(db_error)?;
+        let mut names = HashMap::new();
+        for address in addresses {
+            let key = address.as_ref().to_lowercase();
+            let row: Option<(String, i64)> =
+                query.query_row([&key], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db_error)?;
+            if let Some((name, fetched)) = row {
+                if now - (fetched as f64) < NAME_TTL as f64 {
+                    names.insert(key, name);
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// 缓存里所有查到过昵称的地址(小写) -> 昵称; 不管是否过期, 给看板显示用。
+    pub fn all_names(&self) -> Res<IndexMap<String, String>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT address, name FROM names").map_err(db_error)?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(db_error)?;
+        let mut names = IndexMap::new();
+        for row in rows {
+            let (address, name) = row.map_err(db_error)?;
+            if !name.is_empty() {
+                names.insert(address, name);
+            }
+        }
+        Ok(names)
+    }
+
+    /// 记下一批昵称: (地址, 昵称), 地址存成小写。
+    pub fn save_names<A: AsRef<str>, N: AsRef<str>>(&self, names: &[(A, N)], now: f64) -> Res<()> {
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        {
+            let mut insert = batch.prepare("INSERT OR REPLACE INTO names VALUES (?, ?, ?)").map_err(db_error)?;
+            for (address, name) in names {
+                insert.execute(params![address.as_ref().to_lowercase(), name.as_ref(), now as i64]).map_err(db_error)?;
+            }
+        }
+        batch.commit().map_err(db_error)
+    }
+
+    // -- 对手方(网页看板用) ------------------------------------------------- //
+    /// 某个地址在这些轮次里已经存下来的对手方数据: 开始时间 -> (和缓存里的记录是否对得上, 对手 -> 数值)。
+    pub fn get_pairs(&self, series: &str, address: &str, starts: &[i64]) -> Res<IndexMap<i64, (bool, Stats)>> {
+        let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
+            return Ok(IndexMap::new());
+        };
+        let wanted: HashSet<i64> = starts.iter().copied().collect();
+        let db = self.db();
+        let mut query = db
+            .prepare_cached(
+                "SELECT start, ok, data FROM pairs WHERE series = ? AND address = ? AND version = ?
+                 AND start BETWEEN ? AND ?",
+            )
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![series, address.to_lowercase(), PAIR_VERSION, first, last], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+            })
+            .map_err(db_error)?;
+        let mut pairs = IndexMap::new();
+        for row in rows {
+            let (start, ok, blob) = row.map_err(db_error)?;
+            if wanted.contains(&start) {
+                let stats: Stats = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("对手方数据", err))?;
+                pairs.insert(start, (ok != 0, stats));
+            }
+        }
+        Ok(pairs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_pairs(&self, series: &str, address: &str, start: i64, pairs: &Stats, ok: bool, events: i64, now: f64) -> Res<()> {
+        let blob = encode_stats(pairs);
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![series, address.to_lowercase(), start, PAIR_VERSION, i64::from(ok), events, now as i64, blob],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    // -- 是不是 API 用户(网页看板用) ----------------------------------------- //
+    /// 小写地址 -> (标记, 来源, 查到的时间); 不给地址就返回全部。
+    pub fn get_flags<A: AsRef<str>>(&self, addresses: Option<&[A]>) -> Res<IndexMap<String, (i64, String, i64)>> {
+        let db = self.db();
+        let mut flags = IndexMap::new();
+        let mut read = |sql: &str, keys: &[String]| -> Res<()> {
+            let mut query = db.prepare(sql).map_err(db_error)?;
+            let rows = query
+                .query_map(rusqlite::params_from_iter(keys), |row| {
+                    Ok((row.get::<_, String>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
+                })
+                .map_err(db_error)?;
+            for row in rows {
+                let (address, flag) = row.map_err(db_error)?;
+                flags.insert(address, flag);
+            }
+            Ok(())
+        };
+        match addresses {
+            None => read("SELECT address, flag, source, fetched_at FROM api_users", &[])?,
+            Some(addresses) => {
+                let keys: Vec<String> = addresses.iter().map(|address| address.as_ref().to_lowercase()).collect();
+                for chunk in keys.chunks(400) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    read(&format!("SELECT address, flag, source, fetched_at FROM api_users WHERE address IN ({marks})"), chunk)?;
+                }
+            }
+        }
+        Ok(flags)
+    }
+
+    /// 记下一批标记: (地址, 标记), 地址存成小写。
+    pub fn save_flags<A: AsRef<str>>(&self, flags: &[(A, i64)], source: &str, now: f64) -> Res<()> {
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        {
+            let mut insert = batch.prepare("INSERT OR REPLACE INTO api_users VALUES (?, ?, ?, ?)").map_err(db_error)?;
+            for (address, flag) in flags {
+                insert.execute(params![address.as_ref().to_lowercase(), flag, source, now as i64]).map_err(db_error)?;
+            }
+        }
+        batch.commit().map_err(db_error)
+    }
+}
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

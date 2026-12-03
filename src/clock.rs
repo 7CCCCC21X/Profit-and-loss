@@ -152,6 +152,52 @@ pub fn parse_time(text: &str) -> Option<i64> {
     Some((seconds - offset_seconds) * 1_000_000 + fraction)
 }
 
+/// 不带时区的 ISO 写法 -> 把它当作 UTC 时间的微秒数。Python 的 `datetime.fromisoformat` 认得的常见写法这里都认:
+/// 只有日期(算零点), 或者日期后面隔一个任意字符再跟 `时`、`时:分`、`时:分:秒`, 秒可以带小数(`.` 或 `,`,
+/// 不到一微秒的部分截掉)。
+pub fn parse_iso_naive(text: &str) -> Option<i64> {
+    let number = |part: &str| -> Option<i64> {
+        (part.len() >= 2 && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| part.parse::<i64>().ok())?
+    };
+    let date = text.get(..10)?;
+    let bytes = date.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let day = Date::new(number(&date[..4])? as i16, number(&date[5..7])? as i8, number(&date[8..10])? as i8).ok()?;
+    let mut clock = [0i64; 3]; // 时、分、秒
+    let mut fraction = 0i64;
+    let mut rest = &text[10..];
+    if !rest.is_empty() {
+        let mut chars = rest.chars();
+        chars.next(); // 日期和时间之间的分隔符, 什么字符都行
+        rest = chars.as_str();
+        for (position, slot) in clock.iter_mut().enumerate() {
+            *slot = number(rest.get(..2)?)?;
+            rest = &rest[2..];
+            if rest.is_empty() {
+                break;
+            }
+            if position < 2 {
+                rest = rest.strip_prefix(':')?;
+                continue;
+            }
+            let digits = rest.strip_prefix(['.', ','])?;
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let kept = &digits[..digits.len().min(6)];
+            fraction = kept.parse::<i64>().ok()? * 10i64.pow(6 - kept.len() as u32);
+        }
+    }
+    if clock[0] > 23 || clock[1] > 59 || clock[2] > 59 {
+        return None;
+    }
+    let local = day.at(clock[0] as i8, clock[1] as i8, clock[2] as i8, 0);
+    let seconds = TimeZone::UTC.to_ambiguous_zoned_datetime(local).compatible().ok()?.timestamp().as_second();
+    Some(seconds * 1_000_000 + fraction)
+}
+
 /// 轮次的 categorySlug 形如 btc-updown-5m-1796263800, 末尾是该轮开始的 Unix 秒。
 pub fn slug_start(slug: &str) -> Option<i64> {
     let (_, digits) = slug.rsplit_once('-')?;

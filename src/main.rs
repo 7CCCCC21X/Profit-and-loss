@@ -5,15 +5,20 @@ mod api;
 mod backtest;
 mod book;
 mod bookcli;
+mod cache;
 mod cli;
 mod client;
 mod clock;
 mod dec;
 mod error;
+#[cfg(test)]
+mod fixtures;
 mod ledger;
 mod pnl;
 mod py;
+mod rank;
 mod record;
+mod rounds;
 mod store;
 mod util;
 
