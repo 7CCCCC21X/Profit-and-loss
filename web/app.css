@@ -428,6 +428,39 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .book-try { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-2); }
 .book-try span:last-child { color: var(--text); font-variant-numeric: tabular-nums; }
 
+/* ---------- 地址的交易类型 ---------- */
+.style-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.style-name { font-size: 22px; font-weight: 700; line-height: 1.2; }
+.style-level {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: 12px; background: var(--surface-2); color: var(--text-2); white-space: nowrap;
+}
+.style-level.strong { background: var(--text); color: var(--surface); }
+.style-text { margin-top: 6px; max-width: 760px; line-height: 1.6; }
+.style-also { margin-top: 4px; max-width: 760px; }
+.style-also b { color: var(--text); font-weight: 600; }
+.style-checks { margin-top: 10px; }
+.style-checks .tbl { width: auto; min-width: min(100%, 760px); }
+.style-checks .tbl td.rule { white-space: normal; min-width: 150px; color: var(--text-2); }
+.style-checks .mark { display: inline-block; width: 1.3em; color: var(--text-2); }
+.style-checks tr.hit .mark { color: var(--accent); font-weight: 700; }
+.style-checks tr.decide td { font-weight: 600; }
+.style-checks tr.decide td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+.style-checks tr.decide td.rule { font-weight: 400; }
+.style-checks .tag.near { margin-left: 6px; }
+.style-foot { display: grid; gap: 6px; margin-top: 10px; }
+@media (max-width: 640px) {
+  /* 窄屏: 依据表的"怎么算"挪到每一行的下面, 不用左右滑 */
+  .style-checks thead { display: none; }
+  .style-checks .tbl, .style-checks tbody { display: block; width: 100%; min-width: 0; }
+  .style-checks tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 10px; border-top: 1px solid var(--border); }
+  .style-checks .tbl td { border-top: 0; padding: 7px 8px 2px; }
+  .style-checks .tbl td.left { white-space: normal; }
+  .style-checks .tbl td.rule { grid-column: 1 / -1; min-width: 0; padding: 0 8px 7px calc(8px + 1.3em); font-size: 12px; }
+  .style-checks tr.decide td:first-child { box-shadow: none; }
+  .style-checks tr.decide { box-shadow: inset 2px 0 0 var(--accent); }
+}
+
 /* ---------- 对手方 ---------- */
 .lookup { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .lookup .input { width: min(430px, 100%); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }

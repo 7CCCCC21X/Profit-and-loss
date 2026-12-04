@@ -1263,6 +1263,118 @@
     return shares * payout - 1;
   };
 
+  // ---------- 交易类型: 一个地址像哪类交易者 ----------
+  // 按成交行为推断, 不是平台标的身份。门槛照着真实数据里各类地址的分布定(见 README"地址的交易类型")。
+  // 从上往下一条条看, 第一条对上的就是它: 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
+  var STYLE = calc.STYLE = {
+    maker: 0.6,       // 挂单占比 ≥ 60%: 挂单为主
+    both: 0.4,        // Up、Down 两边都有成交的轮次 ≥ 40%: 两边都做
+    late: 0.6,        // 买入额里最后两段的占 60% 以上 ...
+    high: 0.8,        // ... 而且均买价 ≥ 0.80: 尾盘扫货
+    pair: 0.97,       // 两边都买的轮次里, 两边均价加起来(取中位数)不到 0.97: 在锁利润(套利), 否则算对冲
+    sold: 0.5,        // 中途卖出过的轮次 ≥ 50% ...
+    resell: 0.5,      // ... 而且卖出额 ≥ 买入额的一半: 短线倒手
+    busy: 0.5,        // 参与的轮次 ≥ 50% ...
+    allDay: 0.8,      // ... 或者 80% 以上的小时里有成交(看的时段要有 12 个小时以上): 程序在跑。两样都要至少 30 轮
+    botRounds: 30,
+    wideHours: 12,
+    big: 200,         // 每轮买入 ≥ 200 USDT: 大资金
+    early: 0.5,       // 买入额里开盘前的占一半以上: 标"开盘前下单"
+    few: 10,          // 不到 10 轮: 仅供参考
+    enough: 30        // 不到 30 轮: 最多算"比较像"
+  };
+
+  // 判断要用的数。rounds: 这个地址的逐轮记录(calc.join 拼好的); row: 它在所选日期里的合计; days: 所选日期里取到了的每一天。
+  // 参与率、有成交的小时只算它有成交的那几天: 看 7 天时, 只来了一天、那天一整天都在的, 不会被平均成"偶尔来"。
+  calc.styleMetrics = function (rounds, row, days) {
+    var D = PB.D, R = PB.R, n = rounds.length, both = 0, sold = 0, pairs = [];
+    var dates = new Set(), mine = new Set(), open = new Set(), settled = 0;
+    function hour(start, offset) { return Math.floor((start + PB.offsetAt(start, offset)) / 3600); }
+    rounds.forEach(function (item) {
+      if (item.buyA + item.sellA > 0 && item.buyB + item.sellB > 0) both++;
+      if (item.sell > 0) sold++;
+      if (item.buyA > 0 && item.buyB > 0 && item.buySharesA > 0 && item.buySharesB > 0) {
+        pairs.push(item.buyA / item.buySharesA + item.buyB / item.buySharesB);
+      }
+      dates.add(item.date);
+      mine.add(hour(item.start, item.offset));
+    });
+    days.forEach(function (day) {
+      if (!dates.has(day.date)) return;
+      settled += day.settled;
+      day.rounds.forEach(function (round) { open.add(hour(round[D.start], day.utcOffset)); });
+    });
+    var buy = calc.buy(row), sell = calc.sell(row);
+    return {
+      rounds: n, days: dates.size, settled: settled,
+      part: settled ? Math.min(1, n / settled) : null,             // 参与了它有成交的那几天里多少轮
+      hours: mine.size, openHours: open.size,                       // 有成交的小时 / 那几天里有结算轮次的小时
+      allDay: open.size ? Math.min(1, mine.size / open.size) : null,
+      maker: calc.makerShare(row),
+      both: n ? both / n : null,
+      late: calc.lateShare(row),
+      avg: calc.avgBuy(row),
+      pair: PB.median(pairs), pairs: pairs.length,
+      sold: n ? sold / n : null,
+      resell: buy ? sell / buy : sell > 0 ? Infinity : null,
+      early: buy ? row[R.buy_pre] / buy : null,
+      stake: n ? buy / n : null                                      // 每轮买入(百万分之一 USDT)
+    };
+  };
+
+  // 一条检查: 够不够门槛(pass), 离门槛近不近(near: 换一天很可能就落到另一边)。没有这个数的(比如没买过就没有均买价)算不够
+  var UNMET = { pass: false, near: false };
+  function meets(value, edge, near) {
+    if (value == null || value !== value) return UNMET;
+    return { pass: value >= edge, near: Math.abs(value - edge) < near };
+  }
+  function styleChecks(m) {
+    var bot = m.rounds >= STYLE.botRounds, wide = m.openHours >= STYLE.wideHours, big = STYLE.big * PB.MICRO;
+    return {
+      maker: meets(m.maker, STYLE.maker, 0.08),
+      both: meets(m.both, STYLE.both, 0.08),
+      late: meets(m.late, STYLE.late, 0.08),
+      high: meets(m.avg, STYLE.high, 0.05),
+      pair: m.pair == null ? UNMET : { pass: m.pair < STYLE.pair, near: Math.abs(m.pair - STYLE.pair) < 0.03 },
+      sold: meets(m.sold, STYLE.sold, 0.08),
+      resell: meets(m.resell, STYLE.resell, 0.08),
+      busy: bot ? meets(m.part, STYLE.busy, 0.08) : UNMET,
+      allDay: bot && wide ? meets(m.allDay, STYLE.allDay, 0.08) : UNMET,
+      big: meets(m.stake, big, big * 0.2)
+    };
+  }
+  function styleKind(pass) {
+    if (pass.maker && pass.both) return 'maker';
+    if (pass.late && pass.high) return 'sniper';
+    if (pass.maker) return 'limit';
+    if (pass.both) return pass.pair ? 'arb' : 'hedge';
+    if (pass.sold && pass.resell) return 'flip';
+    if (pass.busy || pass.allDay) return 'bot';
+    if (pass.big) return 'whale';
+    return 'retail';
+  }
+  // m 是 calc.styleMetrics 的结果。返回: 它是哪一类(kind); 像到什么程度(level: strong 很像 / fair 比较像 / weak 轮数太少, 仅供参考);
+  // 每条检查的结果(checks); 离门槛近的检查换到另一边会是哪一类(also: [{ kind, checks: [是哪几条检查] }]); 附加的标签(tags: allDay / big / early)
+  calc.style = function (m) {
+    var checks = styleChecks(m), pass = {}, also = [], tags = [];
+    Object.keys(checks).forEach(function (key) { pass[key] = checks[key].pass; });
+    var kind = styleKind(pass);
+    Object.keys(checks).forEach(function (key) {
+      if (!checks[key].near) return;
+      var flipped = Object.assign({}, pass);
+      flipped[key] = !pass[key];
+      var other = styleKind(flipped);
+      if (other === kind) return;
+      var known = also.filter(function (item) { return item.kind === other; })[0];
+      if (known) known.checks.push(key); else also.push({ kind: other, checks: [key] });
+    });
+    var level = m.rounds < STYLE.few ? 'weak' : also.length || m.rounds < STYLE.enough ? 'fair' : 'strong';
+    if (kind !== 'bot' && (pass.busy || pass.allDay)) tags.push('allDay');
+    if (kind !== 'whale' && pass.big) tags.push('big');
+    if (m.early != null && m.early >= STYLE.early) tags.push('early');
+    return { kind: kind, level: level, checks: checks, also: also, tags: tags };
+  };
+
   // ---------- 订单簿 ----------
   // 接口按 Up 报价: bids 是想买 Up 的挂单, asks 是想卖 Up 的挂单, 每一档是 [价格, 份数], 最优的在前。
   // 想卖 Up 的挂单同时也就是想买 Down 的(价格是 1 - p), 所以看 Down(side = 1)时把两边对调、价格取补数。

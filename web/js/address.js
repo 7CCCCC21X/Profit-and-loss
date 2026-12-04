@@ -311,6 +311,130 @@
     return [h('div', { class: 'cols-3' }, direction, prices, timing), h('div', { class: 'cols-3' }, hours, habit, copy)];
   }
 
+  // ---------- 交易类型 ----------
+  // 九类的名字、怎么分(rule)、是什么意思(text)。text 里说的都是判断时已经对上了的事; 怎么判断见 PB.calc.style
+  function pct0(value) { return fmt.pct(value, 0); }
+  var KIND_ORDER = ['maker', 'sniper', 'limit', 'arb', 'hedge', 'flip', 'bot', 'whale', 'retail'];
+  var KINDS = {
+    maker: { name: '做市商',
+      rule: function (S) { return '挂单占比 ≥ ' + pct0(S.maker) + ', 而且两边都有成交的轮次 ≥ ' + pct0(S.both); },
+      text: function () { return '挂单为主, 多数轮次 Up、Down 两边都有成交: 在两边挂单等别人来吃, 赚买卖差价和挂单返佣, 不是在押方向。照着它买没有意义。'; } },
+    sniper: { name: '尾盘扫货',
+      rule: function (S) { return '最后两段的买入 ≥ ' + pct0(S.late) + ', 而且均买价 ≥ ' + fmt.price(S.high, 2); },
+      text: function () { return '买入多在最后两段、均价很高: 临近收盘才买已经领先的一边。押对的多, 每次赚得少; 被反转一次, 要亏掉很多次的利润。'; } },
+    limit: { name: '挂单押方向',
+      rule: function (S) { return '挂单占比 ≥ ' + pct0(S.maker) + ', 但两边都有成交的轮次不到 ' + pct0(S.both); },
+      text: function () { return '挂单为主, 但基本只押一边: 用挂单等更好的价格押方向, 不是做市。'; } },
+    arb: { name: '套利',
+      rule: function (S) { return '两边都有成交的轮次 ≥ ' + pct0(S.both) + ', 两边均价合计不到 ' + fmt.price(S.pair, 2); },
+      text: function (m) { return '同一轮里两边都买, 两边均价加起来一般是 ' + fmt.price(m.pair, 2) + ': 两边份数一样的那部分, 不管涨跌都能兑回 1, 是在锁利润。'; } },
+    hedge: { name: '对冲',
+      rule: function (S) { return '两边都有成交的轮次 ≥ ' + pct0(S.both) + ', 两边均价合计 ' + fmt.price(S.pair, 2) + ' 以上'; },
+      text: function (m) {
+        return (m.pairs ? '同一轮里两边都买, 但两边均价加起来一般是 ' + fmt.price(m.pair, 2) + ', 不比 1 便宜多少' : '同一轮里两边都有成交')
+          + ': 不是稳赚的套利, 更像对冲, 或者中途改了主意。';
+      } },
+    flip: { name: '短线倒手',
+      rule: function (S) { return '中途卖出过的轮次 ≥ ' + pct0(S.sold) + ', 而且卖出额 ≥ 买入额的 ' + pct0(S.resell); },
+      text: function () { return '常在结算前把买到的卖掉: 做一轮里的价格波动, 不拿到结算。'; } },
+    bot: { name: '程序化押方向',
+      rule: function (S) { return '至少 ' + S.botRounds + ' 轮, 参与 ≥ ' + pct0(S.busy) + ' 的轮次, 或者 ≥ ' + pct0(S.allDay) + ' 的小时里有成交'; },
+      text: function () { return '一直在下单(参与的轮次多, 或者几乎每个小时都有成交), 押一边: 多半是程序在押方向。准不准看方向胜率。'; } },
+    whale: { name: '大户',
+      rule: function (S) { return '每轮买入 ≥ ' + S.big + ' USDT'; },
+      text: function (m) { return '每轮买入 ' + fmt.usd(m.stake, 0) + ' USDT, 押一边: 押方向的大户。'; } },
+    retail: { name: '散户',
+      rule: function () { return '上面几类都对不上'; },
+      text: function () { return '上面几类都对不上: 押一边、不追尾盘、不常倒手, 看不出一直在下单, 金额也不大 —— 普通的个人玩家。'; } }
+  };
+  // 依据表里, 哪几行决定了它是这一类(行的第一条检查)
+  var DECIDING = { maker: ['maker', 'both'], sniper: ['late'], limit: ['maker', 'both'], arb: ['both', 'pair'], hedge: ['both', 'pair'],
+    flip: ['sold'], bot: ['busy'], whale: ['big'], retail: [] };
+  // 离门槛很近的那条检查, 说成"挂单占比 57%, 门槛 60%"
+  var EDGES = {
+    maker: function (m, S) { return '挂单占比 ' + fmt.pct(m.maker) + ', 门槛 ' + pct0(S.maker); },
+    both: function (m, S) { return '两边都有成交的轮次 ' + fmt.pct(m.both) + ', 门槛 ' + pct0(S.both); },
+    late: function (m, S) { return '最后两段的买入 ' + fmt.pct(m.late) + ', 门槛 ' + pct0(S.late); },
+    high: function (m, S) { return '均买价 ' + fmt.price(m.avg) + ', 门槛 ' + fmt.price(S.high, 2); },
+    pair: function (m, S) { return '两边均价合计 ' + fmt.price(m.pair) + ', 门槛 ' + fmt.price(S.pair, 2); },
+    sold: function (m, S) { return '中途卖出过的轮次 ' + fmt.pct(m.sold) + ', 门槛 ' + pct0(S.sold); },
+    resell: function (m, S) { return '卖出 ÷ 买入 ' + fmt.pct(m.resell) + ', 门槛 ' + pct0(S.resell); },
+    busy: function (m, S) { return '参与的轮次 ' + fmt.pct(m.part) + ', 门槛 ' + pct0(S.busy); },
+    allDay: function (m, S) { return '有成交的小时 ' + fmt.pct(m.allDay) + ', 门槛 ' + pct0(S.allDay); },
+    big: function (m, S) { return '每轮买入 ' + fmt.usd(m.stake) + ' USDT, 门槛 ' + S.big; }
+  };
+
+  // 依据表的每一行: 看什么、它的数、怎么算。keys 是这一行对应的检查; all: 几条都够才算对上(不写是有一条够就算); only: 那条检查够了才列出来
+  function styleRows(m, S) {
+    var resell = m.resell === Infinity ? '只卖没买' : fmt.pct(m.resell);
+    return [
+      { keys: ['maker'], label: '挂单占比', value: fmt.pct(m.maker), rule: '≥ ' + pct0(S.maker) + ' 算挂单为主' },
+      { keys: ['both'], label: '两边都有成交的轮次', value: fmt.pct(m.both), rule: '≥ ' + pct0(S.both) + ' 算两边都做' },
+      { keys: ['late', 'high'], all: true, label: '最后两段的买入 · 均买价', value: fmt.pct(m.late) + ' · ' + fmt.price(m.avg),
+        rule: '≥ ' + pct0(S.late) + ', 而且均价 ≥ ' + fmt.price(S.high, 2) + ', 算尾盘扫货' },
+      { keys: ['pair'], only: 'both', label: '两边均价合计', value: m.pairs ? fmt.price(m.pair) : '–',
+        rule: '两边都买的轮次取中位数, 不到 ' + fmt.price(S.pair, 2) + ' 算在锁利润' },
+      { keys: ['sold', 'resell'], all: true, label: '中途卖出过的轮次 · 卖出 ÷ 买入', value: fmt.pct(m.sold) + ' · ' + resell,
+        rule: '都 ≥ ' + pct0(S.sold) + ' 算短线倒手' },
+      { keys: ['busy', 'allDay'], label: '参与的轮次 · 有成交的小时', value: fmt.pct(m.part) + ' · ' + m.hours + ' / ' + m.openHours,
+        rule: '至少 ' + S.botRounds + ' 轮, 参与 ≥ ' + pct0(S.busy) + ' 或者 ≥ ' + pct0(S.allDay) + ' 的小时有成交, 算一直在下单' },
+      { keys: ['big'], label: '每轮买入', value: fmt.usd(m.stake) + ' USDT', rule: '≥ ' + S.big + ' USDT 算大资金' }
+    ];
+  }
+
+  function styleTags(address, m, verdict) {
+    var tags = [];
+    if (verdict.tags.indexOf('allDay') >= 0) {
+      tags.push(h('span', { class: 'chip', title: '参与了 ' + pct0(m.part) + ' 的轮次, ' + m.openHours + ' 个小时里有 ' + m.hours + ' 个有成交: 多半是程序在跑' }, '全天在线'));
+    }
+    if (verdict.tags.indexOf('big') >= 0) tags.push(h('span', { class: 'chip', title: '每轮买入 ' + fmt.usd(m.stake) + ' USDT' }, '大资金'));
+    if (verdict.tags.indexOf('early') >= 0) tags.push(h('span', { class: 'chip', title: '买入额里 ' + pct0(m.early) + ' 是开盘前买的' }, '开盘前下单'));
+    if (PB.flagOf(address) === 1) tags.push(h('span', { class: 'chip', title: '这个账户在 Predict 开通了程序化下单' }, 'API 用户'));
+    return tags;
+  }
+
+  // 它像哪类交易者: 结论、像到什么程度、标签, 离门槛近的话也可能是哪一类, 以及每一条依据
+  function drawStyle(address, row, rounds, range) {
+    var S = calc.STYLE;
+    var m = calc.styleMetrics(rounds, row, range.days), verdict = calc.style(m), kind = KINDS[verdict.kind];
+    var level = verdict.level === 'strong' ? '很像' : verdict.level === 'fair' ? '比较像' : '只有 ' + m.rounds + ' 轮, 仅供参考';
+    var levelTip = verdict.level === 'strong' ? '轮数够, 每一条都离门槛有段距离'
+      : verdict.level === 'fair' ? (verdict.also.length ? '有的数离门槛很近, 换一天可能就是另一类' : '不到 ' + S.enough + ' 轮, 多看几天更准')
+      : '不到 ' + S.few + ' 轮, 只能粗看';
+    var also = verdict.also.length ? h('p', { class: 'note style-also' }, '离门槛很近, 也可能是: ',
+      verdict.also.map(function (item, position) {
+        return [position ? '; ' : '', h('b', null, KINDS[item.kind].name),
+          '(' + item.checks.map(function (key) { return EDGES[key](m, S); }).join(', ') + ')'];
+      })) : null;
+    var deciding = DECIDING[verdict.kind];
+    var rows = styleRows(m, S).filter(function (item) { return !item.only || verdict.checks[item.only].pass; });
+    var table = h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, h('th', { class: 'left' }, '看什么'), h('th', null, '它的数'), h('th', { class: 'left' }, '怎么算'))),
+      h('tbody', null, rows.map(function (item) {
+        var states = item.keys.map(function (key) { return verdict.checks[key]; });
+        var hit = item.all ? states.every(function (state) { return state.pass; }) : states.some(function (state) { return state.pass; });
+        var near = states.some(function (state) { return state.near; });
+        return h('tr', { class: (hit ? 'hit' : '') + (deciding.indexOf(item.keys[0]) >= 0 ? ' decide' : '') },
+          h('td', { class: 'left' }, h('span', { class: 'mark', 'aria-hidden': 'true' }, hit ? '✓' : '·'), item.label,
+            h('span', { class: 'sr-only' }, hit ? '(对上了)' : '(没对上)'),
+            near ? h('span', { class: 'tag near', title: '离门槛很近, 换一天可能就到另一边了' }, '接近门槛') : null),
+          h('td', { class: 'num' }, item.value),
+          h('td', { class: 'left rule' }, item.rule));
+      })));
+    var sub = '按 ' + fmt.int(m.rounds) + ' 轮的成交推断' + (m.days > 1 ? ', 它有成交的 ' + m.days + ' 天' : '');
+    return ui.card('交易类型', sub,
+      h('div', { class: 'style-head' },
+        h('span', { class: 'style-name' }, kind.name),
+        h('span', { class: 'style-level ' + verdict.level, title: levelTip }, level),
+        styleTags(address, m, verdict)),
+      h('p', { class: 'style-text' }, kind.text(m)),
+      also,
+      h('div', { class: 'table-wrap style-checks' }, table),
+      h('div', { class: 'style-foot' },
+        ui.help('九类是怎么分的(从上往下, 第一条对上的就是)', KIND_ORDER.map(function (key) { return [KINDS[key].name, KINDS[key].rule(S)]; })),
+        h('p', { class: 'note' }, '按成交行为推断, 不是平台标的身份。门槛是照着真实数据里各类地址的分布定的; 轮数越多越准, 看多天的更稳。')));
+  }
+
   // ---------- 逐轮表 ----------
   function roundColumns(range) {
     function price(amount, shares) { return shares > 0 ? h('small', { class: 'muted' }, ' @' + fmt.price(amount / shares, 3)) : null; }
@@ -414,6 +538,7 @@
       box.appendChild(drawHero(address, range, row));
       var rounds = data.detail.available ? data.detail.rounds : null;
       var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
+      if (prof) box.appendChild(drawStyle(address, row, rounds, range));
       box.appendChild(drawKpis(range, row, prof));
       if (!prof) {
         box.appendChild(h('div', { class: 'card' }, ui.noDetail()));
