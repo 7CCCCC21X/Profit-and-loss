@@ -250,8 +250,7 @@ impl App {
         Ok(json!({"end": end.to_string(), "days": days, "pending": pending}))
     }
 
-    /// 让下一次 `status()` 重新算(测试里用)。
-    #[cfg(test)]
+    /// 让下一次 `status()` 重新算(排上了新的拉取任务以后; 测试里也用)。
     pub fn forget_status(&self) {
         *locked(&self.status_cache) = None;
     }
@@ -315,7 +314,12 @@ impl App {
 
     pub fn sync(&self, day: Date) -> Out<Value> {
         match &self.syncer {
-            Some(syncer) => syncer.request(day),
+            Some(syncer) => {
+                let job = syncer.request(day)?;
+                // 页面排完马上就刷新状态, 要看得到刚排上的任务(状态平时缓存 1.5 秒; 看不到的话页面以为没在拉, 12 秒后才再问)
+                self.forget_status();
+                Ok(job)
+            }
             None => Err(Fail::bad("没有 API Key 或处于离线模式, 无法拉取数据")),
         }
     }

@@ -412,6 +412,21 @@
     return rangeEnd && rangeEnd < PB.dates.add(today, 1 - count) ? rangeEnd : today;
   };
 
+  // ---------- 拉取数据 ----------
+  // 把这几天排进看板的"拉取"队列: 一天一个请求, 按给的先后排(看板在后台照这个顺序一天一天地拉)。
+  // 排到一半没排上(比如排队的太多了)就不往下排, 说明原因(已经排上的照样在拉); 不管怎样都马上刷新一次状态, 好显示进度
+  data.fetchDays = function (dates) {
+    return dates.reduce(function (chain, date) {
+      return chain.then(function () { return PB.source.sync(date); });
+    }, Promise.resolve()).then(function () {
+      PB.toast('已开始拉取, 进度会显示在这里');
+    }, function (error) {
+      PB.toast(error && error.message ? error.message : String(error), 'bad');
+    }).then(function () {
+      return data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次刷新状态时再显示 */ });
+    });
+  };
+
   // ---------- 地址的逐轮记录 ----------
   // 返回 Map(小写地址 -> 记录数组; 快照里没带明细的地址是 null)
   data.addressDays = function (addresses, day) {
@@ -1104,6 +1119,28 @@
       date: day.date, slots: day.slots, settled: day.settled, missing: day.missing.length, complete: day.complete,
       accounts: sum.accounts, pnl: sum.net, fees: sum.fees, rebates: sum.rebates, volume: sum.volume, maker: sum.maker
     };
+  };
+
+  // 这几天里还没拉全的日子, 和一共还差多少轮。今天以后的不算; busy(date) 为真的也不算(比如已经在排队的);
+  // 给了 fresh(比如昨天)的话, 从这天起只差一两轮(不超过 3 轮)的也不算: 刚结束的轮次看板马上会自动补上。
+  // info(date) 是看板给的这一天的状态(没有就是一轮都还没拉, 按一整天 288 轮算)
+  calc.behind = function (dates, today, info, busy, fresh) {
+    var out = { dates: [], lag: 0 };
+    dates.forEach(function (date) {
+      if (date > today || (busy && busy(date))) return;
+      var day = info(date), lag = day ? day.ended - day.settled - day.missing : 288;
+      if (lag > 0 && !(fresh && date >= fresh && lag <= 3)) { out.dates.push(date); out.lag += lag; }
+    });
+    return out;
+  };
+
+  // 这几天里页面上点了要拉、还没拉完的任务(看板自己补今天新轮次的那种不算): 正在拉的那个(没有就是排在最前面的), 一共几天
+  calc.fetchProgress = function (dates, jobs) {
+    var mine = (jobs || []).filter(function (job) {
+      return job.kind === 'manual' && (job.state === 'queued' || job.state === 'running') && dates.indexOf(job.date) >= 0;
+    });
+    if (!mine.length) return null;
+    return { job: mine.filter(function (job) { return job.state === 'running'; })[0] || mine[0], days: mine.length };
   };
 
   // 走势图上的每一天。平台净收 = 全体地址的净盈亏取负(大家互相输赢抵消以后, 剩下的就是平台收走的, 已经扣掉返佣)。

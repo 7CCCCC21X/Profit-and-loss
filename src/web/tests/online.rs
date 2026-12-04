@@ -24,8 +24,11 @@ fn sync_names_and_live() {
     let board = Board::online("online-sync", api());
     let (app, cache, clock) = (&board.app, &board.bench.cache, &board.bench.clock);
     assert_eq!(board.get_json("/api/meta")["online"], true);
+    assert_eq!(board.get_json("/api/status")["sync"]["jobs"], json!([])); // 状态平时缓存 1.5 秒
     let job = board.post_json("/api/sync", &json!({"date": "2026-12-03"}))["job"].clone();
     assert_eq!(pick(&job, &["date", "kind", "state"]), json!(["2026-12-03", "manual", "queued"]));
+    // 排上了马上就能在状态里看到: 页面排完会马上刷新一次状态, 好显示进度
+    assert_eq!(pick(last(&board.get_json("/api/status")["sync"]["jobs"]), &["date", "state"]), json!(["2026-12-03", "queued"]));
     board.post("/api/sync", &json!({"date": "2026-12-09"})).expect(400);
     board.post("/api/sync", &json!({"date": "昨天"})).expect(400);
     assert!(app.syncer.as_ref().unwrap().step().unwrap()); // 测试里手动走一步(真的服务里是后台线程在走)

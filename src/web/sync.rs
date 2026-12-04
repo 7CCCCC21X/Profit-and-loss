@@ -1,4 +1,5 @@
 //! 后台同步: 自动补拉今天(和昨天)新结束的轮次, 以及页面上点"拉取这一天"的任务。
+//! 任务一段一段地拉, 每段之前先补今天(和昨天)刚结束的轮次: 补拉很多天的时候, 今天的排行榜照常更新。
 //! 顺带: 设了保留天数的话, 每小时清理一次过期的缓存; 磁盘快满时先不拉新的轮次。
 
 use std::collections::HashMap;
@@ -20,8 +21,11 @@ use crate::util::human_bytes;
 use super::engine::Engine;
 use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal, RETRY_LATER, RETRY_SOON, WEB_MARGIN};
 
-/// 同时最多有多少个任务在排队或进行中(页面上一次最多选 30 天; 再多的请求直接拒绝, 不会把排着的挤掉)
+/// 页面上要拉的任务, 同时最多有多少个在排队或进行中(页面上一次最多选 30 天; 再多的请求直接拒绝, 不会把排着的挤掉)
 pub const MAX_PENDING: usize = 62;
+/// 一个任务一段拉多少轮。每段之前先看看今天(和昨天)有没有刚结束的轮次, 有就先拉它们:
+/// 一整天要拉好几分钟, 补拉很多天的时候今天的排行榜不用干等。24 轮是两个小时的轮次, 一段大约半分钟到一分钟
+pub const CHUNK: usize = 24;
 /// 做完的任务留着最近多少个(给页面看结果)
 pub const KEEP_FINISHED: usize = 20;
 /// 页面上最早可以要求拉多少天以前的数据(更早的没有意义: 白白去问几百次接口)
@@ -79,10 +83,11 @@ struct Queue {
 }
 
 impl Queue {
-    /// 排一个任务。排着的和正在做的已经太多时不排(返回 `None`)。
+    /// 排一个任务。页面上要拉的(manual)排着的和正在做的已经太多时不排(返回 `None`);
+    /// 自动的不受这个限制: 它们一排上就做(见 [`Syncer::step`]、[`Syncer::catch_up`]), 不会越积越多。
     /// 腾地方时只丢做完了的(最早的先丢): 排着的、正在做的一个都不能丢 —— 丢了它就永远不会被做, 页面上的进度也没了着落。
     fn add(&mut self, day: Date, kind: &'static str) -> Option<Job> {
-        if self.jobs.iter().filter(|job| job.unfinished()).count() >= MAX_PENDING {
+        if kind == "manual" && self.jobs.iter().filter(|job| job.unfinished()).count() >= MAX_PENDING {
             return None;
         }
         self.counter += 1;
@@ -322,7 +327,8 @@ impl Syncer {
     }
 
     // -- 干活 --------------------------------------------------------------- //
-    /// 做一件事: 先做排队的任务, 没有就看今天、昨天有没有新结束的轮次。返回是否做了事。
+    /// 做一件事: 先做排队的任务(每拉一段之前先补今天、昨天刚结束的轮次), 没有就看今天、昨天有没有新结束的轮次。
+    /// 返回是否做了事。
     pub fn step(&self) -> Out<bool> {
         self.watch_space();
         if self.held() {
@@ -339,7 +345,7 @@ impl Syncer {
                     continue;
                 };
                 if !self.pending(day, true)?.is_empty() {
-                    // 走到这里时没有任务在排队, 所以一定排得进去
+                    // 自动任务不占排队的名额, 一定排得进去
                     job = locked(&self.queue).add(day, "auto");
                     break;
                 }
@@ -356,21 +362,49 @@ impl Syncer {
         locked(&self.queue).update(id, change);
     }
 
-    fn run_job(&self, job: &Job) -> Out<()> {
-        let engine = &self.engine;
-        let (id, date) = (job.id, job.date);
-        let starts = self.pending(date, job.kind != "manual")?;
-        let total = starts.len();
-        self.update(id, |job| {
-            job.state = "running";
-            job.total = total;
-        });
-        let outcome: Res<()> = (|| {
-            if starts.is_empty() {
-                self.update(id, |job| job.state = "done");
+    /// 比 `than` 新的那一两天(今天; 自动补拉昨天的话还有昨天)有刚结束、还没拉的轮次的话, 先拉它们(今天的先拉)。
+    /// 在拉一个任务的每一段之前做(见 [`Syncer::fetch_in_parts`]); 这里排的自动任务不占排队的名额, 排上就做。
+    /// 和自动补拉一样: 不自动拉(--backfill -1)时不做(下面一天都不看), API Key 有问题时不做。
+    /// (磁盘快满时任务根本不会开始, 见 [`Syncer::step`])
+    fn catch_up(&self, than: Date) -> Out<()> {
+        let today = self.engine.today();
+        for back in 0..=self.settings.auto_days.min(1) {
+            if self.halt.load(Ordering::Relaxed) || locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty()) {
                 return Ok(());
             }
-            let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = done);
+            let Some(day) = shift_date(today, -back).filter(|day| *day > than) else {
+                continue;
+            };
+            if self.pending(day, true)?.is_empty() {
+                continue;
+            }
+            let Some(job) = locked(&self.queue).add(day, "auto") else {
+                continue;
+            };
+            self.run_job(&job)?;
+        }
+        Ok(())
+    }
+
+    /// 把一个任务的这些轮次一段一段地拉下来, 每段之前先补今天(和昨天)刚结束的轮次。
+    /// 返回(新拉到的轮数, 失败的轮数)。
+    fn fetch_in_parts(&self, id: i64, date: Date, starts: &[i64]) -> Res<(i64, i64)> {
+        let engine = &self.engine;
+        let (mut fetched, mut failed) = (0, 0);
+        let mut ahead = true;
+        for (index, part) in starts.chunks(CHUNK).enumerate() {
+            if ahead {
+                if let Err(err) = self.catch_up(date) {
+                    // 这个任务剩下的段就不再先补了(免得每段都说一遍), 拉完它以后照常补
+                    ahead = false;
+                    (self.log)(&format!("[注意] 先拉今天新结束的轮次时出错, 等 {date} 拉完再拉: {err}"));
+                }
+            }
+            if self.halt.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled(engine.series.to_string()));
+            }
+            let before = index * CHUNK;
+            let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = before + done);
             let work = rank::Sync {
                 cache: &engine.cache,
                 api: self.api.as_ref(),
@@ -380,7 +414,28 @@ impl Syncer {
                 now_ts: engine.now(),
                 workers: self.settings.workers,
             };
-            let report = sync_rounds(&work, &starts, None, Some(&mut progress), Some(&self.halt))?;
+            let report = sync_rounds(&work, part, None, Some(&mut progress), Some(&self.halt))?;
+            fetched += report.fetched;
+            failed += report.failed;
+        }
+        Ok((fetched, failed))
+    }
+
+    fn run_job(&self, job: &Job) -> Out<()> {
+        let engine = &self.engine;
+        let (id, date) = (job.id, job.date);
+        let starts = self.pending(date, job.kind != "manual")?;
+        let total = starts.len();
+        self.update(id, |job| {
+            job.state = "running";
+            job.total = total;
+        });
+        let work = || -> Res<()> {
+            if starts.is_empty() {
+                self.update(id, |job| job.state = "done");
+                return Ok(());
+            }
+            let (fetched, failed) = self.fetch_in_parts(id, date, &starts)?;
             let now = engine.now();
             let cached = engine.cache.cached_starts(&engine.series, &starts)?;
             {
@@ -392,15 +447,26 @@ impl Syncer {
             }
             self.update(id, |job| {
                 job.state = "done";
-                job.fetched = report.fetched;
-                job.failed = report.failed;
+                job.fetched = fetched;
+                job.failed = failed;
             });
-            if report.fetched != 0 || report.failed != 0 {
-                let failed = if report.failed != 0 { format!(", {} 轮失败", report.failed) } else { String::new() };
-                (self.log)(&format!("{date}: 新增 {} 轮{failed}", report.fetched));
+            if fetched != 0 || failed != 0 {
+                let failed = if failed != 0 { format!(", {failed} 轮失败") } else { String::new() };
+                (self.log)(&format!("{date}: 新增 {fetched} 轮{failed}"));
             }
             Ok(())
-        })();
+        };
+        let outcome = match guarded(work) {
+            Ok(outcome) => outcome,
+            Err(detail) => {
+                // 代码里意料之外的毛病: 这个任务算出错了(不然页面上一直显示"正在拉取"), 原因交给外面记进运行窗口
+                self.update(id, |job| {
+                    job.state = "error";
+                    job.error = Some("意外中断了, 详情见运行窗口".into());
+                });
+                return Err(Fail::internal(detail));
+            }
+        };
         match outcome {
             Ok(()) => {}
             Err(Error::Cancelled(_)) => self.update(id, |job| job.state = "cancelled"),

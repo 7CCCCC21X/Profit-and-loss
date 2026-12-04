@@ -1,17 +1,21 @@
 //! 后台同步。
 
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::support::*;
+use crate::api::ApiError;
 use crate::cache::Pruned;
+use crate::client::{Api, Query};
 use crate::clock::shift_date;
+use crate::rounds::{RoundResult, State};
 use crate::space::Space;
 use crate::web::engine::Engine;
-use crate::web::sync::{Settings, Syncer, KEEP_FINISHED, MAX_DAYS_BACK, MAX_PENDING};
+use crate::web::sync::{Settings, Syncer, CHUNK, KEEP_FINISHED, MAX_DAYS_BACK, MAX_PENDING};
 use crate::web::{silent, spawn, Clock, Fail, SharedApi, RETRY_SOON, WEB_MARGIN};
 
 /// 两路并行; auto_days 是自动补拉今天往前几天(-1 表示不自动拉), 其余照默认。
@@ -387,4 +391,282 @@ fn an_unexpected_crash_is_logged_and_the_thread_goes_on() {
     assert!(eventually(|| !bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap().is_empty()), "{}", lines.joined());
     syncer.stop();
     worker.join().unwrap();
+}
+
+// ---- 补拉很多天的时候, 今天(和昨天)刚结束的轮次先拉 ---- //
+
+/// 套在假接口外面: 每拉一轮的成交(第一页)之前, 先把这一轮的 slug 交给 `hook`(测试里用它拨钟、叫停)。
+struct Hooked {
+    api: FakeApi,
+    hook: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Hooked {
+    fn new(api: FakeApi, hook: impl Fn(&str) + Send + Sync + 'static) -> Arc<Hooked> {
+        Arc::new(Hooked { api, hook: Box::new(hook) })
+    }
+}
+
+impl Api for Hooked {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        if path == "/orders/matches" && query.get("after").is_none() {
+            (self.hook)(query.get("categoryId").unwrap_or_default());
+        }
+        self.api.get(path, query)
+    }
+}
+
+/// 这一天的轮次(开始时间)。
+fn starts_of(bench: &Bench, day: jiff::civil::Date) -> Vec<i64> {
+    bench.engine().slots(day).unwrap().to_vec()
+}
+
+/// 每个任务的 [日期, 哪种, 状态, 共几轮, 拉了几轮, 新拉到几轮], 按排进来的先后。
+fn jobs(syncer: &Syncer) -> Vec<Value> {
+    let status = syncer.status();
+    let list = status["jobs"].as_array().unwrap();
+    list.iter().map(|job| json!([job["date"], job["kind"], job["state"], job["total"], job["done"], job["fetched"]])).collect()
+}
+
+/// 补拉很多天的时候(一天要好几分钟), 今天新结束的轮次不用等它们都拉完:
+/// 排着的任务一段(24 轮)一段地拉, 每段之前先补今天刚结束的轮次。
+#[test]
+fn todays_new_rounds_go_ahead_of_a_long_backfill() {
+    assert_eq!(CHUNK, 24);
+    let bench = Bench::new("sync-ahead");
+    bench.clock.set((MIDNIGHT + 30) as f64); // 今天第一轮还没结束
+    let past = shift_date(day(), -3).unwrap();
+    let starts = starts_of(&bench, past);
+    assert_eq!(starts.len(), 288);
+    // 拉到那天第 10 轮的时候, 今天第一轮结束了, 也过了等待时间
+    let (clock, tenth) = (bench.clock.clone(), slug_of(starts[9]));
+    let api = Hooked::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)), move |slug| {
+        if slug == tenth {
+            clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+        }
+    });
+    let syncer = syncer(&bench, api.clone(), 0);
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    let asked = api.api.asked_rounds();
+    assert_eq!(asked.iter().position(|slug| *slug == slug_of(MIDNIGHT)), Some(CHUNK), "第一段拉完就先拉今天这一轮");
+    // 那一天的每一轮都问了, 也只问了一次
+    let mut expected: Vec<String> = starts.iter().map(|start| slug_of(*start)).chain([slug_of(MIDNIGHT)]).collect();
+    let mut sorted = asked.clone();
+    expected.sort();
+    sorted.sort();
+    assert_eq!(sorted, expected);
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::from([MIDNIGHT]));
+    assert_eq!(jobs(&syncer), [json!([past.to_string(), "manual", "done", 288, 288, 0]), json!(["2026-12-03", "auto", "done", 1, 1, 1])]);
+}
+
+/// 刚过零点时, 昨天的最后一轮也一样不用等(今天的先拉); 再往前的(--backfill 3 自动补的那几天)不插队, 等排着的拉完再说。
+#[test]
+fn the_last_two_days_go_ahead_but_older_days_wait() {
+    let bench = Bench::new("sync-ahead-midnight");
+    bench.clock.set((MIDNIGHT + 30) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
+    let mut yesterday = starts_of(&bench, shift_date(day(), -1).unwrap());
+    let last = yesterday.pop().unwrap();
+    for start in yesterday {
+        bench.cache.save_round(&RoundResult::new(SERIES, start, State::Missing), (MIDNIGHT + 30) as f64).unwrap(); // 别的轮次都拉过了
+    }
+    let past = shift_date(day(), -5).unwrap();
+    // 拉到第二段里的一轮时, 今天第一轮也结束了: 两天都有刚结束的
+    let (clock, trigger) = (bench.clock.clone(), slug_of(starts_of(&bench, past)[30]));
+    let api = Hooked::new(FakeApi::new().round(last, usual(last)).round(MIDNIGHT, usual(MIDNIGHT)), move |slug| {
+        if slug == trigger {
+            clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+        }
+    });
+    let syncer = syncer(&bench, api.clone(), 3);
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    let asked = api.api.asked_rounds();
+    let at = |slug: String| asked.iter().position(|asked| *asked == slug);
+    assert_eq!([at(slug_of(MIDNIGHT)), at(slug_of(last))], [Some(2 * CHUNK), Some(2 * CHUNK + 1)], "第二段拉完先拉今天的, 再拉昨天的");
+    assert_eq!(asked.len(), 288 + 2, "前天、大前天还没拉的轮次这时候不拉");
+    assert_eq!(bench.cache.cached_starts(SERIES, &[last, MIDNIGHT]).unwrap(), HashSet::from([last, MIDNIGHT]));
+}
+
+/// API Key 有问题(先补的那一轮拉的时候报 401)以后, 就不再先补了(和自动补拉一样); 排着的照拉。
+#[test]
+fn catching_up_stops_when_the_api_key_is_refused() {
+    let bench = Bench::new("sync-ahead-key");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64); // 今天第一轮已经结束; 昨天的 288 轮都还没拉
+    let yesterday = starts_of(&bench, shift_date(day(), -1).unwrap());
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)).failing(slug_of(MIDNIGHT), 401));
+    let logs = Lines::default();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(1), logs.log());
+    let past = shift_date(day(), -3).unwrap();
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    assert_eq!(syncer.status()["blocked"], "boom");
+    let asked = api.asked_rounds();
+    assert_eq!(asked.iter().filter(|slug| **slug == slug_of(MIDNIGHT)).count(), 1, "报了 401 就不再先补");
+    assert!(!asked.iter().any(|slug| yesterday.iter().any(|start| *slug == slug_of(*start))), "昨天的也不先补了");
+    assert_eq!(asked.len(), 1 + 288, "排着的那天照拉");
+    let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[0], job[1], job[2]])).collect();
+    assert_eq!(states, [json!([past.to_string(), "manual", "done"]), json!(["2026-12-03", "auto", "error"])]);
+}
+
+/// 先补的那一步出了意料之外的毛病: 说一次(不是每段都说), 排着的照拉, 这个任务剩下的段就不再先补了。
+#[test]
+fn a_crash_while_catching_up_does_not_stop_the_backfill() {
+    let bench = Bench::new("sync-ahead-crash");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64); // 今天第一轮已经结束
+    let (today, tries) = (slug_of(MIDNIGHT), Arc::new(AtomicUsize::new(0)));
+    let counted = tries.clone();
+    let api = Hooked::new(FakeApi::new(), move |slug| {
+        if slug == today {
+            counted.fetch_add(1, Ordering::Relaxed);
+            panic!("意料之外");
+        }
+    });
+    let logs = Lines::default();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), logs.log());
+    let past = shift_date(day(), -3).unwrap();
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    assert_eq!(jobs(&syncer), [json!([past.to_string(), "manual", "done", 288, 288, 0]), json!(["2026-12-03", "auto", "error", 1, 0, 0])]);
+    let said: Vec<String> = logs.all().into_iter().filter(|line| line.contains("先拉今天新结束的轮次时出错")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&format!("等 {past} 拉完再拉")), "{said:?}");
+    assert_eq!(tries.load(Ordering::Relaxed), 1, "剩下的段不再先补");
+    assert_eq!(api.api.asked_rounds().len(), 288, "排着的那天照拉(出事的那一次没到假 API)");
+}
+
+/// 不自动拉(--backfill -1)的话, 拉排着的日子时也不先补今天的: 一切照页面上排的来。
+#[test]
+fn no_catching_up_without_automatic_fetching() {
+    let bench = Bench::new("sync-ahead-off");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64); // 今天第一轮已经结束, 也过了等待时间
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)));
+    let syncer = syncer(&bench, api.clone(), -1);
+    let past = shift_date(day(), -3).unwrap();
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    let asked = api.asked_rounds();
+    assert!(!asked.contains(&slug_of(MIDNIGHT)), "今天的这一轮不先补");
+    assert_eq!(asked.len(), 288);
+    assert_eq!(jobs(&syncer), [json!([past.to_string(), "manual", "done", 288, 288, 0])]);
+}
+
+/// 今天自己的任务也分段拉: 每一轮只问一次(不会因为"先补今天的"再问一遍), 进度一直往上数; 比它早的昨天不插队。
+#[test]
+fn a_long_job_goes_part_by_part() {
+    let bench = Bench::new("sync-parts");
+    bench.clock.set((MIDNIGHT + 30 * 300 + WEB_MARGIN) as f64); // 今天已经结束了 30 轮(比一段多)
+    // 第一段里拉到一轮有成交的、一轮出错的: 最后的结果要把每一段的都算上
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)).failing(slug_of(MIDNIGHT + 300), 500));
+    let syncer = syncer(&bench, api.clone(), 1); // 昨天的 288 轮都还没拉
+    syncer.request(day()).unwrap();
+    assert!(syncer.step().unwrap());
+    let mut asked = api.asked_rounds();
+    let mut expected: Vec<String> = (0..30).map(|n| slug_of(MIDNIGHT + n * 300)).collect();
+    asked.sort();
+    expected.sort();
+    assert_eq!(asked, expected, "每一轮只问一次");
+    assert_eq!(jobs(&syncer), [json!(["2026-12-03", "manual", "done", 30, 30, 1])]);
+    assert_eq!(syncer.status()["jobs"][0]["failed"], 1);
+}
+
+/// 排满了(62 天)也照样先补今天的: 自动的任务不占排队的名额。
+#[test]
+fn catching_up_needs_no_free_place_in_the_queue() {
+    let bench = Bench::new("sync-ahead-full");
+    // 半天一轮的系列(一天只有 2 轮, 在当地 8 点和 20 点开始): 今天第一轮已经结束, 也过了等待时间
+    let engine = Arc::new(Engine::new(bench.cache.clone(), SERIES, shanghai(), 43_200, 0, bench.clock.clock()));
+    let first = engine.slots(day()).unwrap()[0];
+    bench.clock.set((first + 43_200 + WEB_MARGIN) as f64);
+    assert_eq!(engine.today(), day());
+    let api = Arc::new(FakeApi::new());
+    let queue = Syncer::new(engine, api.clone(), settings(0), silent());
+    for back in 1..=MAX_PENDING as i64 {
+        queue.request(shift_date(day(), -back).unwrap()).unwrap();
+    }
+    assert!(queue.step().unwrap());
+    assert_eq!(api.asked_rounds().first(), Some(&slug_of(first)), "先补今天的");
+    let caught: Vec<Value> = jobs(&queue).into_iter().filter(|job| job[1] == "auto").collect();
+    assert_eq!(caught, [json!(["2026-12-03", "auto", "done", 1, 1, 0])]);
+}
+
+/// 叫停以后不再开始下一段。
+#[test]
+fn stopping_takes_effect_before_the_next_part() {
+    let bench = Bench::new("sync-parts-stop");
+    bench.clock.set((MIDNIGHT + 30) as f64);
+    let past = shift_date(day(), -3).unwrap();
+    let later: Arc<OnceLock<Weak<Syncer>>> = Arc::default();
+    let api = {
+        let (clock, later, tenth) = (bench.clock.clone(), later.clone(), slug_of(starts_of(&bench, past)[9]));
+        Hooked::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)), move |slug| {
+            if slug == tenth {
+                clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+            }
+            // 第一段拉完、先补今天这一轮的时候叫停
+            if slug == slug_of(MIDNIGHT) {
+                later.get().and_then(Weak::upgrade).expect("还在").stop();
+            }
+        })
+    };
+    let syncer = Arc::new(syncer(&bench, api.clone(), 0));
+    assert!(later.set(Arc::downgrade(&syncer)).is_ok());
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    assert_eq!(api.api.asked_rounds().len(), CHUNK + 1, "叫停以后没再开始下一段");
+    let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[1], job[2]])).collect();
+    assert_eq!(states, [json!(["manual", "cancelled"]), json!(["auto", "cancelled"])]);
+}
+
+/// 先补今天那一轮的时候叫停: 昨天刚结束的那一轮也不再先补(不再排新的任务), 排着的也停下。
+#[test]
+fn stopping_while_catching_up_stops_it_too() {
+    let bench = Bench::new("sync-ahead-stop");
+    bench.clock.set((MIDNIGHT + 30) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
+    let mut yesterday = starts_of(&bench, shift_date(day(), -1).unwrap());
+    let last = yesterday.pop().unwrap();
+    for start in yesterday {
+        bench.cache.save_round(&RoundResult::new(SERIES, start, State::Missing), (MIDNIGHT + 30) as f64).unwrap(); // 别的轮次都拉过了
+    }
+    let past = shift_date(day(), -3).unwrap();
+    let later: Arc<OnceLock<Weak<Syncer>>> = Arc::default();
+    let api = {
+        let (clock, later, tenth) = (bench.clock.clone(), later.clone(), slug_of(starts_of(&bench, past)[9]));
+        Hooked::new(FakeApi::new().round(last, usual(last)).round(MIDNIGHT, usual(MIDNIGHT)), move |slug| {
+            if slug == tenth {
+                clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64); // 今天第一轮、昨天最后一轮都过了等待时间
+            }
+            if slug == slug_of(MIDNIGHT) {
+                later.get().and_then(Weak::upgrade).expect("还在").stop();
+            }
+        })
+    };
+    let syncer = Arc::new(syncer(&bench, api.clone(), 1));
+    assert!(later.set(Arc::downgrade(&syncer)).is_ok());
+    syncer.request(past).unwrap();
+    assert!(syncer.step().unwrap());
+    let asked = api.api.asked_rounds();
+    assert_eq!(asked.len(), CHUNK + 1, "{asked:?}");
+    assert!(!asked.contains(&slug_of(last)), "昨天那一轮没再去拉");
+    let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[0], job[1], job[2]])).collect();
+    assert_eq!(states, [json!([past.to_string(), "manual", "cancelled"]), json!(["2026-12-03", "auto", "cancelled"])]);
+}
+
+/// 拉的时候代码里出了意料之外的毛病(panic): 这个任务算出错, 不会一直挂着"正在拉取"(页面上的进度就停在那里了);
+/// 原因交给外面记进运行窗口。毛病过去以后照常拉。
+#[test]
+fn a_crash_while_fetching_ends_the_job_with_an_error() {
+    let bench = Bench::new("sync-crash-job");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let wire = Tripwire::new(Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT))));
+    let syncer = syncer(&bench, wire.clone(), 0);
+    let crashed = syncer.step();
+    assert!(matches!(crashed, Err(Fail::Internal(_))), "{crashed:?}");
+    let status = syncer.status();
+    assert_eq!(json!([last_job(&status)["state"], last_job(&status)["error"]]), json!(["error", "意外中断了, 详情见运行窗口"]));
+    wire.disarm();
+    assert!(syncer.step().unwrap());
+    let states: Vec<Value> = jobs(&syncer).iter().map(|job| job[2].clone()).collect();
+    assert_eq!(states, ["error", "done"]);
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::from([MIDNIGHT]));
 }

@@ -9,6 +9,7 @@ mod lab;
 mod live;
 mod online;
 mod page;
+mod page_fetch;
 mod page_names;
 mod page_state;
 mod page_totals;

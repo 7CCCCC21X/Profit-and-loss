@@ -445,8 +445,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .form-row label { font-size: 12px; color: var(--text-2); }
 details.help { color: var(--text-2); font-size: 13px; }
 /* 平台每天净收的手续费 */
-.trend-facts { display: flex; gap: 4px 18px; flex-wrap: wrap; color: var(--text-2); font-size: 13px; margin-bottom: 8px; }
+.trend-facts { display: flex; align-items: center; gap: 4px 18px; flex-wrap: wrap; color: var(--text-2); font-size: 13px; margin-bottom: 8px; }
 .trend-facts b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+.trend-fetch { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-left: auto; }
+.trend-fetch:empty { display: none; }
 .trend-wait { min-height: 230px; }                 /* 加载时先占住图的位置, 免得页面跳 */
 .legend.trend-legend { margin-top: 6px; }
 details.trend-table { margin-top: 12px; }

@@ -203,7 +203,7 @@ fn page_glue_for_the_platform_fee_card_and_trend_is_in_place() {
             // 还有日子没算完: 过一会儿再要; 换了页面、图被换掉了就不要了
             "if (reply.pending) me.timer = setTimeout(function () { if (trend === me && card.isConnected) load(); }, 800);",
             // 图里哪一天有了新数据: 重新要
-            "if (changed.some(function (date) { return trend.dates.indexOf(date) >= 0; })) trend.reload();",
+            "if (changed && changed.some(function (date) { return trend.dates.indexOf(date) >= 0; })) trend.reload();",
         ],
     );
     // 看板那一头: 问的是 /api/totals

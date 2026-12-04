@@ -218,12 +218,41 @@
     details.addEventListener('toggle', function () { trendOpen = details.open; });
     return details;
   }
+  // 走势图这几天里: 页面上点了要拉的还没拉完, 显示进度; 还有没拉全的日子(看板能拉数据时), 给一个"补拉缺的 N 天"
+  function drawFetch(box, dates) {
+    var jobs = (PB.status.sync && PB.status.sync.jobs) || [], today = PB.today();
+    var progress = PB.calc.fetchProgress(dates, jobs);
+    // 已经在排队、正在拉的日子不算; 今天、昨天刚结束的一两轮看板会自动补上, 也不算
+    var behind = PB.calc.behind(dates, today, PB.dayInfo, function (date) {
+      return jobs.some(function (job) { return job.date === date && (job.state === 'queued' || job.state === 'running'); });
+    }, PB.dates.add(today, -1));
+    PB.clear(box);
+    if (progress) {
+      var job = progress.job;
+      box.appendChild(h('span', { class: 'chip busy' }, h('span', { class: 'dot' }), '正在补拉 ' + PB.dates.short(job.date) +
+        (job.total ? ' · ' + fmt.int(job.done) + ' / ' + fmt.int(job.total) + ' 轮' : ' · 排队中') +
+        (progress.days > 1 ? ' · 还有 ' + (progress.days - 1) + ' 天排队' : '')));
+    }
+    // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮(和顶上的"拉取数据"一样)
+    if (PB.meta.online && !PB.meta.snapshot && behind.lag > 3) {
+      var button = h('button', {
+        class: 'btn small', type: 'button',
+        title: '把这 ' + dates.length + ' 天里还没拉下来的轮次拉下来。看板在后台一天一天地拉, 一天要几分钟(看 API Key 的额度), 页面可以关掉; 拉的时候今天的排行榜照常更新'
+      }, '补拉缺的 ' + behind.dates.length + ' 天');
+      button.addEventListener('click', function () {
+        button.disabled = true;
+        PB.data.fetchDays(behind.dates);
+      });
+      box.appendChild(button);
+    }
+  }
   function drawTrend(range) {
     var end = PB.data.trendEnd(range.end, PB.today(), TREND_DAYS), dates = PB.dates.list(end, TREND_DAYS);
     var body = h('div', null, h('p', { class: 'note trend-wait' }, '正在加载…'));
     var card = ui.card('平台每天净收的手续费', '最近 ' + TREND_DAYS + ' 天 · 点一根柱子只看那一天', body);
     card.classList.add('trend-card');
-    var me = { card: card, dates: dates, timer: null };
+    var me = { card: card, dates: dates, timer: null, fetch: h('span', { class: 'trend-fetch' }) };
+    me.drawFetch = function () { drawFetch(me.fetch, dates); };
     trend = me;
     function show(reply) {
       var info = PB.calc.platformDays(reply, range.dates);
@@ -245,7 +274,9 @@
         h('span', null, dates[0] + ' ~ ' + end),
         info.counted ? h('span', null, '合计 ', h('b', null, fmt.compact(info.total)), ' USDT') : null,
         info.average != null ? h('span', { title: '只算结算完了的日子(' + info.complete + ' 天)' }, '平均每天 ', h('b', null, fmt.compact(info.average))) : null,
-        info.pending ? h('span', null, '还有 ' + info.pending + ' 天在算, 马上就好…') : null);
+        info.pending ? h('span', null, '还有 ' + info.pending + ' 天在算, 马上就好…') : null,
+        me.fetch);
+      me.drawFetch();
       var legend = [];
       if (info.partial) legend.push({ cls: 'bg-accent faded', label: '还没结算完的日子(比如今天), 数还会变' });
       if (marking) legend.push({ cls: 'bg-mark', label: '正在看的日子' });
@@ -275,11 +306,12 @@
     load();
     return card;
   }
-  // 走势图里哪一天有了新数据(比如今天又结算了一轮): 只把这张图重新要一次。
-  // 正在看的日子也变了的话整页会重画, 新画的图自己去要(同样的请求还没回来时不会再发)
+  // 每次刷新状态: 更新补拉的进度和按钮。走势图里哪一天有了新数据(比如今天又结算了一轮、补拉的那一天又拉了一些):
+  // 只把这张图重新要一次。正在看的日子也变了的话整页会重画, 新画的图自己去要(同样的请求还没回来时不会再发)
   PB.on('status', function (changed) {
-    if (!trend || !trend.card.isConnected || !changed || !changed.length) return;
-    if (changed.some(function (date) { return trend.dates.indexOf(date) >= 0; })) trend.reload();
+    if (!trend || !trend.card.isConnected) return;
+    trend.drawFetch();
+    if (changed && changed.some(function (date) { return trend.dates.indexOf(date) >= 0; })) trend.reload();
   });
 
   // ---------- 表格 ----------

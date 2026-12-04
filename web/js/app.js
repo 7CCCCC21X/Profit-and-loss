@@ -186,15 +186,15 @@
     bar.appendChild(h('span', { class: 'spacer' }));
 
     // 数据状态
-    var dates = PB.dates.list(end, single ? 1 : span.days), behind = [], active = [], settled = 0, total = 0;
+    var dates = PB.dates.list(end, single ? 1 : span.days), active = [], settled = 0, total = 0;
     dates.forEach(function (date) {
       var info = PB.dayInfo(date), job = activeJob(date);
       if (job) active.push(job);
-      if (!info) { if (date <= today) behind.push(date); return; }
+      if (!info) return;
       settled += info.settled;
       total += info.total - info.missing;
-      if (info.ended > info.settled + info.missing) behind.push(date);
     });
+    var behind = PB.calc.behind(dates, today, PB.dayInfo);
     // 所选日期里排着好几天时: 显示正在拉的那一天的进度, 外加后面还排着几天
     var running = active.filter(function (job) { return job.state === 'running'; })[0] || active[0] || null;
     if (running) {
@@ -202,28 +202,17 @@
         '正在拉取 ' + PB.dates.short(running.date) + (running.total ? ' · ' + running.done + ' / ' + running.total + ' 轮' : ' · 排队中') +
         (active.length > 1 ? ' · 另有 ' + (active.length - 1) + ' 天排队' : '')));
     }
-    bar.appendChild(h('span', { class: 'chip ' + (behind.length ? '' : 'ok'), title: '所选日期里已经结算并统计进来的轮数' },
+    bar.appendChild(h('span', { class: 'chip ' + (behind.dates.length ? '' : 'ok'), title: '所选日期里已经结算并统计进来的轮数' },
       h('span', { class: 'dot' }), '已结算 ' + fmt.int(settled) + ' / ' + fmt.int(total) + ' 轮'));
-    if (behind.length && PB.meta.online && !running) {
-      // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮
-      var lag = 0;
-      behind.forEach(function (date) { var info = PB.dayInfo(date); lag += info ? info.ended - info.settled - info.missing : 288; });
-      if (lag > 3) {
+    // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮
+    if (behind.dates.length && PB.meta.online && !running) {
+      if (behind.lag > 3) {
         bar.appendChild(button('拉取数据', '把所选日期里还没缓存的轮次拉下来(一整天大约需要几分钟)', false, function () {
-          behind.reduce(function (chain, date) {
-            return chain.then(function () { return PB.source.sync(date); });
-          }, Promise.resolve()).then(function () {
-            PB.toast('已开始拉取, 进度会显示在这里');
-            PB.data.refreshStatus();
-          }, function (error) {
-            // 排到一半没排上(比如排队的太多了): 已经排上的照样在拉, 进度也要显示出来
-            PB.toast(error.message, 'bad');
-            PB.data.refreshStatus().catch(function () {});
-          });
+          PB.data.fetchDays(behind.dates);
         }, 'primary'));
       }
-    } else if (behind.length && !PB.meta.online && !PB.meta.snapshot) {
-      bar.appendChild(h('span', { class: 'chip' }, '有 ' + behind.length + ' 天的数据不全'));
+    } else if (behind.dates.length && !PB.meta.online && !PB.meta.snapshot) {
+      bar.appendChild(h('span', { class: 'chip' }, '有 ' + behind.dates.length + ' 天的数据不全'));
     }
   }
 
