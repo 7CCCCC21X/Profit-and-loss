@@ -860,12 +860,14 @@
 
   // 等额跟单的理论回报: 每轮在对方的净方向上、按对方的均价吃单买 1 USDT(手续费按 feeRate), 持有到结算。
   // 返回每 1 USDT 的盈亏; fade 为 true 时买相反方向(价格按 1 - p 估)。
+  // 吃单手续费是 费率 × min(p, 1 - p) × 份数(折成 USDT); 买入时从拿到的份额里扣, 所以要再除以 p 折成份数:
+  // 1 USDT 买到 1 / p 份, 净得 (1 / p) × (1 - 费率 × min(p, 1 - p) / p) 份。和回测里的算法(settle_return)是同一个式子。
   calc.copyReturn = function (item, fade, feeRate) {
     if (item.side == null || item.sidePrice == null || item.win == null) return null;
     var price = fade ? 1 - item.sidePrice : item.sidePrice;
     if (!(price > 0.001 && price < 0.999)) return null;
     var side = fade ? 1 - item.side : item.side;
-    var shares = (1 / price) * (1 - feeRate * Math.min(price, 1 - price));
+    var shares = (1 / price) * (1 - feeRate * Math.min(price, 1 - price) / price);
     var payout = item.win === 2 ? 0.5 : item.win === side ? 1 : 0;
     return shares * payout - 1;
   };
@@ -877,6 +879,41 @@
     if (side !== 1) return { bids: raw.bids || [], asks: raw.asks || [] };
     function flip(levels) { return (levels || []).map(function (level) { return [Math.round((1 - level[0]) * 10000) / 10000, level[1]]; }); }
     return { bids: flip(raw.asks), asks: flip(raw.bids) };
+  };
+  // 这份盘口有多新。有两个时间: fetchedAt 是看板最近一次从接口拿到它的时刻(看板的钟), updatedAt 是交易所标的
+  // "盘口最后变动的时刻"(交易所的钟, 接口没给就是 null)。接口偶尔会把一份旧盘口当成新的反复给出来: 这时 fetchedAt
+  // 一直在走, updatedAt 却停在原地 —— 只看前者, 旧盘口就会被当成实时的。
+  // 返回 fetched: 看板已经多少秒没拿到新的了; idle: 拿到的这一份在交易所那边已经多少秒没变过(不知道就是 null)。
+  // 两边的钟可能有固定的偏差, 所以 idle 算的是"两个时间的差"比见过的最小值多出多少; 这个最小值由调用方记着,
+  // 每次把上一次返回的 floor 传回来(第一次传 null)。
+  calc.bookAge = function (raw, now, floor) {
+    var lag = raw.updatedAt == null ? null : raw.fetchedAt - raw.updatedAt;
+    var least = lag == null ? (floor == null ? null : floor) : (floor == null ? lag : Math.min(floor, lag));
+    return { fetched: now - raw.fetchedAt, idle: lag == null ? null : lag - least, floor: least };
+  };
+  // 盘口在交易所那边超过这么多秒没变过, 就不当它是实时的(和回测里 --max-lag 的默认值一样)
+  calc.BOOK_IDLE = 10;
+  // 订单簿上面那行小字写什么、这份盘口还能不能当实时的看。整个页面建一个, 每画一次问一次: 它自己记着两边的钟差
+  // (bookAge 的 floor)。when: "08:35–08:40 这一轮"这样的说明; data: 看板服务给的 { book, error }, 还没拿到是 null;
+  // now: 现在(秒); failed: 看板服务本身连不上; next: 看的是下一轮。
+  // 返回 text 和 doubtful(要标红, 按这份盘口做的估算也要注明)。里面分两种"不新":
+  //   stale: 看板这边好几秒没拿到新的了(接口报错、网络不通)。
+  //   idle: 每秒都拿到了, 但拿到的这一份在交易所那边很久没变过 —— 开盘前挂单的人少, 这很平常; 开盘之后盘口每秒都在变,
+  //         这样多半是接口把旧盘口当成新的给了出来, 不能当实时的看
+  calc.bookWatch = function () {
+    var floor = null;
+    return function (when, data, now, failed, next) {
+      var raw = data && data.book, ages = raw ? calc.bookAge(raw, now, floor) : null;
+      if (ages) floor = ages.floor;
+      var stale = ages != null && ages.fetched > 6;
+      var idle = !stale && ages != null && ages.idle != null && ages.idle > calc.BOOK_IDLE;
+      var text = failed ? '连不上看板服务, 正在重试…'
+        : !raw ? when
+        : stale ? when + ' · 已经 ' + Math.round(ages.fetched) + ' 秒没有更新' + (data.error ? '(' + data.error + ')' : '')
+        : idle ? when + ' · 每秒在取, 但这份盘口在交易所那边已经 ' + Math.round(ages.idle) + ' 秒没有变过' + (next ? '(开盘前常见)' : ', 可能是接口给了旧数据')
+        : when + ' · 每秒更新';
+      return { text: text, doubtful: !!(failed || stale || (idle && !next)) };
+    };
   };
   // 拿 spend USDT 从最便宜的一档开始往上吃卖盘: 能买到多少份、均价多少、吃到哪个价、吃了几档; short = 卖盘不够
   calc.sweep = function (asks, spend) {
@@ -892,5 +929,13 @@
     }
     var spent = spend - Math.max(0, left);
     return { shares: shares, spent: spent, average: shares > 0 ? spent / shares : null, levels: levels, worst: worst, short: left > 0.005 };
+  };
+  // 把 sweep 的结果写成一句话。ask: 卖一(没有就是 null); digits: 价格写几位小数; doubtful: 盘口可能已经过时(见 bookWatch)
+  calc.sweepText = function (hit, ask, digits, doubtful) {
+    var fmt = PB.fmt;
+    return (hit.shares > 0
+      ? '均价 ' + hit.average.toFixed(4) + ' · 得 ' + fmt.num(hit.shares, 0) + ' 份 · 吃到 ' + hit.worst.toFixed(digits) + '(' + hit.levels + ' 档)' +
+        (hit.short ? ' · 卖盘不够, 只能成交 ' + fmt.num(hit.spent, 0) + ' USDT' : ask ? ' · 比卖一贵 ' + fmt.pct(hit.average / ask - 1, 2) : '')
+      : '现在没有卖盘, 买不到') + (doubtful ? ' · 这是按可能已经过时的盘口算的' : '');
   };
 })();

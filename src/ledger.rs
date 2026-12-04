@@ -381,9 +381,18 @@ impl RoundPnl {
         }
     }
 
+    /// 新认识的方向从多少份起算。
+    ///
+    /// 拆分给这个市场的每个方向各加一份、合并各减一份, 所以一个方向不管什么时候才认识, 在那之前记下的拆分与合并它都有份。
+    /// 平时用不上: 事件里带的市场快照有全部方向, 建这一轮时就都登记了(这时还没有拆分, 从 0 起算)。
+    /// 只在快照里没带方向、之后查到市场才补上时起作用 —— 不然那几笔拆分只记了花掉的钱, 没记换来的份额。
+    fn opening_shares(&self) -> Dec {
+        &self.split_cost - &self.merge_proceeds
+    }
+
     fn register(&mut self, index: i64, name: &Value) {
         if !self.shares.iter().any(|(known, _)| *known == index) {
-            self.shares.push((index, Dec::zero()));
+            self.shares.push((index, self.opening_shares()));
         }
         if !self.outcome_names.iter().any(|(known, _)| *known == index) {
             let name = if truthy(name) { text_of(name) } else { format!("#{index}") };
@@ -395,7 +404,7 @@ impl RoundPnl {
         let position = match self.shares.iter().position(|(known, _)| *known == index) {
             Some(position) => position,
             None => {
-                self.shares.push((index, Dec::zero()));
+                self.shares.push((index, self.opening_shares()));
                 self.shares.len() - 1
             }
         };
@@ -962,6 +971,9 @@ pub fn verify_holdings(api: &dyn Api, address: &str, rounds: &[RoundPnl], after_
     }
     // (市场, 方向) -> 已经离开账户的份额
     let mut moved: HashMap<(i64, i64), Dec> = HashMap::new();
+    // 翻页的时候同一条记录给了两次的话只算一次(和记账时认重复的办法一样, 另外带上方向:
+    // 一笔交易可以把两个方向各赎回同样多)
+    let mut seen_events: HashSet<String> = HashSet::new();
     for event in client::iter_activity(api, address, after_ms, None, &["REDEEM", "MERGE", "SPLIT"]) {
         let event = event?;
         let Some((market_id, current)) =
@@ -969,6 +981,17 @@ pub fn verify_holdings(api: &dyn Api, address: &str, rounds: &[RoundPnl], after_
         else {
             continue;
         };
+        let key = event_key(&[
+            &Value::String(upper(&event["name"])),
+            &event["transactionHash"],
+            &event["market"]["id"],
+            &event["outcome"]["indexSet"],
+            &event["amountFilled"],
+            &event["createdAt"],
+        ]);
+        if !seen_events.insert(key) {
+            continue;
+        }
         let mut amount = from_wei(&event["amountFilled"])?;
         let name = upper(&event["name"]);
         let indexes: Vec<i64> = if name == "REDEEM" {
@@ -988,12 +1011,21 @@ pub fn verify_holdings(api: &dyn Api, address: &str, rounds: &[RoundPnl], after_
 
     let market_ids: Vec<i64> = settled.keys().copied().collect();
     let mut held: HashMap<(i64, i64), Dec> = HashMap::new();
+    // 同一条持仓给了两次的话只算一次: 有编号的认编号, 没有的认 (市场, 方向)
+    let mut seen_positions: HashSet<String> = HashSet::new();
     for position in client::iter_positions(api, address, &market_ids) {
         let position = position?;
         let market_id =
             int_of(&position["market"]["id"]).ok_or_else(|| Error::usage("持仓记录里的市场没有编号"))?;
         let index =
             int_of(&position["outcome"]["indexSet"]).ok_or_else(|| Error::usage("持仓记录里缺少方向(outcome.indexSet)"))?;
+        let key = match &position["id"] {
+            id if truthy(id) => event_key(&[id]),
+            _ => event_key(&[&Value::from(market_id), &Value::from(index)]),
+        };
+        if !seen_positions.insert(key) {
+            continue;
+        }
         *held.entry((market_id, index)).or_default() += from_wei(&position["amount"])?;
     }
 

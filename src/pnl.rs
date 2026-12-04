@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use jiff::civil::Date;
 use serde_json::{json, Map, Value};
 
-use crate::api::{DEFAULT_SERIES, MAINNET_URL};
+use crate::api::{ApiError, DEFAULT_SERIES, MAINNET_URL};
 use crate::client::{self, Api, PredictClient, ACTIVITY_TYPES};
 use crate::clock::{self, Zone};
 use crate::dec::Dec;
@@ -385,6 +385,8 @@ pub struct Options {
     pub lookback_hours: f64,
     pub maker_rebate_bps: Option<i64>,
     pub verify: bool,
+    /// 有轮次的最新结算状态没查到(接口出错, 或者数量太多没查)时, 照常出报表, 但以失败退出
+    pub strict: bool,
     pub quiet: bool,
 }
 
@@ -405,6 +407,7 @@ impl Default for Options {
             lookback_hours: DEFAULT_LOOKBACK_HOURS,
             maker_rebate_bps: None,
             verify: false,
+            strict: false,
             quiet: false,
         }
     }
@@ -552,14 +555,21 @@ pub fn run(options: &Options, source: Source, now: Option<i64>, io: Io) -> Res<(
     let mut newest_first: Vec<i64> = pending.keys().copied().collect();
     newest_first.sort_by_key(|market_id| std::cmp::Reverse((pending[market_id].unwrap_or(0), *market_id)));
     let skipped = newest_first.len().saturating_sub(MAX_MARKET_REFRESH);
+    // 没查到最新状态的市场: 它们只能照成交里附带的旧状态算, 也就是按"未结算"处理
+    let mut unchecked: Vec<i64> = Vec::new();
+    let mut refreshed = 0usize;
     for market_id in newest_first.iter().take(MAX_MARKET_REFRESH) {
         match client::get_market(api, *market_id) {
             Ok(market) => {
+                refreshed += 1;
                 for ledger in ledgers.iter_mut().chain(combined.iter_mut()) {
                     ledger.update_market(&market);
                 }
             }
-            Err(err) => log(&format!("[注意] 查询市场 {market_id} 的最新状态失败: {err}")),
+            Err(err) => {
+                unchecked.push(*market_id);
+                log(&format!("[注意] 查询市场 {market_id} 的最新状态失败: {err}"));
+            }
         }
     }
 
@@ -604,6 +614,13 @@ pub fn run(options: &Options, source: Source, now: Option<i64>, io: Io) -> Res<(
             report.warnings.push(format!("未结算的轮次过多, 有 {skipped} 轮没有刷新最新状态"));
         }
     }
+    // 查询失败原先只在进度里说一句, 报表(尤其是 JSON)里看不出来: 只读结果的程序会把"没查到"当成"还没结算"
+    for report in &mut reports {
+        let missed = report.rounds.iter().filter(|round| unchecked.contains(&round.market_id)).count();
+        if missed > 0 {
+            report.warnings.push(refresh_warning(missed));
+        }
+    }
     if options.verify {
         for (address, report) in addresses.iter().zip(reports.iter_mut()) {
             let (checked, mismatches) = verify_holdings(api, address, &report.rounds, after_ms)?;
@@ -636,6 +653,14 @@ pub fn run(options: &Options, source: Source, now: Option<i64>, io: Io) -> Res<(
             "series": series,
             "range": {"start": start.map(|day| day.to_string()), "end": end.map(|day| day.to_string())},
             "reports": reports.iter().map(|report| report_to_dict(report, &zone, options.detail)).collect::<Vec<_>>(),
+            // 已经开始、成交里看着还没结算的轮次, 最新状态查得怎么样了。complete 为 false 时, 上面的"未结算"里可能混着其实已经结算的
+            "settlementRefresh": {
+                "pending": newest_first.len(),
+                "refreshed": refreshed,
+                "failed": unchecked.len(),
+                "skipped": skipped,
+                "complete": unchecked.is_empty() && skipped == 0,
+            },
         });
         dumps(&payload, Json::PRETTY) + "\n"
     } else {
@@ -653,7 +678,22 @@ pub fn run(options: &Options, source: Source, now: Option<i64>, io: Io) -> Res<(
         }
         text
     };
-    out.write_all(text.as_bytes()).map_err(|err| Error::usage(format!("结果写不出去: {err}")))
+    out.write_all(text.as_bytes()).map_err(|err| Error::usage(format!("结果写不出去: {err}")))?;
+    let missing = unchecked.len() + skipped;
+    if options.strict && missing > 0 {
+        // 报表已经照常给出去了(里面带着提醒); 这里只是让调用它的脚本知道这一次的结果不完整
+        return Err(Error::Api(ApiError::network(format!(
+            "有 {missing} 轮的最新结算状态没有查到, 上面的结果可能不完整(--strict)"
+        ))));
+    }
+    Ok(())
+}
+
+/// 报表里的提醒: 有几轮的最新状态没查到。
+pub fn refresh_warning(missed: usize) -> String {
+    format!(
+        "有 {missed} 轮的最新状态没有查到(接口出错), 暂时按未结算处理: 其中要是有已经结算的, 它们的盈亏还没有算进来。过一会儿重新运行即可"
+    )
 }
 
 #[cfg(test)]

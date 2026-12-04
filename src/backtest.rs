@@ -2,6 +2,9 @@
 //!
 //! 只模拟吃单(市价扫盘口): 成交价、成交量都按当时录到的挂单逐档计算, 手续费按平台公式扣。
 //! 决定下单到订单真正到达交易所之间有延迟, 成交用的是延迟之后的那一帧订单簿。
+//!
+//! 时间只往前走, 同一时刻只有一张单在路上: 一张单成没成交, 要到它成交的那一帧才知道, 下一次决定只能用那之后的订单簿
+//! (买入、卖出都一样)。订单到的那一刻要是没录到(录制有缺口), 当它没成交, 下一次决定最早也在它到达之后。
 //! 挂单(做市)策略没法只靠订单簿快照回测(不知道排在队列第几位), 这里不做。
 
 use serde_json::{json, Value};
@@ -249,6 +252,8 @@ pub struct Trade {
     pub exit: Exit,
     pub exit_ms: Option<i64>,
     pub exit_price: Option<f64>,
+    /// 中途卖掉了多少份(持有到结算的是 0)。买盘不够厚时比 `shares` 少, 剩下的拿到结算
+    pub sold: f64,
     /// 拿回多少 USDT(卖出所得扣费 + 没卖掉的部分按结算兑付)
     pub back: f64,
     pub pnl: f64,
@@ -363,7 +368,10 @@ pub fn run_round(strategy: &Strategy, replay: &Replay, max_stale_ms: i64) -> Rou
         };
         attempted = true;
         // 订单过了延迟才到: 按那时的订单簿成交; 收盘之后不再进场
-        let Some(exec) = replay.first_from(at_ms + strategy.latency_ms, max_stale_ms).filter(|snap| snap.recv_ms < end_ms) else {
+        let arrive_ms = at_ms + strategy.latency_ms;
+        let Some(exec) = replay.first_from(arrive_ms, max_stale_ms).filter(|snap| snap.recv_ms < end_ms) else {
+            // 订单到的那一刻没录到: 当它没成交。它还在路上的时候不会再下一张, 下一次决定最早在它到达之后
+            index = index.max(replay.snaps.partition_point(|snap| snap.recv_ms < arrive_ms));
             continue;
         };
         let fill = exec.book.buy(side, scale, strategy.stake, Some(limit_tick), fee_bps);
@@ -386,10 +394,13 @@ pub fn run_round(strategy: &Strategy, replay: &Replay, max_stale_ms: i64) -> Rou
     let mut exit = Exit::Settle;
     let mut exit_ms = None;
     let mut exit_price = None;
+    let mut sold = 0.0;
     if !strategy.holds_to_settlement() {
         let timed_ms = strategy.exit_at_s.map(|seconds| end_ms - seconds * 1000);
-        let from = replay.snaps.partition_point(|snap| snap.recv_ms <= entry_ms);
-        for snap in &replay.snaps[from..] {
+        // 买到了没有, 是 entry_ms 那一帧才知道的: 从它之后的帧开始看要不要卖
+        let mut index = replay.snaps.partition_point(|snap| snap.recv_ms <= entry_ms);
+        while let Some(snap) = replay.snaps.get(index) {
+            index += 1;
             if snap.recv_ms >= end_ms {
                 break;
             }
@@ -403,20 +414,28 @@ pub fn run_round(strategy: &Strategy, replay: &Replay, max_stale_ms: i64) -> Rou
             } else {
                 continue;
             };
-            let Some(exec) = replay.first_from(snap.recv_ms + strategy.latency_ms, max_stale_ms).filter(|exec| exec.recv_ms < end_ms) else {
-                break; // 来不及卖了, 剩下的拿到结算
+            let arrive_ms = snap.recv_ms + strategy.latency_ms;
+            let Some(exec) = replay.first_from(arrive_ms, max_stale_ms).filter(|exec| exec.recv_ms < end_ms) else {
+                // 卖单到的那一刻没录到(或者已经收盘了): 当它没成交。下一次决定最早在它到达之后 ——
+                // 到达时已经收盘的话后面就没有帧可看了, 剩下的拿到结算
+                index = index.max(replay.snaps.partition_point(|snap| snap.recv_ms < arrive_ms));
+                continue;
             };
-            let sold = exec.book.sell(side, scale, held, None, fee_bps);
-            if sold.is_empty() {
-                continue; // 没有买盘接, 之后再试
+            // 这张卖单成没成交, 要到 exec 那一帧才知道: 不管结果怎样, 下一次决定只能看它之后的帧
+            // (不这样的话, 延迟比录制间隔长时, 会在还不知道上一张单结果的时候又"提前"下了一张)
+            index = index.max(replay.snaps.partition_point(|snap| snap.recv_ms <= exec.recv_ms));
+            let fill = exec.book.sell(side, scale, held, None, fee_bps);
+            if fill.is_empty() {
+                continue; // 没有买盘接, 之后条件还满足的话再试
             }
-            held -= sold.shares;
-            fee += sold.fee;
-            back += sold.cost - sold.fee;
+            held -= fill.shares;
+            sold = fill.shares;
+            fee += fill.fee;
+            back += fill.cost - fill.fee;
             exit = reason;
             exit_ms = Some(exec.recv_ms);
-            exit_price = Some(sold.avg_price());
-            break;
+            exit_price = Some(fill.avg_price());
+            break; // 只卖这一次: 买盘不够厚没卖完的, 拿到结算
         }
     }
     if held > 1e-9 {
@@ -438,6 +457,7 @@ pub fn run_round(strategy: &Strategy, replay: &Replay, max_stale_ms: i64) -> Rou
         exit,
         exit_ms,
         exit_price,
+        sold,
         back,
         pnl: back - fill.cost,
         result,
@@ -640,6 +660,7 @@ pub fn trade_json(trade: &Trade) -> Value {
         "exit": trade.exit.code(),
         "exitMs": trade.exit_ms,
         "exitPrice": trade.exit_price,
+        "sold": trade.sold,
         "back": trade.back,
         "pnl": trade.pnl,
         "result": trade.result.map(|result| result.code()),
@@ -950,6 +971,129 @@ mod tests {
         let sold = 50.0;
         let expected = sold * 0.85 - 0.02 * 0.15 * sold + (trade.shares - sold) * 1.0;
         assert!((trade.back - expected).abs() < 1e-9);
+        // 卖掉了多少单独记着: 明细里据此标出"只卖出一部分"
+        assert!((trade.sold - sold).abs() < 1e-9 && trade.sold < trade.shares);
+        assert!((trade_json(&trade)["sold"].as_f64().unwrap() - sold).abs() < 1e-9);
+        // 买盘够厚时全部卖掉; 持有到结算的没有卖出
+        let rally = replay(START, None, 1000, |second| if second < 260 { (70, 72) } else { (85, 87) });
+        let whole = trade_of(run_round(&take, &rally, STALE));
+        assert!((whole.sold - whole.shares).abs() < 1e-9);
+        let held = trade_of(run_round(&Strategy::default(), &thin_bids, STALE));
+        assert_eq!((held.exit, held.sold), (Exit::Settle, 0.0));
+    }
+
+    /// 每秒一帧(第 second 秒的那一帧在 second + 0.1 秒收到), 可以抽掉几帧。
+    fn frames(result: Option<RoundResult>, missing: std::ops::RangeInclusive<i64>, books: impl Fn(i64) -> Book) -> Replay {
+        let mut replay = custom(result, books);
+        replay.snaps.retain(|snap| !missing.contains(&((snap.recv_ms - START * 1000) / 1000)));
+        replay
+    }
+
+    fn at(second: i64) -> i64 {
+        (START + second) * 1000 + 100
+    }
+
+    #[test]
+    fn a_sell_is_not_retried_before_its_outcome_is_known() {
+        // 下单延迟 2 秒, 比录制间隔(1 秒)长: 一张单在路上的时候会有新的帧进来
+        let slow = Strategy { take_profit: Some(0.10), latency_ms: 2000, ..Strategy::default() };
+        let bids = |cents: u16| book(&[(cents, 100_000)], &[(cents + 2, 100_000)]);
+        let none = || book(&[], &[(87, 100_000)]);
+
+        // 0.72 买入。第 260 秒买一到 0.85, 触发止盈; 卖单第 262 秒到, 那一帧正好没有买盘 —— 没卖掉。
+        // 这个结果是第 262 秒才知道的, 所以下一次决定在第 263 秒(那时买一 0.83, 还够止盈), 卖单第 265 秒到, 按那时的 0.90 成交。
+        // (第 261 秒也够止盈, 但那时上一张单还在路上: 不能在那一刻"提前"再下一张、于第 263 秒按 0.83 卖掉)
+        let recovers = custom(None, |second| match second {
+            0..=259 => bids(70),
+            260 | 261 => bids(85),
+            262 => none(),
+            263 | 264 => bids(83),
+            _ => bids(90),
+        });
+        let trade = trade_of(run_round(&slow, &recovers, STALE));
+        assert_eq!((trade.decided_ms, trade.entry_ms), ((START + 240) * 1000, at(242)));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::TakeProfit, Some(at(265))));
+        assert!((trade.exit_price.unwrap() - 0.90).abs() < 1e-12, "{:?}", trade.exit_price);
+        assert!((trade.sold - trade.shares).abs() < 1e-9);
+        let fee = 0.02 * 0.10 * trade.shares;
+        assert!((trade.back - (trade.shares * 0.90 - fee)).abs() < 1e-9);
+
+        // 知道没卖掉的时候, 价格已经回落到止盈线以下: 不再卖, 拿到结算
+        // (按错的时间线, 会凭第 261 秒的价格下单, 于第 263 秒按 0.75 "止盈"卖掉)
+        let fades = custom(Some(RoundResult::Up), |second| match second {
+            0..=259 => bids(70),
+            260 | 261 => bids(85),
+            262 => none(),
+            _ => bids(75),
+        });
+        let trade = trade_of(run_round(&slow, &fades, STALE));
+        assert_eq!((trade.exit, trade.exit_ms, trade.exit_price, trade.sold), (Exit::Settle, None, None, 0.0));
+        assert!((trade.back - trade.shares).abs() < 1e-12);
+
+        // 止损也一样: 第 260 秒跌破止损线, 卖单第 262 秒到时没有买盘; 第 263 秒再决定, 第 265 秒按 0.40 卖掉
+        let stop = Strategy { stop_loss: Some(0.10), latency_ms: 2000, ..Strategy::default() };
+        let slump = custom(None, |second| match second {
+            0..=259 => bids(70),
+            260 | 261 => bids(55),
+            262 => none(),
+            263 | 264 => bids(50),
+            _ => bids(40),
+        });
+        let trade = trade_of(run_round(&stop, &slump, STALE));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::StopLoss, Some(at(265))));
+        assert!((trade.exit_price.unwrap() - 0.40).abs() < 1e-12);
+
+        // 到点平仓(收盘前 30 秒): 第 270 秒决定, 第 272 秒没有买盘; 第 273 秒再决定, 第 275 秒卖掉
+        let timed = Strategy { exit_at_s: Some(30), latency_ms: 2000, ..Strategy::default() };
+        let empty_once = custom(None, |second| match second {
+            272 => none(),
+            0..=274 => bids(70),
+            _ => bids(60),
+        });
+        let trade = trade_of(run_round(&timed, &empty_once, STALE));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::Timed, Some(at(275))));
+        assert!((trade.exit_price.unwrap() - 0.60).abs() < 1e-12);
+        // 延迟比录制间隔短的时候(默认 0.5 秒), 落空之后的下一帧就能再决定: 第 270 秒决定的那张第 271 秒到, 没有买盘;
+        // 第 272 秒再决定, 第 273 秒成交
+        let quick = Strategy { latency_ms: 500, ..timed.clone() };
+        let empty_sooner = custom(None, |second| if second == 271 { none() } else { bids(70) });
+        let trade = trade_of(run_round(&quick, &empty_sooner, STALE));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::Timed, Some(at(273))));
+        // 买盘一直都在的话, 第 270 秒决定, 第 271 秒就卖掉了
+        let trade = trade_of(run_round(&quick, &custom(None, |_| bids(70)), STALE));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::Timed, Some(at(271))));
+    }
+
+    #[test]
+    fn an_order_that_arrives_in_a_recording_gap_counts_as_unfilled() {
+        let slow = Strategy { take_profit: Some(0.10), latency_ms: 2000, ..Strategy::default() };
+        let bids = |cents: u16| book(&[(cents, 100_000)], &[(cents + 2, 100_000)]);
+        // 卖出: 第 260.1 秒触发止盈, 卖单第 262.1 秒到; 第 262 ~ 265 秒没录到(下一帧在 4 秒之后, 太久了) —— 这张单的下落看不到。
+        // 当它没成交; 等录制恢复(第 266.1 秒)再决定, 第 268.1 秒卖掉。以前是从此不再卖、拿到结算。
+        // (第 261.1 秒那一帧也够止盈, 它的卖单第 263.1 秒到、离第 266.1 秒那一帧正好 3 秒、算得出成交 —— 但那时上一张单还在路上, 不能下)
+        let gap = frames(None, 262..=265, |second| if second < 260 { bids(70) } else { bids(85) });
+        let trade = trade_of(run_round(&slow, &gap, STALE));
+        assert_eq!((trade.exit, trade.exit_ms), (Exit::TakeProfit, Some(at(268))));
+        // 录制到收盘都没有恢复: 没有卖出, 要结算结果才能算
+        let lost = frames(None, 262..=300, |second| if second < 260 { bids(70) } else { bids(85) });
+        assert_eq!(run_round(&slow, &lost, STALE), RoundRun::Unresolved);
+        let lost = frames(Some(RoundResult::Down), 262..=300, |second| if second < 260 { bids(70) } else { bids(85) });
+        let trade = trade_of(run_round(&slow, &lost, STALE));
+        assert_eq!((trade.exit, trade.sold, trade.back), (Exit::Settle, 0.0, 0.0));
+        // 决定得太晚、卖单到的时候已经收盘了: 也是拿到结算
+        let late = custom(Some(RoundResult::Up), |second| if second < 299 { bids(70) } else { bids(85) });
+        let trade = trade_of(run_round(&slow, &late, STALE));
+        assert_eq!((trade.exit, trade.sold), (Exit::Settle, 0.0));
+
+        // 买入: 窗口一开(第 240.0 秒)就下单, 第 242.0 秒到; 第 242 ~ 244 秒没录到, 下一帧(第 245.1 秒)离得太远 —— 看不到下落, 当没成交。
+        // 这张单还在路上的时候(第 240.1、241.1 秒的两帧)不会再下一张; 第 245.1 秒再决定, 第 247.1 秒成交
+        let entry_gap = frames(Some(RoundResult::Up), 242..=244, |_| bids(70));
+        let trade = trade_of(run_round(&Strategy { latency_ms: 2000, ..Strategy::default() }, &entry_gap, STALE));
+        assert_eq!((trade.decided_ms, trade.entry_ms), (at(245), at(247)));
+        // 没有缺口时: 第 240.0 秒决定, 第 242.1 秒那一帧成交
+        let whole = custom(Some(RoundResult::Up), |_| bids(70));
+        let trade = trade_of(run_round(&Strategy { latency_ms: 2000, ..Strategy::default() }, &whole, STALE));
+        assert_eq!((trade.decided_ms, trade.entry_ms), ((START + 240) * 1000, at(242)));
     }
 
     #[test]

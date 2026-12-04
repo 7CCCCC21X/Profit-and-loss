@@ -113,12 +113,17 @@ pub fn limit_memory_pools() {
     }
 }
 
-/// 读取 .env(KEY=VALUE), 不覆盖已有的环境变量。返回读到并设置的变量名。
-pub fn load_dotenv(path: &std::path::Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut set = Vec::new();
+/// 我们自己的设置: 名字是这个开头的环境变量。
+pub const SETTING_PREFIX: &str = "PREDICT_";
+
+/// 一项设置是不是留空的(什么也没写, 或者只有空白): 留空的当作没设。
+fn blank_setting(key: &str, value: &str) -> bool {
+    key.starts_with(SETTING_PREFIX) && value.trim().is_empty()
+}
+
+/// .env 的内容(KEY=VALUE, 一行一个; `#` 开头的是注释, 前面可以有 export, 值可以用引号括起来) -> 按出现顺序的 (名字, 值)。
+pub fn parse_dotenv(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -130,13 +135,63 @@ pub fn load_dotenv(path: &std::path::Path) -> Vec<String> {
         let key = key.trim();
         let key = key.strip_prefix("export ").map(str::trim).unwrap_or(key);
         let value = value.trim().trim_matches(|quote| quote == '\'' || quote == '"');
-        if !key.is_empty() && std::env::var_os(key).is_none() {
-            // 只在程序刚启动、还没有别的线程时调用
-            unsafe { std::env::set_var(key, value) };
-            set.push(key.to_string());
+        if !key.is_empty() {
+            found.push((key.to_string(), value.to_string()));
         }
     }
-    set
+    found
+}
+
+/// 程序启动时环境变量要做的改动: 拿掉哪些, 再设上哪些。
+///
+/// - 我们自己的设置(PREDICT_ 开头)留空的, 当作没设, 从环境里拿掉。照着 .env.example 抄一份没改、或者在部署平台上
+///   建了变量却没填值, 都会得到 `PREDICT_TZ=`、`PREDICT_BOOK_KEEP_DAYS=` 这样的空变量; 留着它们的话, 命令行解析
+///   会把空字符串当成一个值("" 不是时区, 也不是天数), 命令直接报错, 看板里的后台录制则是一遍遍地启动不了。
+/// - .env 里写了、环境里没有(或者留空)的, 设上; 环境里已经有值的不覆盖。.env 里留空的设置同样不算数。
+///
+/// `vars`: 现在的环境变量。`dotenv`: .env 文件的内容(没有这个文件就是 None)。
+pub fn env_changes(vars: &[(String, String)], dotenv: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
+    let mut removed = Vec::new();
+    let mut present = std::collections::BTreeSet::new();
+    for (key, value) in vars {
+        if blank_setting(key, value) {
+            removed.push(key.clone());
+        } else {
+            present.insert(key.as_str());
+        }
+    }
+    let mut added: Vec<(String, String)> = Vec::new();
+    for (key, value) in parse_dotenv(dotenv.unwrap_or_default()) {
+        // 同一个名字写了几次的, 用第一个有效的
+        if blank_setting(&key, &value) || present.contains(key.as_str()) || added.iter().any(|(seen, _)| *seen == key) {
+            continue;
+        }
+        added.push((key, value));
+    }
+    removed.sort();
+    (removed, added)
+}
+
+/// 程序启动时整理环境变量(见 `env_changes`): 拿掉留空的设置, 读入 `dotenv` 这个 .env 文件。
+/// 只在程序刚启动、还没有别的线程时调用。
+pub fn prepare_env(dotenv: &std::path::Path) {
+    // 值不是合法文字的, 换成替代字符照样算"已经有值"(不会被当成留空, 也不会被 .env 覆盖); 名字不合法的不会和 .env 里的重名
+    let vars: Vec<(String, String)> =
+        std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value.to_string_lossy().into_owned()))).collect();
+    let text = std::fs::read_to_string(dotenv).ok();
+    let (removed, added) = env_changes(&vars, text.as_deref());
+    for key in &removed {
+        // SAFETY: 这时候进程里只有主线程, 没有别人在读写环境变量
+        unsafe { std::env::remove_var(key) };
+    }
+    for (key, value) in &added {
+        // 名字里有 "=" 或者 NUL 的设不上(std 会直接崩溃), 跳过
+        if key.contains(['=', '\0']) || value.contains('\0') {
+            continue;
+        }
+        // SAFETY: 同上
+        unsafe { std::env::set_var(key, value) };
+    }
 }
 
 /// 显示宽度: 中日韩文字和全角符号占两格。
@@ -240,6 +295,54 @@ mod tests {
         assert!(resolve_day("12/03", 0, &shanghai).is_err());
         assert_eq!(shift_day("2026-12-01", -1).unwrap(), "2026-11-30");
         assert_eq!(shift_day("2026-12-31", 1).unwrap(), "2027-01-01");
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()
+    }
+
+    #[test]
+    fn dotenv_lines() {
+        let text = "# 注释\n\nPREDICT_API_KEY = abc \nexport PREDICT_TZ='Asia/Tokyo'\nNAME=\"a b\"\n没有等号的一行\n=没有名字\nEMPTY=\nURL=http://x/?a=b\r\n";
+        assert_eq!(
+            parse_dotenv(text),
+            pairs(&[("PREDICT_API_KEY", "abc"), ("PREDICT_TZ", "Asia/Tokyo"), ("NAME", "a b"), ("EMPTY", ""), ("URL", "http://x/?a=b")])
+        );
+        assert!(parse_dotenv("").is_empty());
+    }
+
+    #[test]
+    fn blank_settings_count_as_unset() {
+        // 环境里留空的设置拿掉; 别人的变量(不是 PREDICT_ 开头)留空也不动; 有值的不动
+        let vars = pairs(&[
+            ("PREDICT_TZ", ""),
+            ("PREDICT_BOOK_KEEP_DAYS", "  \t"),
+            ("PREDICT_API_KEY", "key"),
+            ("PREDICT_CACHE_DIR", " /data "),
+            ("NO_PROXY", ""),
+            ("HOME", "/root"),
+        ]);
+        let (removed, added) = env_changes(&vars, None);
+        assert_eq!(removed, ["PREDICT_BOOK_KEEP_DAYS", "PREDICT_TZ"]);
+        assert!(added.is_empty());
+
+        // .env: 环境里没有的设上, 已经有值的不覆盖; 环境里留空的那一项用 .env 里的值
+        let dotenv = "PREDICT_TZ=Asia/Tokyo\nPREDICT_API_KEY=other\nPREDICT_ADDRESS=0xabc\nHOME=/elsewhere\nEXTRA=\n";
+        let (removed, added) = env_changes(&vars, Some(dotenv));
+        assert_eq!(removed, ["PREDICT_BOOK_KEEP_DAYS", "PREDICT_TZ"]);
+        assert_eq!(added, pairs(&[("PREDICT_TZ", "Asia/Tokyo"), ("PREDICT_ADDRESS", "0xabc"), ("EXTRA", "")]));
+
+        // .env 里留空的设置不算数(照 .env.example 抄的就是这样); 同一个名字写了几次, 用第一个有效的
+        let dotenv = "PREDICT_API_KEY=\nPREDICT_ADDRESS=\nPREDICT_TZ=' '\nPREDICT_BOOK_KEEP_DAYS=\nPREDICT_BOOK_KEEP_DAYS=30\nPREDICT_BOOK_KEEP_DAYS=7\n";
+        let (removed, added) = env_changes(&[], Some(dotenv));
+        assert!(removed.is_empty());
+        assert_eq!(added, pairs(&[("PREDICT_BOOK_KEEP_DAYS", "30")]));
+        // 环境里已经有值: .env 里的同名项(不管留没留空)都不动它
+        let (removed, added) = env_changes(&pairs(&[("PREDICT_BOOK_KEEP_DAYS", "3")]), Some(dotenv));
+        assert!(removed.is_empty() && added.is_empty(), "{removed:?} {added:?}");
+        // 名字只是长得像的不算我们的设置
+        let (removed, _) = env_changes(&pairs(&[("MY_PREDICT_TZ", ""), ("predict_tz", ""), ("PREDICT", "")]), None);
+        assert!(removed.is_empty(), "{removed:?}");
     }
 
     #[test]

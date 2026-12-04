@@ -451,3 +451,181 @@ fn reports_warn_about_negative_holdings_and_closed_rounds_without_a_result() {
         ]
     );
 }
+
+#[test]
+fn splits_reach_outcomes_that_turn_up_later() {
+    // 活动里带的市场快照没有方向(抓到的真实记录都带着, 这里防的是哪天不带): 拆分花掉的钱记了, 份额先没处放
+    let mut bare = market(spec());
+    bare.as_object_mut().unwrap().remove("outcomes");
+    let mut ledger = new_ledger();
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", bare.clone(), "10"), true).unwrap());
+    assert!(ledger.add_activity(ME, &make_activity("MERGE", bare.clone(), "4"), true).unwrap());
+    let current = &ledger.rounds[&1001];
+    assert!(current.shares.is_empty() && !current.settled());
+    assert_eq!((current.split_cost.clone(), current.merge_proceeds.clone()), (d("10"), d("4")));
+    assert_eq!(ledger.unsettled_market_ids(), vec![1001], "没结算的轮次会再去查市场");
+    // 查到市场以后, 两个方向都有拆出来还没合并的 6 份; 和一开始就带着方向时算出来的一样
+    ledger.update_market(&market(won("Up")));
+    let current = &ledger.rounds[&1001];
+    assert_eq!(current.shares, vec![(UP, d("6")), (DOWN, d("6"))]);
+    assert_eq!(current.payout(), d("6"));
+    assert_eq!(current.pnl(), Some(d("0")));
+    // 之后的拆分照常两边各加
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", market(won("Up")), "1"), true).unwrap());
+    assert_eq!(ledger.rounds[&1001].shares, vec![(UP, d("7")), (DOWN, d("7"))]);
+
+    // 先有一笔成交认识了 Up(到手 98 份), 再拆分 10 份, 最后才知道还有 Down
+    let mut ledger = new_ledger();
+    ledger.add_match(&taker_buy(bare.clone(), ME, UP, "100", "0.5"), true).unwrap();
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", bare.clone(), "10"), true).unwrap());
+    assert_eq!(ledger.rounds[&1001].shares, vec![(UP, d("108"))]);
+    ledger.update_market(&market(won("Down")));
+    let current = &ledger.rounds[&1001];
+    assert_eq!(current.shares, vec![(UP, d("108")), (DOWN, d("10"))]);
+    assert_eq!(current.pnl(), Some(d("-50")), "花了 50 + 10, Down 赢了拿回 10");
+
+    // 拆分在前、成交在后: 成交才第一次提到的方向也带着之前拆出来的份额
+    let mut ledger = new_ledger();
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", bare.clone(), "10"), true).unwrap());
+    ledger.add_match(&taker_buy(bare.clone(), ME, DOWN, "100", "0.5"), true).unwrap();
+    assert_eq!(ledger.rounds[&1001].shares, vec![(DOWN, d("108"))]);
+    ledger.update_market(&market(won("Up")));
+    assert_eq!(ledger.rounds[&1001].shares, vec![(DOWN, d("108")), (UP, d("10"))]);
+    assert_eq!(ledger.rounds[&1001].pnl(), Some(d("-50")));
+
+    // 拆分在前; 之后一笔成交里我挂的是买 Down, 返佣却是按吃单方的方向发的 Up 份额:
+    // 返佣才第一次提到的 Up, 同样带着之前拆出来的 10 份
+    let mut ledger = new_ledger();
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", bare.clone(), "10"), true).unwrap());
+    let fee = d("0.02") * d("0.4") * d("100") / d("0.6");
+    let crossed = make_match(
+        bare,
+        leg(OTHER, "buy", UP, "100", "0.6", &fee),
+        vec![free(ME, "buy", DOWN, "40", "0.4"), free(OTHER2, "sell", UP, "60", "0.6")],
+    );
+    ledger.add_match(&crossed, true).unwrap();
+    let rebate = d("0.25") * d("0.02") * d("0.4") * d("40") / d("0.6");
+    let current = &ledger.rounds[&1001];
+    assert_eq!(share(current, DOWN), d("50"));
+    assert!(close(&share(current, UP), &(d("10") + rebate)), "{:?}", current.shares);
+}
+
+/// 核对持仓时用的假接口: 活动和持仓各有几页, 一页一页给。
+struct Platform {
+    activity: Vec<Vec<Value>>,
+    positions: Vec<Vec<Value>>,
+}
+
+impl Api for Platform {
+    fn get(&self, path: &str, query: &client::Query) -> Result<Value, crate::api::ApiError> {
+        let pages = if path == format!("/account/{ME}/activity") {
+            assert_eq!(query.get("eventTypes"), Some("REDEEM,MERGE,SPLIT"));
+            &self.activity
+        } else if path == format!("/positions/{ME}") {
+            assert_eq!(query.get("includeLost"), Some("true"));
+            &self.positions
+        } else {
+            panic!("没料到的请求: {path}")
+        };
+        let page = query.get("after").map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+        let cursor = if page + 1 < pages.len() { json!((page + 1).to_string()) } else { Value::Null };
+        Ok(json!({"success": true, "cursor": cursor, "data": pages.get(page).cloned().unwrap_or_default()}))
+    }
+}
+
+/// 一条赎回记录。
+fn redeem(spec: MarketSpec, index: i64, amount: &str) -> Value {
+    let mut event = make_activity("REDEEM", market(spec), amount);
+    event["outcome"] = json!({"indexSet": index, "name": if index == UP { "Up" } else { "Down" }});
+    event
+}
+
+/// 一条持仓记录; `id` 给 `None` 就不带编号。
+fn position(id: Option<&str>, market_id: i64, index: i64, amount: &str) -> Value {
+    let mut row = json!({"market": {"id": market_id}, "outcome": {"indexSet": index}, "amount": wei(&d(amount))});
+    if let Some(id) = id {
+        row["id"] = json!(id);
+    }
+    row
+}
+
+fn verified(ledger: &Ledger, platform: &Platform) -> (usize, Vec<String>) {
+    let rounds: Vec<RoundPnl> = ledger.rounds.values().cloned().collect();
+    verify_holdings(platform, ME, &rounds, None).unwrap()
+}
+
+#[test]
+fn holdings_are_checked_against_the_platform() {
+    // 买到 98 份 Up, 赢了; 平台上还拿着 98 份
+    let mut ledger = new_ledger();
+    ledger.add_match(&taker_buy(market(won("Up")), ME, UP, "100", "0.5"), true).unwrap();
+    let holding = Platform { activity: vec![], positions: vec![vec![position(Some("p1"), 1001, UP, "98")]] };
+    assert_eq!(verified(&ledger, &holding), (2, vec![]));
+    // 赎回了: 持仓没了, 活动里有一条赎回
+    let redeemed = Platform { activity: vec![vec![redeem(won("Up"), UP, "98")]], positions: vec![] };
+    assert_eq!(verified(&ledger, &redeemed), (2, vec![]));
+    // 对不上的照样报
+    let short = Platform { activity: vec![], positions: vec![vec![position(Some("p1"), 1001, UP, "90")]] };
+    assert_eq!(verified(&ledger, &short), (2, vec!["btc-updown-5m-1796227200 Up: 算出 98.000000, 平台 90.000000".to_string()]));
+    let twice = Platform { activity: vec![vec![redeem(won("Up"), UP, "98"), redeem(won("Up"), UP, "98")]], positions: vec![] };
+    assert_eq!(verified(&ledger, &twice).1.len(), 1, "两笔不同的赎回(交易不同)都要算");
+    // 没结算的轮次不核对, 也就不用去问平台
+    let mut open = new_ledger();
+    open.add_match(&taker_buy(market(spec()), ME, UP, "100", "0.5"), true).unwrap();
+    assert_eq!(verified(&open, &Platform { activity: vec![vec![json!("不会被读到")]], positions: vec![] }), (0, vec![]));
+}
+
+#[test]
+fn records_repeated_across_pages_are_counted_once() {
+    let mut ledger = new_ledger();
+    ledger.add_match(&taker_buy(market(won("Up")), ME, UP, "100", "0.5"), true).unwrap();
+    // 同一条赎回在两页里各出现一次(翻页的时候账户正好有新动静, 记录往后挪了一位)
+    let event = redeem(won("Up"), UP, "98");
+    let repeated = Platform { activity: vec![vec![event.clone()], vec![event.clone()], vec![event]], positions: vec![] };
+    assert_eq!(verified(&ledger, &repeated), (2, vec![]));
+    // 同一条持仓出现两次: 有编号的认编号
+    let row = position(Some("p1"), 1001, UP, "98");
+    let repeated = Platform { activity: vec![], positions: vec![vec![row.clone()], vec![row]] };
+    assert_eq!(verified(&ledger, &repeated), (2, vec![]));
+    // 没有编号的认 (市场, 方向)
+    let row = position(None, 1001, UP, "98");
+    let repeated = Platform { activity: vec![], positions: vec![vec![row.clone(), row]] };
+    assert_eq!(verified(&ledger, &repeated), (2, vec![]));
+    // 编号不同的两条是两笔持仓, 加起来算(和原来一样)
+    let parts = Platform {
+        activity: vec![],
+        positions: vec![vec![position(Some("p1"), 1001, UP, "40")], vec![position(Some("p2"), 1001, UP, "58")]],
+    };
+    assert_eq!(verified(&ledger, &parts), (2, vec![]));
+
+    // 拆了 10 份, 结算后一笔交易把两个方向各赎回 10 份: 两条赎回只差在方向上, 不能当成重复
+    let mut ledger = new_ledger();
+    assert!(ledger.add_activity(ME, &make_activity("SPLIT", market(won("tie")), "10"), true).unwrap());
+    let split = make_activity("SPLIT", market(won("tie")), "10");
+    let mut up = redeem(won("tie"), UP, "10");
+    let mut down = redeem(won("tie"), DOWN, "10");
+    up["transactionHash"] = json!("0xboth");
+    down["transactionHash"] = json!("0xboth");
+    let both = Platform { activity: vec![vec![up.clone(), down.clone()], vec![down.clone(), split.clone()], vec![split.clone()]], positions: vec![] };
+    assert_eq!(verified(&ledger, &both), (2, vec![]));
+    // 少了 Down 的那条赎回就对不上: 说明上面确实两条都算了
+    let one = Platform { activity: vec![vec![up, split.clone()]], positions: vec![] };
+    assert_eq!(verified(&ledger, &one), (2, vec!["btc-updown-5m-1796227200 Down: 算出 10.000000, 平台 0.000000".to_string()]));
+    // 还没赎回: 两个方向各拿着 10 份。持仓记录没有编号时, 同一个市场的两个方向也是两条
+    let held = Platform {
+        activity: vec![vec![split]],
+        positions: vec![vec![position(None, 1001, UP, "10"), position(None, 1001, DOWN, "10")], vec![position(None, 1001, DOWN, "10")]],
+    };
+    assert_eq!(verified(&ledger, &held), (2, vec![]));
+
+    // 同一笔交易里先拆 10 份、又合并 10 份: 两条记录只差在是哪种活动上, 也不能当成重复
+    let mut ledger = new_ledger();
+    let mut split = make_activity("SPLIT", market(won("tie")), "10");
+    let mut merge = make_activity("MERGE", market(won("tie")), "10");
+    split["transactionHash"] = json!("0xround-trip");
+    merge["transactionHash"] = json!("0xround-trip");
+    assert!(ledger.add_activity(ME, &split, true).unwrap() && ledger.add_activity(ME, &merge, true).unwrap());
+    assert_eq!(ledger.rounds[&1001].shares, vec![(UP, d("0")), (DOWN, d("0"))]);
+    let round_trip = Platform { activity: vec![vec![split, merge]], positions: vec![] };
+    assert_eq!(verified(&ledger, &round_trip), (2, vec![]));
+}

@@ -304,7 +304,7 @@
         h('thead', null, h('tr', null, h('th', { class: 'left' }, '做法'), h('th', null, '轮数'), h('th', null, '胜率'), h('th', { title: '每轮 1 USDT, 合计赚或亏多少 USDT' }, '合计'), h('th', null, '平均每轮'))),
         h('tbody', null, h('tr', null, copyLine('跟它的净方向', prof.follow)), h('tr', null, copyLine('反着买', prof.fade))))),
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
-        '假设每轮按它的平均买入价吃单买 1 USDT(手续费 ' + (FEE * 100) + '%), 拿到结算。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。'));
+        '假设每轮按它的平均买入价吃单买 1 USDT(吃单费率按 ' + (FEE * 100) + '% 估: 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣), 拿到结算。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。'));
 
     return [h('div', { class: 'cols-3' }, direction, prices, timing), h('div', { class: 'cols-3' }, hours, habit, copy)];
   }

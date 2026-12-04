@@ -368,6 +368,180 @@ fn order_book_views_and_the_buy_estimate() {
     }
 }
 
+/// 盘口新不新要看两个时间: 看板多久没拿到新的, 以及拿到的这一份在交易所那边多久没变过。
+#[test]
+fn a_book_the_exchange_stopped_updating_is_not_called_live() {
+    let script = page(
+        "let floor = null; const seen = [];\
+         for (const [raw, now] of input.steps) { const age = PB.calc.bookAge(raw, now, floor); floor = age.floor; seen.push(age); }\
+         output(seen);",
+    );
+    // 看板的钟比交易所快 40 秒(固定的偏差): 正常时两个时间差 40.2 秒左右
+    let steps = json!([
+        [{"fetchedAt": 1000.2, "updatedAt": 960.0}, 1000.5],   // 刚拿到, 0.2 秒前变过
+        [{"fetchedAt": 1001.3, "updatedAt": 961.0}, 1001.4],   // 这一次路上慢了 0.1 秒
+        [{"fetchedAt": 1002.2, "updatedAt": 962.1}, 1002.9],   // 这一次快了 0.1 秒: 最小的差变成 40.1
+        [{"fetchedAt": 1014.2, "updatedAt": 962.1}, 1014.3],   // 每秒都拿到了, 但交易所那边停在 962.1: 12 秒没变过
+        [{"fetchedAt": 1014.2, "updatedAt": 962.1}, 1022.2],   // 之后看板自己也拿不到了: 8 秒没更新
+        [{"fetchedAt": 1030.0, "updatedAt": null}, 1030.5],    // 接口没给更新时间: 不知道
+        [{"fetchedAt": 1031.3, "updatedAt": 991.2}, 1031.3],   // 恢复正常
+    ]);
+    let Some(found) = run_node(&script, &json!({"steps": steps})) else {
+        return;
+    };
+    let expected = json!([
+        {"fetched": 0.3, "idle": 0.0, "floor": 40.2},
+        {"fetched": 0.1, "idle": 0.1, "floor": 40.2},
+        {"fetched": 0.7, "idle": 0.0, "floor": 40.1},
+        {"fetched": 0.1, "idle": 12.0, "floor": 40.1},
+        {"fetched": 8.0, "idle": 12.0, "floor": 40.1},
+        {"fetched": 0.5, "idle": null, "floor": 40.1},
+        {"fetched": 0.0, "idle": 0.0, "floor": 40.1},
+    ]);
+    let rows = found.as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 7);
+    for (position, (found, expected)) in rows.iter().zip(expected.as_array().unwrap()).enumerate() {
+        assert!(alike(found, expected), "第 {position} 步: {found} 应当是 {expected}");
+    }
+}
+
+/// 订单簿上面那行小字: 哪种情况写什么、哪种情况标红; 按可能过时的盘口做的估算要注明。
+#[test]
+fn the_book_card_says_when_a_book_may_be_out_of_date() {
+    let script = page(
+        "const look = PB.calc.bookWatch(), fresh = PB.calc.bookWatch(), seen = [];\
+         for (const [data, now, failed, next] of input.steps) seen.push(look('08:35–08:40', data, now, failed, next));\
+         const late = input.steps[3];\
+         const hits = input.sweeps.map(([asks, spend, ask, doubtful]) => PB.calc.sweepText(PB.calc.sweep(asks, spend), ask, 2, doubtful));\
+         output({seen, fresh: fresh('08:35–08:40', late[0], late[1], false, false), hits});",
+    );
+    // 看板的钟比交易所快 40 秒左右; 数字都取二进制里写得尽的, 好卡在界限上
+    let book = |fetched: f64, updated: Option<f64>| json!({"book": {"fetchedAt": fetched, "updatedAt": updated, "bids": [], "asks": []}});
+    let failing = json!({"book": {"fetchedAt": 1014.25, "updatedAt": 962.0, "bids": [], "asks": []}, "error": "接口超时"});
+    let steps = json!([
+        [book(1000.5, Some(960.0)), 1000.75, false, false],   // 0 刚拿到
+        [book(1002.25, Some(962.0)), 1002.5, false, false],   // 1 最小的时间差变成 40.25
+        [book(1012.25, Some(962.0)), 1012.5, false, false],   // 2 交易所那边正好 10 秒没变: 还算实时
+        [book(1014.25, Some(962.0)), 1014.5, false, false],   // 3 12 秒没变, 看的是这一轮: 标红
+        [book(1014.25, Some(962.0)), 1014.5, false, true],    // 4 同样的盘口, 看的是下一轮: 只说明、不标红
+        [book(1014.25, Some(962.0)), 1020.25, false, false],  // 5 看板自己正好 6 秒没拿到新的: 还不算断
+        [failing, 1022.25, false, false],                     // 6 8 秒没拿到新的
+        [failing, 1022.25, true, false],                      // 7 看板服务连不上
+        [null, 1023.0, false, false],                         // 8 还没拿到盘口
+        [null, 1023.0, true, false],                          // 9 没拿到, 服务也连不上
+        [book(1030.0, None), 1030.5, false, false],           // 10 接口没给更新时间: 不知道, 照常
+        [book(1031.25, Some(991.0)), 1031.25, false, false],  // 11 恢复正常
+    ]);
+    let sweeps = json!([
+        [[[0.52, 50], [0.55, 100]], 81, 0.52, false],
+        [[[0.52, 50], [0.55, 100]], 81, 0.52, true],
+        [[[0.5, 10]], 10, 0.5, false],
+        [[], 500, null, false],
+        [[], 500, null, true],
+    ]);
+    let Some(found) = run_node(&script, &json!({"steps": steps, "sweeps": sweeps})) else {
+        return;
+    };
+    let live = "08:35–08:40 · 每秒更新";
+    let expected = [
+        (live.to_string(), false),
+        (live.to_string(), false),
+        (live.to_string(), false),
+        ("08:35–08:40 · 每秒在取, 但这份盘口在交易所那边已经 12 秒没有变过, 可能是接口给了旧数据".to_string(), true),
+        ("08:35–08:40 · 每秒在取, 但这份盘口在交易所那边已经 12 秒没有变过(开盘前常见)".to_string(), false),
+        ("08:35–08:40 · 每秒在取, 但这份盘口在交易所那边已经 12 秒没有变过, 可能是接口给了旧数据".to_string(), true),
+        ("08:35–08:40 · 已经 8 秒没有更新(接口超时)".to_string(), true),
+        ("连不上看板服务, 正在重试…".to_string(), true),
+        ("08:35–08:40".to_string(), false),
+        ("连不上看板服务, 正在重试…".to_string(), true),
+        (live.to_string(), false),
+        (live.to_string(), false),
+    ];
+    let seen = found["seen"].as_array().cloned().unwrap_or_default();
+    assert_eq!(seen.len(), expected.len());
+    for (position, (seen, (text, doubtful))) in seen.iter().zip(&expected).enumerate() {
+        assert_eq!((seen["text"].as_str(), seen["doubtful"].as_bool()), (Some(text.as_str()), Some(*doubtful)), "第 {position} 步");
+    }
+    // 两边的钟差是一路看下来才知道的: 刚打开页面就碰上旧盘口, 头一眼分不出来(之后它一直不变, 十秒后照样认得出)
+    assert_eq!(found["fresh"], json!({"text": live, "doubtful": false}));
+
+    let hits: Vec<&str> = found["hits"].as_array().unwrap().iter().map(|hit| hit.as_str().unwrap()).collect();
+    assert_eq!(
+        hits,
+        vec![
+            "均价 0.5400 · 得 150 份 · 吃到 0.55(2 档) · 比卖一贵 3.85%",
+            "均价 0.5400 · 得 150 份 · 吃到 0.55(2 档) · 比卖一贵 3.85% · 这是按可能已经过时的盘口算的",
+            "均价 0.5000 · 得 10 份 · 吃到 0.50(1 档) · 卖盘不够, 只能成交 5 USDT",
+            "现在没有卖盘, 买不到",
+            "现在没有卖盘, 买不到 · 这是按可能已经过时的盘口算的",
+        ]
+    );
+
+    // 实时页用的就是这两个函数: 小字照它给的写, 标不标红、估算后面注不注明都看它给的 doubtful
+    let page = embedded("js/live.js");
+    for used in [
+        "var bookLook = PB.calc.bookWatch();",
+        "var look = bookLook(when, data, PB.now(), bookFailed, book.next), doubtful = look.doubtful;",
+        "parts.bookStamp.textContent = look.text;",
+        "parts.bookStamp.className = 'sub' + (doubtful ? ' loss' : '');",
+        "parts.bookHit.textContent = PB.calc.sweepText(hit, ask, digits, doubtful);",
+    ] {
+        assert!(page.contains(used), "实时页里没有这一句: {used}");
+    }
+    // "标红"是在灰色的小字(.sub)上再加一个 .loss: 样式表里要有让红色盖过灰色的那一条
+    // (.card-head .sub 比单独的 .loss 更具体, 少了这一条就一直是灰的; 实际的颜色只有在浏览器里才看得出来)
+    let sheet = embedded("app.css");
+    assert!(sheet.contains(".card-head .sub.loss") && sheet.contains(".note.loss, "), "样式表里没有让红色盖过灰色的规则");
+}
+
+/// "跟单参考"里每 1 USDT 的回报, 要和回测用的是同一个式子: 手续费从买到的份额里扣, 折成份数时要除以价格。
+/// (少除这一下的话, 低价位的手续费会被低估好几倍 —— 0.05 买入时差 20 倍。)
+#[test]
+fn the_copy_return_charges_the_same_fee_as_the_backtest() {
+    let prices = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90];
+    let script = page(
+        "const out = [];\
+         for (const price of input.prices) for (const side of [0, 1]) for (const win of [0, 1, 2]) for (const fade of [false, true]) {\
+           out.push({price, side, win, fade, found: PB.calc.copyReturn({side: side, sidePrice: price, win: win}, fade, input.rate)});\
+         }\
+         output({rows: out, blank: [\
+           PB.calc.copyReturn({side: null, sidePrice: 0.5, win: 1}, false, input.rate),\
+           PB.calc.copyReturn({side: 0, sidePrice: null, win: 1}, false, input.rate),\
+           PB.calc.copyReturn({side: 0, sidePrice: 0.5, win: null}, false, input.rate),\
+           PB.calc.copyReturn({side: 0, sidePrice: 0.0005, win: 0}, false, input.rate),\
+           PB.calc.copyReturn({side: 0, sidePrice: 0.0005, win: 0}, true, input.rate)\
+         ], free: PB.calc.copyReturn({side: 0, sidePrice: 0.25, win: 0}, false, 0)});",
+    );
+    let Some(found) = run_node(&script, &json!({"prices": prices, "rate": 0.02})) else {
+        return;
+    };
+    let rows = found["rows"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), prices.len() * 2 * 3 * 2);
+    for row in &rows {
+        let (price, side, win) = (row["price"].as_f64().unwrap(), row["side"].as_u64().unwrap(), row["win"].as_u64().unwrap());
+        let fade = row["fade"].as_bool().unwrap();
+        // 反着做: 买另一个方向, 价格按 1 - p 估
+        let (paid, held) = if fade { (1.0 - price, 1 - side) } else { (price, side) };
+        let payout = match win {
+            2 => 0.5,
+            winner if winner == held => 1.0,
+            _ => 0.0,
+        };
+        let expected = crate::analyze::settle_return(paid, 200, payout);
+        let got = row["found"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - expected).abs() < 1e-12, "价格 {price} 方向 {side} 结果 {win} 反做 {fade}: 页面算出 {got}, 回测的算法是 {expected}");
+    }
+    // 手算一个: 0.10 买入、押中, 1 USDT 买到 10 份, 手续费 0.02 × 0.10 × 10 = 0.02 USDT, 折成 0.2 份, 净得 9.8 份
+    let hand = rows.iter().find(|row| row["price"] == json!(0.1) && row["side"] == json!(0) && row["win"] == json!(0) && row["fade"] == json!(false)).unwrap();
+    assert!((hand["found"].as_f64().unwrap() - 8.8).abs() < 1e-12, "{hand}");
+    // 价格在 0.5 以上时手续费按 1 - p 算: 0.75 买入、押中, 净得 (1 / 0.75) × (1 - 0.02 × 0.25 / 0.75) 份
+    let high = rows.iter().find(|row| row["price"] == json!(0.75) && row["side"] == json!(1) && row["win"] == json!(1) && row["fade"] == json!(false)).unwrap();
+    assert!((high["found"].as_f64().unwrap() - ((1.0 / 0.75) * (1.0 - 0.02 * 0.25 / 0.75) - 1.0)).abs() < 1e-12, "{high}");
+    // 缺方向、缺价格、还没结算、价格贴着 0 或 1 的, 不估
+    assert_eq!(found["blank"], json!([null, null, null, null, null]));
+    assert!((found["free"].as_f64().unwrap() - 3.0).abs() < 1e-12, "不收手续费时 0.25 买入押中是 3 倍: {}", found["free"]);
+}
+
 /// 打进程序里的一个页面文件(名字是相对 web/ 的)。
 fn embedded(name: &str) -> &'static str {
     EMBEDDED.iter().find(|(known, _)| *known == name).map(|(_, text)| *text).unwrap_or_else(|| panic!("{name} 没有打进程序里"))

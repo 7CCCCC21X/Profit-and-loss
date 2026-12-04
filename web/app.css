@@ -430,6 +430,10 @@ details.help dl { display: grid; grid-template-columns: max-content 1fr; gap: 4p
 details.help dt { color: var(--text); white-space: nowrap; }
 details.help dd { margin: 0; }
 .note { color: var(--text-2); font-size: 12px; }
+/* 小字说明(.sub / .note)本身是灰的; 要标红、标绿的时候再加一个 .loss / .gain: 这里让红绿盖过灰色
+   (不写这两条的话, 前面 .card-head .sub 那样的规则更具体, 红色显示不出来) */
+.sub.loss, .note.loss, .card-head .sub.loss, .page-head .sub.loss, .kpi .note.loss { color: var(--loss-text); }
+.sub.gain, .note.gain, .card-head .sub.gain, .page-head .sub.gain, .kpi .note.gain { color: var(--gain-text); }
 
 /* ---------- 分步引导("API 用户怎么查") ---------- */
 .guide .lead { color: var(--text-2); font-size: 13px; }

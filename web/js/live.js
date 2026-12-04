@@ -11,6 +11,7 @@
   // 订单簿: 看哪一轮、从哪个方向看、显示几档、估算吃单用多少钱; 这几项记在浏览器里
   var book = Object.assign({ next: false, side: 0, rows: 10, spend: 500 }, PB.store.get('book', {}));
   var bookData = null, bookTimer = null, bookBusy = false, bookFailed = false, bookKey = '';
+  var bookLook = PB.calc.bookWatch();   // 这份盘口还能不能当实时的看(它记着两边的钟差, 所以整个页面只建一个)
   var BOOK_NEAR = 0.05;       // "盘口附近": 中间价上下这么多以内
 
   function moment(seconds) {     // 距开盘的秒数 -> "2:31" / "盘前"
@@ -207,14 +208,13 @@
   function drawBook(force) {
     if (!parts || !parts.book) return;
     var data = bookData, offset = PB.meta.utcOffset || 0, sideName = book.side === 0 ? 'Up' : 'Down';
-    var raw = data && data.book, age = raw ? PB.now() - raw.fetchedAt : null;
-    // 顶上的小字: 哪一轮、多久前更新的
+    var raw = data && data.book;
+    // 顶上的小字: 哪一轮、多久前更新的, 这份盘口还能不能当实时的看(不能就标红)
     var when = data && data.start ? fmt.clock(data.start, offset) + '–' + fmt.clock(data.end, offset) + (book.next ? ' 下一轮' : ' 这一轮') : '';
-    var stale = age != null && age > 6;
-    parts.bookStamp.textContent = bookFailed ? '连不上看板服务, 正在重试…'
-      : raw ? when + ' · ' + (stale ? '已经 ' + Math.round(age) + ' 秒没有更新' : '每秒更新') : when;
-    parts.bookStamp.className = 'sub' + (bookFailed || stale ? ' loss' : '');
-    var key = JSON.stringify([book.next, book.side, book.rows, book.spend, data && data.start, raw && raw.bids, raw && raw.asks, data && data.error]);
+    var look = bookLook(when, data, PB.now(), bookFailed, book.next), doubtful = look.doubtful;
+    parts.bookStamp.textContent = look.text;
+    parts.bookStamp.className = 'sub' + (doubtful ? ' loss' : '');
+    var key = JSON.stringify([book.next, book.side, book.rows, book.spend, data && data.start, raw && raw.bids, raw && raw.asks, data && data.error, !!(raw && doubtful)]);
     if (!force && key === bookKey && parts.book.firstChild) return;
     bookKey = key;
     var box = PB.clear(parts.book);
@@ -254,10 +254,7 @@
     // 试算: 现在拿这么多钱去吃卖盘, 能买到什么价
     var hit = PB.calc.sweep(asks, book.spend);
     parts.bookSide.textContent = 'USDT 市价买入 ' + sideName + ':';
-    parts.bookHit.textContent = hit.shares > 0
-      ? '均价 ' + hit.average.toFixed(4) + ' · 得 ' + fmt.num(hit.shares, 0) + ' 份 · 吃到 ' + hit.worst.toFixed(digits) + '(' + hit.levels + ' 档)' +
-        (hit.short ? ' · 卖盘不够, 只能成交 ' + fmt.num(hit.spent, 0) + ' USDT' : ask ? ' · 比卖一贵 ' + fmt.pct(hit.average / ask - 1, 2) : '')
-      : '现在没有卖盘, 买不到';
+    parts.bookHit.textContent = PB.calc.sweepText(hit, ask, digits, doubtful);
 
     // 档位: 卖盘在上(离成交价最近的在最下面), 买盘在下
     var count = book.rows, shown = function (levels) { return PB.sum(levels.slice(0, count), function (level) { return level[1]; }); };

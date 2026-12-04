@@ -103,6 +103,8 @@ pub struct RoundSummary {
     pub polls: u32,
     /// 失败的次数
     pub failures: u32,
+    /// 拿到的盘口比已经录到的还旧(来源时间倒退了)、没有存的次数
+    pub late: u32,
     /// 市场不存在了(接口回 404)
     pub gone: bool,
 }
@@ -136,6 +138,8 @@ pub fn record_round(
     let mut since_key = 0u32;
     let mut last_stored_ms = i64::MIN / 2;
     let mut last_recv_ms = i64::MIN / 2;
+    // 见过的最新的来源时间(交易所标的"盘口最后更新的时间")
+    let mut newest_upd_ms = 0i64;
     let mut failing = false;
     // slot 是时间格子上该拿订单簿的时刻; 被限流时会晚一些才真的去拿, 但格子不跟着挪
     let mut slot = clock.now_ms();
@@ -153,9 +157,16 @@ pub fn record_round(
                     failing = false;
                     log(&format!("{label} 轮的订单簿恢复正常"));
                 }
+                // 来源时间比已经见过的还早: 这是一份迟到的旧盘口(接口后面不止一台机器, 其中一台慢了)。
+                // 不存 —— 存了的话, 录下来的盘口会在这一帧"倒着走"。没带来源时间的没法比, 照常存
+                let late = reply.updated_ms > 0 && reply.updated_ms < newest_upd_ms;
+                if late {
+                    summary.late += 1;
+                }
+                newest_upd_ms = newest_upd_ms.max(reply.updated_ms);
                 let key = stored.is_none() || since_key >= KEY_EVERY;
                 let changed = stored.as_ref() != Some(&reply.book);
-                if key || changed || recv_ms - last_stored_ms >= HEARTBEAT_MS {
+                if !late && (key || changed || recv_ms - last_stored_ms >= HEARTBEAT_MS) {
                     let data = encode_frame(if key { None } else { stored.as_ref() }, &reply.book);
                     let saved = store.lock().unwrap().add_frame(round.market_id, recv_ms, reply.updated_ms, &data);
                     match saved {
@@ -418,6 +429,9 @@ impl Recorder {
         if summary.failures > 0 {
             line.push_str(&format!(", 失败 {} 次", summary.failures));
         }
+        if summary.late > 0 {
+            line.push_str(&format!(", 有 {} 次拿到的是比已经录到的还旧的盘口(没有存)", summary.late));
+        }
         if let Some(result) = saved.as_ref().and_then(|saved| saved.result) {
             line.push_str(&format!(", 结果 {}", result.label()));
         }
@@ -672,7 +686,7 @@ pub mod tests {
         assert_eq!(&offsets[..5], &[-12_300, -7300, -2300, 0, 1000]);
         assert_eq!(*offsets.last().unwrap(), 302_000);
         assert_eq!(offsets.len(), 3 + 303);
-        assert_eq!(summary, RoundSummary { start: START, frames: 306, polls: 306, failures: 0, gone: false });
+        assert_eq!(summary, RoundSummary { start: START, frames: 306, polls: 306, failures: 0, late: 0, gone: false });
         assert!(lines.lock().unwrap().is_empty());
 
         let store = store.lock().unwrap();
@@ -704,6 +718,40 @@ pub mod tests {
         let offsets: Vec<i64> = rows.iter().map(|row| row.recv_ms - START * 1000 - 290_000).collect();
         assert_eq!(offsets, vec![100, 2100, 4100, 6100, 8100, 10_100, 12_100]);
         assert!(rows[1..].iter().all(|row| row.data == vec![0, 0, 0]));
+    }
+
+    #[test]
+    fn replies_older_than_what_was_already_recorded_are_not_stored() {
+        let dir = TempDir::new("late");
+        let store = Mutex::new(Store::open(&dir.db()).unwrap());
+        let base = START * 1000 + 290_000;
+        let clock = FakeClock::at(base);
+        // 每秒一份新盘口, 来源时间是发出请求之前 20 毫秒。第 3、4 秒那两次, 接口给的是第 1 秒的旧盘口(连来源时间一起);
+        // 第 7 秒那一次没带来源时间
+        let api = FakeApi::new(
+            clock.clone(),
+            100,
+            Box::new(move |_path, sent| {
+                let second = (sent - base) / 1000;
+                match second {
+                    3 | 4 => ok(book_body(51, 60, 100.0, base + 1000 - 20)),
+                    7 => ok(book_body(57, 60, 100.0, 0)),
+                    _ => ok(book_body(50 + second as u16, 60, 100.0, sent - 20)),
+                }
+            }),
+        );
+        let (log, _lines) = collecting_logger();
+        let summary = record_round(api.as_ref(), &store, clock.as_ref(), &settings(), &info(START, 11), &log);
+        assert_eq!((summary.polls, summary.late, summary.failures), (13, 2, 0));
+        assert_eq!(summary.frames, 11);
+        let store = store.lock().unwrap();
+        let snapshots = store.snapshots(11).unwrap();
+        let seen: Vec<(i64, u16)> = snapshots.iter().map(|snap| ((snap.recv_ms - base) / 1000, snap.book.best_bid().unwrap().tick)).collect();
+        // 第 3、4 秒没有帧(那两份旧盘口没存); 其余每秒一帧, 买一价只增不减
+        assert_eq!(seen, [(0, 50), (1, 51), (2, 52), (5, 55), (6, 56), (7, 57), (8, 58), (9, 59), (10, 60), (11, 61), (12, 62)]);
+        let stamps: Vec<i64> = snapshots.iter().map(|snap| snap.upd_ms).filter(|upd| *upd > 0).collect();
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]), "来源时间不倒退: {stamps:?}");
+        assert_eq!(snapshots[5].upd_ms, 0, "没带来源时间的照常存");
     }
 
     #[test]
@@ -885,6 +933,40 @@ pub mod tests {
         assert!((3..=5).contains(&discoveries), "{discoveries}");
         // 已经录完的轮次不再留在内存里
         assert_eq!(recorder.launched(), vec![START + 300]);
+    }
+
+    #[test]
+    fn the_line_for_a_finished_round_says_how_many_books_were_stale() {
+        let dir = TempDir::new("late-line");
+        let clock = FakeClock::at(START * 1000 + 100_000);
+        let api = rolling_api(clock.clone());
+        let store = Arc::new(Mutex::new(Store::open(&dir.db()).unwrap()));
+        let (log, lines) = collecting_logger();
+        // 录制线程换成马上交差的: 第一轮说有 2 次拿到的盘口比已经录到的还旧, 下一轮一次也没有
+        let launch: Launcher = Box::new(|round| {
+            let late = if round.start == START { 2 } else { 0 };
+            Some(std::thread::spawn(move || RoundSummary { start: round.start, frames: 5, polls: 7, late, ..RoundSummary::default() }))
+        });
+        let mut recorder = Recorder::new(api, store, clock.clone(), settings(), log, Some(launch));
+        recorder.prepare().unwrap();
+        // 线程交差要一点点真实的时间: 多走几拍, 直到看见 `count` 条"录完"
+        let finished = |recorder: &mut Recorder, count: usize| -> Vec<String> {
+            for _ in 0..400 {
+                recorder.tick();
+                let done: Vec<String> = lines.lock().unwrap().iter().filter(|line| line.contains("轮录完")).cloned().collect();
+                if done.len() >= count {
+                    return done;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("等不到第 {count} 条\"录完\": {:?}", lines.lock().unwrap());
+        };
+        let done = finished(&mut recorder, 1);
+        // (假线程一帧也没往库里存, 所以整轮都算缺口)
+        assert_eq!(done, vec!["08:35 轮录完: 5 帧, 最长缺口 300 秒, 有 2 次拿到的是比已经录到的还旧的盘口(没有存)".to_string()]);
+        clock.advance(300_000 - 100_000 - 20_000); // 下一轮开盘前 20 秒: 开始录它
+        let done = finished(&mut recorder, 2);
+        assert_eq!(done[1], "08:40 轮录完: 5 帧, 最长缺口 300 秒");
     }
 
     #[test]

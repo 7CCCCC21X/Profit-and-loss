@@ -2,6 +2,11 @@
 //!
 //! 统一的口径: 某个时刻"能看到的订单簿"是那一刻之前最近的一帧, 而且不能太旧;
 //! 录制有缺口的时刻不参与统计。价格一律用"吃单能成交的价格"(卖一价), 不用中间价。
+//!
+//! "太旧"有两层意思。一是录到这一帧的时间离要看的那一刻太远(`max_stale_ms`, 录制有缺口)。
+//! 二是这一帧本身就是旧的: 每一帧除了录到它的时间, 还带着交易所标的"盘口最后更新的时间";
+//! 接口偶尔会把一份旧盘口当成新的反复给出来, 这时录到的时间一直在走, 来源时间却停在原地。
+//! 开盘之后盘口每秒都在变, 两个时间正常只差零点几秒, 差得太多(`max_lag_ms`)的帧不用 —— 见 [`Replay::with_max_lag`]。
 
 use serde_json::{json, Value};
 
@@ -12,17 +17,43 @@ use crate::store::{Snapshot, Store, StoredRound};
 /// 订单簿超过这么久没更新就当作"这一刻没录到"。
 pub const DEFAULT_MAX_STALE_MS: i64 = 3000;
 
+/// 开盘之后录到的一帧, 交易所标的更新时间比录到它的时间早了这么多, 就当作接口给的是一份旧盘口, 这一帧不用。
+/// 实测开盘后这个差一般是 0.1 ~ 0.6 秒, 几千帧里最大的 3 秒多; 10 秒留足了余地。
+pub const DEFAULT_MAX_LAG_MS: i64 = 10_000;
+
 /// 一轮和它的全部订单簿, 回放用。
 pub struct Replay {
     pub round: StoredRound,
+    /// 能用的帧(来源时间太旧的已经拿掉了), 按录到的时间排
     pub snaps: Vec<Snapshot>,
     /// 开盘前一般隔多久录一帧(毫秒)。开盘前录得比开盘后稀(默认 5 秒一次), 判断"太旧"时要把它算进去。
     lead_gap_ms: i64,
+    /// 因为来源时间太旧被拿掉的帧数
+    pub stale_frames: usize,
 }
 
 impl Replay {
+    /// 按默认的界限(命令行上 --max-lag 的默认值)。
+    #[cfg(test)]
     pub fn new(round: StoredRound, snaps: Vec<Snapshot>) -> Replay {
+        Replay::with_max_lag(round, snaps, DEFAULT_MAX_LAG_MS)
+    }
+
+    /// `max_lag_ms`: 开盘之后录到的帧, 来源时间(交易所标的更新时间)比录到的时间早了这么多以上的拿掉, 之后的统计和回测
+    /// 都当它没录到; 0 表示不检查。
+    ///
+    /// - 两边的钟可能有固定的偏差(机器的时间没对准), 所以比的不是差的绝对值, 而是它比这一轮里最小的那个差多出多少。
+    /// - 只管开盘之后录到的帧: 开盘前挂单的人少, 盘口十几秒不变是常事, 来源时间旧不说明问题。
+    /// - 没有来源时间的帧(接口没给)没法判断, 留着。
+    pub fn with_max_lag(round: StoredRound, mut snaps: Vec<Snapshot>, max_lag_ms: i64) -> Replay {
         let start_ms = round.start * 1000;
+        let mut stale_frames = 0;
+        let lag = |snap: &Snapshot| (snap.upd_ms > 0).then(|| snap.recv_ms - snap.upd_ms);
+        if let (true, Some(least)) = (max_lag_ms > 0, snaps.iter().filter_map(lag).min()) {
+            let before = snaps.len();
+            snaps.retain(|snap| snap.recv_ms < start_ms || lag(snap).is_none_or(|lag| lag - least <= max_lag_ms));
+            stale_frames = before - snaps.len();
+        }
         let mut gaps: Vec<i64> = snaps
             .windows(2)
             .filter(|pair| pair[1].recv_ms < start_ms)
@@ -30,7 +61,7 @@ impl Replay {
             .collect();
         gaps.sort_unstable();
         let lead_gap_ms = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
-        Replay { round, snaps, lead_gap_ms }
+        Replay { round, snaps, lead_gap_ms, stale_frames }
     }
 
     pub fn scale(&self) -> u16 {
@@ -78,12 +109,12 @@ impl Replay {
 }
 
 /// 逐轮读出一段时间里的录制数据, 交给 `visit`, 返回一共读了几轮。一次只在内存里放一轮。
-/// 每读一轮之前先问一下 `keep_going`: 它说不了就停下, 返回 `None`。
+/// 每读一轮之前先问一下 `keep_going`: 它说不了就停下, 返回 `None`。`max_lag_ms` 见 [`Replay::with_max_lag`]。
 pub fn for_each_round_while(
     store: &Store,
     series: &str,
-    from: i64,
-    to: i64,
+    (from, to): (i64, i64),
+    max_lag_ms: i64,
     keep_going: impl Fn() -> bool,
     mut visit: impl FnMut(Replay),
 ) -> crate::store::Result<Option<usize>> {
@@ -98,7 +129,7 @@ pub fn for_each_round_while(
             continue;
         }
         count += 1;
-        visit(Replay::new(round, snaps));
+        visit(Replay::with_max_lag(round, snaps, max_lag_ms));
     }
     Ok(Some(count))
 }
@@ -227,6 +258,8 @@ pub struct Analysis {
     pub ties: u64,
     pub first_start: Option<i64>,
     pub last_start: Option<i64>,
+    /// 这些轮次里, 因为来源时间太旧没有用的帧数(见 `Replay::with_max_lag`)
+    pub stale_frames: u64,
     /// cells[检查点][价格档]
     pub cells: Vec<Vec<Cell>>,
     liquidity: Vec<LiquiditySamples>,
@@ -262,6 +295,7 @@ impl Analysis {
             ties: 0,
             first_start: None,
             last_start: None,
+            stale_frames: 0,
             cells,
             liquidity,
         }
@@ -275,6 +309,7 @@ impl Analysis {
 
     pub fn add(&mut self, replay: &Replay) {
         self.rounds += 1;
+        self.stale_frames += replay.stale_frames as u64;
         self.first_start = Some(self.first_start.map_or(replay.round.start, |first| first.min(replay.round.start)));
         self.last_start = Some(self.last_start.map_or(replay.round.start, |last| last.max(replay.round.start)));
         match replay.round.result {
@@ -430,6 +465,7 @@ impl Analysis {
             "lastStart": self.last_start,
             "buckets": buckets,
             "maxStaleMs": self.spec.max_stale_ms,
+            "staleFrames": self.stale_frames,
             "calibration": calibration,
             "liquidity": liquidity,
         })
@@ -510,6 +546,69 @@ pub mod tests {
             })
             .collect();
         Replay::new(round(start, result), snaps)
+    }
+
+    /// 第 `second` 秒录到的一帧(开盘前是负数), 来源时间比录到的时间早 `lag_ms`(None: 接口没给来源时间)。
+    fn frame(second: i64, lag_ms: Option<i64>) -> Snapshot {
+        let recv_ms = START * 1000 + second * 1000 + 150;
+        Snapshot { recv_ms, upd_ms: lag_ms.map_or(0, |lag| recv_ms - lag), book: book(&[(49, 1000)], &[(51, 1000)]) }
+    }
+
+    fn seconds(replay: &Replay) -> Vec<i64> {
+        replay.snaps.iter().map(|snap| (snap.recv_ms - START * 1000 - 150) / 1000).collect()
+    }
+
+    #[test]
+    fn frames_with_an_old_source_time_are_set_aside() {
+        // 接口从第 100 秒起把同一份旧盘口当成新的反复给: 录到的时间照常走, 来源时间停在第 100 秒
+        let stuck = |second: i64| frame(second, Some(if (100..200).contains(&second) { 150 + (second - 100) * 1000 } else { 150 }));
+        let snaps: Vec<Snapshot> = (-20..=300).map(stuck).collect();
+        let replay = Replay::new(round(START, None), snaps.clone());
+        // 来源时间比录到的时间早出 10 秒以上的帧拿掉: 第 111 ~ 199 秒
+        assert_eq!(replay.stale_frames, 89);
+        assert_eq!(seconds(&replay), (-20..=110).chain(200..=300).collect::<Vec<_>>());
+        let base = START * 1000;
+        // 之后这些时刻就和没录到一样: 旧盘口不会被当成那一刻的盘口(最后一帧可信的在第 110 秒, 再过 3 秒就不算数了)
+        assert_eq!(replay.at(base + 112_000, 3000).unwrap().recv_ms, base + 110_150);
+        assert!(replay.at(base + 150_000, 3000).is_none());
+        assert!(replay.first_from(base + 150_000, 3000).is_none());
+        assert_eq!(replay.at(base + 200_500, 3000).unwrap().recv_ms, base + 200_150);
+        // 界限可以调; 0 是不检查
+        let loose = Replay::with_max_lag(round(START, None), snaps.clone(), 60_000);
+        assert_eq!((loose.stale_frames, loose.snaps.len()), (39, 321 - 39));
+        let unchecked = Replay::with_max_lag(round(START, None), snaps.clone(), 0);
+        assert_eq!((unchecked.stale_frames, unchecked.snaps.len()), (0, 321));
+        assert_eq!(unchecked.at(base + 150_000, 3000).unwrap().recv_ms, base + 149_150);
+        // 刚好 10 秒的还留着, 多 1 毫秒就不留
+        let edge = |extra: i64| Replay::new(round(START, None), vec![frame(0, Some(150)), frame(1, Some(10_150 + extra))]).stale_frames;
+        assert_eq!((edge(0), edge(1)), (0, 1));
+
+        // 开盘前挂单的人少, 盘口十几秒、几十秒不变是常事: 开盘前录到的帧不管
+        let quiet: Vec<Snapshot> = (-20..=10).map(|second| frame(second, Some(if second < 0 { 45_000 } else { 200 }))).collect();
+        let replay = Replay::new(round(START, None), quiet);
+        assert_eq!((replay.stale_frames, replay.snaps.len()), (0, 31));
+
+        // 两边的钟有固定的偏差(这里是这台机器快了 40 秒): 比的是比最小的那个差多出多少, 不会把所有帧都当成旧的
+        let skewed: Vec<Snapshot> = (0..=60).map(|second| frame(second, Some(40_000 + if second == 30 { 12_000 } else { second % 5 * 100 }))).collect();
+        let replay = Replay::new(round(START, None), skewed);
+        assert_eq!(replay.stale_frames, 1);
+        assert!(!seconds(&replay).contains(&30));
+        // 机器的钟慢了也一样(来源时间比录到的时间还"晚")
+        let behind: Vec<Snapshot> = (0..=60).map(|second| frame(second, Some(-40_000 + if second == 30 { 12_000 } else { 0 }))).collect();
+        assert_eq!(Replay::new(round(START, None), behind).stale_frames, 1);
+
+        // 接口没给来源时间的帧没法判断, 留着; 全都没有时什么也不拿掉
+        let unknown: Vec<Snapshot> = (0..=20).map(|second| frame(second, if second % 2 == 0 { None } else { Some(200) })).collect();
+        assert_eq!(Replay::new(round(START, None), unknown).stale_frames, 0);
+        let blank: Vec<Snapshot> = (0..=20).map(|second| frame(second, None)).collect();
+        assert_eq!(Replay::new(round(START, None), blank).snaps.len(), 21);
+
+        // 统计里记着一共有多少帧没用
+        let mut analysis = Analysis::new(Spec::default());
+        analysis.add(&Replay::new(round(START, None), snaps.clone()));
+        analysis.add(&Replay::new(round(START + 300, None), (0..=300).map(|second| frame(second + 300, Some(150))).collect()));
+        assert_eq!(analysis.stale_frames, 89);
+        assert_eq!(analysis.to_json()["staleFrames"], 89);
     }
 
     #[test]

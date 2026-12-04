@@ -43,6 +43,16 @@ pub enum BookCommand {
     Export(ExportArgs),
 }
 
+/// 录下来的订单簿保留几天, 也可以用这个环境变量给(容器里改启动命令不方便)。
+pub const KEEP_DAYS_ENV: &str = "PREDICT_BOOK_KEEP_DAYS";
+
+/// --keep-days(或者上面那个环境变量)的值: 一个不小于 0 的整数。
+fn keep_days(text: &str) -> Result<u32, String> {
+    text.trim().parse::<u32>().map_err(|_| {
+        format!("保留天数要写成一个不小于 0 的整数(比如 30; 0 是一直留着), 用 --keep-days 或者环境变量 {KEEP_DAYS_ENV} 给")
+    })
+}
+
 #[derive(Args)]
 pub struct RecordArgs {
     /// 开盘后每隔几秒拿一次订单簿(0.2 ~ 60)
@@ -58,7 +68,7 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = 6.0, value_name = "秒")]
     tail: f64,
     /// 订单簿只保留最近多少天(0 表示一直留着; 结算结果始终保留)
-    #[arg(long, env = "PREDICT_BOOK_KEEP_DAYS", default_value_t = 0, value_name = "天")]
+    #[arg(long, env = KEEP_DAYS_ENV, default_value_t = 0, value_name = "天", value_parser = keep_days)]
     keep_days: u32,
     /// 由别的程序(比如网页看板)启动时用: 标准输入一关闭(启动它的程序退出了)就停止录制
     #[arg(long, hide = true)]
@@ -96,6 +106,9 @@ pub struct Window {
     /// 订单簿超过几秒没更新就当作那一刻没录到
     #[arg(long, default_value_t = 3.0, value_name = "秒")]
     max_stale: f64,
+    /// 开盘后的订单簿, 交易所标的更新时间比录到它的时间早了几秒以上, 就当作接口给的是旧盘口、不用那一帧(0 表示不检查)
+    #[arg(long, default_value_t = analyze::DEFAULT_MAX_LAG_MS as f64 / 1000.0, value_name = "秒")]
+    max_lag: f64,
 }
 
 #[derive(Args)]
@@ -112,6 +125,9 @@ pub struct ShowArgs {
     /// 订单簿超过几秒没更新就当作那一刻没录到
     #[arg(long, default_value_t = 3.0, value_name = "秒")]
     max_stale: f64,
+    /// 开盘后的订单簿, 交易所标的更新时间比录到它的时间早了几秒以上, 就当作接口给的是旧盘口、不用那一帧(0 表示不检查)
+    #[arg(long, default_value_t = analyze::DEFAULT_MAX_LAG_MS as f64 / 1000.0, value_name = "秒")]
+    max_lag: f64,
     /// 以 JSON 输出(每秒一个点)
     #[arg(long)]
     json: bool,
@@ -576,6 +592,24 @@ fn stale_ms(seconds: f64) -> Outcome<i64> {
     milliseconds(seconds, "--max-stale", 0.2, 600.0)
 }
 
+/// `--max-lag`: 0 是不检查。
+fn lag_ms(seconds: f64) -> Outcome<i64> {
+    if seconds == 0.0 {
+        return Ok(0);
+    }
+    milliseconds(seconds, "--max-lag", 0.5, 3600.0).map_err(|Failure(message)| Failure(format!("{message}(或者写 0, 表示不检查)")))
+}
+
+/// 有帧因为来源时间太旧没有用的时候, 提醒一句。
+fn stale_note(frames: u64) -> Option<String> {
+    (frames > 0).then(|| {
+        format!(
+            "注意: 有 {frames} 帧订单簿在交易所那边的更新时间比录到它的时间早了很多(接口给的可能是旧盘口), 已经当作没录到; \
+             --max-lag 可以调这个界限, 写 0 是不检查。"
+        )
+    })
+}
+
 impl Window {
     fn range(&self, tz: &TimeZone) -> Outcome<(i64, i64)> {
         date_window(&self.date, self.days, tz)
@@ -616,12 +650,13 @@ fn find_round(store: &Store, series: &str, text: &str, tz: &TimeZone) -> Outcome
         .ok_or_else(missing)
 }
 
-fn load_replay(store: &Store, round: StoredRound) -> Outcome<Replay> {
+fn load_replay(store: &Store, round: StoredRound, max_lag: i64) -> Outcome<Replay> {
     let snaps = store.snapshots(round.market_id)?;
     if snaps.is_empty() {
         return Err(Failure("这一轮没有录到订单簿(可能已经被清理掉了)。".into()));
     }
-    Ok(Replay::new(round, snaps))
+    // 按来源时间筛过以后不会一帧都不剩: 比的是和这一轮里最小的那个差相比多出多少, 差最小的那一帧总是留着的
+    Ok(Replay::with_max_lag(round, snaps, max_lag))
 }
 
 fn opt<T>(value: Option<T>, show: impl Fn(T) -> String) -> String {
@@ -642,7 +677,7 @@ fn load_shown(common: &Common, args: &ShowArgs) -> Outcome<Shown> {
     let store = common.open_existing_store()?;
     let max_stale = stale_ms(args.max_stale)?;
     let round = find_round(&store, &common.series, &args.round, &tz)?;
-    let replay = load_replay(&store, round)?;
+    let replay = load_replay(&store, round, lag_ms(args.max_lag)?)?;
     let lead = ((replay.start_ms() - replay.snaps[0].recv_ms) / 1000).clamp(0, 3600);
     Ok(Shown { tz, replay, max_stale, lead })
 }
@@ -666,6 +701,7 @@ fn show_value(common: &Common, args: &ShowArgs) -> Outcome<Value> {
     let mut body = json!({
         "round": round_json(&shown.replay.round, &shown.tz),
         "series": analyze::series_json(&shown.replay, shown.max_stale, shown.lead, 10),
+        "staleFrames": shown.replay.stale_frames,
     });
     if let (Some(second), Some(snap)) = (args.at, ladder) {
         body["at"] = json!(second);
@@ -695,6 +731,9 @@ fn run_show(common: &Common, args: &ShowArgs) -> Outcome<()> {
     );
     if let (Some(from), Some(to)) = (replay.round.start_price, replay.round.end_price) {
         println!("标的价格: {from:.2} → {to:.2}");
+    }
+    if let Some(note) = stale_note(replay.stale_frames as u64) {
+        println!("{note}");
     }
     if let (Some(second), Some(snap)) = (args.at, ladder) {
         println!("\n开盘后第 {second} 秒的订单簿(Up 的报价; 买 Down 的价格 = 1 - Up 买价):");
@@ -756,9 +795,16 @@ fn time_span(first: Option<i64>, last: Option<i64>, tz: &TimeZone) -> String {
 const TIMED_OUT: &str = "没在限定的时间里算完";
 
 /// 逐轮过一遍录制数据; 过了 `deadline` 还没过完就报 [`TIMED_OUT`]。
-fn visit_rounds(store: &Store, series: &str, from: i64, to: i64, deadline: Option<Instant>, visit: impl FnMut(Replay)) -> Outcome<()> {
+fn visit_rounds(
+    store: &Store,
+    series: &str,
+    span: (i64, i64),
+    max_lag: i64,
+    deadline: Option<Instant>,
+    visit: impl FnMut(Replay),
+) -> Outcome<()> {
     let in_time = || deadline.is_none_or(|deadline| Instant::now() < deadline);
-    match analyze::for_each_round_while(store, series, from, to, in_time, visit)? {
+    match analyze::for_each_round_while(store, series, span, max_lag, in_time, visit)? {
         Some(_) => Ok(()),
         None => Err(Failure(TIMED_OUT.into())),
     }
@@ -785,7 +831,7 @@ fn analysis_of(common: &Common, args: &AnalyzeArgs, deadline: Option<Instant>) -
     }
     let spec = analyze::Spec { checkpoints, buckets: args.buckets, max_stale_ms: stale_ms(args.window.max_stale)?, budgets };
     let mut analysis = Analysis::new(spec);
-    visit_rounds(&store, &common.series, from, to, deadline, |replay| analysis.add(&replay))?;
+    visit_rounds(&store, &common.series, (from, to), lag_ms(args.window.max_lag)?, deadline, |replay| analysis.add(&replay))?;
     Ok((tz, from, to, analysis))
 }
 
@@ -888,6 +934,9 @@ fn run_analyze(common: &Common, args: &AnalyzeArgs) -> Outcome<()> {
     if analysis.resolved < 200 {
         println!("\n注意: 只有 {} 轮已结算的数据, 上面的盈亏和胜率波动会很大, 多录几天再下结论。", analysis.resolved);
     }
+    if let Some(note) = stale_note(analysis.stale_frames) {
+        println!("\n{note}");
+    }
     Ok(())
 }
 
@@ -921,15 +970,17 @@ fn run_strategies(
     series: &str,
     (from, to): (i64, i64),
     strategies: Vec<Strategy>,
-    max_stale: i64,
+    (max_stale, max_lag): (i64, i64),
     deadline: Option<Instant>,
-) -> Outcome<Vec<Report>> {
+) -> Outcome<(Vec<Report>, u64)> {
     // 只有一个策略时才留着每一笔交易(要列明细); 批量比较只要汇总数字
     let make = if strategies.len() == 1 { Report::new } else { Report::summary_only };
     let mut reports: Vec<Report> = strategies.into_iter().map(make).collect();
     let workers = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(8);
     let chunk = reports.len().div_ceil(workers).max(1);
-    visit_rounds(store, series, from, to, deadline, |replay| {
+    let mut stale_frames = 0u64;
+    visit_rounds(store, series, (from, to), max_lag, deadline, |replay| {
+        stale_frames += replay.stale_frames as u64;
         if reports.len() < 16 || workers == 1 {
             for report in reports.iter_mut() {
                 report.add(&replay, max_stale);
@@ -947,7 +998,7 @@ fn run_strategies(
             });
         }
     })?;
-    Ok(reports)
+    Ok((reports, stale_frames))
 }
 
 fn money(value: f64) -> String {
@@ -961,6 +1012,8 @@ struct Tested {
     to: i64,
     /// 有录制的轮数
     rounds: u64,
+    /// 这些轮次里, 因为来源时间太旧没有用的帧数
+    stale_frames: u64,
     /// 一共比较了多少组参数
     total: usize,
     by_roi: bool,
@@ -984,6 +1037,7 @@ impl Tested {
             body["series"] = json!(common.series);
             body["from"] = json!(self.from);
             body["to"] = json!(self.to);
+            body["staleFrames"] = json!(self.stale_frames);
             body["trades"] = report.trades.iter().map(backtest::trade_json).collect();
             body["days"] = days_json(report, &self.tz);
             return body;
@@ -994,6 +1048,7 @@ impl Tested {
             "from": self.from,
             "to": self.to,
             "rounds": self.rounds,
+            "staleFrames": self.stale_frames,
             "combinations": self.total,
             "qualified": self.reports.len(),
             "results": items,
@@ -1006,6 +1061,7 @@ fn backtest_of(common: &Common, args: &BacktestArgs, deadline: Option<Instant>) 
     let store = common.open_existing_store()?;
     let (from, to) = args.window.range(&tz)?;
     let max_stale = stale_ms(args.window.max_stale)?;
+    let max_lag = lag_ms(args.window.max_lag)?;
     let strategies = build_grid(args)?.expand()?;
     let by_roi = match args.sort.trim().to_ascii_lowercase().as_str() {
         "pnl" => false,
@@ -1016,7 +1072,7 @@ fn backtest_of(common: &Common, args: &BacktestArgs, deadline: Option<Instant>) 
     if args.csv.is_some() && total != 1 {
         return Err(Failure("--csv 只在单个策略时可用(每个参数只给一个值)".into()));
     }
-    let mut reports = run_strategies(&store, &common.series, (from, to), strategies, max_stale, deadline)?;
+    let (mut reports, stale_frames) = run_strategies(&store, &common.series, (from, to), strategies, (max_stale, max_lag), deadline)?;
     let rounds = reports.first().map(|report| report.rounds).unwrap_or(0);
     if total != 1 {
         reports.retain(|report| report.entries() >= args.min_entries.max(1));
@@ -1028,7 +1084,7 @@ fn backtest_of(common: &Common, args: &BacktestArgs, deadline: Option<Instant>) 
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
         reports = ranked.into_iter().map(|(_, report)| report).collect();
     }
-    Ok(Tested { tz, from, to, rounds, total, by_roi, reports })
+    Ok(Tested { tz, from, to, rounds, stale_frames, total, by_roi, reports })
 }
 
 fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
@@ -1043,6 +1099,9 @@ fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
             return Ok(());
         }
         print_report(report, tz, args.trades);
+        if let Some(note) = stale_note(tested.stale_frames) {
+            println!("\n{note}");
+        }
         if let Some(path) = &args.csv {
             println!("\n每笔交易已写入 {}", path.display());
         }
@@ -1101,6 +1160,9 @@ fn run_backtest(common: &Common, args: &BacktestArgs) -> Outcome<()> {
         )
     );
     println!("\n提醒: 从很多组参数里挑出来的最好成绩, 多半有运气成分。\"前半段/后半段\"两段都赚、次数也够多的才值得再看。");
+    if let Some(note) = stale_note(tested.stale_frames) {
+        println!("\n{note}");
+    }
     Ok(())
 }
 
@@ -1186,6 +1248,10 @@ fn print_report(report: &Report, tz: &TimeZone, list_trades: bool) {
                     format!("{:.2}", trade.cost),
                     format!("{:.2}", trade.shares),
                     match trade.exit_price {
+                        // 买盘不够厚、只卖掉一部分的, 标出来(剩下的是拿到结算的)
+                        Some(price) if trade.sold < trade.shares - 1e-9 => {
+                            format!("{} {:.3}(只卖出 {:.2} 份)", trade.exit.label(), price, trade.sold)
+                        }
                         Some(price) => format!("{} {:.3}", trade.exit.label(), price),
                         None => trade.exit.label().to_string(),
                     },
@@ -1202,10 +1268,12 @@ fn print_report(report: &Report, tz: &TimeZone, list_trades: bool) {
 }
 
 fn write_trades_csv(path: &std::path::Path, report: &Report, tz: &TimeZone) -> Outcome<()> {
-    let mut out = String::from("round_start,round_time,side,decided_ms,entry_ms,entry_price,cost,shares,fee,exit,exit_ms,exit_price,back,pnl,result\n");
+    // sold_shares(中途卖掉的份数)是后来加的, 放在最后一列: 按位置读前面各列的不受影响
+    let mut out =
+        String::from("round_start,round_time,side,decided_ms,entry_ms,entry_price,cost,shares,fee,exit,exit_ms,exit_price,back,pnl,result,sold_shares\n");
     for trade in &report.trades {
         out.push_str(&format!(
-            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{},{},{},{:.6},{:.6},{}\n",
+            "{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{},{},{},{:.6},{:.6},{},{:.6}\n",
             trade.round_start,
             format_time(trade.round_start * 1000, tz, "%Y-%m-%d %H:%M"),
             trade.side.label(),
@@ -1221,6 +1289,7 @@ fn write_trades_csv(path: &std::path::Path, report: &Report, tz: &TimeZone) -> O
             trade.back,
             trade.pnl,
             trade.result.map(|result| result.code()).unwrap_or_default(),
+            trade.sold,
         ));
     }
     std::fs::write(path, out).map_err(|err| Failure(format!("写不了 {}: {err}", path.display())))
@@ -1347,3 +1416,7 @@ pub fn run(common: &Common, command: &BookCommand) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "bookcli_tests.rs"]
+pub mod tests;

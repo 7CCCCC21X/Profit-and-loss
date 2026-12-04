@@ -296,8 +296,21 @@ pub fn listening(options: &Options) -> Listening {
     }
 }
 
+/// 要在后台录订单簿的话, 先看一眼录制的设置读不读得出来(保留天数是从环境变量 PREDICT_BOOK_KEEP_DAYS 来的)。
+/// 写错了现在就说、不启动: 不然看板照常打开, 后台的录制却一遍遍地启动不了, 可能很久之后才发现什么也没录下来。
+fn check_recorder(options: &Options) -> Result<(), Halt> {
+    if options.record && options.can_record() {
+        crate::cli::parse_book("record", &[]).map_err(|message| {
+            let message = message.strip_prefix("参数不对: ").unwrap_or(&message);
+            Halt::from(Error::usage(format!("后台录订单簿的设置不对: {message}")))
+        })?;
+    }
+    Ok(())
+}
+
 pub fn run(options: &Options) -> Result<(), Halt> {
     let log: Log = Arc::new(|message: &str| eprintln!("{message}"));
+    check_recorder(options)?;
     let cache_path = options.cache_dir.join(cache::DB_FILE);
     let cache = Arc::new(Cache::open(&cache_path)?);
     let app = Arc::new(make_app(options, cache, None, system_clock(), log.clone())?);

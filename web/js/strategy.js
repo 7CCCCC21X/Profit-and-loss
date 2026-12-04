@@ -155,7 +155,7 @@
     card.appendChild(h('div', { class: 'card-body' },
       ui.legend([{ cls: 'bg-gain', label: '买了划算(颜色越深越明显)' }, { cls: 'bg-loss', label: '买了吃亏' }]),
       h('p', { class: 'note' }, '次数少于 5 的格子数字是灰的: 样本太少, 别当真。' +
-        (analysis.resolved < 200 ? '目前一共只有 ' + analysis.resolved + ' 轮已结算的数据, 整张表的波动都还很大, 多录几天再下结论。' : ''))));
+        (analysis.resolved < 200 ? '目前一共只有 ' + analysis.resolved + ' 轮已结算的数据, 整张表的波动都还很大, 多录几天再下结论。' : '') + staleNote(analysis.staleFrames))));
     return card;
   }
 
@@ -229,7 +229,7 @@
 
   function gridResult(data, start) {
     var box = h('div');
-    box.appendChild(h('p', { class: 'note card-body' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组有成交, 按盈亏从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。'));
+    box.appendChild(h('p', { class: 'note card-body' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组有成交, 按盈亏从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。' + staleNote(data.staleFrames)));
     box.appendChild(ui.table({
       rows: data.results,
       columns: [
@@ -252,6 +252,10 @@
     box.appendChild(h('p', { class: 'note card-body' }, '从很多组参数里挑出来的最好成绩, 多半有运气成分。前半段、后半段都赚, 而且次数够多的, 才值得再看。'));
     return box;
   }
+  // 有帧因为"交易所标的更新时间比录到它的时间早了很多"(接口给的可能是旧盘口)没有用的时候, 提醒一句
+  function staleNote(frames) {
+    return frames > 0 ? '有 ' + fmt.int(frames) + ' 帧订单簿在交易所那边的更新时间比录到它的时间早了 10 秒以上(接口给的可能是旧盘口), 已经当作没录到。' : '';
+  }
   function singleResult(data, repaint) {
     var box = h('div');
     box.appendChild(h('p', { class: 'note card-body' }, data.strategy.text));
@@ -269,7 +273,7 @@
       ui.kpi('前半段盈亏', signed(data.firstHalf), '后半段 ' + signed(data.secondHalf),
         { tone: ui.tone(data.firstHalf), title: '把交易按时间先后对半分, 两段各自的盈亏。只有一段赚钱的策略, 多半靠的是运气' }))));
     box.appendChild(h('p', { class: 'note card-body' }, data.rounds + ' 轮有录制: ' + data.noSignal + ' 轮没出现信号, ' + data.unfilled + ' 轮有信号但没成交, ' + data.unresolved + ' 轮还没结算。' +
-      (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '')));
+      (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '') + staleNote(data.staleFrames)));
 
     var total = 0, points = data.trades.map(function (trade, index) { total += trade.pnl; return [index + 1, total]; });
     box.appendChild(h('div', { class: 'card-body' }, h('h3', { class: 'sub-title' }, '累计盈亏(USDT)'), PB.charts.line(h('div'), {
@@ -304,7 +308,12 @@
         { title: '均价', align: 'num', cell: function (trade) { return fmt.price(trade.entryPrice, 3); } },
         { title: '投入', align: 'num', cell: function (trade) { return fmt.num(trade.cost, 2); } },
         { title: '份数', align: 'num', cell: function (trade) { return fmt.num(trade.shares, 2); } },
-        { title: '出场', align: 'left', cls: 'nowrap', cell: function (trade) { return (EXIT_LABEL[trade.exit] || trade.exit) + (trade.exitPrice != null ? ' ' + fmt.price(trade.exitPrice, 3) : ''); } },
+        { title: '出场', align: 'left', cls: 'nowrap', cell: function (trade) {
+          var text = (EXIT_LABEL[trade.exit] || trade.exit) + (trade.exitPrice != null ? ' ' + fmt.price(trade.exitPrice, 3) : '');
+          // 买盘不够厚、只卖掉一部分的, 标出来: 剩下的是拿到结算的
+          if (trade.exitPrice != null && trade.sold != null && trade.sold < trade.shares - 1e-9) text += ' · 只卖出 ' + fmt.num(trade.sold, 2) + ' 份';
+          return text;
+        } },
         { title: '结果', align: 'left', cls: 'nowrap', cell: function (trade) { return RESULT_LABEL[trade.result] || '–'; } },
         { title: '盈亏', align: 'num', cell: function (trade) { return money(trade.pnl); } }
       ]
@@ -459,6 +468,7 @@
             { label: '0.05 内卖盘', value: fmt.num(point.askDepth, 0) + ' 份' }, { label: '0.05 内买盘', value: fmt.num(point.bidDepth, 0) + ' 份' }] : [];
         }
       })));
+    if (data.replay.staleFrames > 0) chart.appendChild(h('p', { class: 'note card-body' }, staleNote(data.replay.staleFrames) + '图上这些时刻是断开的。'));
     root.appendChild(chart);
 
     var at = PB.clamp(Math.round(length / 2), first, last), token = 0;

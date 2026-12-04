@@ -50,6 +50,12 @@ pub const LIVE_PATIENCE: f64 = 10.0;
 pub const LIVE_LINGER: f64 = 30.0;
 /// 一轮还剩这么多秒时, 开始预先拉下一轮盘前的成交(换轮时页面不用等)
 pub const LIVE_AHEAD: i64 = 20;
+/// 一轮收盘后, 从第几秒到第几秒之间接着补拉它最后那几秒的成交。
+///
+/// 成交不是一发生就出现在接口里的: 实测晚 1.6 ~ 5.8 秒(按成交的先后出现, 没见过后发生的先出现)。
+/// 只在收盘后第 8 秒补一次的话余量只有两秒, 所以到第 24 秒为止每一拍都再问一遍(每次只问最新那一笔往前两秒以后的, 很小)。
+pub const LIVE_CATCH_FROM: i64 = 8;
+pub const LIVE_CATCH_UNTIL: i64 = 24;
 /// 一次请求最多查多少个地址
 pub const MAX_ADDRESSES: usize = 60;
 /// 观察列表最多多少个地址

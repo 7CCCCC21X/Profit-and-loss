@@ -15,7 +15,9 @@ use crate::py::{self, float_sum, round_int, round_places};
 use crate::rounds::{event_seconds, micro, price, RoundBook};
 
 use super::engine::Engine;
-use super::{guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY};
+use super::{
+    guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY,
+};
 
 /// 市场的各个方向的名字, 按 indexSet 从小到大(涨跌市场里是 Up、Down)。
 pub fn outcome_names(market: Option<&Market>) -> Vec<String> {
@@ -287,7 +289,21 @@ impl LiveTracker {
 
     /// 页面来问实时数据了: 接下来一段时间保持轮询。
     pub fn touch(&self) {
-        *locked(&self.wanted_until) = self.engine.now() + self.linger;
+        let now = self.engine.now();
+        let resting = {
+            let mut wanted_until = locked(&self.wanted_until);
+            let resting = now >= *wanted_until;
+            *wanted_until = now + self.linger;
+            resting
+        };
+        if resting {
+            self.signal.wake(); // 之前没有页面在看, 后台线程歇着: 叫醒它, 不用等它那一拍自己过完
+        }
+    }
+
+    /// 上一轮是不是正在补拉(收盘后过了几秒, 还没补完)。
+    fn catching_up(&self, previous: &LiveRound, now: f64) -> bool {
+        !previous.finished && now >= (previous.start + self.engine.interval + LIVE_CATCH_FROM) as f64
     }
 
     fn fetch(&self, slot: Slot) -> Res<()> {
@@ -333,14 +349,18 @@ impl LiveTracker {
             if ahead && tracks.upcoming.as_ref().is_none_or(|upcoming| upcoming.start != start + engine.interval) {
                 tracks.upcoming = Some(fresh(start + engine.interval));
             }
-            let catch_up =
-                tracks.prev.as_ref().is_some_and(|previous| !previous.finished && now >= (previous.start + engine.interval + 8) as f64);
+            let catch_up = tracks.prev.as_ref().is_some_and(|previous| self.catching_up(previous, now));
             (catch_up, ahead)
         };
+        // 上一轮收盘后接着补拉, 把最后几秒的成交补齐。没拉成不耽误这一轮: 先记着, 这一轮拉完了再报, 下一拍接着补
+        let mut trouble = Ok(());
         if catch_up {
-            self.fetch(Slot::Prev)?; // 上一轮收盘后再补拉一次, 把最后几秒的成交补齐
-            if let Some(previous) = locked(&self.tracks).prev.as_mut() {
-                previous.finished = !previous.waiting(); // 还有一笔没写全: 下一次接着补
+            trouble = self.fetch(Slot::Prev);
+            if let (Ok(()), Some(previous)) = (&trouble, locked(&self.tracks).prev.as_mut()) {
+                // 最后几秒的成交要过几秒才出现在接口里: 到 LIVE_CATCH_UNTIL 为止每一拍都再问一遍;
+                // 到点了还有一笔没写全的, 下一次接着补
+                let late_enough = now >= (previous.start + engine.interval + LIVE_CATCH_UNTIL) as f64;
+                previous.finished = late_enough && !previous.waiting();
             }
         }
         self.fetch(Slot::Current)?;
@@ -351,13 +371,31 @@ impl LiveTracker {
                 other => other?,
             }
         }
-        Ok(())
+        trouble
+    }
+
+    /// 轮完一次之后歇多久再轮下一次。
+    ///
+    /// 有成交在等接口写全(这一轮的, 或者正在补拉的上一轮的): 不用等到下一个整拍, 很快再问一次。
+    pub fn rest(&self) -> f64 {
+        let now = self.engine.now();
+        let tracks = locked(&self.tracks);
+        let waiting = tracks.round.as_ref().is_some_and(LiveRound::waiting)
+            || tracks.prev.as_ref().is_some_and(|previous| self.catching_up(previous, now) && previous.waiting());
+        if waiting {
+            self.pause.min(LIVE_RETRY)
+        } else {
+            self.pause
+        }
     }
 
     /// 后台线程的主循环。
     pub fn run(&self) {
         while !self.signal.stopped() {
-            if self.engine.now() < *locked(&self.wanted_until) {
+            // 先把"被叫醒了"的记号清掉, 再看有没有页面在看: 这之后才来的页面会重新留下记号, 不会被漏掉
+            self.signal.clear();
+            let wanted = self.engine.now() < *locked(&self.wanted_until);
+            if wanted {
                 let error = match guarded(|| self.poll()) {
                     Ok(Ok(())) => None,
                     Ok(Err(Error::Api(err))) => Some(err.to_string()),
@@ -366,9 +404,9 @@ impl LiveTracker {
                 };
                 *locked(&self.error) = error;
             }
-            // 有成交在等接口写全: 不用等到下一个整拍, 很快再问一次
-            let waiting = locked(&self.tracks).round.as_ref().is_some_and(LiveRound::waiting);
-            if self.signal.pause(if waiting { self.pause.min(LIVE_RETRY) } else { self.pause }) {
+            // 有页面在看的时候按节拍来; 没有的时候歇着, 页面一来问(`touch`)就醒
+            let stop = if wanted { self.signal.pause(self.rest()) } else { self.signal.wait(self.pause) };
+            if stop {
                 break;
             }
         }

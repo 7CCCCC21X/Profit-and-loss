@@ -2,6 +2,7 @@
 //! 以及后台线程只在有页面看着的时候才去拉。
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,7 +11,9 @@ use serde_json::{json, Value};
 
 use super::support::*;
 use crate::web::live::LiveTracker;
-use crate::web::{spawn, LIVE_AHEAD, LIVE_PATIENCE};
+use crate::error::Error;
+use crate::web::engine::Engine;
+use crate::web::{spawn, Clock, LIVE_AHEAD, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY};
 
 /// 第一轮的市场(还没结算)。
 fn open_market() -> Value {
@@ -467,12 +470,187 @@ fn the_last_trades_of_a_round_are_caught_up_until_they_are_whole() {
     let previous = desk.view(&[], &[])["prev"].clone();
     assert_eq!(previous["events"], 2);
     assert_eq!(previous["flow"]["all"], json!([usd("50"), usd("4"), usd("50"), usd("4")]));
-    // 补齐以后就不再去拉上一轮了
+    // 补齐了也还没到点: 接口里的成交比实际晚几秒才出现, 所以到收盘后第 24 秒为止每一拍都再问一遍
     let of_first_round = |desk: &Desk| asked(desk).iter().filter(|params| params["categoryId"] == slug_of(MIDNIGHT)).count();
     let before = of_first_round(&desk);
     desk.bench.clock.advance(4.0);
     desk.tracker.poll().unwrap();
+    assert_eq!(of_first_round(&desk), before + 1);
+    // 到点以后那一次问完, 就不再去拉上一轮了
+    desk.bench.clock.set((MIDNIGHT + 300 + LIVE_CATCH_UNTIL) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!(of_first_round(&desk), before + 2);
+    for _ in 0..3 {
+        desk.bench.clock.advance(4.0);
+        desk.tracker.poll().unwrap();
+    }
+    assert_eq!(of_first_round(&desk), before + 2);
+    assert_eq!(desk.view(&[], &[])["prev"]["events"], 2);
+}
+
+#[test]
+fn a_trade_still_being_written_when_the_catch_up_is_due_to_end_is_waited_for() {
+    let desk = Desk::new("live-partial-until");
+    let first = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    desk.set_round(MIDNIGHT, vec![first.clone()]);
+    desk.tracker.poll().unwrap();
+    // 收盘前最后一秒的一笔, 到补拉本该结束的那一刻才出现在接口里, 而且还没写全
+    let (partial, whole) = slow_trade(299);
+    desk.set_round(MIDNIGHT, vec![partial, first.clone()]);
+    desk.bench.clock.set((MIDNIGHT + 300 + LIVE_CATCH_UNTIL) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!((desk.tracker.rest(), &desk.view(&[], &[])["prev"]["events"]), (LIVE_RETRY, &json!(1)));
+    // 过了点也接着补, 直到它写全
+    desk.set_round(MIDNIGHT, vec![whole, first]);
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap();
+    let previous = desk.view(&[], &[])["prev"].clone();
+    assert_eq!(previous["events"], 2);
+    assert_eq!(previous["flow"]["all"], json!([usd("50"), usd("4"), usd("50"), usd("4")]));
+    // 补齐了, 点也过了: 不再去拉上一轮
+    let of_first_round = |desk: &Desk| asked(desk).iter().filter(|params| params["categoryId"] == slug_of(MIDNIGHT)).count();
+    let before = of_first_round(&desk);
+    assert_eq!(desk.tracker.rest(), LIVE_POLL);
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
     assert_eq!(of_first_round(&desk), before);
+}
+
+#[test]
+fn trades_that_show_up_late_are_still_caught_after_the_close() {
+    assert_eq!((LIVE_CATCH_FROM, LIVE_CATCH_UNTIL), (8, 24));
+    let desk = Desk::new("live-late");
+    let first = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    desk.set_round(MIDNIGHT, vec![first.clone()]);
+    desk.tracker.poll().unwrap();
+    // 收盘后第 7 秒: 还没到开始补拉的时候
+    let of_first_round = |desk: &Desk| asked(desk).iter().filter(|params| params["categoryId"] == slug_of(MIDNIGHT)).count();
+    desk.bench.clock.set((MIDNIGHT + 300 + 7) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!(of_first_round(&desk), 1);
+    // 第 9 秒补拉了一次: 最后一秒的那笔成交接口还没给出来
+    desk.bench.clock.advance(2.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!((of_first_round(&desk), &desk.view(&[], &[])["prev"]["events"]), (2, &json!(1)));
+    // 它在收盘后第 12 秒才出现在接口里: 下一拍照样拿得到
+    let late = taker_buy_from(open_market(), STRANGER, UP, "20", "0.5", OTHER, &iso(MIDNIGHT + 299));
+    desk.set_round(MIDNIGHT, vec![late, first]);
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
+    let previous = desk.view(&[], &[])["prev"].clone();
+    assert_eq!(previous["events"], 2, "{previous}");
+}
+
+#[test]
+fn a_failed_catch_up_does_not_disturb_the_running_round() {
+    let desk = Desk::new("live-catch-up-failed");
+    let first = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    desk.set_round(MIDNIGHT, vec![first.clone()]);
+    desk.tracker.poll().unwrap();
+    // 换轮以后去补拉上一轮, 接口正好出了毛病; 这一轮已经有一笔成交了
+    let running = MIDNIGHT + 300;
+    desk.api.0.write().unwrap().fail.insert(slug_of(MIDNIGHT), 502);
+    desk.set_round(running, vec![taker_buy_at(make_market(2, running, None), ME, UP, "100", "0.5", &iso(running + 5))]);
+    desk.bench.clock.set((running + LIVE_CATCH_UNTIL) as f64); // 本该是最后一次补拉
+    // 毛病照样报出来(页面上会显示) ……
+    match desk.tracker.poll() {
+        Err(Error::Api(trouble)) => assert!(trouble.to_string().contains("boom"), "{trouble}"),
+        other => panic!("补拉没成, 应当报出来: {other:?}"),
+    }
+    // …… 但这一轮照常拉到了, 没有被它挡住
+    let view = desk.view(&[ME], &[]);
+    assert_eq!(json!([view["round"]["start"], view["round"]["events"]]), json!([running, 1]));
+    assert_eq!(view["prev"]["events"], 1);
+    // 毛病过去以后, 下一拍接着补(没拉成的那一次不算数, 哪怕已经过了点): 收盘前最后一秒的那一笔补上了
+    desk.api.0.write().unwrap().fail.clear();
+    let late = taker_buy_from(open_market(), STRANGER, UP, "20", "0.5", OTHER, &iso(MIDNIGHT + 299));
+    desk.set_round(MIDNIGHT, vec![late, first]);
+    desk.bench.clock.advance(4.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.view(&[], &[])["prev"]["events"], 2);
+}
+
+#[test]
+fn the_tail_of_the_previous_round_is_retried_quickly_too() {
+    let desk = Desk::new("live-rest");
+    let first = taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", OTHER, &iso(MIDNIGHT + 40));
+    desk.set_round(MIDNIGHT, vec![first.clone()]);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.tracker.rest(), LIVE_POLL); // 平常: 等一个整拍
+    // 这一轮收盘前一秒有一笔还没写全: 很快再问
+    let (partial, whole) = slow_trade(298);
+    desk.set_round(MIDNIGHT, vec![partial.clone(), first.clone()]);
+    desk.bench.clock.set((MIDNIGHT + 299) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.tracker.rest(), LIVE_RETRY);
+    // 换轮了, 它成了上一轮的最后一笔。还没到补拉的时候: 快问也问不到它(这时只拉新的一轮), 照常等整拍
+    desk.set_round(MIDNIGHT + 300, Vec::new());
+    desk.bench.clock.set((MIDNIGHT + 300 + LIVE_CATCH_FROM - 1) as f64);
+    desk.tracker.poll().unwrap();
+    assert_eq!(desk.tracker.rest(), LIVE_POLL);
+    // 开始补拉了, 它还没写全: 很快再问
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!((desk.tracker.rest(), &desk.view(&[], &[])["prev"]["events"]), (LIVE_RETRY, &json!(1)));
+    // 写全了: 回到整拍
+    desk.set_round(MIDNIGHT, vec![whole, first]);
+    desk.bench.clock.advance(1.0);
+    desk.tracker.poll().unwrap();
+    assert_eq!((desk.tracker.rest(), &desk.view(&[], &[])["prev"]["events"]), (LIVE_POLL, &json!(2)));
+}
+
+#[test]
+fn a_page_that_comes_back_wakes_the_tracker_at_once() {
+    // 没有页面在看的时候后台线程歇着, 每一拍(这里放到 60 秒)才看一眼; 页面来了要马上开始拉, 不能等这一拍过完
+    let desk = Desk::new("live-wake");
+    let running = Running::start(desk.spare(60.0));
+    std::thread::sleep(Duration::from_millis(200)); // 让它先歇下
+    assert!(desk.calls().is_empty());
+    let asked_at = Instant::now();
+    running.tracker.touch();
+    assert!(eventually(|| !desk.calls().is_empty()), "页面来问了, 后台却没有马上去拉");
+    assert!(asked_at.elapsed() < Duration::from_secs(5), "{:?}", asked_at.elapsed());
+    // 页面一直在看的时候, 再来问不会让它拉得更勤(还是一拍一次)
+    let before = desk.calls().len();
+    for _ in 0..20 {
+        running.tracker.touch();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(desk.calls().len(), before);
+    running.tracker.stop();
+    assert!(running.ends_within(5.0));
+}
+
+#[test]
+fn the_tracker_rests_again_once_the_page_is_gone() {
+    // 页面来过又走了以后, 后台线程要回去歇着(每一拍看一眼), 不能因为被叫醒过一次就从此空转。
+    // 线程每转一圈都要看一次钟: 数一数它看了多少次
+    let desk = Desk::new("live-rest-again");
+    let looks = Arc::new(AtomicUsize::new(0));
+    let clock: Clock = {
+        let (looks, real) = (looks.clone(), desk.bench.clock.clock());
+        Arc::new(move || {
+            looks.fetch_add(1, Ordering::Relaxed);
+            real()
+        })
+    };
+    let engine = Arc::new(Engine::new(desk.bench.cache.clone(), SERIES, shanghai(), 300, 0, clock));
+    let mut tracker = LiveTracker::new(engine, desk.api.clone(), rate());
+    (tracker.pause, tracker.linger) = (0.05, 30.0);
+    let running = Running::start(tracker);
+    std::thread::sleep(Duration::from_millis(100));
+    running.tracker.touch();
+    assert!(eventually(|| !desk.calls().is_empty()));
+    desk.bench.clock.advance(31.0); // 页面走了(半分钟没再来问)
+    assert!(eventually(|| {
+        let before = desk.calls().len();
+        std::thread::sleep(Duration::from_millis(200));
+        desk.calls().len() == before
+    }));
+    let before = looks.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(500));
+    let turns = looks.load(Ordering::Relaxed) - before;
+    assert!(turns <= 100, "没有页面在看的半秒里, 后台线程转了 {turns} 圈(每 0.05 秒一拍, 应当是十来圈)");
 }
 
 #[test]

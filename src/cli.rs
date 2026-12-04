@@ -148,6 +148,9 @@ struct PnlArgs {
     /// 用平台的持仓和赎回记录核对算出的份额(会多几次请求)
     #[arg(long)]
     verify: bool,
+    /// 有轮次的最新结算状态没查到时(接口出错, 或者未结算的太多没查), 照常输出, 但以失败退出(给自动对账的脚本用)
+    #[arg(long)]
+    strict: bool,
     /// 不显示拉取进度
     #[arg(long)]
     quiet: bool,
@@ -174,6 +177,7 @@ fn pnl_options(common: &Common, args: &PnlArgs) -> pnl::Options {
         lookback_hours: args.lookback_hours,
         maker_rebate_bps: args.maker_rebate_bps,
         verify: args.verify,
+        strict: args.strict,
         quiet: args.quiet,
     }
 }
@@ -464,7 +468,7 @@ fn on_interrupt(message: impl Into<String>, grace: Duration) -> Arc<AtomicBool> 
 
 pub fn main() -> ExitCode {
     util::limit_memory_pools();
-    util::load_dotenv(std::path::Path::new(".env"));
+    util::prepare_env(std::path::Path::new(".env"));
     let cli = Cli::parse();
     let done = match &cli.command {
         Command::Pnl(args) => run_pnl(&cli.common, args),
