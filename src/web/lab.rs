@@ -416,19 +416,28 @@ fn commas(text: &str) -> u64 {
 fn backtest_options(query: &Params) -> Out<Vec<String>> {
     let mut options: Vec<String> = Vec::new();
     let mut combinations: u64 = 1;
+    // 这两个参数只有追涨 / 抄底用得上: 有这两个方向时才把它们的候选值乘进去
+    let mut lookbacks: u64 = 1;
+    let mut uses_lookback = false;
     for (key, flag, shape) in BACKTEST_LISTS {
         let option = book_option(query, key, flag, shape)?;
-        if let (Some(option), false) = (option.first(), matches!(key, "lookback" | "move")) {
-            combinations = combinations.saturating_mul(commas(option) + 1);
+        if let Some(option) = option.first() {
+            // 数的、看的都是真正交给命令的那个值(已经去掉首尾空白、转成小写), 不是页面传来的原文:
+            // 两处各看各的话, 写成 " momentum " 就能让这里少算、命令那边照样展开
+            let value = option.split_once('=').map_or("", |(_, value)| value);
+            let count = commas(value) + 1;
+            match key {
+                "lookback" | "move" => lookbacks = lookbacks.saturating_mul(count),
+                _ => combinations = combinations.saturating_mul(count),
+            }
+            if key == "side" {
+                uses_lookback = value.split(',').any(|side| matches!(side, "momentum" | "reversal"));
+            }
         }
         options.extend(option);
     }
-    let sides = given(query, "side").to_lowercase();
-    if sides.split(',').any(|side| matches!(side, "momentum" | "reversal")) {
-        // 这两个参数只有追涨 / 抄底用得上
-        for key in ["lookback", "move"] {
-            combinations = combinations.saturating_mul(commas(given(query, key)) + 1);
-        }
+    if uses_lookback {
+        combinations = combinations.saturating_mul(lookbacks);
     }
     if combinations > BOOK_MAX_GRID {
         return Err(Fail::bad(format!(

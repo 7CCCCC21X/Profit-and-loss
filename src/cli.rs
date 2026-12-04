@@ -16,7 +16,7 @@ use crate::{api, pnl, rank, util, web};
 pub const HELP_TEMPLATE: &str = "{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}";
 const KEY_NOTE: &str = "API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里)。";
 const WEB_NOTE: &str = "API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里), 只留在本机, 不会发给浏览器。\
-对外开放时, 设置环境变量 PREDICT_WEB_PASSWORD 可以给看板加一个访问密码。";
+对外开放(--host 不是本机地址, 或者写了 --public-url)时, 必须用环境变量 PREDICT_WEB_PASSWORD 设一个访问密码(至少 8 位), 否则不启动。";
 
 #[derive(Parser)]
 #[command(
@@ -288,7 +288,7 @@ pub fn parse_rank(argv: &[String]) -> Result<rank::Options, String> {
 
 #[derive(Args)]
 struct WebArgs {
-    /// 监听地址, 默认 127.0.0.1(只有本机能访问)。改成 0.0.0.0 后, 能连到这个端口的人都能打开
+    /// 监听地址, 默认 127.0.0.1(只有本机能访问)。改成 0.0.0.0 后别的机器也能连上, 这时必须设访问密码
     #[arg(long, default_value = web::DEFAULT_HOST, hide_default_value = true, value_name = "HOST")]
     host: String,
     /// 端口
@@ -298,6 +298,10 @@ struct WebArgs {
     /// 也可以写在环境变量 PREDICT_PUBLIC_URL 里(多个用逗号隔开)
     #[arg(long = "public-url", value_name = "URL")]
     public_url: Vec<String>,
+    /// 对外开放却不设访问密码: 只在前面已经另有访问控制(反向代理的密码、IP 白名单、VPN)时用;
+    /// 也可以设环境变量 PREDICT_WEB_NO_PASSWORD=1
+    #[arg(long)]
+    no_password: bool,
     /// 启动后自动用浏览器打开
     #[arg(long)]
     open: bool,
@@ -392,6 +396,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         web_dir: args.web_dir.clone(),
         // 密码只从环境变量里读: 不做成命令行选项, 免得留在命令历史和进程列表里
         password: env(web::http::PASSWORD_ENV),
+        no_password: args.no_password || switched_on(env(web::http::NO_PASSWORD_ENV)),
     }
 }
 

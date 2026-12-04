@@ -15,3 +15,4 @@ mod support;
 mod sync;
 mod versus;
 mod watch;
+mod wire;

@@ -373,6 +373,52 @@ fn embedded(name: &str) -> &'static str {
     EMBEDDED.iter().find(|(known, _)| *known == name).map(|(_, text)| *text).unwrap_or_else(|| panic!("{name} 没有打进程序里"))
 }
 
+/// 导出离线快照: 页面向看板服务要文件; 服务说做不了(比如另一份还在生成)的, 原话交给页面去提示。
+#[test]
+fn snapshot_export_asks_the_board_and_explains_failures() {
+    let body = "let status = 200, down = false;\
+        const asked = [];\
+        global.location = { reload: () => {} };\
+        global.document = { getElementById: () => null };\
+        global.fetch = (path, options) => {\
+          asked.push([path, (options || {}).method || 'GET']);\
+          if (down) return Promise.reject(new Error('network'));\
+          return Promise.resolve({ status, ok: status >= 200 && status < 300,\
+            json: () => status === 502 ? Promise.reject(new Error('not json')) : Promise.resolve({ error: '另一份离线快照还在生成, 请等它做完再导出' }),\
+            blob: () => Promise.resolve('文件内容') });\
+        };\
+        const outcome = (promise) => promise.then((value) => ['ok', value], (error) => ['failed', error.message]);\
+        (async () => {\
+          require('vm').runInThisContext(input.data);\
+          PB.source = null;\
+          await PB.data.init().catch(() => {});\
+          asked.length = 0;\
+          const seen = {};\
+          seen.made = await outcome(PB.source.snapshot('2026-12-03', 7, true));\
+          seen.bare = await outcome(PB.source.snapshot('2026-12-02', 1, false));\
+          status = 400;\
+          seen.busy = await outcome(PB.source.snapshot('2026-12-03', 14, true));\
+          status = 502;\
+          seen.odd = await outcome(PB.source.snapshot('2026-12-03', 14, true));\
+          down = true;\
+          seen.down = await outcome(PB.source.snapshot('2026-12-03', 14, true));\
+          seen.asked = asked;\
+          output(seen);\
+        })();";
+    let Some(found) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) else {
+        return;
+    };
+    assert_eq!(found["made"], json!(["ok", "文件内容"]));
+    assert_eq!(found["bare"], json!(["ok", "文件内容"]));
+    assert_eq!(found["busy"], json!(["failed", "另一份离线快照还在生成, 请等它做完再导出"]));
+    assert_eq!(found["odd"], json!(["failed", "请求失败(502)"]));
+    assert_eq!(found["down"], json!(["failed", "连不上看板服务, 它还在运行吗?"]));
+    assert_eq!(found["asked"][0], json!(["/api/snapshot?end=2026-12-03&days=7&watchlist=1", "GET"]));
+    assert_eq!(found["asked"][1], json!(["/api/snapshot?end=2026-12-02&days=1&watchlist=0", "GET"]));
+    assert_eq!(found["asked"].as_array().map(Vec::len), Some(5));
+}
+
+
 const RELOGIN: &str = "登录已经失效, 正在回到登录页…";
 
 /// 看板开着的时候登录失效了(过期了, 或者在别的标签页里退出了): 页面自己刷新一下 —— 刷新出来的就是登录页。

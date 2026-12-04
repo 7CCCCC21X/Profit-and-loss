@@ -16,7 +16,7 @@ use crate::rank;
 use super::app::{App, Parts};
 use super::assets::Assets;
 use super::engine::Engine;
-use super::http::{Refusal, Server, PASSWORD_ENV};
+use super::http::{Listening, Refusal, Server, NO_PASSWORD_ENV, PASSWORD_ENV};
 use super::lab::Lab;
 use super::watch::Watchlist;
 use super::{system_clock, Clock, Fail, Log, SharedApi};
@@ -60,6 +60,8 @@ pub struct Options {
     pub web_dir: Option<PathBuf>,
     /// 访问密码(环境变量 PREDICT_WEB_PASSWORD)
     pub password: Option<String>,
+    /// 对外开放又没设访问密码时也照样启动(前面另有访问控制)
+    pub no_password: bool,
 }
 
 impl Default for Options {
@@ -90,6 +92,7 @@ impl Default for Options {
             verbose: false,
             web_dir: None,
             password: None,
+            no_password: false,
         }
     }
 }
@@ -281,6 +284,18 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
+/// 启动选项里说的"怎么监听"。
+pub fn listening(options: &Options) -> Listening {
+    Listening {
+        host: options.host.clone(),
+        port: options.port,
+        public_urls: options.public_urls.clone(),
+        password: options.password.clone(),
+        no_password: options.no_password,
+        verbose: options.verbose,
+    }
+}
+
 pub fn run(options: &Options) -> Result<(), Halt> {
     let log: Log = Arc::new(|message: &str| eprintln!("{message}"));
     let cache_path = options.cache_dir.join(cache::DB_FILE);
@@ -289,11 +304,10 @@ pub fn run(options: &Options) -> Result<(), Halt> {
     if options.export.is_some() {
         return export_snapshot(options, &app, &log);
     }
-    let server = Server::open(&options.host, options.port, app.clone(), &options.public_urls, options.password.as_deref(), options.verbose)
-        .map_err(|refusal| match refusal {
-            Refusal::Usage(message) => Halt::from(Error::Usage(message)),
-            Refusal::Io(err) => Halt::from(err),
-        })?;
+    let server = Server::open(&listening(options), app.clone()).map_err(|refusal| match refusal {
+        Refusal::Usage(message) => Halt::from(Error::Usage(message)),
+        Refusal::Io(err) => Halt::from(err),
+    })?;
     let url = server.url();
     log(&format!("看板已启动: {url}   (按 Ctrl+C 退出)"));
     log(&format!("系列 {} · 按 {} 划分每一天 · 缓存 {}", app.engine.series, app.engine.zone.label, cache_path.display()));
@@ -319,9 +333,10 @@ pub fn run(options: &Options) -> Result<(), Halt> {
              密码是明文传的, 只应该在 HTTPS 后面用"
         ));
     } else if gate.allowed_hosts.is_none() || !gate.allowed_origins.is_empty() {
+        // 到得了这里, 是启动时明说了不要密码(--no-password / {NO_PASSWORD_ENV})
         log(&format!(
-            "[注意] 看板对外开放了, 但没有设访问密码: 能连上的人都能打开它、修改观察列表、触发数据拉取。\
-             请设置环境变量 {PASSWORD_ENV}, 或者在前面加一层访问控制(反向代理的密码、IP 白名单、VPN)"
+            "[注意] 看板对外开放了, 而且没有设访问密码(启动时说了不要): 能连上的人都能打开它、修改观察列表、触发数据拉取。\
+             前面要是没有别的访问控制(反向代理的密码、IP 白名单、VPN), 请改成设置环境变量 {PASSWORD_ENV}, 去掉 --no-password / {NO_PASSWORD_ENV}"
         ));
     }
 

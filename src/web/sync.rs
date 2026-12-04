@@ -15,6 +15,13 @@ use crate::rank::{self, sync_rounds};
 use super::engine::Engine;
 use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal, RETRY_LATER, RETRY_SOON, WEB_MARGIN};
 
+/// 同时最多有多少个任务在排队或进行中(页面上一次最多选 30 天; 再多的请求直接拒绝, 不会把排着的挤掉)
+pub const MAX_PENDING: usize = 62;
+/// 做完的任务留着最近多少个(给页面看结果)
+pub const KEEP_FINISHED: usize = 20;
+/// 页面上最早可以要求拉多少天以前的数据(更早的没有意义: 白白去问几百次接口)
+pub const MAX_DAYS_BACK: i64 = 400;
+
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
     id: i64,
@@ -29,6 +36,11 @@ struct Job {
 }
 
 impl Job {
+    /// 还没做完(在排队, 或者正在做)。
+    fn unfinished(&self) -> bool {
+        matches!(self.state, "queued" | "running")
+    }
+
     fn json(&self) -> Value {
         json!({
             "id": self.id,
@@ -53,13 +65,22 @@ struct Queue {
 }
 
 impl Queue {
-    fn add(&mut self, day: Date, kind: &'static str) -> Job {
+    /// 排一个任务。排着的和正在做的已经太多时不排(返回 `None`)。
+    /// 腾地方时只丢做完了的(最早的先丢): 排着的、正在做的一个都不能丢 —— 丢了它就永远不会被做, 页面上的进度也没了着落。
+    fn add(&mut self, day: Date, kind: &'static str) -> Option<Job> {
+        if self.jobs.iter().filter(|job| job.unfinished()).count() >= MAX_PENDING {
+            return None;
+        }
         self.counter += 1;
         let job = Job { id: self.counter, date: day, kind, state: "queued", done: 0, total: 0, fetched: 0, failed: 0, error: None };
         self.jobs.push(job.clone());
-        let extra = self.jobs.len().saturating_sub(20);
-        self.jobs.drain(..extra);
-        job
+        let mut extra = self.jobs.iter().filter(|job| !job.unfinished()).count().saturating_sub(KEEP_FINISHED);
+        self.jobs.retain(|job| {
+            let drop = extra > 0 && !job.unfinished();
+            extra -= usize::from(drop);
+            !drop
+        });
+        Some(job)
     }
 
     fn update(&mut self, id: i64, change: impl FnOnce(&mut Job)) {
@@ -133,15 +154,21 @@ impl Syncer {
 
     /// 排一个"拉取这一天"的任务; 这一天已经有任务在排队或进行中时直接返回那个任务。
     pub fn request(&self, day: Date) -> Out<Value> {
-        if day > self.engine.today() {
+        let today = self.engine.today();
+        if day > today {
             return Err(Fail::bad("这一天还没到"));
+        }
+        if shift_date(today, -MAX_DAYS_BACK).is_some_and(|earliest| day < earliest) {
+            return Err(Fail::bad(format!("页面上最早只能拉 {MAX_DAYS_BACK} 天以前的数据; 更早的请用命令行 predict rank --date")));
         }
         let snapshot = {
             let mut queue = locked(&self.queue);
-            if let Some(job) = queue.jobs.iter().find(|job| job.date == day && matches!(job.state, "queued" | "running")) {
+            if let Some(job) = queue.jobs.iter().find(|job| job.date == day && job.unfinished()) {
                 return Ok(job.json());
             }
-            let job = queue.add(day, "manual");
+            let Some(job) = queue.add(day, "manual") else {
+                return Err(Fail::bad(format!("已经有 {MAX_PENDING} 天在排队拉取了, 等它们做完一些再加")));
+            };
             queue.blocked = None; // 用户主动要拉, 再试一次
             job.json()
         };
@@ -149,13 +176,20 @@ impl Syncer {
         Ok(snapshot)
     }
 
+    /// 给页面看的: 排着的和正在做的全部, 加上最近做完的 6 个(都按排进来的先后)。
     pub fn status(&self) -> Value {
         let queue = locked(&self.queue);
-        let recent = queue.jobs.len().saturating_sub(6);
+        let finished = queue.jobs.iter().filter(|job| !job.unfinished()).count();
+        let mut skip = finished.saturating_sub(6);
+        let shown = queue.jobs.iter().filter(|job| {
+            let hide = skip > 0 && !job.unfinished();
+            skip -= usize::from(hide);
+            !hide
+        });
         json!({
             "enabled": true,
             "blocked": queue.blocked,
-            "jobs": queue.jobs[recent..].iter().map(Job::json).collect::<Vec<_>>(),
+            "jobs": shown.map(Job::json).collect::<Vec<_>>(),
         })
     }
 
@@ -173,7 +207,8 @@ impl Syncer {
                     continue;
                 };
                 if !self.pending(day, true)?.is_empty() {
-                    job = Some(locked(&self.queue).add(day, "auto"));
+                    // 走到这里时没有任务在排队, 所以一定排得进去
+                    job = locked(&self.queue).add(day, "auto");
                     break;
                 }
             }

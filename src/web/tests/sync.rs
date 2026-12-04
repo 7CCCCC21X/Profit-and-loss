@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::support::*;
 use crate::clock::shift_date;
 use crate::web::engine::Engine;
-use crate::web::sync::{Settings, Syncer};
+use crate::web::sync::{Settings, Syncer, KEEP_FINISHED, MAX_DAYS_BACK, MAX_PENDING};
 use crate::web::{silent, spawn, Clock, Fail, SharedApi, RETRY_SOON, WEB_MARGIN};
 
 /// 两路并行; auto_days 是自动补拉今天往前几天(-1 表示不自动拉), 其余照默认。
@@ -134,6 +134,68 @@ fn manual_requests() {
     assert_ne!(other["id"], first["id"]);
     let states: Vec<Value> = syncer.status()["jobs"].as_array().unwrap().iter().map(|job| job["state"].clone()).collect();
     assert_eq!(states, ["queued", "queued"]);
+}
+
+/// 页面上选"近 30 天"再点"拉取数据", 就是连着排 30 个任务: 一个都不能丢。
+/// (以前队列里只留最近的 20 个, 不管做没做: 最先排的那些 —— 连同正在做的那个 —— 就被挤掉了, 永远不会做。)
+#[test]
+fn queued_days_are_all_fetched() {
+    // 这里用半天一轮的系列: 一天只有 2 轮, 不用每天都去问 288 次
+    let slow_series = |bench: &Bench, api: SharedApi| {
+        let engine = Arc::new(Engine::new(bench.cache.clone(), SERIES, shanghai(), 43_200, 0, bench.clock.clock()));
+        Syncer::new(engine, api, settings(-1), silent())
+    };
+    let bench = Bench::new("sync-queue");
+    let api = Arc::new(FakeApi::new());
+    let queue = slow_series(&bench, api.clone());
+    const DAYS: i64 = 30; // 页面上一次最多选这么多天; 比以前"只留 20 个"多
+    let days: Vec<String> = (1..=DAYS).map(|back| shift_date(day(), -back).unwrap().to_string()).collect();
+    for date in &days {
+        queue.request(date.parse().unwrap()).unwrap();
+    }
+    let listed = |state: &str| -> Vec<String> {
+        let status = queue.status();
+        let jobs = status["jobs"].as_array().unwrap();
+        jobs.iter().filter(|job| job["state"] == state).map(|job| job["date"].as_str().unwrap().to_string()).collect()
+    };
+    // 排着的页面全都看得到(以前只给最近 6 个任务: 正在做的那个反而不在里面)
+    assert_eq!(listed("queued"), days);
+    // 一个一个做, 先排的先做; 做完的留最近 6 个给页面看
+    for done in 1..=days.len() {
+        assert!(queue.step().unwrap(), "第 {done} 个");
+        assert_eq!(listed("queued"), days[done..], "第 {done} 个做完以后");
+        assert_eq!(listed("done"), days[done.saturating_sub(6)..done], "第 {done} 个做完以后");
+    }
+    assert!(!queue.step().unwrap());
+    // 每一天的 2 轮都去问过了
+    assert_eq!(api.count("/orders/matches"), 2 * days.len());
+
+    // 排着的太多时不再加(也不挤掉已经排着的), 说明原因; 做完一个就又能加一个
+    let bench = Bench::new("sync-queue-full");
+    let queue = slow_series(&bench, Arc::new(FakeApi::new()));
+    assert!((MAX_PENDING, KEEP_FINISHED) == (62, 20) && MAX_PENDING >= 31 * 2, "一次选一个月的两倍都排得下");
+    let back = |days: i64| shift_date(day(), -days).unwrap();
+    for days in 1..=MAX_PENDING as i64 {
+        queue.request(back(days)).unwrap();
+    }
+    let full = queue.request(back(100));
+    assert!(matches!(&full, Err(Fail::Bad(message)) if message.contains("62 天在排队")), "{full:?}");
+    assert_eq!(queue.status()["jobs"].as_array().unwrap().len(), MAX_PENDING);
+    assert_eq!(queue.request(back(5)).unwrap()["id"], 5); // 已经排着的那一天: 还是原来那个任务
+    assert!(queue.step().unwrap());
+    assert_eq!(queue.request(back(100)).unwrap()["state"], "queued");
+    assert_eq!(queue.status()["jobs"].as_array().unwrap().len(), MAX_PENDING + 1); // 62 个没做完的 + 1 个做完的
+
+    // 太早的日期不排: 那时候还没有这个市场, 去拉只是白白问几百次接口
+    assert_eq!(MAX_DAYS_BACK, 400);
+    let bench = Bench::new("sync-queue-early");
+    let queue = slow_series(&bench, Arc::new(FakeApi::new()));
+    assert!(queue.request(back(MAX_DAYS_BACK)).is_ok());
+    for early in [back(MAX_DAYS_BACK + 1), jiff::civil::date(2001, 1, 1)] {
+        let refused = queue.request(early);
+        assert!(matches!(&refused, Err(Fail::Bad(message)) if message.contains("400 天")), "{early}: {refused:?}");
+    }
+    assert_eq!(queue.status()["jobs"].as_array().unwrap().len(), 1);
 }
 
 #[test]

@@ -184,18 +184,21 @@
     bar.appendChild(h('span', { class: 'spacer' }));
 
     // 数据状态
-    var dates = PB.dates.list(end, single ? 1 : span.days), behind = [], running = null, settled = 0, total = 0;
+    var dates = PB.dates.list(end, single ? 1 : span.days), behind = [], active = [], settled = 0, total = 0;
     dates.forEach(function (date) {
       var info = PB.dayInfo(date), job = activeJob(date);
-      if (job && !running) running = job;
+      if (job) active.push(job);
       if (!info) { if (date <= today) behind.push(date); return; }
       settled += info.settled;
       total += info.total - info.missing;
       if (info.ended > info.settled + info.missing) behind.push(date);
     });
+    // 所选日期里排着好几天时: 显示正在拉的那一天的进度, 外加后面还排着几天
+    var running = active.filter(function (job) { return job.state === 'running'; })[0] || active[0] || null;
     if (running) {
       bar.appendChild(h('span', { class: 'chip busy' }, h('span', { class: 'dot' }),
-        '正在拉取 ' + PB.dates.short(running.date) + (running.total ? ' · ' + running.done + ' / ' + running.total + ' 轮' : ' · 排队中')));
+        '正在拉取 ' + PB.dates.short(running.date) + (running.total ? ' · ' + running.done + ' / ' + running.total + ' 轮' : ' · 排队中') +
+        (active.length > 1 ? ' · 另有 ' + (active.length - 1) + ' 天排队' : '')));
     }
     bar.appendChild(h('span', { class: 'chip ' + (behind.length ? '' : 'ok'), title: '所选日期里已经结算并统计进来的轮数' },
       h('span', { class: 'dot' }), '已结算 ' + fmt.int(settled) + ' / ' + fmt.int(total) + ' 轮'));
@@ -210,7 +213,11 @@
           }, Promise.resolve()).then(function () {
             PB.toast('已开始拉取, 进度会显示在这里');
             PB.data.refreshStatus();
-          }, function (error) { PB.toast(error.message, 'bad'); });
+          }, function (error) {
+            // 排到一半没排上(比如排队的太多了): 已经排上的照样在拉, 进度也要显示出来
+            PB.toast(error.message, 'bad');
+            PB.data.refreshStatus().catch(function () {});
+          });
         }, 'primary'));
       }
     } else if (behind.length && !PB.meta.online && !PB.meta.snapshot) {
@@ -319,10 +326,29 @@
       panel.appendChild(flagText);
       panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton));
       panel.appendChild(h('h3', null, '导出'));
-      var current = PB.span();
-      panel.appendChild(h('div', { class: 'row' },
-        h('a', { class: 'btn', href: '/api/snapshot?end=' + current.end + '&days=' + Math.min(current.days, 14), download: '' }, '导出离线快照'),
-        h('span', { class: 'note' }, '当前日期范围, 单个网页文件')));
+      var current = PB.span(), snapDays = Math.min(current.days, 14);
+      var keepWatch = h('input', { type: 'checkbox' });
+      keepWatch.checked = true;
+      var exportButton = h('button', { class: 'btn', type: 'button' }, '导出离线快照');
+      // 生成要几秒到几十秒: 这期间按钮按不了(连着点几下, 看板服务就得把同一份数据展开好几遍), 做不成的话说明原因
+      exportButton.addEventListener('click', function () {
+        exportButton.disabled = true;
+        exportButton.textContent = '正在生成…';
+        PB.source.snapshot(current.end, snapDays, keepWatch.checked).then(function (file) {
+          if (PB.download('predict-board-' + current.end + '.html', file, 'text/html;charset=utf-8')) {
+            close();
+            PB.toast('离线快照已经交给浏览器保存');
+          }
+        }, function (error) {
+          PB.toast('没能导出快照: ' + error.message, 'bad');
+        }).then(function () {
+          exportButton.disabled = false;
+          exportButton.textContent = '导出离线快照';
+        });
+      });
+      panel.appendChild(h('div', { class: 'row' }, exportButton,
+        h('span', { class: 'note' }, (current.days > 14 ? '最多 14 天: 导出到 ' + current.end + ' 为止的 14 天' : snapDays > 1 ? '当前这 ' + snapDays + ' 天' : current.end + ' 这一天') + ', 单个网页文件')));
+      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、标签和备注。要把文件发给别人的话, 先去掉这个勾' }, keepWatch, '带上我的观察列表、标签和备注'));
     }
     if (PB.meta.login) {      // 设了访问密码才有
       panel.appendChild(h('h3', null, '登录'));

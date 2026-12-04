@@ -14,7 +14,7 @@ use crate::py::{dumps, Json};
 use crate::web::assets::Assets;
 use crate::web::engine::Engine;
 use crate::web::flags::{FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
-use crate::web::http::{LOGIN_CSP, LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW, MAX_LOGIN_BODY, PAGE_CSP, SESSION_SECONDS};
+use crate::web::http::{DEVICE_SECONDS, DEVICE_TRIES, LOGIN_CSP, LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW, MAX_LOGIN_BODY, PAGE_CSP, SESSION_SECONDS};
 use crate::web::routes::LOGIN_MESSAGE_SLOT;
 use crate::web::{meeting_fields, record_fields, row_fields, versus_fields, Clock, MAX_ADDRESSES, MAX_BODY, MAX_FLAGS, ROUND_FIELDS};
 
@@ -157,6 +157,45 @@ fn bad_requests_get_a_plain_explanation() {
     }
     assert_eq!(board.post("/api/day", &json!({})).send().status, 404);
     assert_eq!(board.post("/index.html", &json!({})).send().status, 404);
+
+    // 日期、地址的前后不能多出任何东西: 结尾多一个换行(%0A)也不认
+    let padded = [
+        ("/api/day?date=2026-12-03%0A", "日期要写成 YYYY-MM-DD"),
+        ("/api/day?date=2026-12-03%0D%0A", "日期要写成 YYYY-MM-DD"),
+        ("/api/day?date=%0A2026-12-03", "日期要写成 YYYY-MM-DD"),
+        ("/api/day?date=2026-12-03%20", "日期要写成 YYYY-MM-DD"),
+        ("/api/snapshot?end=2026-12-03%0A", "日期要写成 YYYY-MM-DD"),
+        ("/api/versus?date=2026-12-03%0A&address=0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "日期要写成 YYYY-MM-DD"),
+        ("/api/versus?date=2026-12-03&address=0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1%0A", "地址应当是 0x 开头"),
+        ("/api/versus?date=2026-12-03&address=%0A0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "地址应当是 0x 开头"),
+        ("/api/versus?date=2026-12-03&address=0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1%20", "地址应当是 0x 开头"),
+        (
+            "/api/versus?date=2026-12-03&address=0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1&peer=0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2%0A",
+            "地址应当是 0x 开头",
+        ),
+    ];
+    for (path, expected) in padded {
+        let answer = board.ask("GET", path).expect(400);
+        assert!(error_of(&answer).starts_with(expected), "{path}: {}", error_of(&answer));
+    }
+    assert!(crate::web::is_address("0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"));
+    for wrong in [
+        "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\n",
+        "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\r\n",
+        "\n0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        " 0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+        "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+        "0Xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "0xg1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "",
+    ] {
+        assert!(!crate::web::is_address(wrong), "{wrong:?}");
+    }
+    assert!(crate::web::parse_iso_day("2026-12-03").is_ok());
+    for wrong in ["2026-12-03\n", "\n2026-12-03", "2026-12-03 ", "2026-2-3", "2026-02-30", "20261203", ""] {
+        assert!(crate::web::parse_iso_day(wrong).is_err(), "{wrong:?}");
+    }
 }
 
 #[test]
@@ -391,6 +430,47 @@ fn login_page_stands_in_front_of_the_board() {
 }
 
 /// 输对密码, 浏览器拿到一个 Cookie; 之后带着它, 页面、数据、保存都照常。
+/// 放在反向代理后面、代理又没有转告"浏览器走的是不是 HTTPS"时: --public-url 写明了是 https 的地址, Cookie 照样标上 Secure。
+#[test]
+fn a_board_declared_https_marks_its_cookie_secure() {
+    let board = Board::offline("http-secure");
+    let secret = "correct horse";
+    let urls = ["https://board.example", "https://other.example:8443", "http://plain.example"];
+    let door = board.serve(Listen { exposed: true, public_urls: &urls, password: Some(secret), ..Listen::default() });
+    let marked = |host: &str, headers: &[(&str, &str)]| {
+        let reply = door.login(secret).host(host).headers(headers).send();
+        let set = reply.header("Set-Cookie").unwrap_or_else(|| panic!("{host}: 密码对了却没有发 Cookie")).to_string();
+        assert!(set.starts_with("predict_session=v2."), "{set}");
+        match set.rsplit_once("; HttpOnly; SameSite=Lax") {
+            Some((_, "")) => false,
+            Some((_, "; Secure")) => true,
+            _ => panic!("{host}: Cookie 的样子不对: {set}"),
+        }
+    };
+    // 代理什么都没说, 浏览器也没带来源: 看这次请求的 Host 是不是写明的 https 地址(默认端口写不写出来都算, 不分大小写)
+    for host in ["board.example", "BOARD.Example", "board.example:443", "other.example:8443"] {
+        assert!(marked(host, &[]), "{host}");
+    }
+    // 不是写明的 https 地址: 写的是 http 的、端口不一样的、直接连本机的、没写过的
+    let local = format!("127.0.0.1:{}", door.port);
+    for host in ["plain.example", "other.example", "other.example:443", "board.example:80", "board.example:8443", local.as_str(), "elsewhere.example"] {
+        assert!(!marked(host, &[]), "{host}");
+    }
+    // 有人明说了走的是 http: 不去猜(标错了的话, 用 http 打开看板的浏览器存不下 Cookie, 就登录不上了)
+    let plain: [&[(&str, &str)]; 4] = [
+        &[("X-Forwarded-Proto", "http")],
+        &[("Origin", "http://board.example")],
+        &[("X-Forwarded-Proto", "http, https")],
+        &[("X-Forwarded-Proto", "ws")],
+    ];
+    for headers in plain {
+        assert!(!marked("board.example", headers), "{headers:?}");
+    }
+    // 明说了是 https 的, 当然还是标
+    assert!(marked("board.example", &[("X-Forwarded-Proto", "https")]));
+    assert!(marked("plain.example", &[("Origin", "https://board.example")]));
+}
+
 #[test]
 fn right_password_opens_the_board() {
     let board = Board::offline("http-login");
@@ -429,16 +509,28 @@ fn right_password_opens_the_board() {
     assert_eq!((granted.status, granted.header("Location")), (303, Some("/")));
     assert_eq!(granted.header("WWW-Authenticate"), None);
     let set = granted.header("Set-Cookie").expect("输对了应当发 Cookie").to_string();
-    let token = door.gate().session_token(now + SESSION_SECONDS).unwrap();
     // 30 天; 页面里的脚本读不到(HttpOnly); 别的网站发起的请求不带它(SameSite); 这里是 http, 不标 Secure
-    assert_eq!(set, format!("predict_session={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"));
+    let token = set.strip_prefix("predict_session=").and_then(|rest| rest.strip_suffix("; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"));
+    let token = token.unwrap_or_else(|| panic!("Cookie 的样子不对: {set}")).to_string();
     assert_eq!(SESSION_SECONDS, 30 * 86_400);
-    // Cookie 里是"到什么时候为止"和签名, 没有密码, 也没有密码的摘要
-    let (stamp, tag) = token.strip_prefix("v1.").and_then(|rest| rest.split_once('.')).expect("凭证的样子不对");
-    assert_eq!(stamp, (now + SESSION_SECONDS).to_string());
-    assert!(tag.len() == 64 && tag.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{tag}");
+    // Cookie 里是"到什么时候为止"、一个随机的编号和签名, 没有密码, 也没有密码的摘要
+    let parts: Vec<&str> = token.split('.').collect();
+    let [version, stamp, serial, tag] = parts[..] else { panic!("凭证的样子不对: {token}") };
+    assert_eq!((version, stamp), ("v2", (now + SESSION_SECONDS).to_string().as_str()));
+    let lower_hex = |text: &str, length: usize| text.len() == length && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    assert!(lower_hex(serial, 32) && lower_hex(tag, 64), "{token}");
     let digest_hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     assert!(!set.contains(secret) && !set.contains("horse") && !set.contains(&digest_hex));
+    // 头一回在这个浏览器上登录成功, 另外还发一个"认得这个浏览器"的 Cookie(见 a_browser_that_logged_in_before_is_counted_on_its_own):
+    // 只在交密码时带回来(Path=/login), 留 400 天; 里面是随机的编号和签名, 同样没有密码
+    let both = granted.header_values("Set-Cookie");
+    assert_eq!((both.len(), both[0]), (2, set.as_str()));
+    let device = both[1].strip_suffix("; Path=/login; Max-Age=34560000; HttpOnly; SameSite=Lax").unwrap_or_else(|| panic!("第二个 Cookie 的样子不对: {}", both[1]));
+    assert_eq!(DEVICE_SECONDS, 400 * 86_400);
+    let (id, signature) = device.strip_prefix("predict_device=v1.").and_then(|rest| rest.split_once('.')).expect("第二个 Cookie 的样子不对");
+    let is_hex = |text: &str, length: usize| text.len() == length && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    assert!(is_hex(id, 32) && is_hex(signature, 64), "{device}");
+    assert!(!device.contains(secret) && !device.contains(&digest_hex) && !device.contains(tag));
     // 两头多带的空白不算(和读环境变量时一样); 同名的字段给了几个时认第一个; 别的字段不管
     assert!(door.login(&format!(" {secret}\t")).host("board.example").send().cookie().is_some());
     let encoded = String::from_utf8(door.login(secret).bytes()).unwrap();
@@ -508,14 +600,172 @@ fn right_password_opens_the_board() {
     let stray = door.ask("GET", "/login").host("board.example").header("Cookie", &cookie).send();
     assert_eq!((stray.status, stray.header("Location")), (303, Some("/")));
 
-    // 退出登录: 让浏览器把 Cookie 删掉。只有看板自己的页面能让人退出
-    let leave = door.post("/api/logout", &json!({})).host("board.example").headers(&signed).send();
-    assert_eq!((leave.status, leave.json()), (200, json!({"ok": true})));
-    assert_eq!(leave.header("Set-Cookie"), Some("predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"));
-    let leave = door.post("/api/logout", &json!({})).host("board.example").header("Cookie", &cookie).send();
-    assert_eq!(leave.header("Set-Cookie"), Some("predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
+    // 退出登录。只有看板自己的页面能让人退出: 别的网站发起的不算, 登录还在
     let pushed = door.post("/api/logout", &json!({})).host("board.example").headers(&cross).send();
     assert_eq!((pushed.status, pushed.header("Set-Cookie")), (403, None));
+    let seen = |cookie: &str| door.ask("GET", "/api/meta").host("board.example").header("Cookie", cookie).send().status;
+    assert_eq!(seen(&cookie), 200);
+    let leave = door.post("/api/logout", &json!({})).host("board.example").headers(&signed).send();
+    assert_eq!((leave.status, leave.json()), (200, json!({"ok": true})));
+    // 让这个浏览器把 Cookie 删掉(认得这个浏览器的那个 Cookie 不动)
+    assert_eq!(leave.header_values("Set-Cookie"), ["predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]);
+    // 而且这个凭证从此作废: 别处(另一个标签页、被人抄走的)留着的同一个凭证也不能再用了
+    assert_eq!(seen(&cookie), 401);
+    assert!(!door.gate().session_valid(&token, now));
+    let page = door.ask("GET", "/").host("board.example").header("Cookie", &cookie).send();
+    assert!(page.status == 200 && page.text().contains("id=\"login\""));
+    assert_eq!(door.post("/api/logout", &json!({})).host("board.example").headers(&signed).send().status, 401);
+    // 马上重新登录(钟还停在同一秒): 拿到的是另一个凭证, 能用 —— 不会正好又是刚作废的那一个
+    let renewed = door.login(secret).host("board.example").send().cookie().expect("重新登录应当成功");
+    assert_ne!(renewed, cookie);
+    assert_eq!((seen(&renewed), seen(&cookie)), (200, 401));
+    // 同一秒里另一个浏览器也登录了: 各拿各的凭证, 到期时间一样、编号不一样
+    let elsewhere = door.login(secret).host("board.example").send().cookie().expect("另一个浏览器登录应当成功");
+    let stamp_of = |cookie: &str| cookie.split('.').nth(1).map(str::to_string);
+    assert!(elsewhere != renewed && stamp_of(&elsewhere) == stamp_of(&renewed), "{elsewhere} / {renewed}");
+    // 不是经 HTTPS 打开的: 删 Cookie 的那句话不带 Secure
+    let leave = door.post("/api/logout", &json!({})).host("board.example").header("Cookie", &renewed).send();
+    assert_eq!(leave.header_values("Set-Cookie"), ["predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"]);
+    assert_eq!(seen(&renewed), 401);
+    // 这一个退出了, 同一秒登录的那一个不受牵连
+    assert_eq!(seen(&elsewhere), 200);
+    let third = door.login(secret).host("board.example").send().cookie().expect("重新登录应当成功");
+    assert!(third != cookie && third != renewed && third != elsewhere && seen(&third) == 200);
+
+    // 看板重启(同一个密码再起一个服务)以后, 退出过的凭证照样不认, 没退出的照样作数
+    let again = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
+    let seen_again = |cookie: &str| again.ask("GET", "/api/meta").host("board.example").header("Cookie", cookie).send().status;
+    assert_eq!((seen_again(&cookie), seen_again(&renewed), seen_again(&elsewhere), seen_again(&third)), (401, 401, 200, 200));
+    // 存下来的是凭证的摘要(和它本来的到期时间), 不是凭证本身: 拿到这个文件的人不能用它登录
+    let kept = board.bench.cache.dump("SELECT token, expires FROM signed_out ORDER BY token");
+    let mut expected: Vec<String> = [&cookie, &renewed]
+        .iter()
+        .map(|revoked| {
+            let value = revoked.strip_prefix("predict_session=").unwrap();
+            ring::digest::digest(&ring::digest::SHA256, value.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(kept.iter().map(|row| row[0].as_str().unwrap().to_string()).collect::<Vec<_>>(), expected);
+    for row in &kept {
+        let (digest, expires) = (row[0].as_str().unwrap(), row[1].as_i64().unwrap());
+        assert!(!cookie.contains(digest) && !renewed.contains(digest) && expires == now + SESSION_SECONDS);
+    }
+    // 到期以后就不用再记着了
+    board.bench.clock.advance((SESSION_SECONDS + 5) as f64);
+    let later = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
+    assert!(later.gate().locked() && board.bench.cache.dump("SELECT token FROM signed_out").is_empty());
+    assert_eq!(later.ask("GET", "/api/meta").host("board.example").header("Cookie", &third).send().status, 401); // 过期了
+}
+
+/// 输错密码的次数分两处记: 登录成功过的浏览器各算各的, 其余的合在一起算。
+/// 这样有人在外面不停地试密码、把合在一起的名额用光时, 平常用的那个浏览器照样能登录。
+#[test]
+fn a_browser_that_logged_in_before_is_counted_on_its_own() {
+    let board = Board::offline("http-login-device");
+    let secret = "long enough password";
+    const WINDOW: Duration = Duration::from_secs(3);
+    let listen = || Listen { password: Some(secret), login_limit: Some((3, WINDOW.as_secs_f64())), device_limit: Some(2), ..Listen::default() };
+    let door = board.serve(listen());
+    assert_eq!((DEVICE_TRIES, board.serve(Listen { password: Some(secret), ..Listen::default() }).gate().device_tries), (10, 10));
+    // (被送到哪儿, 发了哪些 Cookie)
+    let outcome = |guess: &str, cookies: &str| {
+        let ask = door.login(guess);
+        let reply = if cookies.is_empty() { ask.send() } else { ask.header("Cookie", cookies).send() };
+        let issued: Vec<String> = reply.header_values("Set-Cookie").iter().map(|set| set.split(';').next().unwrap_or_default().to_string()).collect();
+        (reply.header("Location").unwrap_or_default().to_string(), issued)
+    };
+    let names = |issued: &[String]| issued.iter().map(|cookie| cookie.split('=').next().unwrap_or_default().to_string()).collect::<Vec<_>>();
+
+    // 两个浏览器各自头一回登录成功: 各拿到一个"认得它"的 Cookie, 编号不一样
+    let (target, first) = outcome(secret, "");
+    assert_eq!((target.as_str(), names(&first)), ("/", vec!["predict_session".to_string(), "predict_device".to_string()]));
+    let (_, second) = outcome(secret, "");
+    let (mine, yours) = (first[1].clone(), second[1].clone());
+    assert_ne!(mine, yours);
+    // 带着它再登录: 不再发新的
+    let (target, issued) = outcome(secret, &mine);
+    assert_eq!((target.as_str(), names(&issued)), ("/", vec!["predict_session".to_string()]));
+    // 它不是登录凭证: 光凭它什么都看不了
+    let token = mine.strip_prefix("predict_device=").unwrap();
+    for cookie in [mine.clone(), format!("predict_session={token}"), format!("{mine}; predict_session={token}")] {
+        assert_eq!(door.ask("GET", "/api/meta").header("Cookie", &cookie).send().status, 401, "{cookie}");
+    }
+
+    // 外面有人把"合在一起算"的名额用光了
+    let began = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(outcome("not the password", "").0, "/?login=wrong");
+    }
+    assert_eq!(outcome(secret, "").0, "/?login=busy");
+    // 认得的浏览器照样能登录
+    assert_eq!(outcome(secret, &mine).0, "/");
+    assert_eq!(outcome(secret, &format!("theme=dark; {yours}")).0, "/");
+    // 假的、改过的、别的看板(密码不一样)发的"认得": 不作数, 和不认得的一样被挡着
+    let other = board.serve(Listen { password: Some("another long password"), ..Listen::default() });
+    let foreign = other.login("another long password").send().header_values("Set-Cookie")[1].split(';').next().unwrap().to_string();
+    let (id, signature) = token.strip_prefix("v1.").and_then(|rest| rest.split_once('.')).unwrap();
+    let flipped = format!("{}{}", if id.starts_with('0') { '1' } else { '0' }, &id[1..]);
+    let fakes = [
+        foreign,
+        format!("predict_device=v1.{flipped}.{signature}"),
+        format!("predict_device=v1.{id}.{}", "0".repeat(64)),
+        format!("predict_device=v1.{id}.{}", signature.to_uppercase()),
+        format!("predict_device=v2.{id}.{signature}"),
+        format!("predict_device=v1.{id}"),
+        format!("predict_device=v1.{id}.{signature}.x"),
+        format!("predict_device={id}"),
+        "predict_device=".to_string(),
+        mine.replace("predict_device", "Predict_Device"),
+    ];
+    for fake in &fakes {
+        assert_eq!(outcome(secret, fake), ("/?login=busy".to_string(), Vec::new()), "{fake}");
+    }
+    // 运行窗口里只为外面那一拨记了一行
+    let noted = |lines: Vec<String>| lines.into_iter().filter(|line| line.contains("输错")).count();
+    assert_eq!(noted(board.lines.all()), 1);
+
+    // 认得的浏览器自己输错也有上限(这里是 2 次), 各算各的; 自己输错太多不用记日志
+    assert_eq!(outcome("not the password", &mine).0, "/?login=wrong");
+    assert_eq!(outcome(secret, &mine).0, "/"); // 输对的不算在里面
+    assert_eq!(outcome("not the password", &mine).0, "/?login=wrong");
+    assert_eq!(outcome("not the password", &mine).0, "/?login=busy");
+    assert_eq!(outcome(secret, &mine), ("/?login=busy".to_string(), Vec::new()));
+    assert_eq!(outcome(secret, &yours).0, "/");
+    assert_eq!(noted(board.lines.all()), 1);
+    assert!(began.elapsed() < WINDOW, "这一段得在名额恢复之前做完, 不然上面查的就不是被挡着的情形了");
+
+    // 过了这一阵, 两边都自己恢复
+    std::thread::sleep(WINDOW.saturating_sub(began.elapsed()));
+    assert!(wait_up_to(5.0, || outcome(secret, "").0 == "/"), "过了这一阵, 不认得的浏览器应当又能登录了");
+    assert!(wait_up_to(5.0, || outcome(secret, &mine).0 == "/"), "过了这一阵, 认得的浏览器应当又能登录了");
+
+    // 看板重启(同一个密码): 照样认得; 换了密码: 不认得了
+    let again = board.serve(listen());
+    for _ in 0..3 {
+        assert_eq!(again.login("not the password").send().header("Location"), Some("/?login=wrong"));
+    }
+    assert_eq!(again.login(secret).send().header("Location"), Some("/?login=busy"));
+    assert_eq!(again.login(secret).header("Cookie", &mine).send().header("Location"), Some("/"));
+    let changed = board.serve(Listen { password: Some("a brand new password"), login_limit: Some((1, 60.0)), ..Listen::default() });
+    assert_eq!(changed.login("nope").send().header("Location"), Some("/?login=wrong"));
+    assert_eq!(changed.login("a brand new password").header("Cookie", &mine).send().header("Location"), Some("/?login=busy"));
+
+    // 没有外人在试的时候, 认得的浏览器自己输错太多: 照样挡着, 但运行窗口里一行都不记(那一行说的是"有人在试密码")
+    let quiet = board.serve(listen());
+    let before = noted(board.lines.all());
+    let ask = |guess: &str| quiet.login(guess).header("Cookie", &mine).send().header("Location").map(str::to_string);
+    assert_eq!(ask("not the password").as_deref(), Some("/?login=wrong"));
+    assert_eq!(ask("not the password").as_deref(), Some("/?login=wrong"));
+    assert_eq!(ask("not the password").as_deref(), Some("/?login=busy"));
+    assert_eq!(ask(secret).as_deref(), Some("/?login=busy"));
+    assert_eq!(noted(board.lines.all()), before, "认得的浏览器自己输错太多, 不用记日志");
+    // 外人把合在一起算的名额用光: 这才记一行
+    for _ in 0..3 {
+        assert_eq!(quiet.login("not the password").send().header("Location"), Some("/?login=wrong"));
+    }
+    assert_eq!(quiet.login(secret).send().header("Location"), Some("/?login=busy"));
+    assert_eq!(noted(board.lines.all()), before + 1);
 }
 
 /// 登录凭证: 签过名, 改一个字就不认; 到期就不认; 换了密码全部作废; 看板重启不受影响。
@@ -533,31 +783,57 @@ fn sessions_are_signed_and_expire() {
     assert!(gate.session_valid(&token, expires - 1));
     assert!(!gate.session_valid(&token, expires));
     assert!(!gate.session_valid(&token, expires + 86_400));
-    // 改到期时间(签名对不上)、改签名、换写法: 都不认
-    let (stamp, tag) = token.strip_prefix("v1.").and_then(|rest| rest.split_once('.')).unwrap();
-    let last = if tag.ends_with('0') { '1' } else { '0' };
+    // 每签发一次都是另一个(编号是随机的), 各自都作数
+    let twin = gate.session_token(expires).unwrap();
+    assert!(twin != token && gate.session_valid(&twin, now));
+    // 改到期时间或编号(签名对不上)、改签名、换写法: 都不认
+    let parts: Vec<&str> = token.split('.').collect();
+    let [_, stamp, serial, tag] = parts[..] else { panic!("凭证的样子不对: {token}") };
+    let flip = |text: &str| format!("{}{}", &text[..text.len() - 1], if text.ends_with('0') { '1' } else { '0' });
+    let twin_serial = twin.split('.').nth(2).unwrap();
+    // 以前的版本签发的那一种(没有编号): 现在还认, 但同样改不得
+    let old = gate.old_session_token(expires).unwrap();
+    let old_tag = old.rsplit('.').next().unwrap();
+    assert!(old == format!("v1.{stamp}.{old_tag}") && old_tag != tag && gate.session_valid(&old, now) && !gate.session_valid(&old, expires));
     let forged = [
-        format!("v1.{}.{tag}", expires + 1),
-        format!("v1.{}.{tag}", expires + 86_400 * 365),
-        format!("v1.{stamp}.{}{last}", &tag[..63]),
-        format!("v1.{stamp}.{}", tag.to_uppercase()),
-        format!("v1.{stamp}.{}", &tag[..62]),
-        format!("v1.{stamp}.{tag}00"),
-        format!("v1.{stamp}."),
-        format!("v1.{stamp}"),
+        format!("v2.{}.{serial}.{tag}", expires + 1),
+        format!("v2.{}.{serial}.{tag}", expires + 86_400 * 365),
+        format!("v2.{stamp}.{}.{tag}", flip(serial)),
+        format!("v2.{stamp}.{twin_serial}.{tag}"),
+        format!("v2.{stamp}.{}.{tag}", serial.to_uppercase()),
+        format!("v2.{stamp}.{}.{tag}", &serial[..30]),
+        format!("v2.{stamp}.{serial}00.{tag}"),
+        format!("v2.{stamp}..{tag}"),
         format!("v2.{stamp}.{tag}"),
-        format!("V1.{stamp}.{tag}"),
-        format!("v1.0{stamp}.{tag}"),
-        format!("v1.+{stamp}.{tag}"),
-        format!("v1. {stamp}.{tag}"),
-        format!("v1.{stamp}.{tag}.extra"),
+        format!("v2.{stamp}.{serial}.{}", flip(tag)),
+        format!("v2.{stamp}.{serial}.{}", tag.to_uppercase()),
+        format!("v2.{stamp}.{serial}.{}", &tag[..62]),
+        format!("v2.{stamp}.{serial}.{tag}00"),
+        format!("v2.{stamp}.{serial}."),
+        format!("v2.{stamp}.{serial}"),
+        format!("v2.{stamp}"),
+        format!("v3.{stamp}.{serial}.{tag}"),
+        format!("V2.{stamp}.{serial}.{tag}"),
+        format!("v1.{stamp}.{serial}.{tag}"),
+        format!("v2.0{stamp}.{serial}.{tag}"),
+        format!("v2.+{stamp}.{serial}.{tag}"),
+        format!("v2. {stamp}.{serial}.{tag}"),
+        format!("v2.{stamp}.{serial}.{tag}.extra"),
         format!(" {token}"),
         format!("\"{token}\""),
-        format!("v1..{tag}"),
-        format!("v1.99999999999999999999.{tag}"),
-        format!("v1.{stamp}.{}", "g".repeat(64)),
+        format!("v2..{serial}.{tag}"),
+        format!("v2.99999999999999999999.{serial}.{tag}"),
+        format!("v2.{stamp}.{serial}.{}", "g".repeat(64)),
+        // 旧写法: 拿新凭证的签名来冒充、改到期时间、改签名、多带一段
+        format!("v1.{stamp}.{tag}"),
+        format!("v1.{}.{old_tag}", expires + 1),
+        format!("v1.{stamp}.{}", flip(old_tag)),
+        format!("v1.{stamp}.{old_tag}.extra"),
+        format!("v2.{stamp}.{serial}.{old_tag}"),
+        format!("v2.{stamp}.{old_tag}"),
         String::new(),
         "v1".to_string(),
+        "v2".to_string(),
         secret.to_string(),
     ];
     for fake in &forged {
@@ -568,12 +844,21 @@ fn sessions_are_signed_and_expire() {
     // 没到期的凭证, 签名的人不是这个看板(密码不一样): 不认
     let other = board.serve(Listen { password: Some("another long password"), ..Listen::default() });
     let foreign = other.gate().session_token(expires).unwrap();
-    assert_ne!(foreign, token);
     assert!(!gate.session_valid(&foreign, now) && !other.gate().session_valid(&token, now));
+    let foreign_old = other.gate().old_session_token(expires).unwrap();
+    assert!(foreign_old != old && !gate.session_valid(&foreign_old, now) && !other.gate().session_valid(&old, now));
     // 同一个密码再起一个服务(相当于看板重启、重新部署, 监听方式和对外地址也可以不一样): 原来的登录照样作数
     let again = board.serve(Listen { exposed: true, public_urls: &["https://board.example"], password: Some(&format!(" {secret}\n")), ..Listen::default() });
-    assert_eq!(again.gate().session_token(expires).unwrap(), token);
-    assert_eq!(again.ask("GET", "/api/meta").host("board.example").header("Cookie", &format!("predict_session={token}")).send().status, 200);
+    assert!(again.gate().session_valid(&token, now) && again.gate().session_valid(&old, now));
+    assert_eq!(again.gate().old_session_token(expires).unwrap(), old); // 钥匙只由密码决定
+    for known in [&token, &old] {
+        assert_eq!(again.ask("GET", "/api/meta").host("board.example").header("Cookie", &format!("predict_session={known}")).send().status, 200);
+    }
+    // 更新之前登录的浏览器(带着旧写法的凭证)照常用, 也照常能退出: 退出以后那个凭证同样作废
+    let old_cookie = format!("predict_session={old}");
+    let leave = [("Cookie", old_cookie.as_str()), ("Origin", "https://board.example")];
+    assert_eq!(again.post("/api/logout", &json!({})).host("board.example").headers(&leave).send().status, 200);
+    assert!(!again.gate().session_valid(&old, now) && again.gate().session_valid(&token, now));
 
     // 同名的 Cookie 塞了一大串来的: 只看前 8 个
     let stuffed = |spare: usize| format!("{}predict_session={token}", "predict_session=x; ".repeat(spare));
@@ -582,7 +867,7 @@ fn sessions_are_signed_and_expire() {
 
     // 经过服务: 登录拿到的 Cookie, 30 天之内作数, 之后不作数(不用重启, 到点就不认)
     let cookie = door.login(secret).send().cookie().expect("登录应当成功");
-    assert_eq!(cookie, format!("predict_session={token}"));
+    assert!(cookie.starts_with(&format!("predict_session=v2.{stamp}.")) && cookie != format!("predict_session={token}"), "{cookie}");
     let ask = || door.ask("GET", "/api/meta").header("Cookie", &cookie).send().status;
     assert_eq!(ask(), 200);
     board.bench.clock.advance((SESSION_SECONDS - 2) as f64);
@@ -620,6 +905,21 @@ fn login_form_rules() {
         assert_eq!((wrong.status, wrong.header("Location"), wrong.header("Set-Cookie")), (303, Some("/?login=wrong"), None), "{origin}");
     }
     // 登录以后的保存照样看来源(见 right_password_opens_the_board)
+
+    // 浏览器自己明说"这是别的网站发起的"(这个请求头页面里的脚本改不了, 反向代理改写 Host 也不影响它): 不收,
+    // 哪怕密码是对的; 也不算输错(见 too_many_wrong_passwords_pause_the_login)
+    for site in ["cross-site", "Cross-Site"] {
+        for body in [form.as_bytes(), &b"password=nope"[..]] {
+            let reply = post(&[typed, ("Sec-Fetch-Site", site)], body);
+            assert_eq!((reply.status, reply.header("Set-Cookie"), reply.header("Location")), (403, None, None), "{site}");
+            assert_eq!(error_of(&reply.json()), "登录要在看板自己的登录页上交", "{site}");
+        }
+    }
+    // 自己的登录页交的(same-origin)、同一个站点下别的端口交的、地址栏里直接来的、老浏览器(不带这个请求头): 照常
+    for site in ["same-origin", "same-site", "none", ""] {
+        let headers: Vec<(&str, &str)> = if site.is_empty() { vec![typed] } else { vec![typed, ("Sec-Fetch-Site", site)] };
+        assert!(post(&headers, form.as_bytes()).cookie().is_some(), "{site}");
+    }
 
     // 请求体: 必须是表单; 太大的、分块传的、没写长度的不读
     for kind in ["application/json", "text/plain", "multipart/form-data; boundary=x", ""] {
@@ -686,6 +986,11 @@ fn too_many_wrong_passwords_pause_the_login() {
         cookie = issued;
     }
     let cookie = cookie.expect("登录应当成功");
+    // 别的网站借来访者的浏览器交的(浏览器会标明 cross-site)不收, 也不占输错的名额: 交多少次都一样
+    for _ in 0..10 {
+        let reply = door.login("not the password").header("Sec-Fetch-Site", "cross-site").send();
+        assert_eq!(reply.status, 403);
+    }
     let began = Instant::now();
     for _ in 0..3 {
         assert_eq!(outcome("not the password"), ("/?login=wrong".to_string(), None));
@@ -811,6 +1116,8 @@ fn api_user_flags_can_be_imported_and_read_back() {
         json!({"results": {"nope": true}, "source": "import"}),
         json!({"results": {ME: "yes"}, "source": "import"}),
         json!({"results": {ME: false, "0x12": true}, "source": "browser"}),
+        json!({"results": {format!("{STRANGER}\n"): true}, "source": "import"}),
+        json!({"results": {format!(" {STRANGER}"): true}, "source": "browser"}),
         json!({"addresses": ["nope"]}),
         json!({"addresses": ME}),
         json!({"addresses": crowd}),

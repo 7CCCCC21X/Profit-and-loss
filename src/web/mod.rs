@@ -217,20 +217,16 @@ pub fn gunzip(packed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// 正则里的 `$` 也认"结尾换行之前": 这里把结尾的那一个换行去掉再看。
-fn before_final_newline(text: &str) -> &str {
-    text.strip_suffix('\n').unwrap_or(text)
-}
-
-/// `0x` 开头、后面 40 位十六进制字符。
+/// `0x` 开头、后面 40 位十六进制字符, 前后不能多出任何东西(结尾多一个换行也不行:
+/// 放行的话, 带着换行的"地址"会被原样拿去查接口、存进缓存, 和不带换行的成了两个)。
 pub fn is_address(text: &str) -> bool {
-    let body = before_final_newline(text).as_bytes();
+    let body = text.as_bytes();
     body.len() == 42 && body.starts_with(b"0x") && body[2..].iter().all(u8::is_ascii_hexdigit)
 }
 
-/// 页面传来的日期(`YYYY-MM-DD`)。
+/// 页面传来的日期(`YYYY-MM-DD`), 同样前后不能多出任何东西。
 pub fn parse_iso_day(text: &str) -> Out<Date> {
-    let body = before_final_newline(text).as_bytes();
+    let body = text.as_bytes();
     let shaped = body.len() == 10
         && body.iter().enumerate().all(|(index, byte)| match index {
             4 | 7 => *byte == b'-',
@@ -394,6 +390,62 @@ pub fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
         let detail = panic.downcast_ref::<&str>().map(|text| text.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
         detail.unwrap_or_else(|| "代码意外中断了".into())
     })
+}
+
+/// 一次只让一个进去的门: 后来的排队等, 排队的已经不少、或者等得太久, 就不等了。
+/// 给很占内存的活儿用(生成离线快照): 来多少个请求, 同一时刻也只有一个在做。
+pub struct Turn {
+    state: std::sync::Mutex<(bool, usize)>, // (里面有没有人, 排队的有几个)
+    freed: std::sync::Condvar,
+    /// 排队最多等多久
+    pub wait: std::time::Duration,
+    /// 最多几个排队
+    pub line: usize,
+}
+
+/// 占着那一个位置, 丢掉的时候让出来。
+pub struct TurnHeld<'a>(&'a Turn);
+
+impl Turn {
+    pub fn new(wait: std::time::Duration, line: usize) -> Turn {
+        Turn { state: std::sync::Mutex::new((false, 0)), freed: std::sync::Condvar::new(), wait, line }
+    }
+
+    /// 进去; 里面有人就排队等。排不上、等不到返回 `None`。
+    pub fn enter(&self) -> Option<TurnHeld<'_>> {
+        let deadline = std::time::Instant::now() + self.wait;
+        let mut state = locked(&self.state);
+        if state.0 {
+            if state.1 >= self.line {
+                return None;
+            }
+            state.1 += 1;
+            while state.0 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    state.1 -= 1;
+                    return None;
+                }
+                state = self.freed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+            }
+            state.1 -= 1;
+        }
+        state.0 = true;
+        Some(TurnHeld(self))
+    }
+
+    /// 现在排队的有几个。
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        locked(&self.state).1
+    }
+}
+
+impl Drop for TurnHeld<'_> {
+    fn drop(&mut self) {
+        locked(&self.0.state).0 = false;
+        self.0.freed.notify_all();
+    }
 }
 
 /// 锁被别的线程弄"中毒"了(那个线程出了意外)也照常用: 看板不能因为一次意外就整个停摆。

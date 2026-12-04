@@ -51,7 +51,7 @@ fn site(bench: &Bench, lab: Arc<Lab>) -> Site {
         poster: None,
         lab,
     });
-    Site { app: Arc::new(app), gate: Gate::open(), verbose: false }
+    Site::new(Arc::new(app), Gate::open(), false)
 }
 
 /// 不经过网络, 直接把一个 GET 请求交给路由, 返回(状态码, 应答的 JSON)。
@@ -222,6 +222,30 @@ fn anything_unexpected_is_refused_before_the_program_runs() {
     assert!(refused(&site, &format!("{grid}&side=momentum")).contains("太多"));
     let allowed = request(&format!("{grid}&side=favorite")).unwrap();
     assert!(cli::parse_book(allowed.command, &allowed.options).is_ok());
+    // 方向前后带空白、大小写不同, 命令那边照样认作追涨 / 抄底: 这里也要照样算, 不能靠这个绕过上限
+    for (side, groups) in [
+        ("%20momentum%20", "1000 组"),
+        ("+reversal+", "1000 组"),
+        ("%09Momentum%0A", "1000 组"),
+        ("MOMENTUM", "1000 组"),
+        ("up,Reversal%20", "2000 组"),
+        ("%20favorite,momentum", "2000 组"),
+    ] {
+        assert!(refused(&site, &format!("{grid}&side={side}")).contains(groups), "{side}");
+    }
+    // 里面夹着空白的, 命令行那边认, 页面这边干脆不放行(不是"少算了然后放行")
+    assert!(refused(&site, &format!("{grid}&side=favorite,%20reversal")).contains("写法不对"));
+    // 候选值前后的空白也一样: 数的是交给命令的那个值
+    assert!(refused(&site, &format!("/api/backtest?side=momentum&from=%20{tens}%20&to=1,2,3,4,5&lookback=%20{tens}&move=0.01,0.02%20")).contains("1000 组"));
+    // 正好到上限的放行, 过了一点的不放行
+    let dozen = (1..=12).map(|step| (step * 5).to_string()).collect::<Vec<_>>().join(",");
+    let full = request(&format!("/api/backtest?side=%20reversal&from={tens}&to=1,2,3,4,5&lookback={dozen}")).unwrap();
+    assert_eq!(BOOK_MAX_GRID, 600);
+    assert!(full.options.contains(&"--side=reversal".to_string()) && cli::parse_book(full.command, &full.options).is_ok());
+    let eleven = (1..=11).map(|step| (step * 10).to_string()).collect::<Vec<_>>().join(",");
+    assert!(refused(&site, &format!("/api/backtest?from={eleven}&to=1,2,3,4,5&tp={eleven}")).contains("605 组"));
+    assert!(refused(&site, &format!("/api/backtest?side=up,down&from={tens}&to=1,2,3,4,5&sl=none,{}", "0.1,0.2,0.3,0.4,0.5,0.6")).contains("700 组"));
+    assert!(request(&format!("/api/backtest?side=up,down&from={tens}&to=1,2,3,4,5&sl=none,{}", "0.1,0.2,0.3,0.4,0.5")).is_ok());
     // 被拒绝的请求什么也没碰: 数据文件没有被建出来
     assert!(!common.db_path().exists());
 }

@@ -66,6 +66,16 @@
       saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); },
       // 退出登录(设了访问密码才有): 让这个浏览器不再带着登录的 Cookie
       logout: function () { return post('/api/logout', {}); },
+      // 离线快照: 到 end 为止的 days 天打成一个网页文件; withWatch: 带不带观察列表、标签和备注。拿到的是文件内容
+      snapshot: function (end, days, withWatch) {
+        return fetch('/api/snapshot?end=' + end + '&days=' + days + '&watchlist=' + (withWatch ? 1 : 0)).then(function (response) {
+          needLogin(response);
+          if (response.ok) return response.blob();
+          return response.json().catch(function () { return null; }).then(function (data) {
+            throw new Error((data && data.error) || '请求失败(' + response.status + ')');
+          });
+        }, function () { throw new Error('连不上看板服务, 它还在运行吗?'); });
+      },
       // 在 predict.fun 页面上手动查"是不是 API 用户"用的那段代码(原文; 引导里把待查的地址填进去再给用户复制)
       checkScript: function () {
         return fetch('/tools/api-check.js', { cache: 'no-cache' }).then(function (response) {

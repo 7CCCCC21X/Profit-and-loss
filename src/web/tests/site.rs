@@ -17,7 +17,7 @@ use crate::cli::Common;
 use crate::py::{dumps, Json};
 use crate::web::app::{App, Parts};
 use crate::web::assets::Assets;
-use crate::web::http::{public_origin, Gate, Server, Site};
+use crate::web::http::{public_origin, Gate, Listening, Patience, Server, Site};
 use crate::web::lab::Lab;
 use crate::web::watch::Watchlist;
 use crate::web::{Log, SharedApi};
@@ -64,7 +64,7 @@ impl Reply {
     }
 
     /// 应答体开头的一小段(断言不成立时拿来看)。
-    fn excerpt(&self) -> String {
+    pub fn excerpt(&self) -> String {
         String::from_utf8_lossy(&self.body[..self.body.len().min(200)]).into_owned()
     }
 }
@@ -74,6 +74,8 @@ pub struct Wire {
     stream: TcpStream,
     /// 已经收到、还没用掉的字节
     pending: Vec<u8>,
+    /// 写不出去过, 或者读到一半出了错(不是对方好好关上的)
+    broken: bool,
 }
 
 impl Wire {
@@ -82,12 +84,14 @@ impl Wire {
         stream.set_read_timeout(Some(PATIENCE)).expect("设不了读超时");
         stream.set_write_timeout(Some(PATIENCE)).expect("设不了写超时");
         let _ = stream.set_nodelay(true);
-        Wire { stream, pending: Vec::new() }
+        Wire { stream, pending: Vec::new(), broken: false }
     }
 
     /// 把字节原样发出去。服务可以不等请求体发完就回答并断开, 所以发不出去不算错。
     pub fn send(&mut self, bytes: &[u8]) {
-        let _ = self.stream.write_all(bytes);
+        if self.stream.write_all(bytes).is_err() {
+            self.broken = true;
+        }
     }
 
     /// 再收一些字节; 对方关了连接(或者直接断开了)返回 `false`。
@@ -104,9 +108,30 @@ impl Wire {
                 Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     panic!("等了 {} 秒, 服务既不回答也不断开", PATIENCE.as_secs())
                 }
-                Err(_) => return false,
+                Err(_) => {
+                    self.broken = true;
+                    return false;
+                }
             }
         }
+    }
+
+    /// 最多等 `wait` 这么久, 看服务有没有动静: 说了话, 或者断开了。有就返回 `true`(说的话还留着, 之后照常读)。
+    pub fn heard_within(&mut self, wait: Duration) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        self.stream.set_read_timeout(Some(wait)).expect("设不了读超时");
+        let heard = match self.stream.peek(&mut [0u8; 1]) {
+            Ok(_) => true,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => false,
+            Err(_) => {
+                self.broken = true; // 这个错误系统只报一次: 记下来, 不然之后再读就像是好好关上的
+                true
+            }
+        };
+        self.stream.set_read_timeout(Some(PATIENCE)).expect("设不了读超时");
+        heard
     }
 
     /// 读一个应答: 状态行、应答头, 再按 Content-Length 读应答体。对方什么都没回答就断开了, 返回 `None`。
@@ -161,6 +186,20 @@ impl Wire {
         let _ = self.stream.shutdown(Shutdown::Write);
         while self.more() {}
         self.pending
+    }
+
+    /// 同 [`Wire::rest`], 另外说明连接是不是好好关上的。
+    ///
+    /// 服务要是在还有没读的字节时直接关了连接, 系统会给这边发一个"复位": 这边要么写不出去, 要么读到一半出错。
+    pub fn finish(mut self) -> (Vec<u8>, bool) {
+        let _ = self.stream.shutdown(Shutdown::Write);
+        while self.more() {}
+        // 服务先说了"不再发了"、紧接着又复位的话, 上面读到的是正常的结束; 复位记在连接的错误里(稍等一下, 让它到)
+        std::thread::sleep(Duration::from_millis(50));
+        if !matches!(self.stream.take_error(), Ok(None)) {
+            self.broken = true;
+        }
+        (self.pending, !self.broken)
     }
 }
 
@@ -263,11 +302,26 @@ pub struct Listen<'a> {
     pub login_delay: Option<f64>,
     /// 多少秒之内最多可以输错几次: (次数, 秒数)。`None` 表示不改, 用服务自己定的。
     pub login_limit: Option<(usize, f64)>,
+    /// 登录成功过的浏览器, 每一个在同样的秒数之内最多可以输错几次。`None` 表示不改。
+    pub device_limit: Option<usize>,
+    /// 读请求时各个环节最多等多久。`None` 表示不改, 用服务自己定的。
+    pub patience: Option<Patience>,
+    /// 离线快照同时只生成一份: 后来的最多排多久的队、最多几个排队。`None` 表示不改。
+    pub snapshot_line: Option<(Duration, usize)>,
 }
 
 impl Default for Listen<'_> {
     fn default() -> Self {
-        Listen { exposed: false, public_urls: &[], password: None, login_delay: Some(0.0), login_limit: None }
+        Listen {
+            exposed: false,
+            public_urls: &[],
+            password: None,
+            login_delay: Some(0.0),
+            login_limit: None,
+            device_limit: None,
+            patience: None,
+            snapshot_line: None,
+        }
     }
 }
 
@@ -284,21 +338,41 @@ pub struct Door {
 impl Door {
     fn open(app: Arc<App>, listen: Listen) -> Door {
         let urls: Vec<String> = listen.public_urls.iter().map(|url| url.to_string()).collect();
-        let mut server = match Server::open("127.0.0.1", 0, app, &urls, listen.password, false) {
+        // 这里试的是请求怎么放行: 写了对外的地址又没设密码的, 也让它起来(启动时的那道检查另有测试, 见 cli.rs)
+        let listening = Listening {
+            host: "127.0.0.1".into(),
+            public_urls: urls.clone(),
+            password: listen.password.map(String::from),
+            no_password: true,
+            ..Listening::default()
+        };
+        let mut server = match Server::open(&listening, app) {
             Ok(server) => server,
             Err(refusal) => panic!("服务起不来: {refusal:?}"),
         };
         let port = server.address.port();
-        let gate = &mut Arc::get_mut(&mut server.site).expect("服务还没开始, 不该有别处拿着它").gate;
+        let site = Arc::get_mut(&mut server.site).expect("服务还没开始, 不该有别处拿着它");
+        if let Some(patience) = listen.patience {
+            site.patience = patience;
+        }
+        if let Some((wait, line)) = listen.snapshot_line {
+            (site.snapshots.wait, site.snapshots.line) = (wait, line);
+        }
+        let gate = &mut site.gate;
         if listen.exposed {
             let public: Vec<(String, Vec<String>)> = urls.iter().map(|url| public_origin(url).expect("--public-url 写得不对")).collect();
-            *gate = Gate::new(SocketAddr::from(([0, 0, 0, 0], port)), &public, gate.password_digest);
+            // 只换"认哪些 Host、哪些来源"这两样; 别的(密码、已经作废的登录)照旧
+            let outside = Gate::new(SocketAddr::from(([0, 0, 0, 0], port)), &public, None);
+            (gate.allowed_hosts, gate.allowed_origins) = (outside.allowed_hosts, outside.allowed_origins);
         }
         if let Some(delay) = listen.login_delay {
             gate.login_delay = delay;
         }
         if let Some((tries, window)) = listen.login_limit {
             (gate.login_tries, gate.login_window) = (tries, window);
+        }
+        if let Some(tries) = listen.device_limit {
+            gate.device_tries = tries;
         }
         let (site, stop) = (server.site.clone(), server.stopper());
         let (alive, done) = mpsc::channel::<()>();
@@ -314,9 +388,18 @@ impl Door {
         &self.site.gate
     }
 
+    /// 这个服务本身(测试里要占住它的某个名额时用)。
+    pub fn site(&self) -> &Site {
+        &self.site
+    }
+
     /// 准备一个发到这个服务的请求。
     pub fn ask(&self, method: &str, path: &str) -> Ask {
         Ask::new(self.port, method, path)
+    }
+
+    pub fn get(&self, path: &str) -> Reply {
+        self.ask("GET", path).send()
     }
 
     /// 页面发的那种 POST: 请求体是 JSON, Content-Type 是 application/json。

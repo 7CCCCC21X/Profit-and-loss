@@ -1,6 +1,7 @@
 //! 离线快照: 把页面和几天的数据打成一个可以单独打开的 HTML 文件。
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -136,4 +137,117 @@ fn missing_asset_is_reported() {
     let board = kit.open();
     assert!(matches!(board.app.snapshot(&[day()], 20, true), Err(Fail::NotFound(_))));
     assert_eq!(board.get("/").status, 404);
+}
+
+/// 生成一份快照要把那几天的榜单逐天展开, 很占内存: 来多少个请求, 同一时刻也只做一份。
+#[test]
+fn only_one_snapshot_is_built_at_a_time() {
+    let board = Board::offline("snapshot-turn");
+    board.app.watchlist.replace(&json!([{"address": STRANGER, "label": "私人备注"}])).unwrap();
+    let path = "/api/snapshot?end=2026-12-03";
+    let busy = "另一份离线快照还在生成";
+    let error = |reply: &Reply| reply.json()["error"].as_str().unwrap_or_default().to_string();
+    let settled = |door: &Door, waiting: usize| {
+        let started = Instant::now();
+        while door.site().snapshots.waiting() != waiting {
+            assert!(started.elapsed() < Duration::from_secs(20), "排队的一直不是 {waiting} 个");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // 排队的最多两个: 前面那一份没做完, 后来的两个等着, 再来的直接请它过会儿再来
+    let door = board.serve(Listen { snapshot_line: Some((Duration::from_secs(60), 2)), ..Listen::default() });
+    let port = door.port;
+    let held = door.site().snapshots.enter().expect("没有别人在做, 应当进得去");
+    let (answers, arrived) = mpsc::channel::<Reply>();
+    let waiters: Vec<_> = (0..2)
+        .map(|_| {
+            let answers = answers.clone();
+            std::thread::spawn(move || answers.send(Ask::new(port, "GET", path).send()).unwrap())
+        })
+        .collect();
+    settled(&door, 2);
+    let turned_away = door.ask("GET", path).send();
+    assert_eq!((turned_away.status, error(&turned_away).starts_with(busy)), (400, true), "{}", turned_away.excerpt());
+    assert!(arrived.recv_timeout(Duration::from_millis(300)).is_err()); // 排着队的两个还在等, 没有抢着做
+    assert_eq!(door.get("/api/meta").status, 200); // 别的请求不受影响
+    drop(held);
+    for _ in 0..2 {
+        let reply = arrived.recv_timeout(Duration::from_secs(30)).expect("前面的做完了, 排队的却没有接着做");
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("Content-Disposition"), Some("attachment; filename=\"predict-board-2026-12-03.html\""));
+        assert!(std::str::from_utf8(&reply.body).unwrap().contains("私人备注"));
+    }
+    for waiter in waiters {
+        waiter.join().unwrap();
+    }
+    settled(&door, 0);
+
+    // 没做成的(这一天还没到)、被拒绝的, 都把位置让出来了: 接着来的照常能做
+    assert_eq!(door.ask("GET", "/api/snapshot?end=2026-12-03&watchlist=2").send().status, 400);
+    assert_eq!(door.ask("GET", "/api/snapshot?end=2026-12-03&days=15").send().status, 400);
+    let without = door.get("/api/snapshot?end=2026-12-03&watchlist=0");
+    assert_eq!(without.status, 200);
+    let page = std::str::from_utf8(&without.body).unwrap();
+    assert!(!page.contains("私人备注")); // 勾掉"带上观察列表"的: 标签和备注不在文件里
+    assert_eq!(data_of(page)["watchlist"], json!([]));
+    assert!(std::str::from_utf8(&door.get("/api/snapshot?end=2026-12-03&watchlist=1").body).unwrap().contains("私人备注"));
+
+    // 等得太久的也不再等: 这里只等 0.3 秒
+    let hasty = board.serve(Listen { snapshot_line: Some((Duration::from_millis(300), 5)), ..Listen::default() });
+    let held = hasty.site().snapshots.enter().unwrap();
+    let started = Instant::now();
+    let gave_up = hasty.ask("GET", path).send();
+    let waited = started.elapsed();
+    assert_eq!((gave_up.status, error(&gave_up).starts_with(busy)), (400, true));
+    assert!(waited >= Duration::from_millis(280) && waited < Duration::from_secs(10), "{waited:?}");
+    assert_eq!(hasty.site().snapshots.waiting(), 0); // 不等了的, 不再算在排队的里面
+    drop(held);
+    assert_eq!(hasty.get(path).status, 200);
+
+    // 参数不对的请求不占位置、也不排队: 前面有人在做, 它照样马上得到回答
+    let held = hasty.site().snapshots.enter().unwrap();
+    let started = Instant::now();
+    assert_eq!(hasty.ask("GET", "/api/snapshot?end=nope").send().status, 400);
+    assert_eq!(hasty.ask("GET", "/api/snapshot?days=99").send().status, 400);
+    assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+    drop(held);
+}
+
+#[test]
+fn a_turn_lets_one_in_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let turn = crate::web::Turn::new(Duration::from_secs(30), 64);
+    let (inside, most, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..24 {
+            scope.spawn(|| {
+                let _held = turn.enter().expect("排得上, 也等得到");
+                let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(3));
+                inside.fetch_sub(1, Ordering::SeqCst);
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    assert_eq!((most.load(Ordering::SeqCst), done.load(Ordering::SeqCst), turn.waiting()), (1, 24, 0));
+
+    // 排队的名额满了: 再来的不等。里面的人出了意外(线程中断)也会把位置让出来
+    let narrow = crate::web::Turn::new(Duration::from_secs(30), 0);
+    let held = narrow.enter().unwrap();
+    let started = Instant::now();
+    assert!(narrow.enter().is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(held);
+    let crashed = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _held = narrow.enter().unwrap();
+                panic!("故意的");
+            })
+            .join()
+    });
+    assert!(crashed.is_err());
+    assert!(narrow.enter().is_some());
 }

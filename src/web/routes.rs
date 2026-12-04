@@ -7,7 +7,7 @@ use crate::clock::shift_date;
 use crate::py::{self, dumps, Json};
 
 use super::assets::{content_type, HTML_TYPE, JSON_TYPE};
-use super::http::{expired_cookie, over_https, split_target, unquote, Body, Exchange, Login, Reply, Site, LOGIN_CSP, MAX_LOGIN_BODY};
+use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
 use super::{clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS};
 
@@ -99,8 +99,14 @@ fn login_page(site: &Site, why: &str) -> Out<Reply> {
 ///
 /// 登录不看请求的来源(Origin), 和别的 POST 不一样: 登录凭的是密码 —— 别的网站就算替人交了这个表单, 也得先知道密码,
 /// 而知道密码的人本来就能登录。看了反而坏事: 前面的反向代理改写了 Host 时, 人会被挡在登录页外面, 连看板都打不开。
+///
+/// 不过浏览器自己明说"这是别的网站发起的"(Sec-Fetch-Site: cross-site, 页面里的脚本改不了它, 反向代理改写 Host
+/// 也不影响它)的不收, 也不算输错: 不然别的网站可以借来访者的浏览器不停地交错的密码, 把输错的名额用光。
 fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
     let request = exchange.request;
+    if request.header("sec-fetch-site").eq_ignore_ascii_case("cross-site") {
+        return Err(Fail::Forbidden("登录要在看板自己的登录页上交".into()));
+    }
     let content_type = request.header("content-type").split(';').next().map(py::strip).unwrap_or_default().to_lowercase();
     if content_type != "application/x-www-form-urlencoded" {
         return Err(Fail::bad("登录要用登录页上的表单"));
@@ -113,10 +119,17 @@ fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
         .find(|(name, _)| *name == "password")
         .map(|(_, value)| unquote(&value.replace('+', " ")))
         .unwrap_or_default();
-    Ok(match site.gate.try_password(&password) {
+    // 这个浏览器以前登录成功过的话, 它输错的次数单独算(见 Gate::try_password)
+    let device = site.gate.known_device(request);
+    Ok(match site.gate.try_password(&password, device.as_deref()) {
         Login::Granted => {
             let mut reply = redirect("/");
-            if let Some(cookie) = site.gate.session_cookie(site.app.engine.now() as i64, over_https(request)) {
+            let secure = site.gate.over_https(request);
+            if let Some(cookie) = site.gate.session_cookie(site.app.engine.now() as i64, secure) {
+                reply.extra.push(("Set-Cookie", cookie));
+            }
+            // 头一回在这个浏览器上登录成功: 发一个"认得它"的 Cookie
+            if let Some(cookie) = device.is_none().then(|| site.gate.device_cookie(secure)).flatten() {
                 reply.extra.push(("Set-Cookie", cookie));
             }
             reply
@@ -237,8 +250,18 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if !(1..=14).contains(&count) {
                 return Err(Fail::bad("快照最多包含 14 天"));
             }
+            // 默认带着观察列表、标签和备注; 要把文件发给别人的, 页面上可以勾掉(watchlist=0)
+            let with_watchlist = match given(query, "watchlist") {
+                "" | "1" => true,
+                "0" => false,
+                _ => return Err(Fail::bad("watchlist 只能是 0 或 1")),
+            };
             let days: Vec<Date> = (0..count).filter_map(|back| shift_date(end, -back)).collect();
-            let page = app.snapshot(&days, 20, true)?;
+            // 生成一份要把这几天的榜单逐天展开, 很占内存: 同时只做一份, 后来的排队等; 排不上的请它过会儿再来
+            let Some(_turn) = site.snapshots.enter() else {
+                return Err(Fail::bad("另一份离线快照还在生成, 请等它做完再导出"));
+            };
+            let page = app.snapshot(&days, 20, with_watchlist)?;
             let disposition = format!("attachment; filename=\"predict-board-{end}.html\"");
             return Ok(Reply { extra: vec![("Content-Disposition", disposition)], ..Reply::new(200, page.into_bytes(), HTML_TYPE) });
         }
@@ -258,8 +281,13 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
     }
     let body = exchange.read_json(&site.gate)?;
     if name == "logout" {
-        // 退出登录: 让这个浏览器把 Cookie 删掉
-        let cookie = expired_cookie(over_https(exchange.request));
+        // 退出登录: 这个登录凭证从此作废(别处留着的同一个凭证也不能再用), 并让这个浏览器把 Cookie 删掉
+        let revoked = site.gate.revoke(exchange.request, app.engine.now() as i64);
+        if let Err(err) = app.engine.cache.save_signed_out(&revoked) {
+            // 存不下来: 这一次运行期间照样不认它, 只是看板重启以后就不记得了
+            (app.log)(&format!("[注意] 退出登录的记录没能存下来(看板重启以后, 这个登录凭证在到期之前还能用): {err}"));
+        }
+        let cookie = expired_cookie(site.gate.over_https(exchange.request));
         return Ok(Reply { extra: vec![("Set-Cookie", cookie)], ..json_reply(&json!({"ok": true})) });
     }
     let field = |key: &str| body.as_object().and_then(|fields| fields.get(key)).unwrap_or(&Value::Null);

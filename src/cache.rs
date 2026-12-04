@@ -75,6 +75,10 @@ const SCHEMA: &str = "
         source TEXT NOT NULL,
         fetched_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS signed_out (
+        token TEXT PRIMARY KEY,
+        expires INTEGER NOT NULL
+    );
 ";
 
 fn db_error(err: rusqlite::Error) -> Error {
@@ -644,6 +648,29 @@ impl Cache {
             let mut insert = batch.prepare("INSERT OR REPLACE INTO api_users VALUES (?, ?, ?, ?)").map_err(db_error)?;
             for (address, flag) in flags {
                 insert.execute(params![address.as_ref().to_lowercase(), flag, source, now as i64]).map_err(db_error)?;
+            }
+        }
+        batch.commit().map_err(db_error)
+    }
+
+    // -- 退出登录时作废的登录凭证(网页看板用) --------------------------------- //
+    /// 还没到期的那些: (凭证的摘要, 到期时间)。已经到期的顺手删掉 —— 到期了的凭证本来就不能用, 不必再记着。
+    pub fn signed_out(&self, now: i64) -> Res<Vec<(String, i64)>> {
+        let db = self.db();
+        db.execute("DELETE FROM signed_out WHERE expires <= ?", [now]).map_err(db_error)?;
+        let mut query = db.prepare("SELECT token, expires FROM signed_out").map_err(db_error)?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    /// 记下一批作废的登录凭证。存的是凭证的摘要, 不是凭证本身。
+    pub fn save_signed_out(&self, entries: &[(String, i64)]) -> Res<()> {
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        {
+            let mut insert = batch.prepare("INSERT OR REPLACE INTO signed_out VALUES (?, ?)").map_err(db_error)?;
+            for (digest, expires) in entries {
+                insert.execute(params![digest, expires]).map_err(db_error)?;
             }
         }
         batch.commit().map_err(db_error)

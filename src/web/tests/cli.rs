@@ -13,7 +13,7 @@ use crate::cli::parse_web;
 use crate::error::Error;
 use crate::web::app::{App, Parts};
 use crate::web::assets::Assets;
-use crate::web::http::{password_digest, public_origin, Gate, Refusal, Server};
+use crate::web::http::{exposure, password_digest, public_origin, Gate, Listening, Refusal, Server};
 use crate::web::lab::Lab;
 use crate::web::run::{export_snapshot, make_app, run, Options};
 use crate::web::watch::Watchlist;
@@ -49,6 +49,33 @@ fn plain_app(bench: &Bench) -> Arc<App> {
         poster: None,
         lab: Arc::new(Lab::new(common, false, log)),
     }))
+}
+
+/// 跑一遍整个启动命令, 它应当拒绝启动, 返回它说的话。
+///
+/// 万一它真的启动了, `run` 会一直服务下去不返回: 所以放在另一个线程里跑, 等一会儿没有结果就判这项测试不过,
+/// 而不是让整套测试卡在这里。
+fn turned_down(options: &Options) -> crate::web::run::Halt {
+    let (done, outcome) = std::sync::mpsc::channel();
+    let options = options.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(run(&options));
+    });
+    match outcome.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(Err(halt)) => halt,
+        Ok(Ok(())) => panic!("启动命令自己正常结束了, 本该拒绝启动"),
+        Err(_) => panic!("看板启动了(等了 20 秒它还在运行), 本该拒绝启动"),
+    }
+}
+
+/// 监听 `host:port`, 写了这些对外的地址; 没有密码, 也没说"不要密码"。
+fn listening(host: &str, port: u16, public_urls: &[&str]) -> Listening {
+    Listening { host: host.into(), port, public_urls: public_urls.iter().map(|url| url.to_string()).collect(), ..Listening::default() }
+}
+
+/// 同上, 但明说了不要密码(--no-password)。
+fn unlocked(host: &str, port: u16, public_urls: &[&str]) -> Listening {
+    Listening { no_password: true, ..listening(host, port, public_urls) }
 }
 
 fn usage(result: Result<Server, Refusal>) -> String {
@@ -97,8 +124,86 @@ fn defaults_keep_the_board_on_this_machine() {
     assert!(gate("127.0.0.1:8787").allowed_hosts.is_some() && gate("[::1]:8787").allowed_hosts.is_some());
     assert!(gate("0.0.0.0:8787").allowed_hosts.is_none() && gate("192.168.1.5:8787").allowed_hosts.is_none());
     let bench = Bench::new("cli-defaults");
-    let server = Server::open("0.0.0.0", 0, plain_app(&bench), &[], None, false).map_err(|_| "开不了").unwrap();
-    assert!(server.site.gate.allowed_hosts.is_none()); // 对外监听时不限制 Host(启动时会提醒风险)
+    let server = Server::open(&unlocked("0.0.0.0", 0, &[]), plain_app(&bench)).map_err(|_| "开不了").unwrap();
+    assert!(server.site.gate.allowed_hosts.is_none()); // 对外监听时不限制 Host
+}
+
+/// 对外开放的看板必须有访问密码: 没设就不启动, 除非明说了不要(--no-password / PREDICT_WEB_NO_PASSWORD)。
+#[test]
+fn an_exposed_board_needs_a_password() {
+    let bench = Bench::new("cli-exposed");
+    let app = plain_app(&bench);
+    let secret = "long enough password";
+    let with = |listening: Listening, password: Option<&str>| Listening { password: password.map(String::from), ..listening };
+    // 只在本机监听、没写对外的地址: 不要密码也能起
+    for host in ["127.0.0.1", "localhost", "[::1]", "::1"] {
+        // 这台机器要是没有 IPv6 的回环地址, 后两个会因为绑不上而起不来: 那不是这里要查的
+        match Server::open(&listening(host, 0, &[]), app.clone()) {
+            Ok(server) => assert!(server.site.gate.allowed_hosts.is_some() && !server.site.gate.locked(), "{host}"),
+            Err(Refusal::Io(_)) if host.contains(':') => {}
+            Err(refusal) => panic!("{host}: {refusal:?}"),
+        }
+    }
+    // 监听的不是本机地址, 或者写了对外的地址(放在反向代理后面): 没设密码就不启动, 而且端口没有被占上
+    let port = free_port();
+    let refused = [listening("0.0.0.0", port, &[]), listening("::", port, &[]), listening("127.0.0.1", port, &["https://board.example"])];
+    for (index, wanted) in refused.into_iter().enumerate() {
+        let problem = usage(Server::open(&wanted, app.clone()));
+        assert!(problem.contains("PREDICT_WEB_PASSWORD") && problem.contains("--no-password") && problem.contains("PREDICT_WEB_NO_PASSWORD"), "{problem}");
+        assert!(problem.contains(if index < 2 { "不是本机地址" } else { "https://board.example/" }), "{problem}");
+        // 空的、全是空白的密码等于没设
+        for blank in ["", "  \n"] {
+            assert!(Server::open(&with(wanted.clone(), Some(blank)), app.clone()).is_err(), "{index} {blank:?}");
+        }
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_ok(), "{index}: 没启动的话不该占着端口");
+    }
+    // 设了密码, 或者明说了不要密码: 起得来
+    for (host, urls) in [("0.0.0.0", &[][..]), ("127.0.0.1", &["https://board.example"][..])] {
+        let locked = Server::open(&with(listening(host, 0, urls), Some(secret)), app.clone()).map_err(|_| "开不了").unwrap();
+        assert!(locked.site.gate.locked(), "{host}");
+        let open = Server::open(&unlocked(host, 0, urls), app.clone()).map_err(|_| "开不了").unwrap();
+        assert!(!open.site.gate.locked(), "{host}");
+    }
+    // 既设了密码又说了不要密码: 听密码的
+    let both = Server::open(&with(unlocked("0.0.0.0", 0, &[]), Some(secret)), app.clone()).map_err(|_| "开不了").unwrap();
+    assert!(both.site.gate.locked());
+    // 太短的密码不算数: 报的是密码太短
+    let short = usage(Server::open(&with(listening("0.0.0.0", port, &[]), Some("short")), app.clone()));
+    assert!(short.contains("太短") && !short.contains("short"), "{short}");
+
+    // 怎么算对外开放
+    let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+    let public = [public_origin("https://board.example").unwrap()];
+    assert_eq!(exposure("127.0.0.1", &[at("127.0.0.1:8787")], &[]), None);
+    assert_eq!(exposure("localhost", &[at("127.0.0.1:8787"), at("[::1]:8787")], &[]), None);
+    assert!(exposure("0.0.0.0", &[at("0.0.0.0:8787")], &[]).is_some_and(|how| how.contains("0.0.0.0")));
+    assert!(exposure("192.168.1.5", &[at("192.168.1.5:8787")], &[]).is_some());
+    assert!(exposure("::", &[at("[::]:8787")], &[]).is_some());
+    // 主机名解析出来的地址里只要有一个不是本机的, 就算
+    assert!(exposure("box.lan", &[at("127.0.0.1:8787"), at("10.0.0.5:8787")], &[]).is_some());
+    assert!(exposure("127.0.0.1", &[at("127.0.0.1:8787")], &public).is_some_and(|how| how.contains("https://board.example/")));
+
+    // 命令行: --no-password, 或者环境变量(容器里改启动命令不方便)
+    assert!(!parse_web(&[], &[]).unwrap().no_password);
+    assert!(parse_web(&["--no-password"], &[]).unwrap().no_password);
+    for (value, expected) in [("1", true), (" Yes ", true), ("true", true), ("on", true), ("0", false), ("", false), ("no", false)] {
+        assert_eq!(parse_web(&[], &[("PREDICT_WEB_NO_PASSWORD", value)]).unwrap().no_password, expected, "{value:?}");
+    }
+    // 整个启动命令: 对外监听、没有密码 -> 说明原因, 以"参数不对"退出
+    let cache = crate::cache::Cache::open(&bench.dir.0.join(crate::cache::DB_FILE)).unwrap();
+    cache.save_series_info(SERIES, 300, 0, 2500, 4_102_444_800.0).unwrap(); // 很久以后才过期: 不会去请求接口
+    drop(cache);
+    let exposed = Options { host: "0.0.0.0".into(), port, backfill: -1, offline: true, ..options(&bench) };
+    let halt = turned_down(&exposed);
+    assert!(halt.line.contains("PREDICT_WEB_PASSWORD") && halt.line.contains("--no-password"), "{}", halt.line);
+    assert_eq!(halt.code, 2);
+    // 启动命令把这几样原样交给监听的那一层: 默认是"要密码", 说了不要才不要
+    let asked = crate::web::run::listening(&exposed);
+    assert_eq!((asked.host.as_str(), asked.port, asked.password.as_deref(), asked.no_password, asked.verbose), ("0.0.0.0", port, None, false, false));
+    let told = Options { no_password: true, password: Some(secret.into()), public_urls: vec!["https://board.example".into()], verbose: true, ..exposed };
+    let asked = crate::web::run::listening(&told);
+    assert_eq!((asked.no_password, asked.password.as_deref(), asked.verbose), (true, Some(secret), true));
+    assert_eq!(asked.public_urls, ["https://board.example"]);
 }
 
 #[test]
@@ -147,14 +252,14 @@ fn public_url() {
     let bench = Bench::new("cli-public-url");
     let app = plain_app(&bench);
     let port = free_port(); // 地址写错时不应该先把端口占上
-    let problem = usage(Server::open("127.0.0.1", port, app.clone(), &["https://board.example/predict".into()], None, false));
+    let problem = usage(Server::open(&unlocked("127.0.0.1", port, &["https://board.example/predict"]), app.clone()));
     assert!(problem.contains("--public-url"), "{problem}");
-    let server = Server::open("127.0.0.1", port, app.clone(), &["https://board.example".into()], None, false).map_err(|_| "开不了").unwrap();
+    let server = Server::open(&unlocked("127.0.0.1", port, &["https://board.example"]), app.clone()).map_err(|_| "开不了").unwrap();
     let local = [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")];
     let mut expected = set(&["board.example", "board.example:443"]);
     expected.extend(local);
     assert_eq!(server.site.gate.allowed_hosts, Some(expected));
-    let outside = Server::open("0.0.0.0", 0, app, &["https://board.example".into()], None, false).map_err(|_| "开不了").unwrap();
+    let outside = Server::open(&unlocked("0.0.0.0", 0, &["https://board.example"]), app).map_err(|_| "开不了").unwrap();
     assert!(outside.site.gate.allowed_hosts.is_none());
     assert_eq!(outside.site.gate.allowed_origins.iter().collect::<Vec<_>>(), ["https://board.example"]);
 }
@@ -181,7 +286,7 @@ fn access_password_setting() {
     cache.save_series_info(SERIES, 300, 0, 2500, 4_102_444_800.0).unwrap(); // 很久以后才过期: 不会去请求接口
     drop(cache);
     let short = Options { port: 0, backfill: -1, offline: true, password: Some("short".into()), ..options(&bench) };
-    let halt = run(&short).unwrap_err();
+    let halt = turned_down(&short);
     assert!(halt.line.contains("PREDICT_WEB_PASSWORD") && !halt.line.contains("short"), "{}", halt.line);
     assert_eq!(halt.code, 2);
 }
@@ -264,7 +369,7 @@ fn port_in_use_is_explained() {
     let bench = Bench::new("cli-port");
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = busy.local_addr().unwrap().port();
-    let problem = usage(Server::open("127.0.0.1", port, plain_app(&bench), &[], None, false));
+    let problem = usage(Server::open(&listening("127.0.0.1", port, &[]), plain_app(&bench)));
     assert!(problem.contains(&format!("--port {}", port + 1)), "{problem}");
 }
 
