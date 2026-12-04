@@ -259,7 +259,7 @@
 
       // 选要标记哪个地址
       var options = [{ value: '', label: '不标记地址' }];
-      PB.watch.items.forEach(function (item) { options.push({ value: item.address, label: '标记: ' + (item.label || PB.names.get(item.address.toLowerCase()) || fmt.short(item.address)) }); });
+      PB.watch.items.forEach(function (item) { options.push({ value: item.address, label: '标记: ' + (PB.nameOf(item.address) || fmt.short(item.address)) }); });
       if (data.overlay && !PB.watch.has(data.overlay)) options.push({ value: data.overlay, label: '标记: ' + (PB.nameOf(data.overlay) || fmt.short(data.overlay)) });
       var picker = ui.select(options, data.overlay || '', function (value) { PB.go(value ? '/rounds/' + value : '/rounds'); }, '在地图上标记一个地址');
       root.appendChild(h('div', { class: 'page-head' },
@@ -352,7 +352,7 @@
       if (state.quick === 'lose' && !(item.pnl < 0)) return false;
       if (state.quick === 'up' && item.side !== 0) return false;
       if (state.quick === 'down' && item.side !== 1) return false;
-      if (query && item.address.toLowerCase().indexOf(query) < 0 && PB.nameOf(item.address).toLowerCase().indexOf(query) < 0) return false;
+      if (query && item.address.toLowerCase().indexOf(query) < 0 && PB.nameText(item.address).indexOf(query) < 0) return false;
       return true;
     });
     var column = columns.filter(function (item) { return item.key === state.sort; })[0] || columns[0];
@@ -489,7 +489,7 @@
         }) : ui.empty('观察列表里的地址这一轮都没有参与'))));
 
       var holder = h('div');
-      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或标签', value: roundState.query, 'aria-label': '搜索地址', style: { width: '220px' } });
+      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址', style: { width: '220px' } });
       search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries); }, 180));
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' },

@@ -267,7 +267,7 @@
       if (state.filter === 'won' && !(item.edge > 0)) return false;
       if (state.filter === 'lost' && !(item.edge < 0)) return false;
       if (!query) return true;
-      return item.address.toLowerCase().indexOf(query) >= 0 || (PB.nameOf(item.address) || '').toLowerCase().indexOf(query) >= 0;
+      return item.address.toLowerCase().indexOf(query) >= 0 || PB.nameText(item.address).indexOf(query) >= 0;
     });
     function value(item) {
       if (state.sort === 'share') return item.usd;
@@ -283,7 +283,7 @@
     function money(micro) { return (micro / PB.MICRO).toFixed(2); }
     function flag(address) { var value = PB.flagOf(address); return value === 1 ? '是' : value === 0 ? '否' : value === 2 ? '未找到' : '未知'; }
     PB.csv('对手方-' + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
-      ['对手方地址', '昵称或标签', 'API用户', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
+      ['对手方地址', '昵称或备注名', 'API用户', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
       rows.map(function (item) {
         return [item.address, PB.nameOf(item.address) || '', flag(item.address), money(item.usd), total ? (item.usd / total * 100).toFixed(2) + '%' : '',
           item.fills, item.rounds, money(item.taker), money(item.maker), money(item.buy), money(item.sell), money(item.shares), money(item.edge), item.last];
@@ -350,7 +350,7 @@
       rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。')));
 
     var table = h('div');
-    var search = h('input', { class: 'input', type: 'search', placeholder: '筛选地址、昵称或标签', value: state.query, 'aria-label': '筛选对手方', style: { width: '210px' } });
+    var search = h('input', { class: 'input', type: 'search', placeholder: '筛选地址、昵称或备注名', value: state.query, 'aria-label': '筛选对手方', style: { width: '210px' } });
     search.addEventListener('input', PB.debounce(function () { state.query = search.value; state.page = 1; drawTable(table, current, merged, range, ctx); }, 180));
     var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部对手导出成 CSV' }, '导出 CSV');
     exportButton.addEventListener('click', function () { exportCsv(current, merged, listRows(merged), range); });

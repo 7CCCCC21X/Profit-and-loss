@@ -39,6 +39,7 @@ fn snapshot_is_one_self_contained_page() {
     let board = Board::offline("snapshot-page");
     let now = board.bench.clock.get();
     board.app.watchlist.replace(&json!([{"address": STRANGER, "label": "关注但没成交", "note": "备注"}])).unwrap();
+    board.app.remarks.change(&json!({OTHER: "起了名字没观察的", OTHER2: "榜上没有的也带上"})).unwrap();
     board.bench.cache.save_names(&[(ME, "阿猫"), (STRANGER, "路人")], now).unwrap();
     let reply = board.get("/api/snapshot?end=2026-12-03&days=2");
     assert_eq!(reply.status, 200);
@@ -68,6 +69,8 @@ fn snapshot_is_one_self_contained_page() {
     assert_eq!(data["detailAddresses"], sorted_lower(&[ME, OTHER, STRANGER]));
     assert_eq!(data["names"], json!({ME.to_lowercase(): "阿猫"})); // 只带榜上有的地址的昵称
     assert_eq!(data["watchlist"][0]["label"], "关注但没成交");
+    // 备注名整份带上(在快照里也能看、能改, 改的只存在打开它的浏览器里); 起了名字的地址不因此多带明细
+    assert_eq!(data["remarks"], json!({OTHER.to_lowercase(): "起了名字没观察的", OTHER2.to_lowercase(): "榜上没有的也带上"}));
     assert_eq!(data["flags"], json!({}));
 }
 
@@ -90,11 +93,12 @@ fn snapshot_options() {
     let board = Board::offline("snapshot-options");
     let app = &board.app;
     app.watchlist.replace(&json!([{"address": STRANGER, "label": "私人备注"}])).unwrap();
+    app.remarks.change(&json!({ME: "私人起的名字"})).unwrap();
     let page = app.snapshot(&[day()], 0, false).unwrap();
     let data = data_of(&page);
-    assert_eq!(pick(&data, &["watchlist", "detailAddresses"]), json!([[], []]));
+    assert_eq!(pick(&data, &["watchlist", "detailAddresses", "remarks"]), json!([[], [], {}]));
     assert_eq!(unpack(&data["details"]), json!({"2026-12-03": {}}));
-    assert!(!page.contains("私人备注"));
+    assert!(!page.contains("私人备注") && !page.contains("私人起的名字"));
 
     for index in 2..8 {
         // 六个地址各赚各的, 只要两头各一个的明细。地址和份数是现算出来的, Trade 只收写死的字面量, 所以这一笔自己拼
@@ -119,11 +123,13 @@ fn text_from_the_platform_cannot_break_out_of_the_page() {
     let evil = "</script><script>alert(1)</script><!--";
     board.bench.cache.save_names(&[(ME, evil)], board.bench.clock.get()).unwrap();
     board.app.watchlist.replace(&json!([{"address": ME, "label": "</script><img src=x>", "note": evil}])).unwrap();
+    board.app.remarks.change(&json!({OTHER: evil})).unwrap();
     let page = board.app.snapshot(&[day()], 20, true).unwrap();
     let blob = embedded(&page);
     assert!(!blob.contains('<')); // 数据里的尖括号全部转义了
     assert_eq!(data_of(&page)["names"][ME.to_lowercase()], evil);
-    assert_eq!(page.matches("alert(1)").count(), 2); // 昵称和备注各一次, 都在数据里、都转义过
+    assert_eq!(data_of(&page)["remarks"][OTHER.to_lowercase()], evil);
+    assert_eq!(page.matches("alert(1)").count(), 3); // 昵称、备注、备注名各一次, 都在数据里、都转义过
     assert!(!page.contains("<script>alert(1)"));
     assert!(!page.contains("<img src=x>"));
 }

@@ -53,6 +53,9 @@
       // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
       watchlist: function () { return request('/api/watchlist'); },
       saveWatchlist: function (items, base) { return post('/api/watchlist', base == null ? { items: items } : { items: items, base: base }); },
+      // 备注名: { names: {小写地址: 名字} }。存的时候只发改了的那几个({地址: 名字}, 空的名字 = 不要了), 看板交回整份
+      remarks: function () { return request('/api/remarks'); },
+      saveRemarks: function (changes) { return post('/api/remarks', { set: changes }); },
       sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
       live: function () { return request('/api/live'); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -72,7 +75,7 @@
       saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); },
       // 退出登录(设了访问密码才有): 让这个浏览器不再带着登录的 Cookie
       logout: function () { return post('/api/logout', {}); },
-      // 离线快照: 到 end 为止的 days 天打成一个网页文件; withWatch: 带不带观察列表、标签和备注。拿到的是文件内容
+      // 离线快照: 到 end 为止的 days 天打成一个网页文件; withWatch: 带不带观察列表、备注名和备注。拿到的是文件内容
       snapshot: function (end, days, withWatch) {
         return fetch('/api/snapshot?end=' + end + '&days=' + days + '&watchlist=' + (withWatch ? 1 : 0)).then(function (response) {
           needLogin(response);
@@ -144,6 +147,14 @@
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },
       saveWatchlist: function (items) { PB.store.set('snapshot-watch.' + (blob.meta.generatedAt || 0), items); return ok({ items: items, revision: null }); },
+      // 备注名也一样: 快照里带的那一份打底, 改动只存在这个浏览器里
+      remarks: function () { return ok({ names: PB.store.get('snapshot-remarks.' + (blob.meta.generatedAt || 0), blob.remarks || {}) }); },
+      saveRemarks: function (changes) {
+        var key = 'snapshot-remarks.' + (blob.meta.generatedAt || 0);
+        var names = applyNames(Object.assign({}, PB.store.get(key, blob.remarks || {})), changes);
+        PB.store.set(key, names);
+        return ok({ names: names });
+      },
       sync: function () { return Promise.reject(new Error('快照是离线文件, 不能拉取数据')); },
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
       book: function () { return ok({ enabled: false, book: null }); },
@@ -189,7 +200,7 @@
     var element = document.getElementById('snapshot-data');
     PB.source = element ? snapshotSource(JSON.parse(element.textContent)) : httpSource();
     var flags = PB.source.flags().catch(function () { return null; });     // 取不到标记不影响别的
-    return Promise.all([PB.source.meta(), PB.source.status(), PB.source.names(), PB.source.watchlist(), flags]).then(function (parts) {
+    return Promise.all([PB.source.meta(), PB.source.status(), PB.source.names(), PB.source.watchlist(), flags, PB.source.remarks()]).then(function (parts) {
       PB.meta = parts[0];
       data.loadFlags(parts[4]);
       PB.R = indexOf(PB.meta.fields);
@@ -200,6 +211,7 @@
       applyStatus(parts[1]);
       Object.keys(parts[2] || {}).forEach(function (key) { PB.names.set(key.toLowerCase(), parts[2][key]); });
       PB.watch.load((parts[3] || {}).items || [], (parts[3] || {}).revision);
+      PB.remarks.load((parts[5] || {}).names);
     });
   };
 
@@ -718,11 +730,128 @@
       }).catch(function () { /* 查不到昵称不影响使用 */ });
     }
   };
-  // 显示用的名字: 自己起的标签优先, 其次是平台昵称
+  // 显示用的名字: 自己起的名字(备注名, 或者观察列表里旧版本留下的标签)优先, 其次是平台昵称
   PB.nameOf = function (address) {
-    var item = PB.watch.get(address);
-    if (item && item.label) return item.label;
-    return PB.names.get(address.toLowerCase()) || '';
+    return PB.remarkOf(address) || PB.names.get(address.toLowerCase()) || '';
+  };
+  // 自己起的名字(不算平台昵称): 备注名; 没有的话是观察列表里旧版本留下的标签。改名字的输入框里填的就是它
+  PB.remarkOf = function (address) {
+    var remark = PB.remarks.get(address), item = remark ? null : PB.watch.get(address);
+    return remark || (item && item.label) || '';
+  };
+  // 搜索框用: 自己起的名字和平台昵称都能搜到(小写; 两样之间隔一个换行, 搜的字不会跨过去)
+  PB.nameText = function (address) {
+    return (PB.remarkOf(address) + '\n' + (PB.names.get(address.toLowerCase()) || '')).toLowerCase();
+  };
+  // 改一个地址的名字(各处改名字都走这里): 改的是备注名, 不会因此加入观察列表。
+  // 留空 = 不要名字了: 观察列表里旧版本留下的标签也一起清掉, 免得它又显示出来。
+  // 返回保存的 Promise: 都存上了是 true; 有没存上的是 false(没存上的那边会说原因); 本来就是这样、不用改是 null
+  PB.rename = function (address, name) {
+    name = tidyName(name);
+    var item = PB.watch.get(address), jobs = [PB.remarks.set(address, name)];
+    if (!name && item && item.label) jobs.push(PB.watch.update(address, { label: '' }));
+    return Promise.all(jobs).then(function (results) {
+      return results.indexOf(false) >= 0 ? false : results.indexOf(true) >= 0 ? true : null;
+    });
+  };
+  // 这个地址在 Predict 网站上的主页: 知道平台昵称的用昵称(网站上的个人主页就是这样的网址), 不知道的用地址
+  PB.profileUrl = function (address) {
+    var nick = PB.names.get(String(address).toLowerCase());
+    return 'https://predict.fun/zh-cn/portfolio/' + encodeURIComponent(nick || address);
+  };
+
+  // ---------- 备注名 ----------
+  // 名字的整理和看板一样: 两头的空白去掉、中间连着的空白并成一个空格, 最多 40 个字(按字符数, 一个表情也算一个)
+  var SPACES = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\u001c-\u001f]+/;
+  function tidyName(text) {
+    var words = String(text == null ? '' : text).split(SPACES).filter(Boolean).join(' ');
+    return Array.from(words).slice(0, 40).join('');
+  }
+  data.tidyName = tidyName;
+  // 把 {小写地址: 名字} 的改动套到 names 上: 空的名字 = 删掉
+  function applyNames(names, changes) {
+    Object.keys(changes || {}).forEach(function (key) {
+      var name = tidyName(changes[key]);
+      key = key.toLowerCase();
+      if (!PB.isAddress(key)) return;
+      if (name) names[key] = name; else delete names[key];
+    });
+    return names;
+  }
+
+  // 自己给地址起的名字, 和观察列表分开存: 起了名字不用加入观察列表, 能给很多地址起名字。
+  // 改动先显示出来, 排队保存, 一次只发一个请求; 发的是"这几个地址改成什么"(空的名字 = 不要了), 不是整份:
+  // 两个页面各改各的地址互不覆盖, 改同一个地址的后存的算数。看板每次交回存好以后的整份, 页面换成那一份
+  // (顺便看到别的页面刚改的)。没存上(断网、登录失效、磁盘满了): 还没存上的改动都作废, 回到看板上的那一份, 并说一声。
+  // 每一步改动返回一个 Promise: 存上了是 true; 没存上是 false; 本来就是这样、不用改是 null。
+  PB.remarks = {
+    confirmed: {},      // 看板确认过的: 小写地址 -> 名字
+    shown: {},          // 显示用的: confirmed 依次套上还没存上的改动
+    ops: [],            // 还没存上的改动: [{ changes: {小写地址: 名字}, done }]
+    saving: false,
+    load: function (names) {
+      this.confirmed = applyNames({}, names);
+      this.show();
+    },
+    show: function () {
+      var shown = Object.assign({}, this.confirmed);
+      this.ops.forEach(function (op) { applyNames(shown, op.changes); });
+      this.shown = shown;
+    },
+    get: function (address) {
+      var key = String(address || '').toLowerCase();
+      return Object.prototype.hasOwnProperty.call(this.shown, key) ? this.shown[key] : '';
+    },
+    // 每一个起了名字的地址: fn(名字, 小写地址)
+    each: function (fn) {
+      var shown = this.shown;
+      Object.keys(shown).forEach(function (key) { fn(shown[key], key); });
+    },
+    set: function (address, name) {
+      var changes = {};
+      changes[String(address || '').toLowerCase()] = name;
+      return this.change(changes);
+    },
+    // 一次改好几个: {地址: 名字}
+    change: function (changes) {
+      var self = this, wanted = {}, any = false;
+      Object.keys(changes || {}).forEach(function (address) {
+        var key = address.toLowerCase(), name = tidyName(changes[address]);
+        if (!PB.isAddress(key) || self.get(key) === name) return;
+        wanted[key] = name;
+        any = true;
+      });
+      if (!any) return Promise.resolve(null);
+      var op = { changes: wanted, done: null };
+      var promise = new Promise(function (resolve) { op.done = resolve; });
+      this.ops.push(op);
+      this.show();
+      PB.emit('names');
+      this.flush();
+      return promise;
+    },
+    flush: function () {
+      var self = this;
+      if (this.saving || !this.ops.length) return;
+      this.saving = true;
+      var sending = this.ops.slice(), changes = {};
+      sending.forEach(function (op) { Object.assign(changes, op.changes); });
+      PB.source.saveRemarks(changes).then(function (saved) {
+        self.ops = self.ops.slice(sending.length);
+        self.load(saved && saved.names);
+        sending.forEach(function (op) { op.done(true); });
+      }, function (error) {
+        var dropped = self.ops;
+        self.ops = [];
+        self.show();
+        PB.toast('备注名没保存上, 已经恢复成保存前的样子: ' + (error && error.message || '原因不明'), 'bad');
+        dropped.forEach(function (op) { op.done(false); });
+      }).then(function () {
+        self.saving = false;
+        PB.emit('names');
+        self.flush();
+      });
+    }
   };
 
   // ---------- 观察列表 ----------

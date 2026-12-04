@@ -1,6 +1,6 @@
 //! `predict web`: 按命令行参数把看板搭起来, 然后启动服务(或者导出一份离线快照)。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
 use jiff::civil::Date;
@@ -18,6 +18,7 @@ use super::assets::Assets;
 use super::engine::Engine;
 use super::http::{Listening, Refusal, Server, NO_PASSWORD_ENV, PASSWORD_ENV};
 use super::lab::Lab;
+use super::remarks::Remarks;
 use super::watch::Watchlist;
 use super::{system_clock, Clock, Fail, Log, SharedApi};
 
@@ -33,6 +34,8 @@ pub struct Options {
     pub series: String,
     pub cache_dir: PathBuf,
     pub watchlist: PathBuf,
+    /// 备注名保存在哪个文件; 没给就和观察列表放在同一个目录, 叫 remarks.json
+    pub remarks: Option<PathBuf>,
     pub offline: bool,
     pub no_api_check: bool,
     /// 自动补拉今天往前几天; 0 只拉今天, -1 不自动拉
@@ -50,7 +53,7 @@ pub struct Options {
     pub days: i64,
     /// 配合 export: 每天盈亏最多的前后各多少个地址带逐轮明细
     pub detail_top: i64,
-    /// 配合 export: 快照里不带观察列表和备注
+    /// 配合 export: 快照里不带观察列表、备注名和备注
     pub no_watchlist: bool,
     pub api_key: Option<String>,
     pub testnet: bool,
@@ -77,6 +80,7 @@ impl Default for Options {
             series: api::DEFAULT_SERIES.into(),
             cache_dir: PathBuf::from("cache"),
             watchlist: PathBuf::from("watchlist.json"),
+            remarks: None,
             offline: false,
             no_api_check: false,
             backfill: 1,
@@ -109,10 +113,29 @@ impl Options {
         }
     }
 
+    /// 备注名文件: 给了 --remarks 就用它, 没给就和观察列表放在同一个目录, 叫 remarks.json。
+    pub fn remarks_path(&self) -> PathBuf {
+        self.remarks.clone().unwrap_or_else(|| self.watchlist.with_file_name(REMARKS_FILE))
+    }
+
     /// 能不能录订单簿: 离线模式、导出快照时不录; 主网没有 API Key 也录不了。
     fn can_record(&self) -> bool {
         let filled = |text: &Option<String>| text.as_deref().is_some_and(|text| !text.is_empty());
         !self.offline && self.export.is_none() && (filled(&self.api_key) || self.testnet || filled(&self.base_url))
+    }
+}
+
+/// 没给 --remarks 时备注名文件的名字(放在观察列表旁边)
+pub const REMARKS_FILE: &str = "remarks.json";
+
+/// 两个路径是不是同一个文件(还不存在的文件按写法比)。
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => match (std::path::absolute(a), std::path::absolute(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        },
     }
 }
 
@@ -196,6 +219,17 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
     let rebate_rate = Dec::from(rebate_bps.max(0)) / Dec::from(10000);
     let engine = Arc::new(Engine::new(cache, series, zone.clone(), interval, offset, now));
     let watchlist = Watchlist::open(Some(&options.watchlist)).map_err(Error::usage)?;
+    let remarks_path = options.remarks_path();
+    if same_file(&remarks_path, &options.watchlist) {
+        return Err(Error::usage(format!("备注名和观察列表不能存在同一个文件里({}), 用 --remarks 给备注名换一个文件", remarks_path.display())));
+    }
+    let remarks = Remarks::open(Some(&remarks_path)).map_err(Error::usage)?;
+    // 头一回用有备注名的版本: 观察列表里旧的标签抄成备注名(以后在哪里改名字, 改的都是备注名)
+    match remarks.adopt(&watchlist.get()) {
+        Ok(0) => {}
+        Ok(count) => log(&format!("观察列表里的 {count} 个标签已经抄成备注名, 存在 {}", remarks_path.display())),
+        Err(err) => log(&format!("[注意] 观察列表里的标签抄成了备注名, 但没能存下来({err}); 这次照样显示, 下次启动再抄一遍")),
+    }
     // 订单簿录制和策略分析: 和看板用同一个数据目录、同一个时区
     let common = Common {
         series: series.to_string(),
@@ -214,6 +248,7 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
     Ok(App::new(Parts {
         engine,
         watchlist,
+        remarks,
         api,
         rebate_rate,
         workers,

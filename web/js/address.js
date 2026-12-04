@@ -87,25 +87,23 @@
     return out;
   }
 
-  // ---------- 备注 ----------
+  // ---------- 备注(观察列表里的) ----------
+  // 备注跟着观察列表走: 还没观察的地址, 写了备注就顺便加进观察列表。名字(备注名)另外改, 见 ui.renameDialog
   function editNote(address) {
-    var item = PB.watch.get(address) || { label: '', note: '' };
-    var label = h('input', { class: 'input', maxlength: 40, value: item.label || '', placeholder: '比如: 做市商 A、尾盘狙击手' });
+    var item = PB.watch.get(address) || { note: '' };
     var note = h('textarea', { class: 'input', rows: 4, maxlength: 200, placeholder: '观察到的打法、为什么关注它…' });
     note.value = item.note || '';
     var save = h('button', { class: 'btn primary', type: 'button' }, PB.watch.has(address) ? '保存' : '加入观察列表');
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     cancel.addEventListener('click', ui.closeModal);
     save.addEventListener('click', function () {
-      var done = PB.watch.has(address)
-        ? PB.watch.update(address, { label: label.value.trim(), note: note.value.trim() })
-        : PB.watch.add(address, label.value.trim(), note.value.trim());
+      if (PB.watch.has(address)) PB.watch.update(address, { note: note.value.trim() });
+      else PB.watch.add(address, '', note.value.trim());
       ui.closeModal();
-      Promise.resolve(done).then(function () { PB.emit('names'); });
     });
-    ui.modal('标签和备注', h('div', null,
-      ui.formRow('标签(显示在地址旁边, 最多 40 个字)', label),
-      ui.formRow('备注(最多 200 个字)', note)), [cancel, save]);
+    ui.modal('观察备注', h('div', null,
+      ui.formRow('备注(最多 200 个字)', note),
+      PB.watch.has(address) ? null : h('p', { class: 'note' }, '备注存在观察列表里: 保存时会把这个地址加进观察列表。')), [cancel, save]);
   }
 
   // ---------- 各块内容 ----------
@@ -113,14 +111,17 @@
     var name = PB.nameOf(address), item = PB.watch.get(address), platform = PB.names.get(address.toLowerCase());
     var copy = h('button', { class: 'btn small', type: 'button', title: '复制地址' }, '复制');
     copy.addEventListener('click', function () { PB.copy(address); });
-    var edit = h('button', { class: 'btn small', type: 'button' }, item ? '编辑标签和备注' : '加标签并观察');
+    var rename = h('button', { class: 'btn small', type: 'button', title: '给这个地址起个名字, 显示在各处的地址旁边; 不会加入观察列表' }, PB.remarkOf(address) ? '改备注名' : '起备注名');
+    rename.addEventListener('click', function () { ui.renameDialog(address); });
+    var edit = h('button', { class: 'btn small', type: 'button' }, item ? '编辑备注' : '写备注并观察');
     edit.addEventListener('click', function () { editNote(address); });
     return h('div', { class: 'page-head' },
       h('div', null,
         h('h1', null, name || fmt.short(address)),
         h('div', { class: 'addr-row', style: { 'margin-top': '4px', 'flex-wrap': 'wrap' } },
           ui.star(address),
-          h('span', { class: 'addr plain' }, h('span', { class: 'hex' }, address)), ui.apiTag(address, !PB.meta.snapshot || PB.flagOf(address) != null), copy, edit,
+          h('span', { class: 'addr plain' }, h('span', { class: 'hex' }, address)), ui.apiTag(address, !PB.meta.snapshot || PB.flagOf(address) != null), copy,
+          ui.profileLink(address, { class: 'btn small' }), rename, edit,
           platform && platform !== name ? h('span', { class: 'chip' }, '平台昵称: ' + platform) : null),
         item && item.note ? h('p', { class: 'sub', style: { 'margin-top': '6px', 'max-width': '720px' } }, '备注: ' + item.note) : null),
       h('div', { class: 'addr-row' },

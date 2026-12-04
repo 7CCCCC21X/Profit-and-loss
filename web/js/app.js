@@ -91,7 +91,7 @@
   function buildShell() {
     var app = PB.clear(document.getElementById('app'));
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: '粘贴地址, 或搜昵称 / 标签  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
     function isDark() {
@@ -246,9 +246,13 @@
       }
       if (PB.isAddress(text)) push(text, '打开这个地址');
       PB.watch.items.forEach(function (item) {
-        if (item.address.toLowerCase().indexOf(lower) >= 0 || (item.label || '').toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
+        if (item.address.toLowerCase().indexOf(lower) >= 0 || PB.remarkOf(item.address).toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
       });
       var range = PB.currentRange;
+      // 起了备注名的(不一定在观察列表里): 按名字找; 榜上有的用榜上的写法
+      PB.remarks.each(function (name, key) {
+        if (picks.length < 8 && name.toLowerCase().indexOf(lower) >= 0) push(range && range.index.has(key) ? range.index.get(key)[0] : key, '备注名');
+      });
       if (range && picks.length < 8) {
         if (lower.length >= 2) {
           PB.names.forEach(function (name, key) {
@@ -265,7 +269,7 @@
       if (!picks.length) list.appendChild(h('div', { class: 'empty' }, '没找到。可以直接粘贴完整的 0x 地址。'));
       active = 0;
       picks.forEach(function (item, index) {
-        var row = h('button', { type: 'button', class: index === 0 ? 'active' : '', role: 'option' }, ui.address(item.address, { star: false, link: false }), h('span', { class: 'muted' }, item.why));
+        var row = h('button', { type: 'button', class: index === 0 ? 'active' : '', role: 'option' }, ui.address(item.address, { star: false, link: false, card: false }), h('span', { class: 'muted' }, item.why));
         row.addEventListener('mousedown', function (event) { event.preventDefault(); choose(item); });
         list.appendChild(row);
       });
@@ -350,7 +354,7 @@
       });
       panel.appendChild(h('div', { class: 'row' }, exportButton,
         h('span', { class: 'note' }, (current.days > 14 ? '最多 14 天: 导出到 ' + current.end + ' 为止的 14 天' : snapDays > 1 ? '当前这 ' + snapDays + ' 天' : current.end + ' 这一天') + ', 单个网页文件')));
-      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、标签和备注。要把文件发给别人的话, 先去掉这个勾' }, keepWatch, '带上我的观察列表、标签和备注'));
+      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、备注名和备注。要把文件发给别人的话, 先去掉这个勾' }, keepWatch, '带上我的观察列表、备注名和备注'));
     }
     if (PB.meta.login) {      // 设了访问密码才有
       panel.appendChild(h('h3', null, '登录'));
@@ -460,12 +464,14 @@
     var view = PB.views[route.view] || PB.views.board, token = ++renderToken, ctx = context();
     PB.tip.hide();
     ui.closePopover();
+    ui.hideCard();
     if (options.top) ui.closeModal();        // 换页了: 之前开着的浮层不再对应当前页面
     drawNav();
     drawRangebar();
     document.title = (view.title ? view.title + ' · ' : '') + 'BTC 5 分钟盈亏看板';
     nodes.view.classList.add('is-loading');
     pendingRefresh = false;
+    namesLater = false;
     Promise.resolve().then(function () { return view.load(ctx); }).then(function (data) {
       if (token !== renderToken) return;
       current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg };
@@ -497,10 +503,14 @@
     var dates = PB.dates.list(endDate(), view.singleDay ? 1 : span.days);
     if (changed.some(function (date) { return dates.indexOf(date) >= 0; })) softRefresh();
   });
+  // 名字变了(查到了昵称、改了备注名): 原样重画; 正在输入时等焦点离开输入框再画
+  var namesLater = false;
   PB.on('names', PB.debounce(function () {
     var view = PB.views[route.view];
     if (view && view.ownsRefresh) return;        // 这个视图自己会更新
-    if (!typing()) redraw();
+    if (typing()) { namesLater = true; return; }
+    namesLater = false;
+    redraw();
   }, 400));
   // 查到了新的 API 用户标记: 把"API"补到地址后面。标记是一个个陆续查到的, 所以隔一会儿才重画一次
   PB.on('flags', PB.throttle(function () {
@@ -520,7 +530,10 @@
     if (route.view !== 'watch') return;
     setTimeout(function () { if (route.view === 'watch') softRefresh(); }, 60);
   });
-  document.addEventListener('focusout', function () { if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300); });
+  document.addEventListener('focusout', function () {
+    if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300);
+    else if (namesLater) setTimeout(function () { if (namesLater && !typing()) { namesLater = false; redraw(); } }, 300);
+  });
 
   // ---------- 定时: 数据状态、实时数据 ----------
   var statusTimer = null, liveTimer = null, liveBusy = false, seenFills = { start: 0, seq: -1 };

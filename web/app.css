@@ -414,6 +414,19 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .popover label:hover { background: var(--surface-2); }
 .popover .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px; }
 .anchor { position: relative; display: inline-block; }
+/* 鼠标停在地址上弹出的小卡片: 完整地址、Predict 主页、备注名、复制 */
+.addr-card {
+  position: fixed; z-index: 60; width: max-content; min-width: 200px; max-width: min(360px, calc(100vw - 16px));
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); padding: 6px; font-size: 13px;
+}
+.addr-card .who { padding: 4px 8px 6px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+.addr-card .who b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.addr-card .who .also { color: var(--text-2); font-size: 12px; }
+.addr-card .who .full { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--text-2); word-break: break-all; }
+.addr-card .act { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); }
+.addr-card .act:hover, .addr-card .act:focus-visible { background: var(--surface-2); }
+.rename .note { margin-bottom: 8px; }
+.rename .note:last-child { margin-bottom: 0; }
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 120; display: grid; gap: 8px; max-width: min(380px, calc(100vw - 32px)); }
 .toast { background: var(--text); color: var(--surface); padding: 10px 14px; border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; }
 .toast.bad { background: var(--red); color: #fff; }

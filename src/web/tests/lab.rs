@@ -20,6 +20,7 @@ use crate::web::assets::Assets;
 use crate::web::http::{split_target, Exchange, Gate, Request, Site};
 use crate::web::lab::{book_request, BookRequest, Lab, Session, BOOK_JOBS, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use crate::web::routes::respond;
+use crate::web::remarks::Remarks;
 use crate::web::watch::Watchlist;
 use crate::web::{gunzip, Fail};
 
@@ -41,6 +42,7 @@ fn site(bench: &Bench, lab: Arc<Lab>) -> Site {
     let app = App::new(Parts {
         engine: bench.engine(),
         watchlist: Watchlist::open(None).unwrap(),
+        remarks: Remarks::open(None).unwrap(),
         api: None,
         rebate_rate: rate(),
         workers: 2,

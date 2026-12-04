@@ -50,14 +50,22 @@
     });
     return { items: items, bad: bad };
   }
-  // 一次加好几个; message(result) 是存上以后要说的话(没存上的话观察列表那边会说原因)
+  // 一次加好几个: 名字(label)存成备注名, 观察列表里只放地址和备注。
+  // message({ added, updated, named }) 是都存上以后要说的话(没存上的话那边会说原因)
   function addMany(found, message) {
-    var result = PB.watch.merge(found);
-    if (result) result.saved.then(function (saved) { if (saved || !(result.added || result.updated)) PB.toast(message(result)); });
+    var names = {}, changes = {};
+    found.forEach(function (entry) { if (entry.label) names[entry.address.toLowerCase()] = entry.label; });
+    var result = PB.watch.merge(found.map(function (entry) { return { address: entry.address, label: '', note: entry.note || '' }; }));
+    if (!result) return null;
+    Object.keys(names).forEach(function (key) { if (PB.data.tidyName(names[key]) !== PB.remarkOf(key)) changes[key] = names[key]; });
+    var named = Object.keys(changes).length;
+    Promise.all([result.saved, named ? PB.remarks.change(changes) : null]).then(function (saved) {
+      if ((saved[0] || !(result.added || result.updated)) && saved[1] !== false) PB.toast(message({ added: result.added, updated: result.updated, named: named }));
+    });
     return result;
   }
   function openImport() {
-    var area = h('textarea', { class: 'input', rows: 9, spellcheck: 'false', 'aria-label': '要导入的地址, 一行一个', placeholder: '0x1234…abcd, 标签, 备注\n0x5678…ef01\n\n也可以直接贴导出的 JSON' });
+    var area = h('textarea', { class: 'input', rows: 9, spellcheck: 'false', 'aria-label': '要导入的地址, 一行一个', placeholder: '0x1234…abcd, 备注名, 备注\n0x5678…ef01\n\n也可以直接贴导出的 JSON' });
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     var ok = h('button', { class: 'btn primary', type: 'button' }, '导入');
     cancel.addEventListener('click', ui.closeModal);
@@ -65,16 +73,19 @@
       var parsed = parseImport(area.value);
       if (!parsed.items.length) { PB.toast('没有找到地址', 'bad'); return; }
       var result = addMany(parsed.items, function (done) {
-        return '新增 ' + done.added + ' 个' + (done.updated ? ', 更新 ' + done.updated + ' 个' : '') + (parsed.bad ? ', 有 ' + parsed.bad + ' 行没认出来' : '');
+        return '新增 ' + done.added + ' 个' + (done.updated ? ', 更新了 ' + done.updated + ' 个的备注' : '') + (done.named ? ', 填了 ' + done.named + ' 个备注名' : '') +
+          (parsed.bad ? ', 有 ' + parsed.bad + ' 行没认出来' : '');
       });
       if (result) ui.closeModal();
     });
     ui.modal('批量导入', h('div', null,
-      h('p', { class: 'note', style: { 'margin-bottom': '8px' } }, '一行一个地址, 后面可以用逗号跟上标签和备注。已经在列表里的地址只更新标签和备注。'),
+      h('p', { class: 'note', style: { 'margin-bottom': '8px' } }, '一行一个地址, 后面可以用逗号跟上备注名和备注。已经在列表里的地址只更新填了的备注名和备注。'),
       area), [cancel, ok]);
   }
   function exportList() {
-    PB.download('watchlist.json', JSON.stringify({ items: PB.watch.items }, null, 2) + '\n', 'application/json;charset=utf-8');
+    // 名字(备注名)写在 label 里: 再导入、给旧版本的看板用, 都认得
+    var items = PB.watch.items.map(function (item) { return Object.assign({}, item, { label: PB.remarkOf(item.address) }); });
+    PB.download('watchlist.json', JSON.stringify({ items: items }, null, 2) + '\n', 'application/json;charset=utf-8');
   }
 
   // ---------- 这一轮的动向(实时) ----------
@@ -126,6 +137,13 @@
       input.addEventListener('keydown', function (event) { if (event.key === 'Enter') input.blur(); });
       return input;
     }
+    // 名字改的是备注名(和地址旁边的菜单、地址页上改的是同一个)
+    function nameEditor(entry) {
+      var input = h('input', { class: 'inline-edit', value: PB.remarkOf(entry.item.address), placeholder: '起个名字', maxlength: 40, 'aria-label': '备注名' });
+      input.addEventListener('change', function () { PB.rename(entry.item.address, input.value); });
+      input.addEventListener('keydown', function (event) { if (event.key === 'Enter') input.blur(); });
+      return input;
+    }
     var list = [
       { key: 'compare', title: '对比', align: 'center', cls: 'center', tip: '勾上的地址会画进上面的对比曲线(最多 ' + SLOTS.length + ' 个)', cell: function (entry) {
         var box = h('input', { type: 'checkbox', 'aria-label': '对比这个地址' });
@@ -135,7 +153,7 @@
         return box;
       } },
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) { return ui.address(entry.address); } },
-      { key: 'label', title: '标签', align: 'left', cls: 'left', cell: function (entry) { return editor(entry, 'label', '起个名字', 40); } },
+      { key: 'label', title: '备注名', align: 'left', cls: 'left', tip: '显示在地址旁边的名字。和地址菜单里、地址页上改的是同一个; 从观察列表移除以后名字还留着', cell: nameEditor },
       metric('pnl', '净盈亏', '所选日期内的净盈亏', function (r) { return r[R.pnl]; }, function (r) { return ui.pnl(r[R.pnl]); }),
       { key: 'rank', title: '排名', sort: true, tip: '在全部地址里按净盈亏排第几', value: function (entry) { return entry.rank == null ? null : -entry.rank; },
         cell: function (entry) { return entry.rank ? fmt.int(entry.rank) : h('span', { class: 'muted' }, '–'); } },
@@ -203,7 +221,7 @@
     undo.addEventListener('click', function () {
       PB.watch.restore(gone);
     });
-    return h('div', { class: 'banner' }, '已从观察列表移除 ' + (gone.length === 1 ? (gone[0].label || fmt.short(gone[0].address)) : gone.length + ' 个地址') + '(标签和备注一起删掉了)。', undo);
+    return h('div', { class: 'banner' }, '已从观察列表移除 ' + (gone.length === 1 ? (PB.nameOf(gone[0].address) || fmt.short(gone[0].address)) : gone.length + ' 个地址') + '(备注一起删掉了, 备注名还留着)。', undo);
   }
 
   PB.views.watch = {
@@ -242,14 +260,14 @@
       PB.currentRange = range;
 
       var input = h('input', { class: 'input', placeholder: '粘贴地址, 可以一次贴多个', 'aria-label': '要添加的地址', spellcheck: 'false', style: { width: '360px', 'max-width': '100%' } });
-      var label = h('input', { class: 'input', placeholder: '标签(可不填)', maxlength: 40, 'aria-label': '标签', style: { width: '160px' } });
+      var label = h('input', { class: 'input', placeholder: '备注名(可不填)', maxlength: 40, 'aria-label': '备注名', style: { width: '160px' } });
       var add = h('button', { class: 'btn primary', type: 'button' }, '添加');
       function submit() {
         var found = (input.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || []).map(function (address, position) {
           return { address: address, label: position === 0 ? label.value.trim() : '', note: '' };
         });
         if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad'); return; }
-        addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : '这些地址已经在列表里了'; });
+        addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : done.named ? '备注名改好了' : '这些地址已经在列表里了'; });
       }
       add.addEventListener('click', submit);
       [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
@@ -299,8 +317,7 @@
         var sign = state.dir === 'asc' ? 1 : -1, query = state.query.trim().toLowerCase();
         shown = rows.filter(function (entry) {
           if (!query) return true;
-          return entry.key.indexOf(query) >= 0 || (entry.item.label || '').toLowerCase().indexOf(query) >= 0 ||
-            (entry.item.note || '').toLowerCase().indexOf(query) >= 0 || PB.nameOf(entry.address).toLowerCase().indexOf(query) >= 0;
+          return entry.key.indexOf(query) >= 0 || PB.nameText(entry.item.address).indexOf(query) >= 0 || (entry.item.note || '').toLowerCase().indexOf(query) >= 0;
         });
         shown.sort(function (a, b) {
           var x = column.value(a), y = column.value(b);
@@ -317,16 +334,16 @@
           onRow: function (entry) { PB.go('/address/' + entry.address); }
         }) : ui.empty('列表里没有符合的地址'));
       }
-      var search = h('input', { class: 'input', type: 'search', placeholder: '在列表里找: 地址、标签、备注', value: state.query, 'aria-label': '在观察列表里搜索', style: { width: '260px' } });
+      var search = h('input', { class: 'input', type: 'search', placeholder: '在列表里找: 地址、名字、备注', value: state.query, 'aria-label': '在观察列表里搜索', style: { width: '260px' } });
       search.addEventListener('input', PB.debounce(function () { state.query = search.value; drawTable(); }, 180));
       var csv = h('button', { class: 'btn', type: 'button' }, '导出表格 CSV');
       csv.addEventListener('click', function () {
         var usd = function (value) { return (value / PB.MICRO).toFixed(6); }, ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
         PB.csv('predict-watch-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
-          ['地址', '标签', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比'],
+          ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比'],
           shown.map(function (entry) {
             var r = entry.row;
-            return [entry.address, entry.item.label, entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
+            return [entry.address, PB.remarkOf(entry.item.address), entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
               usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r))] : ['', '', '', '', '', '', '', '']);
           }));
       });

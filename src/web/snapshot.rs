@@ -74,7 +74,7 @@ fn rows_of(payload: &Value) -> &[Value] {
     payload["rows"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// `detail_top`: 每天盈亏最多的前后各多少个地址带逐轮明细; `with_watchlist`: 带不带观察列表和备注。
+/// `detail_top`: 每天盈亏最多的前后各多少个地址带逐轮明细; `with_watchlist`: 带不带观察列表、备注名和备注。
 pub fn build_snapshot(app: &App, days: &[Date], detail_top: usize, with_watchlist: bool) -> Out<String> {
     let engine = &app.engine;
     let mut days: Vec<Date> = days.to_vec();
@@ -84,6 +84,7 @@ pub fn build_snapshot(app: &App, days: &[Date], detail_top: usize, with_watchlis
         return Err(Fail::bad("至少要选一天"));
     }
     let watch_items = if with_watchlist { app.watchlist.get() } else { Vec::new() };
+    let remarks = if with_watchlist { app.remarks.get() } else { Default::default() };
 
     // 带逐轮明细的地址: 观察列表 + 每一天盈亏最多的几个 + 这几天合计盈亏最多的几个
     let mut chosen: IndexMap<String, String> = IndexMap::new();
@@ -171,6 +172,7 @@ pub fn build_snapshot(app: &App, days: &[Date], detail_top: usize, with_watchlis
         "names": names,
         "flags": flags,
         "watchlist": watch_items,
+        "remarks": remarks,
     });
     // 这一份数据有好几 MB(天数多了几十 MB): 下面每一步用完上一步的就放掉, 不同时留着好几份
     let blob = dumps(&data, Json::COMPACT);

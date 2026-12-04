@@ -104,7 +104,8 @@ impl Watchlist {
             }
         }
         if let Some(path) = &self.path {
-            write_file(path, &cleaned).map_err(|err| Fail::internal(format!("观察列表写不进 {}: {err}", path.display())))?;
+            let document = json!({ "items": &cleaned });
+            write_json(path, &document, "watchlist").map_err(|err| Fail::internal(format!("观察列表写不进 {}: {err}", path.display())))?;
         }
         *current = cleaned.clone();
         let revision = revision(&cleaned);
@@ -136,16 +137,17 @@ pub fn revision(items: &[Value]) -> String {
     digest.as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// 先写临时文件再改名, 中途断电也不会留下半个文件。
-fn write_file(path: &Path, items: &[Value]) -> std::io::Result<()> {
+/// 把一份 JSON 写进文件: 先写临时文件(`.{stem}-进程号-序号.tmp`, 只有自己能读)再改名, 中途断电也不会留下半个文件。
+/// 观察列表和备注名都用它。
+pub(super) fn write_json(path: &Path, document: &Value, stem: &str) -> std::io::Result<()> {
     let absolute = std::path::absolute(path)?;
     let folder = absolute.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&folder)?;
-    let text = dumps(&json!({ "items": items }), Json::PRETTY) + "\n";
+    let text = dumps(document, Json::PRETTY) + "\n";
     let mut last = None;
     for _ in 0..100 {
         let serial = TEMPORARY.fetch_add(1, Ordering::Relaxed);
-        let temporary = folder.join(format!(".watchlist-{}-{serial}.tmp", std::process::id()));
+        let temporary = folder.join(format!(".{stem}-{}-{serial}.tmp", std::process::id()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

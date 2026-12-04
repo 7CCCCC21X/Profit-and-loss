@@ -22,6 +22,7 @@ pub mod http;
 pub mod lab;
 pub mod live;
 pub mod orderbook;
+pub mod remarks;
 pub mod routes;
 pub mod run;
 pub mod snapshot;
@@ -60,6 +61,8 @@ pub const LIVE_CATCH_UNTIL: i64 = 24;
 pub const MAX_ADDRESSES: usize = 60;
 /// 观察列表最多多少个地址
 pub const MAX_WATCH: usize = 300;
+/// 最多给多少个地址起备注名
+pub const MAX_REMARKS: usize = 5000;
 /// 请求体上限
 pub const MAX_BODY: usize = 256 * 1024;
 /// 实时成交里, 单笔金额达到多少 USDT 算大单

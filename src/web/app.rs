@@ -18,6 +18,7 @@ use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
 use super::sync::{Settings, Syncer};
+use super::remarks::Remarks;
 use super::versus::Versus;
 use super::watch::Watchlist;
 use super::{
@@ -29,6 +30,8 @@ use super::{
 pub struct Parts {
     pub engine: Arc<Engine>,
     pub watchlist: Watchlist,
+    /// 备注名(和观察列表分开存)
+    pub remarks: Remarks,
     /// 接口客户端; `None` 表示离线(或者没有 API Key): 只看缓存
     pub api: Option<SharedApi>,
     pub rebate_rate: Dec,
@@ -51,6 +54,7 @@ pub struct App {
     pub engine: Arc<Engine>,
     pub lab: Arc<Lab>,
     pub watchlist: Watchlist,
+    pub remarks: Remarks,
     pub api: Option<SharedApi>,
     pub rebate_rate: Dec,
     pub workers: usize,
@@ -70,7 +74,7 @@ pub struct App {
 
 impl App {
     pub fn new(parts: Parts) -> App {
-        let Parts { engine, watchlist, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab } = parts;
+        let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab } = parts;
         let syncer = api.as_ref().map(|api| {
             let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
             Arc::new(Syncer::new(engine.clone(), api.clone(), settings, log.clone()))
@@ -90,6 +94,7 @@ impl App {
             engine,
             lab,
             watchlist,
+            remarks,
             api,
             rebate_rate,
             workers,

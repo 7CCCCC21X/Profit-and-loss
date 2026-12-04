@@ -240,6 +240,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let (items, revision) = app.watchlist.current();
             json!({"items": items, "revision": revision})
         }
+        "remarks" => json!({"names": app.remarks.get()}),
         "live" => app.live_view()?,
         "book" => app.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
         "versus" => {
@@ -268,7 +269,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if !(1..=14).contains(&count) {
                 return Err(Fail::bad("快照最多包含 14 天"));
             }
-            // 默认带着观察列表、标签和备注; 要把文件发给别人的, 页面上可以勾掉(watchlist=0)
+            // 默认带着观察列表、备注名和备注; 要把文件发给别人的, 页面上可以勾掉(watchlist=0)
             let with_watchlist = match given(query, "watchlist") {
                 "" | "1" => true,
                 "0" => false,
@@ -294,7 +295,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
     let app = &site.app;
-    if !matches!(name, "names" | "watchlist" | "sync" | "flags") && !(name == "logout" && site.gate.locked()) {
+    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags") && !(name == "logout" && site.gate.locked()) {
         return Err(Fail::not_found("没有这个接口"));
     }
     let body = exchange.read_json(&site.gate)?;
@@ -328,6 +329,13 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
                     return Ok(Reply::new(409, dumps(&body, Json::COMPACT).into_bytes(), JSON_TYPE));
                 }
             }
+        }
+        // 改几个地址的备注名: {"set": {地址: 名字}}, 空的名字表示不要了; 交回改完的整份
+        "remarks" => {
+            let Some(changes) = body.as_object().and_then(|fields| fields.get("set")) else {
+                return Err(Fail::bad("请求体应当是 {\"set\": {地址: 名字}} 的样子"));
+            };
+            json!({"names": app.remarks.change(changes)?})
         }
         "sync" => json!({"job": app.sync(parse_iso_day_value(field("date"))?)?}),
         // addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果

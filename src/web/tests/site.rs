@@ -19,6 +19,7 @@ use crate::web::app::{App, Parts};
 use crate::web::assets::Assets;
 use crate::web::http::{public_origin, Gate, Listening, Patience, Server, Site};
 use crate::web::lab::Lab;
+use crate::web::remarks::Remarks;
 use crate::web::watch::Watchlist;
 use crate::web::{Log, SharedApi};
 
@@ -457,6 +458,7 @@ pub fn parts(bench: &Bench, watchlist: Watchlist, api: Option<Arc<FakeApi>>, gra
     Parts {
         engine: bench.engine(),
         watchlist,
+        remarks: Remarks::open(None).unwrap(),
         api: api.map(|api| api as SharedApi),
         rebate_rate: rate(),
         workers: 2,
@@ -491,7 +493,8 @@ impl Kit {
         let (graph, lines) = (FakeGraph::default(), Lines::default());
         let watch_path = bench.dir.0.join("watchlist.json");
         let watchlist = Watchlist::open(Some(&watch_path)).expect("观察列表应当打得开");
-        let parts = parts(&bench, watchlist, None, &graph, lines.log());
+        let mut parts = parts(&bench, watchlist, None, &graph, lines.log());
+        parts.remarks = Remarks::open(Some(&bench.dir.0.join("remarks.json"))).expect("备注名应当打得开");
         Kit { bench, parts, graph, lines, watch_path, api: None }
     }
 

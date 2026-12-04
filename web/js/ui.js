@@ -71,17 +71,115 @@
     return unknown;
   };
 
-  // 地址: 有标签/昵称时显示名字 + 缩写地址, 没有就只显示缩写地址; 是 API 用户的后面带一个"API"
+  // 地址: 有名字(备注名/昵称)时显示名字 + 缩写地址, 没有就只显示缩写地址; 是 API 用户的后面带一个"API"。
+  // 鼠标停在上面一会儿, 弹出地址卡片(见下面); options.card === false 时不弹(比如搜索框的下拉里), 改成提示完整地址
   ui.address = function (address, options) {
     options = options || {};
     var name = PB.nameOf(address);
-    var body = h('span', { class: 'addr' + (name ? '' : ' plain'), title: address },
+    var body = h('span', { class: 'addr' + (name ? '' : ' plain'), title: options.card === false ? address : null },
       name ? h('span', { class: 'name' }, name) : null,
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
+    if (options.card !== false) cardFor(link, address);
     return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link,
       options.tag === false ? null : ui.apiTag(address));
   };
+
+  // 去 predict.fun 上看这个地址的个人主页: 新标签页打开, 不告诉那边是从哪个网页点过去的
+  ui.profileLink = function (address, attrs) {
+    return h('a', Object.assign({ href: PB.profileUrl(address), target: '_blank', rel: 'noopener noreferrer',
+      title: '在新标签页打开它在 predict.fun 上的个人主页' }, attrs || {}), 'Predict 主页 ↗');
+  };
+
+  // 起备注名 / 改备注名: 显示在各处的地址旁边; 只存在这个看板里, 不会把地址加进观察列表。留空保存 = 不要名字了
+  ui.renameDialog = function (address) {
+    var current = PB.remarkOf(address), nick = PB.names.get(address.toLowerCase()) || '';
+    var input = h('input', { class: 'input', maxlength: 40, value: current, placeholder: '比如: 做市商 A、尾盘狙击手', spellcheck: 'false' });
+    var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+    var clear = current ? h('button', { class: 'btn', type: 'button' }, '清除名字') : null;
+    var save = h('button', { class: 'btn primary', type: 'button' }, '保存');
+    function finish(name) {
+      ui.closeModal();
+      PB.rename(address, name).then(function (saved) {
+        if (saved) PB.toast(PB.data.tidyName(name) ? '备注名已保存' : '备注名已清除');
+      });
+    }
+    cancel.addEventListener('click', ui.closeModal);
+    if (clear) clear.addEventListener('click', function () { finish(''); });
+    save.addEventListener('click', function () { finish(input.value); });
+    input.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); finish(input.value); } });
+    ui.modal(current ? '改备注名' : '起备注名', h('div', { class: 'rename' },
+      h('p', { class: 'note' }, h('span', { class: 'hex' }, address)),
+      nick ? h('p', { class: 'note' }, 'Predict 上的昵称: ' + nick) : null,
+      ui.formRow('备注名(显示在地址旁边, 最多 40 个字)', input),
+      h('p', { class: 'note' }, '只存在这个看板里, 不会改 Predict 上的昵称, 也不会把地址加进观察列表。留空保存就是不要名字了' +
+        (nick ? ', 显示回平台昵称' : '') + '。')), [cancel, clear, save]);
+    input.select();
+  };
+
+  // ---------- 地址卡片 ----------
+  // 鼠标在地址上停一会儿, 旁边弹出一张小卡片: 完整地址、Predict 上的主页、起备注名、复制地址。
+  // 只给鼠标用: 触屏一点就进了地址页, 键盘一格一格 Tab 过去也不会弹; 同样几样在地址页上方都有按钮。
+  // 卡片挂在 body 上(表格外面套着可以横着滚动的框, 挂在格子里会被裁掉), 滚动、点别处、按 Esc、换页都会收起来。
+  var card = null;          // 开着的卡片: { node, anchor }
+  var cardTimer = 0;        // 等着弹出或者等着收起的那一个
+  var CARD_WAIT = 350, CARD_SWITCH = 120, CARD_LINGER = 220;
+  function hideCard() {
+    clearTimeout(cardTimer);
+    cardTimer = 0;
+    if (card) { card.node.remove(); card = null; }
+  }
+  function hideCardSoon() {
+    clearTimeout(cardTimer);
+    cardTimer = setTimeout(hideCard, CARD_LINGER);
+  }
+  function showCard(anchor, address) {
+    hideCard();
+    if (!anchor.isConnected || document.querySelector('.modal-back')) return;
+    var name = PB.remarkOf(address), nick = PB.names.get(address.toLowerCase()) || '';
+    var link = ui.profileLink(address, { class: 'act' });
+    var rename = h('button', { class: 'act', type: 'button' }, name ? '改备注名…' : '起备注名…');
+    var copy = h('button', { class: 'act', type: 'button' }, '复制地址');
+    link.addEventListener('click', hideCard);
+    rename.addEventListener('click', function () { hideCard(); ui.renameDialog(address); });
+    copy.addEventListener('click', function () { hideCard(); PB.copy(address); });
+    var node = h('div', { class: 'addr-card' },
+      h('div', { class: 'who' },
+        name || nick ? h('b', null, name || nick) : null,
+        name && nick && nick !== name ? h('div', { class: 'also' }, '平台昵称: ' + nick) : null,
+        h('div', { class: 'full' }, address)),
+      link, rename, copy);
+    node.addEventListener('pointerenter', function () { clearTimeout(cardTimer); });
+    node.addEventListener('pointerleave', hideCardSoon);
+    document.body.appendChild(node);
+    // 默认放在地址下面、左边对齐; 下面放不下就放到上面, 伸出屏幕就往回挪
+    var edge = anchor.getBoundingClientRect(), room = document.documentElement.clientWidth, tall = document.documentElement.clientHeight;
+    var top = edge.bottom + 6;
+    if (top + node.offsetHeight > tall - 8 && edge.top - 6 - node.offsetHeight >= 8) top = edge.top - 6 - node.offsetHeight;
+    node.style.left = Math.round(Math.max(8, Math.min(edge.left, room - 8 - node.offsetWidth))) + 'px';
+    node.style.top = Math.round(top) + 'px';
+    card = { node: node, anchor: anchor };
+  }
+  function cardFor(anchor, address) {
+    anchor.addEventListener('pointerenter', function (event) {
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(cardTimer);
+      if (card && card.anchor === anchor) return;
+      // 已经开着一张(从一个地址挪到另一个): 换得快一点
+      cardTimer = setTimeout(function () { showCard(anchor, address); }, card ? CARD_SWITCH : CARD_WAIT);
+    });
+    anchor.addEventListener('pointerleave', function (event) {
+      if (event.pointerType !== 'mouse') return;
+      if (card) hideCardSoon();
+      else { clearTimeout(cardTimer); cardTimer = 0; }
+    });
+    anchor.addEventListener('click', hideCard);
+  }
+  window.addEventListener('scroll', function () { if (card) hideCard(); }, true);
+  window.addEventListener('resize', hideCard);
+  window.addEventListener('blur', hideCard);
+  document.addEventListener('click', function (event) { if (card && !card.node.contains(event.target)) hideCard(); });
+  ui.hideCard = hideCard;
 
   // 表单里的一行: 说明文字 + 输入框, 用 for / id 连起来(读屏软件念得出这个框是填什么的, 点说明文字光标也会进框)
   var formRows = 0;
@@ -291,7 +389,7 @@
   document.addEventListener('click', function (event) {
     if (openPopover && !openPopover.node.contains(event.target) && !openPopover.button.contains(event.target)) closePopover();
   });
-  document.addEventListener('keydown', function (event) { if (event.key === 'Escape') { closePopover(); ui.closeModal(); } });
+  document.addEventListener('keydown', function (event) { if (event.key === 'Escape') { closePopover(); ui.closeModal(); hideCard(); } });
   // 点按钮弹出一个小面板; build(panel, close) 往里面填内容
   ui.popover = function (button, build, align) {
     var anchor = h('span', { class: 'anchor' }, button);

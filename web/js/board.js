@@ -80,7 +80,7 @@
         }
         if (query) {
           var lower = row[0].toLowerCase();
-          if (lower.indexOf(query) < 0 && PB.nameOf(row[0]).toLowerCase().indexOf(query) < 0) return false;
+          if (lower.indexOf(query) < 0 && PB.nameText(row[0]).indexOf(query) < 0) return false;
         }
         return true;
       });
@@ -231,7 +231,7 @@
       root.appendChild(h('div', { class: 'stack' }, drawSummary(range)));
 
       var holder = h('div');
-      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或标签', value: state.query, 'aria-label': '搜索地址', style: { width: '220px' } });
+      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址', style: { width: '220px' } });
       search.addEventListener('input', PB.debounce(function () {
         state.query = search.value;
         state.page = 1;

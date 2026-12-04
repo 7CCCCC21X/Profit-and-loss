@@ -312,6 +312,9 @@ struct WebArgs {
     /// 观察列表保存在哪个文件
     #[arg(long, default_value = "watchlist.json", value_name = "FILE")]
     watchlist: PathBuf,
+    /// 备注名(给地址起的名字)保存在哪个文件; 默认和观察列表放在同一个目录, 叫 remarks.json
+    #[arg(long, value_name = "FILE")]
+    remarks: Option<PathBuf>,
     /// 只用缓存, 不请求接口(没有实时监控)
     #[arg(long)]
     offline: bool,
@@ -346,7 +349,7 @@ struct WebArgs {
     /// 配合 --export: 每天盈亏最多的前后各 K 个地址带逐轮明细
     #[arg(long, default_value_t = 20, value_name = "K", allow_negative_numbers = true)]
     detail_top: i64,
-    /// 配合 --export: 快照里不带观察列表和备注
+    /// 配合 --export: 快照里不带观察列表、备注名和备注
     #[arg(long)]
     no_watchlist: bool,
     /// 挂单返佣占吃单手续费的万分比; 默认从接口读取
@@ -396,6 +399,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         series: common.series.clone(),
         cache_dir: common.data_dir(),
         watchlist: args.watchlist.clone(),
+        remarks: args.remarks.clone(),
         offline: args.offline,
         no_api_check: args.no_api_check,
         backfill: args.backfill,

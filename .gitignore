@@ -22,5 +22,8 @@ predict-board-*.html
 # 网页看板的观察列表(里面是你关注的地址和备注)
 watchlist.json
 
+# 网页看板的备注名(里面是你给地址起的名字)
+remarks.json
+
 # Rust 编译产物
 target/

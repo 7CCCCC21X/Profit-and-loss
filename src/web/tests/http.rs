@@ -325,6 +325,51 @@ fn watchlist_can_be_saved_from_the_page_only() {
     assert_eq!(board.get_json("/api/watchlist"), listed(&items)); // 这些请求一个都没生效
 }
 
+/// 备注名: 页面每次只发改了的那几个地址, 看板交回整份; 起名字不会加入观察列表。
+/// 和观察列表一样, 只收这个看板自己的页面(或者不带来源的脚本)发来的。
+#[test]
+fn remark_names_are_saved_a_few_at_a_time_from_the_page_only() {
+    let board = Board::offline("http-remarks");
+    let origin = format!("http://127.0.0.1:{}", board.port);
+    let path = board.bench.dir.0.join("remarks.json");
+    assert_eq!(board.get_json("/api/remarks"), json!({"names": {}}));
+    let saved = board.post("/api/remarks", &json!({"set": {recased(ME): "  甲 ", ME2: "乙"}})).header("Origin", &origin).expect(200);
+    assert_eq!(saved, json!({"names": {ME: "甲", ME2: "乙"}}));
+    // 另一个页面只改它自己的那几个: 前面存的不会被盖掉
+    let saved = board.post("/api/remarks", &json!({"set": {ME2: "", OTHER: "丙"}})).expect(200);
+    assert_eq!(saved, json!({"names": {ME: "甲", OTHER: "丙"}}));
+    assert_eq!(board.get_json("/api/remarks"), saved);
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, saved);
+    assert_eq!(board.get_json("/api/watchlist")["items"], json!([]));
+
+    let json_type = ("Content-Type", "application/json");
+    let refused: [(&[(&str, &str)], u16); 3] = [
+        (&[("Content-Type", "text/plain")], 400),
+        (&[json_type, ("Origin", "http://evil.example")], 403),
+        (&[json_type, ("Origin", "null")], 403),
+    ];
+    for (headers, expected) in refused {
+        let reply = board.ask("POST", "/api/remarks").json(&json!({"set": {ME: ""}})).headers(headers).send();
+        assert_eq!(reply.status, expected, "{headers:?}");
+    }
+    let broken: [&[u8]; 6] = [
+        b"{broken",
+        b"[]",
+        br#"{"names": {}}"#,
+        br#"{"set": ["0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"]}"#,
+        br#"{"set": {"nope": "x"}}"#,
+        br#"{"set": {"0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1": 1}}"#,
+    ];
+    for body in broken {
+        let reply = board.ask("POST", "/api/remarks").body(body).header("Content-Type", "application/json").send();
+        assert_eq!(reply.status, 400, "{}", String::from_utf8_lossy(body));
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(answer["error"].as_str().is_some_and(|text| !text.is_empty()), "{answer}");
+    }
+    assert_eq!(board.get_json("/api/remarks"), saved); // 这些请求一个都没生效
+}
+
 /// 两个页面同时开着: 带着旧版本号来存的不覆盖, 回答 409 和现在的列表(页面在它上面把自己的改动重做一遍再存)。
 /// 没带版本号的(旧页面)照旧直接存; 版本号不是字符串的不收。
 #[test]

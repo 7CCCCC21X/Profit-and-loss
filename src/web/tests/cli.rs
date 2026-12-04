@@ -16,6 +16,7 @@ use crate::web::assets::Assets;
 use crate::web::http::{exposure, password_digest, public_origin, Gate, Listening, Refusal, Server};
 use crate::web::lab::Lab;
 use crate::web::run::{export_snapshot, make_app, run, Options};
+use crate::web::remarks::Remarks;
 use crate::web::watch::Watchlist;
 use crate::web::{gunzip, SharedApi, WEB_MARGIN};
 
@@ -39,6 +40,7 @@ fn plain_app(bench: &Bench) -> Arc<App> {
     Arc::new(App::new(Parts {
         engine: bench.engine(),
         watchlist: Watchlist::open(None).unwrap(),
+        remarks: Remarks::open(None).unwrap(),
         api: None,
         rebate_rate: rate(),
         workers: 2,
@@ -373,6 +375,47 @@ fn app_from_arguments() {
         let refused = make_app(&wrong, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone());
         assert!(matches!(refused, Err(Error::Usage(_))));
     }
+}
+
+/// 备注名文件: 没写 --remarks 就放在观察列表旁边(Docker 里观察列表在 /data, 备注名也就跟着在 /data);
+/// 和观察列表是同一个文件的不让启动。头一回用时把观察列表里旧的标签抄成备注名, 在运行窗口里说一声。
+#[test]
+fn remark_names_live_next_to_the_watchlist() {
+    let parsed = parse_web(&[], &[]).unwrap();
+    assert_eq!((parsed.remarks.clone(), parsed.remarks_path()), (None, std::path::PathBuf::from("remarks.json")));
+    let parsed = parse_web(&["--watchlist", "/data/watchlist.json"], &[]).unwrap();
+    assert_eq!(parsed.remarks_path(), Path::new("/data/remarks.json"));
+    let parsed = parse_web(&["--watchlist", "/data/watchlist.json", "--remarks", "names.json"], &[]).unwrap();
+    assert_eq!(parsed.remarks_path(), Path::new("names.json"));
+
+    let bench = Bench::new("cli-remarks");
+    bench.cache.save_series_info(SERIES, 300, 0, 2500, bench.clock.get()).unwrap();
+    let offline = Options { offline: true, ..options(&bench) };
+    std::fs::write(&offline.watchlist, json!({"items": [{"address": ME, "label": "旧标签"}, {"address": ME2}]}).to_string()).unwrap();
+    let lines = Lines::default();
+    let app = make_app(&offline, bench.cache.clone(), None, bench.clock.clock(), lines.log()).unwrap();
+    let path = bench.dir.0.join("remarks.json");
+    assert_eq!(app.remarks.get().into_iter().collect::<Vec<_>>(), [(ME.to_string(), "旧标签".to_string())]);
+    assert!(lines.joined().contains("1 个标签已经抄成备注名") && lines.joined().contains(path.to_str().unwrap()), "{}", lines.joined());
+    assert!(path.exists());
+    // 以后启动不再抄: 在页面上删掉的名字不会因为观察列表里还留着旧标签又冒出来
+    app.remarks.change(&json!({ME: ""})).unwrap();
+    let again = Lines::default();
+    let app = make_app(&offline, bench.cache.clone(), None, bench.clock.clock(), again.log()).unwrap();
+    assert!(app.remarks.get().is_empty());
+    assert!(!again.joined().contains("备注名"), "{}", again.joined());
+
+    // 写法不一样的同一个文件也认得出来(备注名要是写进观察列表的文件, 观察列表就没了)
+    std::fs::create_dir_all(bench.dir.0.join("sub")).unwrap();
+    for same in [offline.watchlist.clone(), bench.dir.0.join(".").join("w.json"), bench.dir.0.join("sub").join("..").join("w.json")] {
+        let clash = Options { remarks: Some(same), ..offline.clone() };
+        let refused = make_app(&clash, bench.cache.clone(), None, bench.clock.clock(), Lines::default().log());
+        assert!(matches!(&refused, Err(Error::Usage(message)) if message.contains("--remarks")), "{:?}", refused.err());
+    }
+    let broken = Options { remarks: Some(bench.dir.0.join("broken.json")), ..offline.clone() };
+    std::fs::write(broken.remarks.as_ref().unwrap(), "{不是 JSON").unwrap();
+    let refused = make_app(&broken, bench.cache.clone(), None, bench.clock.clock(), Lines::default().log());
+    assert!(matches!(&refused, Err(Error::Usage(message)) if message.contains("broken.json")), "{:?}", refused.err());
 }
 
 #[test]
