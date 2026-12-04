@@ -38,6 +38,8 @@ pub struct Options {
     /// 自动补拉今天往前几天; 0 只拉今天, -1 不自动拉
     pub backfill: i64,
     pub workers: i64,
+    /// 排行缓存只保留最近几天; 0 表示一直留着
+    pub cache_keep_days: u32,
     /// 要不要顺带在后台录订单簿
     pub record: bool,
     /// 不启动服务, 把看板和数据导出成一个离线网页文件
@@ -79,6 +81,7 @@ impl Default for Options {
             no_api_check: false,
             backfill: 1,
             workers: rank::DEFAULT_WORKERS,
+            cache_keep_days: 0,
             record: false,
             export: None,
             date: "today".into(),
@@ -215,6 +218,7 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         rebate_rate,
         workers,
         auto_days: options.backfill,
+        keep_days: i64::from(options.cache_keep_days),
         assets,
         log,
         api_check: !options.no_api_check,
@@ -329,6 +333,11 @@ pub fn run(options: &Options) -> Result<(), Halt> {
     } else if options.backfill >= 0 {
         let span = if options.backfill == 0 { "今天".to_string() } else { format!("今天和之前 {} 天", options.backfill) };
         log(&format!("后台会自动补拉{span}还没缓存的轮次"));
+    }
+    if let Some(syncer) = app.syncer.as_ref().filter(|syncer| syncer.settings().keep_days > 0) {
+        // 保留天数比自动补拉的还短时按自动补拉的算(见 Syncer::tidy)
+        let keep = syncer.settings().keep_days.max(options.backfill + 1);
+        log(&format!("排行缓存只保留最近 {keep} 天(含今天), 更早的每小时清理一次; 想再看的话在页面上重新拉"));
     }
     if app.lab.record {
         log(&format!("后台在录订单簿(相当于 predict book record), 存到 {}; \"策略\"页面里看", app.lab.store_path().display()));

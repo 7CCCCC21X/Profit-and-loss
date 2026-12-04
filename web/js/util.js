@@ -80,6 +80,11 @@
     price: function (value, digits) { return value == null || !isFinite(value) ? '–' : value.toFixed(digits == null ? 3 : digits); },
     ratio: function (value) { return value == null ? '–' : !isFinite(value) ? '∞' : value >= 100 ? '>100' : value.toFixed(2); },
     short: function (address) { return address ? address.slice(0, 6) + '…' + address.slice(-4) : ''; },
+    // 文件、磁盘的大小(字节)
+    bytes: function (size) {
+      if (size == null || !isFinite(size)) return '–';
+      return size >= 1073741824 ? num(size / 1073741824, 2) + ' GB' : size >= 1048576 ? num(size / 1048576, 1) + ' MB' : num(size / 1024, 0) + ' KB';
+    },
     // 时间: 数据里是 Unix 秒, offset 是这一天的时区偏移(秒)
     clock: function (seconds, offset) {
       var date = new Date((seconds + (offset || 0)) * 1000);

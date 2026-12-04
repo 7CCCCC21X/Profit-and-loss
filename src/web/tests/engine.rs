@@ -235,6 +235,37 @@ fn address_days_lists_each_round_and_picks_up_new_ones() {
     assert!(bench.engine().address_days(day(), &me).is_err());
 }
 
+/// 好几个页面同时在看逐轮记录(不同的地址, 也有同一个地址): 读库、解压时各做各的(不再整段占着同一把锁),
+/// 结果和一个一个查的一样; 之后新结算的轮次照样补上。
+#[test]
+fn address_days_can_be_asked_for_from_many_threads_at_once() {
+    let bench = Bench::new("engine-address-threads");
+    let engine = bench.engine();
+    for index in 0..30 {
+        let trade = if index % 2 == 0 { won_by("Up") } else { Trade { buyer: ME2, ..Trade::default() } };
+        settle(&bench.cache, MIDNIGHT + index * 300, &trade);
+    }
+    let both = [ME.to_string(), ME2.to_string()];
+    let expected = bench.engine().address_days(day(), &both).unwrap();
+    assert_eq!((expected[ME].len(), expected[ME2].len()), (15, 15));
+    std::thread::scope(|scope| {
+        for worker in 0..8 {
+            let (engine, expected) = (&engine, &expected);
+            scope.spawn(move || {
+                for turn in 0..10 {
+                    let who = if (worker + turn) % 3 == 0 { ME2 } else { ME };
+                    let found = engine.address_days(day(), &[who.to_string()]).unwrap();
+                    assert_eq!(found[who], expected[who]);
+                }
+            });
+        }
+    });
+    assert_eq!(engine.address_days(day(), &both).unwrap(), expected);
+    settle(&bench.cache, MIDNIGHT + 30 * 300, &won_by("Up"));
+    let after = engine.address_days(day(), &both).unwrap();
+    assert_eq!((after[ME].len(), after[ME2].len()), (16, 15));
+}
+
 #[test]
 fn address_days_recovers_when_the_cache_was_cleared() {
     let bench = Bench::new("engine-cleared");

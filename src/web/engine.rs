@@ -209,7 +209,7 @@ struct SlimDay {
 }
 
 /// 一个地址在某一天的逐轮记录, 以及已经查过哪些轮次(新结算的轮次只需要补查)。
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AddressDay {
     /// 查过的轮次 -> 当时的写入标记
     done: HashMap<i64, Stamp>,
@@ -219,6 +219,15 @@ struct AddressDay {
 /// 已经算进去的轮次里, 有没有哪一轮后来被删掉或重新拉取过(那就不能接着往上加, 得从头再算)。
 fn stale(done: &HashMap<i64, Stamp>, stamps: &HashMap<i64, Stamp>) -> bool {
     done.iter().any(|(start, stamp)| stamps.get(start) != Some(stamp))
+}
+
+/// 同一个地址同时有两个请求在算, 存回去的时候: 别的请求在这期间存了一份查得更全、而且还作数的(查过的轮次后来没有被
+/// 删掉、重拉过), 就留它的; 不然留这次算的。
+fn fuller(theirs: Option<AddressDay>, mine: AddressDay, stamps: &HashMap<i64, Stamp>) -> AddressDay {
+    match theirs {
+        Some(theirs) if theirs.done.len() > mine.done.len() && !stale(&theirs.done, stamps) => theirs,
+        _ => mine,
+    }
 }
 
 /// 一天的数据签名: 缓存里这一天的轮次有任何增减、重拉, 签名都会变。
@@ -519,20 +528,23 @@ impl Engine {
         let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else {
             return Ok(keys.into_iter().map(|key| (key, Vec::new())).collect());
         };
-        let mut cache = locked(&self.address_cache);
         let stamps: HashMap<i64, Stamp> = self
             .cache
             .round_stamps(&self.series, first, last)?
             .into_iter()
             .filter(|(_, stamp)| stamp.1 == State::Settled.as_str())
             .collect();
-        let mut entries: Vec<AddressDay> = keys
-            .iter()
-            .map(|key| {
-                // 没查过; 或者查过的轮次后来被删掉、重拉过
-                cache.shift_remove(&(day, key.clone())).filter(|entry| !stale(&entry.done, &stamps)).unwrap_or_default()
-            })
-            .collect();
+        // 记着的结果先抄一份出来就放开: 下面读库、解压、找记录都在锁外面做(一天几百轮, 慢的时候要一两秒),
+        // 别的地址、别的页面不用等着。同一个地址同时有两个请求在算的话, 各算各的, 存回去时留查得多的那份
+        let mut entries: Vec<AddressDay> = {
+            let cache = locked(&self.address_cache);
+            keys.iter()
+                .map(|key| {
+                    // 没查过; 或者查过的轮次后来被删掉、重拉过
+                    cache.get(&(day, key.clone())).filter(|entry| !stale(&entry.done, &stamps)).cloned().unwrap_or_default()
+                })
+                .collect()
+        };
         let mut todo: BTreeSet<i64> = BTreeSet::new();
         for entry in &entries {
             todo.extend(stamps.keys().filter(|start| !entry.done.contains_key(start)));
@@ -583,12 +595,16 @@ impl Engine {
                 (key.clone(), rows)
             })
             .collect();
+        let mut cache = locked(&self.address_cache);
         for (key, entry) in keys.into_iter().zip(entries.drain(..)) {
-            cache.insert((day, key), entry);
+            let slot = (day, key);
+            let theirs = cache.shift_remove(&slot);
+            cache.insert(slot, fuller(theirs, entry, &stamps));
         }
         while cache.len() > 240 {
             cache.shift_remove_index(0);
         }
+        drop(cache);
         outcome?;
         Ok(result)
     }
@@ -686,5 +702,34 @@ impl Engine {
     /// "聪明钱": 这几天合计盈利最多、又至少参与了 3 轮的地址。
     pub fn smart_addresses(&self, days: &[Date]) -> Out<Arc<Vec<Value>>> {
         self.top_addresses(days, SMART_COUNT, 3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 查过 `starts` 这几轮(写入标记的序号是 `serial`)的一份, 每一轮的记录都是 [`mark`]。
+    fn checked(starts: &[i64], serial: i64, mark: i64) -> AddressDay {
+        AddressDay {
+            done: starts.iter().map(|start| (*start, (serial, State::Settled.as_str().to_string(), 1))).collect(),
+            rows: starts.iter().map(|start| (*start, vec![mark])).collect(),
+        }
+    }
+
+    /// 同一个地址同时有两个请求在算: 存回去时留查得更全、而且还作数的那份。
+    #[test]
+    fn the_fuller_answer_is_kept_unless_it_is_out_of_date() {
+        let stamps = checked(&[1, 2, 3], 7, 0).done;
+        let mine = || checked(&[1, 2], 7, 100);
+        let kept = |theirs: Option<AddressDay>| fuller(theirs, mine(), &stamps).rows.values().map(|row| row[0]).collect::<Vec<_>>();
+        assert_eq!(kept(Some(checked(&[1, 2, 3], 7, 200))), [200, 200, 200], "别的请求查得更全: 留它的");
+        assert_eq!(kept(Some(checked(&[2, 3], 7, 200))), [100, 100], "一样多: 留这次的");
+        assert_eq!(kept(Some(checked(&[3], 7, 200))), [100, 100]);
+        assert_eq!(kept(None), [100, 100]);
+        // 查得更全, 但它查的时候第 1 轮还是重拉之前的那份: 不作数
+        let mut outdated = checked(&[1, 2, 3], 7, 200);
+        outdated.done.insert(1, (6, State::Settled.as_str().to_string(), 1));
+        assert_eq!(kept(Some(outdated)), [100, 100]);
     }
 }

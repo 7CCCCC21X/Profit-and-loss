@@ -1,16 +1,21 @@
 //! 后台同步: 自动补拉今天(和昨天)新结束的轮次, 以及页面上点"拉取这一天"的任务。
+//! 顺带: 设了保留天数的话, 每小时清理一次过期的缓存; 磁盘快满时先不拉新的轮次。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
+use crate::cache::Pruned;
 use crate::clock::shift_date;
 use crate::dec::Dec;
 use crate::error::{Error, Res};
 use crate::rank::{self, sync_rounds};
+use crate::space::{self, Space};
+use crate::util::human_bytes;
 
 use super::engine::Engine;
 use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal, RETRY_LATER, RETRY_SOON, WEB_MARGIN};
@@ -21,6 +26,15 @@ pub const MAX_PENDING: usize = 62;
 pub const KEEP_FINISHED: usize = 20;
 /// 页面上最早可以要求拉多少天以前的数据(更早的没有意义: 白白去问几百次接口)
 pub const MAX_DAYS_BACK: i64 = 400;
+/// 排行缓存只保留最近多少天, 也可以用这个环境变量给(容器里改启动命令不方便)
+pub const KEEP_DAYS_ENV: &str = "PREDICT_CACHE_KEEP_DAYS";
+/// 多久看一次磁盘空间(秒)
+const SPACE_EVERY: f64 = 10.0;
+/// 设了保留天数的话, 多久清理一次过期的缓存(秒)
+const TIDY_EVERY: f64 = 3600.0;
+/// 清理时一批删多少轮(一批是一个事务; 一轮几十 KB)。删完一批歇一下, 把库让给别的线程
+const TIDY_BATCH: usize = 50;
+const TIDY_BREATHER: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
@@ -95,15 +109,20 @@ pub struct Settings {
     pub workers: usize,
     /// 自动补拉今天往前几天; -1 表示不自动拉
     pub auto_days: i64,
+    /// 缓存只保留最近几天(含今天); 0 表示一直留着
+    pub keep_days: i64,
     pub margin: i64,
     pub pause: f64,
 }
 
 impl Settings {
     pub fn new(rebate_rate: Dec) -> Settings {
-        Settings { rebate_rate, workers: rank::DEFAULT_WORKERS as usize, auto_days: 1, margin: WEB_MARGIN, pause: 8.0 }
+        Settings { rebate_rate, workers: rank::DEFAULT_WORKERS as usize, auto_days: 1, keep_days: 0, margin: WEB_MARGIN, pause: 8.0 }
     }
 }
+
+/// 看缓存眼下还有多少空间(测试里换成假的)。
+pub type SpaceProbe = Box<dyn Fn() -> Option<Space> + Send + Sync>;
 
 pub struct Syncer {
     engine: Arc<Engine>,
@@ -115,16 +134,21 @@ pub struct Syncer {
     retry: Mutex<HashMap<i64, f64>>,
     halt: AtomicBool,
     signal: Signal,
+    space: SpaceProbe,
+    /// 磁盘快满了: 先不拉新的轮次
+    held: AtomicBool,
+    /// (下一次看磁盘空间的时间, 下一次清理过期缓存的时间)
+    next: Mutex<(f64, f64)>,
 }
 
 impl Syncer {
-    /// 测试里看它是照什么设置起的。
-    #[cfg(test)]
+    /// 它是照什么设置起的。
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
     pub fn new(engine: Arc<Engine>, api: SharedApi, settings: Settings, log: Log) -> Syncer {
+        let cache = engine.cache.clone();
         Syncer {
             engine,
             api,
@@ -134,7 +158,106 @@ impl Syncer {
             retry: Mutex::default(),
             halt: AtomicBool::new(false),
             signal: Signal::new(),
+            space: Box::new(move || cache.space()),
+            held: AtomicBool::new(false),
+            next: Mutex::new((f64::MIN, f64::MIN)),
         }
+    }
+
+    /// 换一个看空间的办法(测试用)。
+    #[cfg(test)]
+    pub fn with_space(mut self, probe: SpaceProbe) -> Syncer {
+        self.space = probe;
+        self
+    }
+
+    /// 是不是因为磁盘快满了, 暂时不拉新的轮次。
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn advice(&self) -> String {
+        if self.settings.keep_days > 0 {
+            format!("可以把 {KEEP_DAYS_ENV}(排行缓存保留天数)调小, 或者换一块大一点的盘")
+        } else {
+            format!("可以设 {KEEP_DAYS_ENV}(排行缓存只保留最近几天), 或者换一块大一点的盘")
+        }
+    }
+
+    /// 看一眼磁盘(最多每 10 秒一次): 快见底了就先不拉新的轮次(每一轮要存几十 KB), 有空间了再接着拉; 各说一次。
+    /// 只停这一样: 观察列表、退出登录这些小的写入照常, 剩下的一点空间留给它们。
+    fn watch_space(&self) {
+        let now = self.engine.now();
+        {
+            let mut next = locked(&self.next);
+            if now < next.0 {
+                return;
+            }
+            next.0 = now + SPACE_EVERY;
+        }
+        let space = (self.space)();
+        let was = self.held();
+        let held = space::hold(was, space);
+        self.held.store(held, Ordering::SeqCst);
+        match space {
+            Some(space) if held && !was => (self.log)(&format!(
+                "[注意] 磁盘能写的空间只剩 {} 了: 先不拉新的轮次(已经缓存的照常能看), 腾出空间以后自动接着拉。{}",
+                human_bytes(space.room()),
+                self.advice()
+            )),
+            Some(space) if was && !held => (self.log)(&format!("磁盘有空间了(能写 {}), 接着拉新的轮次", human_bytes(space.room()))),
+            _ => {}
+        }
+    }
+
+    // -- 清理 --------------------------------------------------------------- //
+    /// 设了保留天数的话: 到点(每小时)清理一次过期的缓存。
+    pub fn tidy_if_due(&self) {
+        if self.settings.keep_days <= 0 {
+            return;
+        }
+        let now = self.engine.now();
+        {
+            let mut next = locked(&self.next);
+            if now < next.1 {
+                return;
+            }
+            next.1 = now + TIDY_EVERY;
+        }
+        if let Err(err) = self.tidy() {
+            (self.log)(&format!("[注意] 清理过期的缓存出错(一小时后再试): {err}"));
+        }
+    }
+
+    /// 只保留最近 `keep_days` 天(含今天)的缓存, 更早的一批批删掉; 删了东西就说一声。
+    ///
+    /// - 自动补拉的那几天一定留着(保留天数设得比 --backfill 还短时按 --backfill 算), 不然删了马上又拉回来;
+    /// - 刚在页面上点"拉取这一天"拉回来的旧日子, 至少留一天([`Cache::prune_before`](crate::cache::Cache::prune_before));
+    /// - 删掉的轮次哪天想看了, 在页面上点"拉取这一天"重新拉。
+    pub fn tidy(&self) -> Out<Pruned> {
+        if self.settings.keep_days <= 0 {
+            return Ok(Pruned::default());
+        }
+        let engine = &self.engine;
+        let keep = self.settings.keep_days.max(self.settings.auto_days + 1);
+        let first_kept = shift_date(engine.today(), -(keep - 1)).ok_or_else(|| Fail::internal("日期超出了能表示的范围"))?;
+        let before = engine.zone.day_start_plus(first_kept, 0).ok_or_else(|| Fail::internal("日期超出了能表示的范围"))?;
+        let before = before.div_euclid(1_000_000);
+        let fetched_before = (engine.now() - 86_400.0).floor() as i64;
+        let mut total = Pruned::default();
+        loop {
+            let batch = engine.cache.prune_before(&engine.series, before, fetched_before, TIDY_BATCH)?;
+            total.add(batch);
+            if !batch.more || self.halt.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(TIDY_BREATHER);
+        }
+        if total.rounds > 0 || total.pairs > 0 {
+            let pairs = if total.pairs > 0 { format!(", {} 条对手方数据", total.pairs) } else { String::new() };
+            (self.log)(&format!("清理了 {first_kept} 以前的排行缓存: {} 轮{pairs}(保留最近 {keep} 天)", total.rounds));
+        }
+        Ok(total)
     }
 
     // -- 任务 --------------------------------------------------------------- //
@@ -160,6 +283,9 @@ impl Syncer {
         }
         if shift_date(today, -MAX_DAYS_BACK).is_some_and(|earliest| day < earliest) {
             return Err(Fail::bad(format!("页面上最早只能拉 {MAX_DAYS_BACK} 天以前的数据; 更早的请用命令行 predict rank --date")));
+        }
+        if self.held() {
+            return Err(Fail::bad("磁盘快满了, 先不拉新的数据; 腾出空间以后再试(看板的运行窗口里有说明)"));
         }
         let snapshot = {
             let mut queue = locked(&self.queue);
@@ -189,6 +315,8 @@ impl Syncer {
         json!({
             "enabled": true,
             "blocked": queue.blocked,
+            // 磁盘快满了, 暂时不拉新的轮次
+            "held": self.held(),
             "jobs": shown.map(Job::json).collect::<Vec<_>>(),
         })
     }
@@ -196,6 +324,10 @@ impl Syncer {
     // -- 干活 --------------------------------------------------------------- //
     /// 做一件事: 先做排队的任务, 没有就看今天、昨天有没有新结束的轮次。返回是否做了事。
     pub fn step(&self) -> Out<bool> {
+        self.watch_space();
+        if self.held() {
+            return Ok(false);
+        }
         let mut job = locked(&self.queue).jobs.iter().find(|job| job.state == "queued").cloned();
         if job.is_none() {
             if locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty()) || self.settings.auto_days < 0 {
@@ -314,6 +446,9 @@ impl Syncer {
     pub fn run(&self) {
         while !self.halt.load(Ordering::Relaxed) {
             // 后台线程不能因为一次意外就停掉
+            if let Err(detail) = guarded(|| self.tidy_if_due()) {
+                (self.log)(&format!("[注意] 清理过期的缓存出错: {detail}"));
+            }
             let busy = match guarded(|| self.step()) {
                 Ok(Ok(busy)) => busy,
                 Ok(Err(err)) => {

@@ -43,6 +43,7 @@ fn plain_app(bench: &Bench) -> Arc<App> {
         rebate_rate: rate(),
         workers: 2,
         auto_days: -1,
+        keep_days: 0,
         assets: Assets::Embedded,
         log: log.clone(),
         api_check: false,
@@ -117,6 +118,13 @@ fn defaults_keep_the_board_on_this_machine() {
         ("127.0.0.1", 8787, 1, false, 1)
     );
     assert!(!parsed.record && parsed.export.is_none() && parsed.password.is_none());
+    // 排行缓存默认一直留着; 给了保留天数就带上, 写错了说清楚是哪一项
+    assert_eq!(parsed.cache_keep_days, 0);
+    assert_eq!(parse_web(&["--cache-keep-days", " 60 "], &[]).unwrap().cache_keep_days, 60);
+    for wrong in ["abc", "-1", "1.5", ""] {
+        let message = parse_web(&["--cache-keep-days", wrong], &[]).unwrap_err();
+        assert!(message.contains("排行缓存的保留天数") && message.contains("PREDICT_CACHE_KEEP_DAYS"), "{wrong}: {message}");
+    }
     // 以前用来指明 predict-book 程序在哪的选项: 用不着了, 但旧的启动命令还能用
     assert!(parse_web(&["--book-bin", "/opt/tools/predict-book"], &[]).is_ok());
     // 只在本机监听时才限制 Host
@@ -344,6 +352,9 @@ fn app_from_arguments() {
     assert!(app.syncer.is_some() && app.live.is_some() && app.book.is_some());
     let settings = app.syncer.as_ref().unwrap().settings();
     assert_eq!((settings.rebate_rate.clone(), settings.auto_days), (d("0.25"), 0)); // --backfill 0: 只自动拉今天
+    assert_eq!(settings.keep_days, 0);
+    let keeping = make_app(&Options { cache_keep_days: 45, ..made.clone() }, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone()).unwrap();
+    assert_eq!(keeping.syncer.as_ref().unwrap().settings().keep_days, 45);
     let manual = make_app(&Options { no_api_check: true, ..options(&bench) }, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone()).unwrap();
     assert_eq!((&manual.meta()["apiCheck"], &manual.meta()["online"], manual.flags.state().0), (&json!(false), &json!(true), "off"));
 

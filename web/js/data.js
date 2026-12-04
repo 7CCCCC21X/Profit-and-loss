@@ -915,6 +915,20 @@
       return { text: text, doubtful: !!(failed || stale || (idle && !next)) };
     };
   };
+  // 磁盘快满了该怎么说。disk: 看板服务给的 { total, free, spare, room, low, full }(读不出来是 null); held: 后台同步
+  // 已经因为空间不够停下了(空间回升一点之后才恢复, 所以这时候 full 可能已经是 false); book: 是不是录制卡片上的那一句。
+  // 空间充裕返回 null; 否则返回 { title, text, full }。room 里算上了数据文件里清理旧数据空出来的地方: 盘满了但文件里
+  // 有地方, 照常写, 不用提醒
+  calc.diskNote = function (disk, held, book) {
+    if (!disk || !(disk.full || disk.low || held)) return null;
+    var fmt = PB.fmt, room = fmt.bytes(disk.room), full = !!(disk.full || held);
+    var tip = book ? '可以设 PREDICT_BOOK_KEEP_DAYS 只保留最近几天的订单簿, 或者换一块大一点的盘。'
+      : '可以设 PREDICT_CACHE_KEEP_DAYS(排行缓存)或 PREDICT_BOOK_KEEP_DAYS(订单簿)只保留最近几天, 或者换一块大一点的盘。';
+    var text = !full ? (book ? '订单簿' : '') + '还能写 ' + room + '(整块盘 ' + fmt.bytes(disk.total) + ')。' + tip
+      : book ? '能写的空间只剩 ' + room + ', 录制器现在不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存。' + tip
+      : '能写的空间只剩 ' + room + ': 新的轮次先不拉了(在录订单簿的话, 订单簿也先不存), 已经缓存的照常能看; 腾出空间以后自动接着来。' + tip;
+    return { title: '磁盘快满了', text: text, full: full };
+  };
   // 拿 spend USDT 从最便宜的一档开始往上吃卖盘: 能买到多少份、均价多少、吃到哪个价、吃了几档; short = 卖盘不够
   calc.sweep = function (asks, spend) {
     var left = spend, shares = 0, levels = 0, worst = null;

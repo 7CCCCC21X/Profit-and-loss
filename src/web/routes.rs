@@ -45,6 +45,10 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
     site.gate.check_host(request)?;
     let (path, query) = split_target(&request.target);
     let posting = request.method == "POST";
+    if !posting && path == "/healthz" {
+        // 给部署平台、容器探活用: 不用登录, 只答一句 ok, 不带任何信息(进程在、能接请求就算活着)
+        return Ok(Reply::new(200, b"ok\n".to_vec(), "text/plain; charset=utf-8"));
+    }
     if site.gate.locked() {
         // 设了访问密码: 登录页和它用的两个文件谁都能取, 交密码的地方谁都能交; 别的一律要先登录
         match (posting, path.as_str()) {

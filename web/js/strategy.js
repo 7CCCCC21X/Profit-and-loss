@@ -42,10 +42,7 @@
   function percent(value, digits) { return value == null ? '–' : signed(value * 100, digits == null ? 1 : digits) + '%'; }
   function clockOf(seconds) { return fmt.clock(seconds, PB.meta.utcOffset); }
   function dayTime(seconds) { return fmt.dateTime(seconds, PB.meta.utcOffset); }
-  function bytes(size) {
-    if (size == null) return '–';
-    return size >= 1073741824 ? fmt.num(size / 1073741824, 2) + ' GB' : size >= 1048576 ? fmt.num(size / 1048576, 1) + ' MB' : fmt.num(size / 1024, 0) + ' KB';
-  }
+  var bytes = fmt.bytes;
   // 用户填的一串数: 中文逗号、空格都认; "无 / 不设"当作 none
   function tidy(text) {
     return String(text == null ? '' : text).replace(/，|、/g, ',').replace(/无|不设/g, 'none').replace(/\s+/g, '').replace(/^,+|,+$/g, '').toLowerCase();
@@ -73,6 +70,13 @@
       ui.kpi('订单簿帧数', fmt.int(store.frames), store.lastFrameMs ? '最新一帧 ' + fmt.clockSeconds(store.lastFrameMs / 1000, PB.meta.utcOffset) : null),
       ui.kpi('数据大小', bytes(store.fileBytes), '每天大约 20 ~ 30 MB'),
       ui.kpi('时间范围', store.firstStart ? dayTime(store.firstStart) : '–', store.lastStart ? '到 ' + dayTime(store.lastStart) : null))));
+    // 磁盘快满了 / 有轮次很久没拿到结算结果: 各说一句
+    var disk = PB.calc.diskNote(store.disk, false, true);
+    if (disk) card.appendChild(h('p', { class: 'note card-body' + (disk.full ? ' loss' : '') }, h('strong', null, disk.title + ': '), disk.text));
+    if (store.unresolved > 0) {
+      card.appendChild(h('p', { class: 'note card-body' }, fmt.int(store.unresolved) + ' 轮收盘很久了还没拿到结算结果(最早的是 ' +
+        dayTime(store.oldestUnresolved) + ' 那一轮); 录制器开着的时候会慢慢补收盘 30 天以内的。'));
+    }
     if (!store.recording) {
       // 看板负责录的时候分两种: 录制在运行但还没有新的一帧(刚启动, 或者暂时拿不到数据); 录制停了(过一会儿会自动重新开始)
       card.appendChild(h('p', { class: 'note card-body' }, !recorder.managed

@@ -705,6 +705,7 @@ dependencies = [
  "idna",
  "indexmap",
  "jiff",
+ "libc",
  "memchr",
  "num-bigint",
  "num-integer",

@@ -45,6 +45,7 @@ fn site(bench: &Bench, lab: Arc<Lab>) -> Site {
         rebate_rate: rate(),
         workers: 2,
         auto_days: -1,
+        keep_days: 0,
         assets: Assets::Embedded,
         log: Lines::default().log(),
         api_check: false,
@@ -467,7 +468,7 @@ fn a_second_recorder_on_the_same_data_is_refused() {
     assert_eq!(lab.status()["exit"], json!(RecordEnd::Busy.exit_code()));
     drop(holder);
     let store = Store::open(&common.db_path()).unwrap();
-    assert_eq!(store.totals(SERIES).unwrap().frames, 903); // 被拒绝的那几次什么也没写
+    assert_eq!(store.totals(SERIES, crate::util::now_ms() / 1000).unwrap().frames, 903); // 被拒绝的那几次什么也没写
 }
 
 // --------------------------------------------------------------------------- //

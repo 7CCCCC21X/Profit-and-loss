@@ -19,6 +19,7 @@ mod py;
 mod rank;
 mod record;
 mod rounds;
+mod space;
 mod store;
 mod util;
 mod web;

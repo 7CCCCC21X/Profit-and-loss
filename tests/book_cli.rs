@@ -36,6 +36,8 @@ fn what_was_recorded_is_listed() {
     let status = printed(book(&["status"]));
     assert!(status.contains("轮次: 3 轮(已结算 2), 2026-12-03 11:30 ~ 2026-12-03 11:40"), "{status}");
     assert!(status.contains("订单簿: 910 帧") && status.contains("录制器: 没在跑(最新一帧是 2026-12-03 11:45:00)"), "{status}");
+    assert!(status.contains("结算结果: 有 1 轮收盘很久了还没拿到(最早的是 2026-12-03 11:40 那一轮)"), "{status}");
+    assert!(status.lines().any(|line| line.starts_with("磁盘: 一共 ")), "{status}");
     let rounds = printed(book(&["rounds", "--date", "2026-12-03"]));
     let lines: Vec<&str> = rounds.lines().collect();
     assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>(), ["12-03", "11:30", "308", "6.0", "Up", "56000.00", "56010.00"], "{rounds}");

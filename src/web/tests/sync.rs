@@ -1,13 +1,15 @@
 //! 后台同步。
 
 use std::collections::HashSet;
-use std::sync::{mpsc, Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::support::*;
+use crate::cache::Pruned;
 use crate::clock::shift_date;
+use crate::space::Space;
 use crate::web::engine::Engine;
 use crate::web::sync::{Settings, Syncer, KEEP_FINISHED, MAX_DAYS_BACK, MAX_PENDING};
 use crate::web::{silent, spawn, Clock, Fail, SharedApi, RETRY_SOON, WEB_MARGIN};
@@ -54,6 +56,146 @@ fn auto_sync_fetches_rounds_that_ended() {
     );
     assert!(!syncer.step().unwrap()); // 没有新的了
     assert_eq!(syncer.status()["jobs"].as_array().unwrap().len(), 1);
+}
+
+/// 设了保留天数(含今天): 更早的轮次连同对手方数据一批批删掉, 删了就说一声;
+/// 自动补拉的那几天、刚在页面上重新拉回来的旧日子(至少一天)留着。
+#[test]
+fn days_older_than_the_keep_period_are_pruned() {
+    let bench = Bench::new("sync-tidy");
+    let noon = MIDNIGHT + 12 * 3600; // 12 月 3 日中午
+    bench.clock.set(noon as f64);
+    // 11 月 28 日到今天, 每天 3 轮, 每轮都有 ME 的对手方数据
+    let day_s = 86_400;
+    let starts: Vec<i64> = (0..=5).rev().flat_map(|back| (0..3).map(move |index| MIDNIGHT - back * day_s + index * 300)).collect();
+    for start in &starts {
+        settle(&bench.cache, *start, &Trade::default());
+        bench.cache.save_pairs(SERIES, ME, *start, &Default::default(), true, 1, (start + 400) as f64).unwrap();
+    }
+    // 11 月 28 日的第二轮是刚在页面上重新拉回来的
+    let refetched = MIDNIGHT - 5 * day_s + 300;
+    let again = bench.cache.load_rounds(SERIES, &[refetched]).unwrap()[&refetched].clone();
+    bench.cache.save_round(&again, (noon - 60) as f64).unwrap();
+
+    let lines = Lines::default();
+    let keeping = |keep_days: i64, auto_days: i64| {
+        let settings = Settings { workers: 2, auto_days, keep_days, ..Settings::new(rate()) };
+        Syncer::new(bench.engine(), Arc::new(FakeApi::new()), settings, lines.log())
+    };
+    let left = || {
+        let mut kept: Vec<i64> = bench.cache.cached_starts(SERIES, &starts).unwrap().into_iter().collect();
+        kept.sort_unstable();
+        kept
+    };
+    // 不设: 什么都不删
+    assert_eq!(keeping(0, 1).tidy().unwrap(), Pruned::default());
+    assert_eq!(left(), starts);
+    // 保留 3 天(12 月 1 ~ 3 日): 之前的都删掉, 刚重新拉的那一轮除外(它的对手方数据是早先存的, 照删)
+    let pruned = keeping(3, 1).tidy().unwrap();
+    assert_eq!((pruned.rounds, pruned.pairs, pruned.more), (8, 9, false));
+    assert_eq!(left(), [vec![refetched], starts[9..].to_vec()].concat());
+    assert_eq!(lines.all(), ["清理了 2026-12-01 以前的排行缓存: 8 轮, 9 条对手方数据(保留最近 3 天)"]);
+    // 保留天数比自动补拉的还短: 按自动补拉的算(不然删了马上又拉回来)
+    assert_eq!(keeping(1, 2).tidy().unwrap(), Pruned::default());
+    assert_eq!(lines.all().len(), 1, "什么都没删就不说");
+    // 一天以后: 重新拉回来的那一轮也过期了
+    bench.clock.set((noon + day_s) as f64);
+    let pruned = keeping(3, 1).tidy().unwrap();
+    assert_eq!((pruned.rounds, pruned.pairs), (4, 3));
+    assert_eq!(left(), starts[12..]);
+
+    // 到点才清: 第一次马上清, 之后一小时内不再清
+    let syncer = keeping(2, 0);
+    syncer.tidy_if_due();
+    assert_eq!(left(), starts[15..]);
+    settle(&bench.cache, MIDNIGHT - 3 * day_s, &Trade::default());
+    bench.clock.advance(3599.0);
+    syncer.tidy_if_due();
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT - 3 * day_s]).unwrap().len(), 1);
+    bench.clock.advance(1.0);
+    syncer.tidy_if_due();
+    assert!(bench.cache.cached_starts(SERIES, &[MIDNIGHT - 3 * day_s]).unwrap().is_empty());
+}
+
+/// 攒了很多过期的: 一批批删完(一批 50 轮), 说的是一共删了多少; 被要求停下(看板要关了)就删完手上这一批先停,
+/// 剩下的下次再删。后台线程的主循环一开始就会清一次(之后每小时一次)。
+#[test]
+fn a_big_cleanup_goes_batch_by_batch_and_stops_when_asked() {
+    let bench = Bench::new("sync-tidy-big");
+    bench.clock.set((MIDNIGHT + 12 * 3600) as f64);
+    // 十天前的 120 轮
+    let old: Vec<i64> = (0..120).map(|index| MIDNIGHT - 10 * 86_400 + index * 300).collect();
+    let fill = || {
+        for start in &old {
+            settle(&bench.cache, *start, &Trade::default());
+        }
+    };
+    fill();
+    let left = || bench.cache.cached_starts(SERIES, &old).unwrap().len();
+    let lines = Lines::default();
+    let keeping = || {
+        let settings = Settings { workers: 2, auto_days: -1, keep_days: 3, ..Settings::new(rate()) };
+        Syncer::new(bench.engine(), Arc::new(FakeApi::new()), settings, lines.log())
+    };
+    let stopping = keeping();
+    stopping.stop();
+    let pruned = stopping.tidy().unwrap();
+    assert_eq!((pruned.rounds, pruned.more), (50, true));
+    assert_eq!(left(), 70);
+    let pruned = keeping().tidy().unwrap();
+    assert_eq!((pruned.rounds, pruned.more), (70, false));
+    assert_eq!(left(), 0);
+    assert_eq!(lines.all().last().map(String::as_str), Some("清理了 2026-12-01 以前的排行缓存: 70 轮(保留最近 3 天)"));
+
+    fill();
+    let syncer = keeping();
+    std::thread::scope(|scope| {
+        scope.spawn(|| syncer.run());
+        let began = std::time::Instant::now();
+        while left() > 0 && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        syncer.stop();
+    });
+    assert_eq!(left(), 0, "后台线程没有清理");
+}
+
+/// 磁盘快见底: 先不拉新的轮次(页面上点"拉取"也先不接), 说一次; 腾出空间以后接着拉, 再说一次。
+#[test]
+fn nothing_new_is_fetched_while_the_disk_is_nearly_full() {
+    const MB: u64 = 1024 * 1024;
+    let bench = Bench::new("sync-space");
+    bench.clock.set((MIDNIGHT + 2 * 300 + WEB_MARGIN) as f64);
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)).round(MIDNIGHT + 300, usual(MIDNIGHT + 300)));
+    let lines = Lines::default();
+    let disk = |free: u64, spare: u64| Some(Space { total: 5120 * MB, free: free * MB, spare: spare * MB });
+    let room = Arc::new(Mutex::new(disk(30, 0)));
+    let probe = room.clone();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), lines.log()).with_space(Box::new(move || *probe.lock().unwrap()));
+    assert!(!syncer.step().unwrap());
+    assert!(api.calls().is_empty());
+    assert!(syncer.held());
+    assert_eq!(syncer.status()["held"], json!(true));
+    let refused = syncer.request(day()).unwrap_err().to_string();
+    assert!(refused.contains("磁盘快满了"), "{refused}");
+    assert_eq!(
+        lines.all(),
+        ["[注意] 磁盘能写的空间只剩 30.0 MB 了: 先不拉新的轮次(已经缓存的照常能看), 腾出空间以后自动接着拉。\
+          可以设 PREDICT_CACHE_KEEP_DAYS(排行缓存只保留最近几天), 或者换一块大一点的盘"]
+    );
+    // 空间回升了一点, 但还不到恢复的那条线: 照样停着, 不重复说
+    *room.lock().unwrap() = disk(80, 0);
+    bench.clock.advance(11.0);
+    assert!(!syncer.step().unwrap() && syncer.held());
+    // 清理腾出了地方(盘还是满的, 文件里有空): 十秒内不重新看; 看到了就接着拉
+    *room.lock().unwrap() = disk(30, 200);
+    assert!(!syncer.step().unwrap());
+    bench.clock.advance(11.0);
+    assert!(syncer.step().unwrap());
+    assert!(!syncer.held());
+    assert_eq!(lines.all()[1..], ["磁盘有空间了(能写 230.0 MB), 接着拉新的轮次", "2026-12-03: 新增 2 轮"]);
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT, MIDNIGHT + 300]).unwrap().len(), 2);
+    assert!(syncer.request(day()).is_ok());
 }
 
 #[test]

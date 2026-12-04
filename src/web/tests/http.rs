@@ -105,7 +105,12 @@ fn data_endpoints() {
     let status = board.get_json("/api/status");
     assert_eq!(status["today"], "2026-12-03");
     assert_eq!(each(&status["days"], |info| pick(info, &["date", "settled"])), json!([["2026-12-03", 2]]));
-    assert_eq!(status["sync"], json!({"enabled": false, "blocked": null, "jobs": []}));
+    assert_eq!(status["sync"], json!({"enabled": false, "blocked": null, "held": false, "jobs": []}));
+    // 缓存所在的盘还剩多少(给"磁盘快满了"的提示用)
+    let disk = &status["disk"];
+    assert!(disk["total"].as_u64().unwrap() > 0 && disk["free"].as_u64().unwrap() <= disk["total"].as_u64().unwrap(), "{disk}");
+    assert_eq!(disk["room"].as_u64(), Some(disk["free"].as_u64().unwrap() + disk["spare"].as_u64().unwrap()));
+    assert!(disk["low"].is_boolean() && disk["full"].is_boolean());
 
     let day = board.get_json("/api/day?date=2026-12-03");
     assert_eq!((day["settled"].as_i64(), day["rows"].as_array().map(Vec::len)), (Some(2), Some(2)));
@@ -418,6 +423,13 @@ fn login_page_stands_in_front_of_the_board() {
             assert_eq!((reply.header("WWW-Authenticate"), reply.header("Set-Cookie")), (None, None), "{path}");
         }
     }
+    // 探活的地址不用登录, 只答一句 ok
+    for headers in stale {
+        let alive = door.ask("GET", "/healthz").host("board.example").headers(headers).send();
+        assert_eq!((alive.status, alive.text()), (200, "ok\n".to_string()), "{headers:?}");
+        assert_eq!(alive.header("Set-Cookie"), None);
+    }
+    assert_eq!(door.post("/healthz", &json!({})).host("board.example").send().status, 401);
     for headers in &stale[1..] {
         // 带着不作数的东西打开首页: 还是登录页
         assert_eq!(door.ask("GET", "/").host("board.example").headers(headers).send().body, plain.body, "{headers:?}");

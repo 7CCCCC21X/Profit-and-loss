@@ -143,6 +143,8 @@
     if (sync.blocked) {
       nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: 'loss' }, '数据同步停了'), sync.blocked));
     }
+    var disk = meta.snapshot ? null : PB.calc.diskNote(PB.status.disk, sync.held, false);
+    if (disk) nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: disk.full ? 'loss' : null }, disk.title), disk.text));
   }
 
   // ---------- 日期范围 ----------

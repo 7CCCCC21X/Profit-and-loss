@@ -281,6 +281,116 @@ fn cache_can_be_shared_between_threads() {
 }
 
 #[test]
+fn the_cache_file_uses_a_write_ahead_log_and_counts_the_room_freed_inside_it() {
+    let folder = TempDir::new("rank-wal");
+    let path = folder.0.join("rank.sqlite3");
+    let cache = Cache::open(&path).unwrap();
+    let mode: String = cache.db().query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    // 日志用完以后缩回 32 MB 以内(不然清理一大批旧数据之后, 日志文件一直占着那么大)
+    let limit: i64 = cache.db().query_row("PRAGMA journal_size_limit", [], |row| row.get(0)).unwrap();
+    assert_eq!(limit, 32 * 1024 * 1024);
+    // 写的时候, 另一个连接(比如同时跑着的 predict rank)照样能读: 不会等到 5 秒超时
+    let other = Connection::open(&path).unwrap();
+    cache.save_round(&settled(SERIES, MIDNIGHT, 7, "Up", 1, &[(ME, rec(5, &[]))], json!({})), 1.0).unwrap();
+    {
+        let db = cache.db();
+        db.execute_batch("BEGIN IMMEDIATE; INSERT INTO names VALUES ('0xabc', 'x', 1)").unwrap();
+        let began = std::time::Instant::now();
+        let count: i64 = other.query_row("SELECT COUNT(*) FROM rounds", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        db.execute_batch("COMMIT").unwrap();
+    }
+    // 磁盘的情况读得出来; 文件里空着的地方: 存了 300 轮大的、再删掉, 腾出来的算进去
+    assert_eq!(cache.spare_bytes().unwrap(), 0);
+    let big: Vec<(String, Vec<i64>)> = (0..400).map(|index| (format!("0x{index:040x}"), rec(index, &[("fills", index)]))).collect();
+    let big: Vec<(&str, Vec<i64>)> = big.iter().map(|(address, values)| (address.as_str(), values.clone())).collect();
+    let starts: Vec<i64> = (1..=300).map(|index| MIDNIGHT + index * 300).collect();
+    for start in &starts {
+        cache.save_round(&settled(SERIES, *start, 7, "Up", 1, &big, json!({})), 1.0).unwrap();
+    }
+    cache.delete_rounds(SERIES, &starts).unwrap();
+    let spare = cache.spare_bytes().unwrap();
+    assert!(spare > 1024 * 1024, "{spare}");
+    let space = cache.space().expect("临时目录所在的盘读得出来");
+    assert_eq!(space.spare, spare);
+    assert!(space.total > 0);
+    // 只在内存里的没有盘
+    assert_eq!(memory().space(), None);
+}
+
+#[test]
+fn old_rounds_can_be_pruned_a_batch_at_a_time() {
+    let cache = memory();
+    let day = 86_400;
+    // 前天、昨天、今天各 5 轮; 前天的第 2 轮是刚重新拉的(拉的时间新)。每轮有两个地址的对手方数据
+    let now = MIDNIGHT + 2 * day + 3600;
+    let mut fetched = HashMap::new();
+    for back in [2, 1, 0] {
+        for index in 0..5 {
+            let start = now - 3600 - back * day + index * 300;
+            let when = if back == 2 && index == 1 { now - 60 } else { start + 400 };
+            fetched.insert(start, when);
+            cache.save_round(&settled(SERIES, start, 7, "Up", 1, &[(ME, rec(1, &[]))], json!({})), when as f64).unwrap();
+            for address in [ME, OTHER] {
+                cache.save_pairs(SERIES, address, start, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, when as f64).unwrap();
+            }
+        }
+    }
+    // 另一个系列同样早的不动
+    cache.save_round(&settled("eth-updown-5m", now - 3600 - 2 * day, 9, "Up", 1, &[(ME, rec(1, &[]))], json!({})), 1.0).unwrap();
+    let first_kept = now - 3600 - day; // 昨天第一轮
+    let first_day = now - 3600 - 2 * day;
+    cache.save_day(SERIES, first_day, first_day + 4 * 300, "sig", b"x").unwrap();
+    cache.save_day(SERIES, first_kept, first_kept + 4 * 300, "sig", b"y").unwrap();
+    let left = |series: &str| -> Vec<i64> {
+        let all: Vec<i64> = (0..3).flat_map(|back| (0..5).map(move |index| now - 3600 - back * day + index * 300)).collect();
+        let mut kept: Vec<i64> = cache.cached_starts(series, &all).unwrap().into_iter().collect();
+        kept.sort_unstable();
+        kept
+    };
+    let pairs_left = || -> i64 { cache.db().query_row("SELECT COUNT(*) FROM pairs", [], |row| row.get(0)).unwrap() };
+
+    // 一批两轮: 前天能删的 4 轮分两批(刚重新拉的那一轮留着), 第三批什么都不剩。对手方数据在第一批里就删完了
+    let fresh = now - 86_400;
+    assert_eq!(cache.prune_before(SERIES, first_kept, fresh, 2).unwrap(), Pruned { rounds: 2, pairs: 8, days: 0, more: true });
+    assert_eq!(cache.prune_before(SERIES, first_kept, fresh, 2).unwrap(), Pruned { rounds: 2, pairs: 0, days: 0, more: false });
+    assert_eq!(cache.prune_before(SERIES, first_kept, fresh, 2).unwrap(), Pruned::default());
+    let today_first = now - 3600;
+    let expected: Vec<i64> = std::iter::once(first_day + 300)
+        .chain((0..5).map(|index| first_kept + index * 300))
+        .chain((0..5).map(|index| today_first + index * 300))
+        .collect();
+    assert_eq!(left(SERIES), expected);
+    assert!(expected.iter().all(|start| fetched.contains_key(start)));
+    assert_eq!(pairs_left(), 2 * 11);
+    // 那一天还有一轮在, 整天的汇总先留着; 它也过期以后, 汇总一起删
+    assert!(cache.get_day(SERIES, first_day, first_day + 4 * 300).unwrap().is_some());
+    assert_eq!(cache.prune_before(SERIES, first_kept, now + 1, 10).unwrap(), Pruned { rounds: 1, pairs: 2, days: 1, more: false });
+    assert!(cache.get_day(SERIES, first_day, first_day + 4 * 300).unwrap().is_none());
+    assert!(cache.get_day(SERIES, first_kept, first_kept + 4 * 300).unwrap().is_some());
+    assert_eq!(left(SERIES).len(), 10);
+    assert_eq!(left("eth-updown-5m").len(), 1);
+}
+
+/// 对手方数据比轮次多得多(每个地址每一轮一条): 这一批删到了上限, 就说还有, 下一批接着删, 直到删完。
+#[test]
+fn many_counterparty_rows_take_more_than_one_batch() {
+    let cache = memory();
+    cache.save_round(&settled(SERIES, MIDNIGHT, 7, "Up", 1, &[(ME, rec(1, &[]))], json!({})), 1.0).unwrap();
+    for index in 0..45 {
+        cache.save_pairs(SERIES, &format!("0x{index:040x}"), MIDNIGHT, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, 1.0).unwrap();
+    }
+    let later = MIDNIGHT + 86_400;
+    // 一批 2 轮: 对手方数据一批最多删 40 条。轮次一批就删完了, 对手方数据还剩 5 条: 要说"还有"
+    assert_eq!(cache.prune_before(SERIES, later, later, 2).unwrap(), Pruned { rounds: 1, pairs: 40, days: 0, more: true });
+    assert_eq!(cache.prune_before(SERIES, later, later, 2).unwrap(), Pruned { rounds: 0, pairs: 5, days: 0, more: false });
+    let left: i64 = cache.db().query_row("SELECT COUNT(*) FROM pairs", [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
 fn many_rounds_are_read_in_batches() {
     let cache = memory();
     let starts: Vec<i64> = (0..650).map(|index| MIDNIGHT + index * 300).collect();

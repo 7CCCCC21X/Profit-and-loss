@@ -324,6 +324,10 @@ struct WebArgs {
     /// 同时拉取几轮
     #[arg(long, default_value_t = rank::DEFAULT_WORKERS, value_name = "N", allow_negative_numbers = true)]
     workers: i64,
+    /// 排行缓存只保留最近多少天(含今天; 0 表示一直留着), 更早的每小时清理一次, 想看时在页面上重新拉;
+    /// 也可以设环境变量 PREDICT_CACHE_KEEP_DAYS
+    #[arg(long, env = web::sync::KEEP_DAYS_ENV, default_value_t = 0, value_name = "天", value_parser = cache_keep_days, allow_negative_numbers = true)]
+    cache_keep_days: u32,
     /// 顺带在后台录订单簿(给"策略"页面用), 也可以设环境变量 PREDICT_RECORD=1
     #[arg(long)]
     record: bool,
@@ -363,6 +367,16 @@ fn real_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+/// --cache-keep-days(或者环境变量 PREDICT_CACHE_KEEP_DAYS)的值: 一个不小于 0 的整数。
+fn cache_keep_days(text: &str) -> Result<u32, String> {
+    text.trim().parse::<u32>().map_err(|_| {
+        format!(
+            "排行缓存的保留天数要写成一个不小于 0 的整数(比如 60; 0 是一直留着), 用 --cache-keep-days 或者环境变量 {} 给",
+            web::sync::KEEP_DAYS_ENV
+        )
+    })
+}
+
 /// 环境变量是不是设成了"开": 1 / true / yes / on。
 fn switched_on(value: Option<String>) -> bool {
     matches!(crate::py::strip(&value.unwrap_or_default()).to_lowercase().as_str(), "1" | "true" | "yes" | "on")
@@ -386,6 +400,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         no_api_check: args.no_api_check,
         backfill: args.backfill,
         workers: args.workers,
+        cache_keep_days: args.cache_keep_days,
         record: args.record || switched_on(env("PREDICT_RECORD")),
         export: args.export.clone(),
         date: args.date.clone(),

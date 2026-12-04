@@ -542,6 +542,74 @@ fn the_copy_return_charges_the_same_fee_as_the_backtest() {
     assert!((found["free"].as_f64().unwrap() - 3.0).abs() < 1e-12, "不收手续费时 0.25 买入押中是 3 倍: {}", found["free"]);
 }
 
+/// 磁盘快满了: 看板顶上的提示条、策略页的录制卡片各说什么; 大小怎么写。
+#[test]
+fn a_nearly_full_disk_is_mentioned_on_the_board_and_the_recorder_card() {
+    let script = page(
+        "output({\
+           notes: input.disks.map(([disk, held, book]) => PB.calc.diskNote(disk, held, book)),\
+           bytes: [null, NaN, 0, 1023, 1048575, 1048576, 5 * 1073741824, 1610612736, 1073741824, 1073741823].map(PB.fmt.bytes)\
+         });",
+    );
+    const MB: u64 = 1024 * 1024;
+    let disk = |free: u64, spare: u64, low: bool, full: bool| {
+        json!({"total": 5120 * MB, "free": free * MB, "spare": spare * MB, "room": (free + spare) * MB, "low": low, "full": full})
+    };
+    let disks = json!([
+        [disk(3000, 0, false, false), false, false],  // 0 空间充裕
+        [null, false, false],                         // 1 读不出来(或者离线快照)
+        [disk(300, 0, true, false), false, false],    // 2 紧张
+        [disk(300, 0, true, false), false, true],     // 3 同上, 录制卡片
+        [disk(30, 10, true, true), false, false],     // 4 见底
+        [disk(30, 10, true, true), false, true],      // 5 同上, 录制卡片
+        [disk(80, 0, true, false), true, false],      // 6 后台同步还停着(空间刚回升一点, 还不到恢复的线)
+        [disk(80, 0, true, false), null, false],      // 7 离线: 没有后台同步
+        [disk(80, 0, false, false), true, false],     // 8 后台同步停着(按它自己那一刻看到的空间), 这一刻读到的不算紧张: 照样说
+    ]);
+    let Some(found) = run_node(&script, &json!({"disks": disks})) else {
+        return;
+    };
+    let tip = "可以设 PREDICT_CACHE_KEEP_DAYS(排行缓存)或 PREDICT_BOOK_KEEP_DAYS(订单簿)只保留最近几天, 或者换一块大一点的盘。";
+    let book_tip = "可以设 PREDICT_BOOK_KEEP_DAYS 只保留最近几天的订单簿, 或者换一块大一点的盘。";
+    let note = |text: String, full: bool| json!({"title": "磁盘快满了", "text": text, "full": full});
+    let board_full = |room: &str| {
+        format!("能写的空间只剩 {room}: 新的轮次先不拉了(在录订单簿的话, 订单簿也先不存), 已经缓存的照常能看; 腾出空间以后自动接着来。{tip}")
+    };
+    assert_eq!(
+        found["notes"],
+        json!([
+            null,
+            null,
+            note(format!("还能写 300.0 MB(整块盘 5.00 GB)。{tip}"), false),
+            note(format!("订单簿还能写 300.0 MB(整块盘 5.00 GB)。{book_tip}"), false),
+            note(board_full("40.0 MB"), true),
+            note(format!("能写的空间只剩 40.0 MB, 录制器现在不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存。{book_tip}"), true),
+            note(board_full("80.0 MB"), true),
+            note(format!("还能写 80.0 MB(整块盘 5.00 GB)。{tip}"), false),
+            note(board_full("80.0 MB"), true),
+        ])
+    );
+    assert_eq!(found["bytes"], json!(["–", "–", "0 KB", "1 KB", "1,024 KB", "1.0 MB", "5.00 GB", "1.50 GB", "1.00 GB", "1,024.0 MB"]));
+
+    // 页面上用的就是它: 看板顶上(离线快照不说), 策略页的录制卡片
+    let app = embedded("js/app.js");
+    for used in [
+        "var disk = meta.snapshot ? null : PB.calc.diskNote(PB.status.disk, sync.held, false);",
+        "if (disk) nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: disk.full ? 'loss' : null }, disk.title), disk.text));",
+    ] {
+        assert!(app.contains(used), "app.js 里没有这一句: {used}");
+    }
+    let strategy = embedded("js/strategy.js");
+    for used in [
+        "var bytes = fmt.bytes;",
+        "var disk = PB.calc.diskNote(store.disk, false, true);",
+        "if (disk) card.appendChild(h('p', { class: 'note card-body' + (disk.full ? ' loss' : '') }, h('strong', null, disk.title + ': '), disk.text));",
+        "if (store.unresolved > 0) {",
+    ] {
+        assert!(strategy.contains(used), "strategy.js 里没有这一句: {used}");
+    }
+}
+
 /// 打进程序里的一个页面文件(名字是相对 web/ 的)。
 fn embedded(name: &str) -> &'static str {
     EMBEDDED.iter().find(|(known, _)| *known == name).map(|(_, text)| *text).unwrap_or_else(|| panic!("{name} 没有打进程序里"))

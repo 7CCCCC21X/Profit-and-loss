@@ -36,6 +36,8 @@ pub struct Parts {
     pub workers: usize,
     /// 自动补拉今天往前几天; -1 表示不自动拉
     pub auto_days: i64,
+    /// 缓存只保留最近几天; 0 表示一直留着
+    pub keep_days: i64,
     pub assets: Assets,
     pub log: Log,
     /// 要不要自动去查"是不是 API 用户"
@@ -68,9 +70,9 @@ pub struct App {
 
 impl App {
     pub fn new(parts: Parts) -> App {
-        let Parts { engine, watchlist, api, rebate_rate, workers, auto_days, assets, log, api_check, poster, lab } = parts;
+        let Parts { engine, watchlist, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab } = parts;
         let syncer = api.as_ref().map(|api| {
-            let settings = Settings { workers, auto_days, ..Settings::new(rebate_rate.clone()) };
+            let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
             Arc::new(Syncer::new(engine.clone(), api.clone(), settings, log.clone()))
         });
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
@@ -194,7 +196,9 @@ impl App {
             Some(syncer) => syncer.status(),
             None => idle_sync(),
         };
-        let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync}));
+        // 缓存所在的盘还剩多少(读不出来是 null): 快满了页面上会提醒
+        let disk = engine.cache.space().map(|space| space.json());
+        let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk}));
         *locked(&self.status_cache) = Some((began, data.clone()));
         Ok(data)
     }
@@ -277,5 +281,5 @@ impl App {
 
 /// 没有后台同步时, /api/status 里 sync 那一项的样子。
 pub fn idle_sync() -> Value {
-    json!({"enabled": false, "blocked": null, "jobs": []})
+    json!({"enabled": false, "blocked": null, "held": false, "jobs": []})
 }

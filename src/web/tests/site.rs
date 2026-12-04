@@ -460,6 +460,7 @@ pub fn parts(bench: &Bench, watchlist: Watchlist, api: Option<Arc<FakeApi>>, gra
         rebate_rate: rate(),
         workers: 2,
         auto_days: -1,
+        keep_days: 0,
         assets: Assets::Embedded,
         log: log.clone(),
         api_check: true,

@@ -1,5 +1,7 @@
 # 密钥与本地配置
 .env
+.env.*
+!.env.example
 
 # 以前的 Python 版运行时留下的目录
 __pycache__/
@@ -9,8 +11,13 @@ __pycache__/
 
 .DS_Store
 
-# 本地缓存(排行榜、录下来的订单簿)
+# 本地缓存(排行榜、录下来的订单簿); 数据目录设在别处时, 根目录下的库文件和它旁边的日志文件
 cache/
+/*.sqlite3
+/*.sqlite3-*
+
+# 导出的离线快照(里面有数据)
+predict-board-*.html
 
 # 网页看板的观察列表(里面是你关注的地址和备注)
 watchlist.json

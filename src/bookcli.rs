@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::analyze::{self, Analysis, Replay};
 use crate::backtest::{self, Grid, Report, SideRule, Strategy};
+use crate::space::Space;
 use crate::store::{Store, StoredRound};
 use crate::util::{format_time, human_bytes, render_table};
 use crate::cli::{Common, HELP_TEMPLATE};
@@ -436,6 +437,8 @@ struct StoreStatus {
     totals: store::Totals,
     age_ms: Option<i64>,
     recording: bool,
+    /// 数据文件所在的盘还剩多少、文件里空着多少(读不出来就没有)
+    space: Option<Space>,
 }
 
 fn store_status(common: &Common) -> Outcome<Option<StoreStatus>> {
@@ -443,16 +446,51 @@ fn store_status(common: &Common) -> Outcome<Option<StoreStatus>> {
         return Ok(None);
     }
     let store = common.open_store()?;
-    let totals = store.totals(&common.series)?;
-    let age_ms = totals.last_frame_ms.map(|last| util::now_ms() - last);
+    let now_ms = util::now_ms();
+    let totals = store.totals(&common.series, now_ms / 1000)?;
+    let age_ms = totals.last_frame_ms.map(|last| now_ms - last);
     // 录制器每隔几秒至少会写一帧; 半分钟没有新帧就当它没在跑
     let recording = age_ms.is_some_and(|age| age < 30_000);
-    Ok(Some(StoreStatus { totals, age_ms, recording }))
+    Ok(Some(StoreStatus { totals, age_ms, recording, space: store.space() }))
+}
+
+/// 数据文件里空着的地方多到这个数, 才值得在状态里提一句。
+const SPARE_WORTH_SAYING: u64 = 1024 * 1024;
+
+/// 状态里说磁盘的那几行: 一共多大、还剩多少; 紧张的时候加一行提醒。
+fn disk_lines(space: &Space) -> Vec<String> {
+    let mut first = format!("磁盘: 一共 {}, 还剩 {}", human_bytes(space.total), human_bytes(space.free));
+    if space.spare >= SPARE_WORTH_SAYING {
+        first.push_str(&format!("; 数据文件里另有 {} 是清理旧数据空出来的, 新的订单簿先用这部分", human_bytes(space.spare)));
+    }
+    let mut lines = vec![first];
+    if space.full() {
+        lines.push(format!(
+            "[注意] 能写的空间只剩 {} 了: 这时候录制器不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存",
+            human_bytes(space.room())
+        ));
+    } else if space.low() {
+        lines.push(format!(
+            "[注意] 磁盘快满了: 订单簿还能写 {}。可以用 --keep-days(或环境变量 {KEEP_DAYS_ENV})只保留最近几天的订单簿, 或者换一块大一点的盘",
+            human_bytes(space.room())
+        ));
+    }
+    lines
+}
+
+/// 状态里说"结果还没拿到"的那一行; 没有这样的轮次就不说。
+fn unresolved_line(totals: &store::Totals, tz: &TimeZone) -> Option<String> {
+    let oldest = totals.oldest_unresolved.filter(|_| totals.unresolved > 0)?;
+    Some(format!(
+        "结算结果: 有 {} 轮收盘很久了还没拿到(最早的是 {} 那一轮); 录制器开着的时候会慢慢补收盘 30 天以内的",
+        totals.unresolved,
+        format_time(oldest * 1000, tz, "%Y-%m-%d %H:%M"),
+    ))
 }
 
 fn status_value(common: &Common) -> Outcome<Value> {
     let path = common.db_path();
-    let Some(StoreStatus { totals, age_ms, recording }) = store_status(common)? else {
+    let Some(StoreStatus { totals, age_ms, recording, space }) = store_status(common)? else {
         return Ok(json!({"exists": false, "path": path.display().to_string(), "series": common.series}));
     };
     Ok(json!({
@@ -468,6 +506,11 @@ fn status_value(common: &Common) -> Outcome<Value> {
         "lastFrameAgeMs": age_ms,
         "recording": recording,
         "fileBytes": totals.file_bytes,
+        // 收盘很久了还没拿到结果的轮次(录制器会慢慢补)
+        "unresolved": totals.unresolved,
+        "oldestUnresolved": totals.oldest_unresolved,
+        // 磁盘的情况; 读不出来是 null
+        "disk": space.map(|space| space.json()),
     }))
 }
 
@@ -478,11 +521,14 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
     }
     let tz = common.tz()?;
     let path = common.db_path();
-    let Some(StoreStatus { totals, age_ms, recording }) = store_status(common)? else {
+    let Some(StoreStatus { totals, age_ms, recording, space }) = store_status(common)? else {
         println!("还没有录制数据({} 不存在)。运行 predict book record 开始录制。", path.display());
         return Ok(());
     };
     println!("数据文件: {}({})", path.display(), human_bytes(totals.file_bytes));
+    for line in space.iter().flat_map(disk_lines) {
+        println!("{line}");
+    }
     println!("系列: {}", common.series);
     match (totals.first_start, totals.last_start) {
         (Some(first), Some(last)) => println!(
@@ -502,6 +548,9 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
         (Some(last), _) => println!("录制器: 没在跑(最新一帧是 {})", format_time(last, &tz, "%Y-%m-%d %H:%M:%S")),
         _ => println!("录制器: 还没有录到订单簿"),
     }
+    if let Some(line) = unresolved_line(&totals, &tz) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -520,8 +569,8 @@ fn recorded_rounds(common: &Common, args: &RoundsArgs) -> Outcome<(TimeZone, i64
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let (from, to) = date_window(&args.date, args.days, &tz)?;
-    store.finish_stale_rounds(&common.series, util::now_ms() / 1000 - 60)?;
-    let rounds = store.rounds(&common.series, from, to)?;
+    // 只是来看的, 不改库: 录制器被杀掉时留下的、还没统计过帧数的轮次, 现算一份
+    let rounds = store.with_stats(store.rounds(&common.series, from, to)?, util::now_ms() / 1000 - 60)?;
     Ok((tz, from, to, rounds))
 }
 

@@ -6,9 +6,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::api::{RoundInfo, RoundResult};
 use crate::book::{apply_frame, Book, FrameError};
+use crate::space::Space;
 
 pub const DB_FILE: &str = "predict_book.sqlite3";
 const SCHEMA_VERSION: i64 = 1;
+/// 预写日志(-wal 文件)忙完之后最多留这么大。
+const WAL_KEEP_BYTES: i64 = 32 * 1024 * 1024;
 
 /// 存储层出的错(打不开文件、磁盘满了、数据损坏)。
 #[derive(Debug)]
@@ -90,11 +93,31 @@ pub struct Totals {
     pub last_start: Option<i64>,
     pub last_frame_ms: Option<i64>,
     pub file_bytes: u64,
+    /// 录到了订单簿、收盘已经有一阵子(见 [`BACKLOG_AFTER_S`])、还不知道结算结果的轮次有几轮
+    pub unresolved: i64,
+    /// 其中最早的一轮的开始时间
+    pub oldest_unresolved: Option<i64>,
+}
+
+/// 收盘超过这么久还没有结算结果的轮次, 才算"结果没拿到"(刚收盘的那几秒到几分钟, 结果本来就还没出来)。
+pub const BACKLOG_AFTER_S: i64 = 600;
+
+/// 一次清理的结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// 这一批清了几轮
+    pub rounds: usize,
+    /// 删了多少帧
+    pub frames: usize,
+    /// 这一批没装下, 还有要清的
+    pub more: bool,
 }
 
 pub struct Store {
     db: Connection,
     path: std::path::PathBuf,
+    /// 空间不够了: 新的帧先不存(见 [`Store::hold_frames`])
+    held: std::cell::Cell<bool>,
 }
 
 const ROUND_COLUMNS: &str = "series, start, end, market_id, title, precision, fee_bps, status, \
@@ -185,6 +208,8 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // 写得多的时候(比如一口气清理很多旧数据)预写日志会临时变大; 忙完之后把它收回到这个大小以内, 不让它一直占着地方
+        db.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS rounds (
@@ -213,7 +238,7 @@ impl Store {
                  PRIMARY KEY (market_id, recv_ms)
              ) WITHOUT ROWID;",
         )?;
-        let store = Store { db, path: path.to_path_buf() };
+        let store = Store { db, path: path.to_path_buf(), held: std::cell::Cell::new(false) };
         match store.meta("schema")?.and_then(|text| text.parse::<i64>().ok()) {
             None => store.set_meta("schema", &SCHEMA_VERSION.to_string())?,
             Some(found) if found > SCHEMA_VERSION => {
@@ -263,13 +288,39 @@ impl Store {
         Ok(())
     }
 
-    /// 存一帧。同一个市场的 recv_ms 必须递增。
-    pub fn add_frame(&self, market_id: i64, recv_ms: i64, upd_ms: i64, data: &[u8]) -> Result<()> {
+    /// 存一帧。同一个市场的 recv_ms 必须递增。返回 false 表示没有存: 空间不够, 正停着(见 [`Store::hold_frames`])。
+    pub fn add_frame(&self, market_id: i64, recv_ms: i64, upd_ms: i64, data: &[u8]) -> Result<bool> {
+        if self.held.get() {
+            return Ok(false);
+        }
         self.db.execute(
             "INSERT OR REPLACE INTO frames (market_id, recv_ms, upd_ms, data) VALUES (?1, ?2, ?3, ?4)",
             params![market_id, recv_ms, upd_ms, data],
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// 空间不够的时候让新的帧先不存(`hold` 为 true), 有空间了再放开。
+    /// 只管帧 —— 它们占了库的绝大部分; 轮次的信息、结算结果、清理旧数据都照常。
+    pub fn hold_frames(&self, hold: bool) {
+        self.held.set(hold);
+    }
+
+    pub fn holding(&self) -> bool {
+        self.held.get()
+    }
+
+    /// 库文件里空着、可以直接再用的字节数: 删掉旧数据腾出来的页留在文件里(文件不会变小), 之后的写入先用它们。
+    pub fn spare_bytes(&self) -> Result<u64> {
+        let pages: i64 = self.db.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let size: i64 = self.db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        Ok(pages.max(0) as u64 * size.max(0) as u64)
+    }
+
+    /// 这个库眼下的空间: 盘上剩的, 加上文件里空着的。盘的情况读不出来时是 `None`。
+    pub fn space(&self) -> Option<Space> {
+        let folder = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Space::of(folder, self.spare_bytes().unwrap_or(0))
     }
 
     pub fn round(&self, series: &str, start: i64) -> Result<Option<StoredRound>> {
@@ -302,6 +353,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 早就收盘、还不知道结果的轮次里, 开始时间在 [since, before) 的那些的开始时间, 从早到晚。
+    /// 订单簿已经清掉的不算(没有可分析的数据了, 结果补不补都一样)。
+    pub fn backlog(&self, series: &str, since: i64, before: i64) -> Result<Vec<i64>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT start FROM rounds
+             WHERE series = ?1 AND start >= ?2 AND start < ?3 AND result IS NULL AND (frames IS NULL OR frames > 0)
+             ORDER BY start",
+        )?;
+        let rows = statement.query_map(params![series, since, before], |row| row.get::<_, i64>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 某个市场的所有帧(未解码), 从早到晚。
     pub fn frame_rows(&self, market_id: i64) -> Result<Vec<FrameRow>> {
         let mut statement =
@@ -329,19 +392,50 @@ impl Store {
         Ok(out)
     }
 
+    /// 要(接着)录这一轮了: 把它上面记的统计清掉, 表示"还在录"。
+    ///
+    /// 一轮录到一半时录制器重启过的话, 前一次退出时已经给它记过一次统计; 不清掉, 接着录进来的帧在
+    /// [`Store::totals`] 里就不算数(它只去数"还没统计过"的轮次的帧), 页面上会以为没在录。录完时会重新统计。
+    pub fn reopen_round(&self, series: &str, start: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE rounds SET frames = NULL, first_ms = NULL, last_ms = NULL, gap_ms = NULL
+             WHERE series = ?1 AND start = ?2 AND frames IS NOT NULL",
+            params![series, start],
+        )?;
+        Ok(())
+    }
+
+    /// 数一数这一轮录到的帧: (帧数, 第一帧的时间, 最后一帧的时间, 开盘到收盘之间最长的缺口)。
+    fn frame_stats(&self, round: &StoredRound) -> Result<(i64, Option<i64>, Option<i64>, i64)> {
+        let mut statement = self.db.prepare_cached("SELECT recv_ms FROM frames WHERE market_id = ?1 ORDER BY recv_ms")?;
+        let times = statement.query_map([round.market_id], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+        let gap = longest_gap_ms(&times, round.start * 1000, round.end * 1000);
+        Ok((times.len() as i64, times.first().copied(), times.last().copied(), gap))
+    }
+
     /// 一轮录完之后, 把帧数、起止时间、最长缺口记到这一轮上。
     pub fn finish_round(&self, series: &str, start: i64) -> Result<()> {
         let Some(round) = self.round(series, start)? else {
             return Ok(());
         };
-        let mut statement = self.db.prepare("SELECT recv_ms FROM frames WHERE market_id = ?1 ORDER BY recv_ms")?;
-        let times = statement.query_map([round.market_id], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
-        let gap = longest_gap_ms(&times, round.start * 1000, round.end * 1000);
+        let (frames, first, last, gap) = self.frame_stats(&round)?;
         self.db.execute(
             "UPDATE rounds SET frames = ?1, first_ms = ?2, last_ms = ?3, gap_ms = ?4 WHERE series = ?5 AND start = ?6",
-            params![times.len() as i64, times.first(), times.last(), gap, series, start],
+            params![frames, first, last, gap, series, start],
         )?;
         Ok(())
+    }
+
+    /// 早就收盘(早于 `before`)、但还没有统计过帧数的轮次, 现算一份统计填上 —— 只填在返回的这份数据里, 不写库。
+    ///
+    /// 录制器中途被杀掉会留下这样的轮次, 它下次启动时会补记([`Store::finish_stale_rounds`])。在那之前只是来看数据的
+    /// (列出轮次、看板的页面)不应该去改库: 用这个现算。
+    pub fn with_stats(&self, mut rounds: Vec<StoredRound>, before: i64) -> Result<Vec<StoredRound>> {
+        for round in rounds.iter_mut().filter(|round| round.frames.is_none() && round.end < before) {
+            let (frames, first, last, gap) = self.frame_stats(round)?;
+            (round.frames, round.first_ms, round.last_ms, round.gap_ms) = (Some(frames), first, last, Some(gap));
+        }
+        Ok(rounds)
     }
 
     /// 给早就收盘、但还没有统计过帧数的轮次补上统计(录制器中途被杀掉时会留下这样的轮次)。
@@ -356,39 +450,73 @@ impl Store {
         Ok(starts.len())
     }
 
-    pub fn totals(&self, series: &str) -> Result<Totals> {
-        let (rounds, resolved, first_start, last_start): (i64, i64, Option<i64>, Option<i64>) = self.db.query_row(
-            "SELECT COUNT(*), COUNT(result), MIN(start), MAX(start) FROM rounds WHERE series = ?1",
-            [series],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        let (frames, last_frame_ms): (i64, Option<i64>) = self.db.query_row(
-            "SELECT COUNT(*), MAX(recv_ms) FROM frames WHERE market_id IN (SELECT market_id FROM rounds WHERE series = ?1)",
+    /// 整个库的概况。`now`: 现在的时间(Unix 秒), 用来数"收盘有一阵子了还没有结果"的轮次。
+    ///
+    /// 录完的轮次, 帧数和最后一帧的时间已经记在这一轮上了([`Store::finish_round`]), 直接加起来; 只有还没统计过的
+    /// (正在录的、马上要录的那几轮)才去数帧。以前是把这个系列所有的帧数一遍 —— 录上一个月就是三百万行、七八百 MB,
+    /// 而"策略"页面开着的时候每隔几秒就要问一次。
+    pub fn totals(&self, series: &str, now: i64) -> Result<Totals> {
+        type Sums = (i64, i64, Option<i64>, Option<i64>, i64, Option<i64>, i64, Option<i64>);
+        let (rounds, resolved, first_start, last_start, counted, last_counted, unresolved, oldest_unresolved): Sums =
+            self.db.query_row(
+                "SELECT COUNT(*), COUNT(result), MIN(start), MAX(start), COALESCE(SUM(frames), 0), MAX(last_ms),
+                        COUNT(CASE WHEN result IS NULL AND end <= ?2 AND (frames IS NULL OR frames > 0) THEN 1 END),
+                        MIN(CASE WHEN result IS NULL AND end <= ?2 AND (frames IS NULL OR frames > 0) THEN start END)
+                 FROM rounds WHERE series = ?1",
+                params![series, now - BACKLOG_AFTER_S],
+                |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+                },
+            )?;
+        let (open_frames, last_open): (i64, Option<i64>) = self.db.query_row(
+            "SELECT COUNT(*), MAX(recv_ms) FROM frames
+             WHERE market_id IN (SELECT market_id FROM rounds WHERE series = ?1 AND frames IS NULL)",
             [series],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let frames = counted + open_frames;
+        let last_frame_ms = last_counted.max(last_open);
         let mut file_bytes = 0;
         for suffix in ["", "-wal"] {
             let mut name = self.path.as_os_str().to_owned();
             name.push(suffix);
             file_bytes += std::fs::metadata(&name).map(|meta| meta.len()).unwrap_or(0);
         }
-        Ok(Totals { rounds, resolved, frames, first_start, last_start, last_frame_ms, file_bytes })
+        Ok(Totals { rounds, resolved, frames, first_start, last_start, last_frame_ms, file_bytes, unresolved, oldest_unresolved })
     }
 
-    /// 删掉开始时间早于 `before` 的轮次的订单簿帧(轮次本身和结算结果留着)。返回删了多少帧。
-    pub fn prune_frames(&self, series: &str, before: i64) -> Result<usize> {
-        let deleted = self.db.execute(
-            "DELETE FROM frames WHERE market_id IN (SELECT market_id FROM rounds WHERE series = ?1 AND start < ?2)",
-            params![series, before],
-        )?;
-        if deleted > 0 {
-            self.db.execute(
-                "UPDATE rounds SET frames = 0, first_ms = NULL, last_ms = NULL, gap_ms = NULL WHERE series = ?1 AND start < ?2",
-                params![series, before],
+    /// 删掉开始时间早于 `before` 的轮次的订单簿帧(轮次本身和结算结果留着), 从最早的开始, 一次最多清 `most` 轮。
+    ///
+    /// - 一批是一个事务: 帧和这一轮上记的统计要么都改了, 要么都没改, 不会停在"帧删了、统计还写着有"的半路上。
+    /// - 清哪些轮次看的是统计(还记着有帧、或者还没统计过的), 不是"这次删到了没有": 所以哪怕以前留下过半路上的轮次
+    ///   (旧版本是先删帧、再另外改统计), 下一次也会把它们的统计改对。
+    /// - 分批是为了每次只占用数据库一小会儿: 攒了很多旧数据再打开清理时(比如录了几个月才第一次设保留天数),
+    ///   一口气全删会让预写日志涨到和被删的数据一样大, 这期间别的线程也存不了新的帧。
+    pub fn prune_frames(&self, series: &str, before: i64, most: usize) -> Result<Pruned> {
+        let batch = self.db.unchecked_transaction()?;
+        let mut due: Vec<(i64, i64)> = {
+            let mut statement = batch.prepare_cached(
+                "SELECT start, market_id FROM rounds
+                 WHERE series = ?1 AND start < ?2 AND (frames IS NULL OR frames > 0) ORDER BY start LIMIT ?3",
             )?;
+            let rows = statement.query_map(params![series, before, most as i64 + 1], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let more = due.len() > most;
+        due.truncate(most);
+        let mut frames = 0;
+        {
+            let mut delete = batch.prepare_cached("DELETE FROM frames WHERE market_id = ?1")?;
+            let mut mark = batch.prepare_cached(
+                "UPDATE rounds SET frames = 0, first_ms = NULL, last_ms = NULL, gap_ms = NULL WHERE series = ?1 AND start = ?2",
+            )?;
+            for (start, market_id) in &due {
+                frames += delete.execute([market_id])?;
+                mark.execute(params![series, start])?;
+            }
         }
-        Ok(deleted)
+        batch.commit()?;
+        Ok(Pruned { rounds: due.len(), frames, more })
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -531,7 +659,7 @@ pub mod tests {
             assert_eq!(&snapshot.book, expected);
         }
         assert!(store.snapshots(99).unwrap().is_empty());
-        assert_eq!(store.totals("btc-updown-5m").unwrap().last_frame_ms, Some(base + 2100));
+        assert_eq!(store.totals("btc-updown-5m", round.end).unwrap().last_frame_ms, Some(base + 2100));
 
         store.finish_round("btc-updown-5m", round.start).unwrap();
         let saved = store.round("btc-updown-5m", round.start).unwrap().unwrap();
@@ -539,10 +667,162 @@ pub mod tests {
         assert_eq!((saved.first_ms, saved.last_ms), (Some(base - 500), Some(base + 2100)));
         assert_eq!(saved.gap_ms, Some(300_000 - 2100));
 
-        let totals = store.totals("btc-updown-5m").unwrap();
+        let totals = store.totals("btc-updown-5m", round.end).unwrap();
         assert_eq!((totals.rounds, totals.resolved, totals.frames), (1, 0, 4));
         assert_eq!(totals.last_frame_ms, Some(base + 2100));
         assert!(totals.file_bytes > 0);
+    }
+
+    const SERIES: &str = "btc-updown-5m";
+    const T0: i64 = 1_796_286_900;
+
+    /// 存一轮(第 `index` 个 5 分钟), 录 `frames` 帧(开盘后每秒一帧)。
+    fn recorded(store: &Store, series: &str, index: i64, market_id: i64, frames: i64) -> RoundInfo {
+        let round = info(T0 + index * 300, market_id);
+        store.save_round(series, &round).unwrap();
+        let key = encode_frame(None, &book(&[(60, 500)], &[(63, 200)]));
+        for second in 0..frames {
+            store.add_frame(market_id, round.start * 1000 + second * 1000 + 40, round.start * 1000 + second * 1000, &key).unwrap();
+        }
+        round
+    }
+
+    fn frames_of(store: &Store, market_id: i64) -> usize {
+        store.frame_rows(market_id).unwrap().len()
+    }
+
+    #[test]
+    fn totals_add_up_finished_rounds_and_count_only_the_open_ones() {
+        let dir = TempDir::new("totals");
+        let store = Store::open(&dir.db()).unwrap();
+        let now = T0 + 10 * 300;
+        // 三轮录完了(统计记在轮次上), 第 9 轮正在录, 第 10 轮马上要录(还没有帧); 另一个系列的不算
+        for (index, market_id, frames) in [(0, 11, 5), (1, 12, 7), (2, 13, 3)] {
+            let round = recorded(&store, SERIES, index, market_id, frames);
+            store.finish_round(SERIES, round.start).unwrap();
+        }
+        let open = recorded(&store, SERIES, 9, 19, 4);
+        recorded(&store, SERIES, 10, 20, 0);
+        let other = recorded(&store, "eth-updown-5m", 9, 99, 6);
+        store.finish_round("eth-updown-5m", other.start).unwrap();
+        let totals = store.totals(SERIES, now).unwrap();
+        assert_eq!((totals.rounds, totals.frames), (5, 5 + 7 + 3 + 4));
+        assert_eq!(totals.last_frame_ms, Some(open.start * 1000 + 3040));
+        assert_eq!((totals.first_start, totals.last_start), (Some(T0), Some(T0 + 3000)));
+        // 和把所有的帧数一遍是一个结果
+        let (count, newest): (i64, i64) = store
+            .db
+            .query_row("SELECT COUNT(*), MAX(recv_ms) FROM frames WHERE market_id < 90", [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        assert_eq!((totals.frames, totals.last_frame_ms), (count, Some(newest)));
+
+        // 录完的轮次用的是记在轮次上的数, 不再去数它的帧(库大了以后数不起):
+        // 把记着的数改掉, 概况跟着变 —— 说明没有去数那一轮的帧
+        store.db.execute("UPDATE rounds SET frames = 500, last_ms = 9000000000000 WHERE market_id = 12", []).unwrap();
+        let totals = store.totals(SERIES, now).unwrap();
+        assert_eq!((totals.frames, totals.last_frame_ms), (5 + 500 + 3 + 4, Some(9_000_000_000_000)));
+
+        // 什么也没有的时候
+        let empty = store.totals("sol-updown-5m", now).unwrap();
+        assert_eq!((empty.rounds, empty.frames, empty.last_frame_ms, empty.unresolved, empty.oldest_unresolved), (0, 0, None, 0, None));
+    }
+
+    #[test]
+    fn a_round_recorded_again_after_a_restart_counts_as_open() {
+        let dir = TempDir::new("reopen-round");
+        let store = Store::open(&dir.db()).unwrap();
+        // 录到一半停了: 退出时记了一次统计(3 帧)
+        let round = recorded(&store, SERIES, 0, 11, 3);
+        store.finish_round(SERIES, round.start).unwrap();
+        // 重新启动, 接着录这一轮: 先把记着的统计清掉
+        store.reopen_round(SERIES, round.start).unwrap();
+        let saved = store.round(SERIES, round.start).unwrap().unwrap();
+        assert_eq!((saved.frames, saved.first_ms, saved.last_ms, saved.gap_ms), (None, None, None, None));
+        let key = encode_frame(None, &book(&[(61, 500)], &[(63, 200)]));
+        store.add_frame(11, round.start * 1000 + 60_040, round.start * 1000 + 60_000, &key).unwrap();
+        // 新录进来的帧算数(不清的话, 概况里看不到它, 页面会以为没在录)
+        let totals = store.totals(SERIES, round.end).unwrap();
+        assert_eq!((totals.frames, totals.last_frame_ms), (4, Some(round.start * 1000 + 60_040)));
+        // 录完重新统计: 两次录的都在
+        store.finish_round(SERIES, round.start).unwrap();
+        assert_eq!(store.round(SERIES, round.start).unwrap().unwrap().frames, Some(4));
+        // 别的轮次不受影响; 没有的轮次什么也不做
+        let next = recorded(&store, SERIES, 1, 12, 2);
+        store.finish_round(SERIES, next.start).unwrap();
+        store.reopen_round(SERIES, round.start).unwrap();
+        store.reopen_round(SERIES, 5).unwrap();
+        assert_eq!(store.round(SERIES, next.start).unwrap().unwrap().frames, Some(2));
+    }
+
+    #[test]
+    fn rounds_without_a_result_are_counted_once_they_are_overdue() {
+        let dir = TempDir::new("overdue");
+        let store = Store::open(&dir.db()).unwrap();
+        let resolve = |index: i64, market_id: i64| {
+            let mut round = info(T0 + index * 300, market_id);
+            round.result = Some(RoundResult::Up);
+            store.save_round(SERIES, &round).unwrap();
+        };
+        // 第 0 轮有结果; 第 1、2 轮录了、没有结果; 第 3 轮没有结果、帧已经清掉了; 第 4 轮没有结果、还没统计过(录制器被杀掉了)
+        for (index, market_id) in [(0, 11), (1, 12), (2, 13), (3, 14)] {
+            let round = recorded(&store, SERIES, index, market_id, 2);
+            store.finish_round(SERIES, round.start).unwrap();
+        }
+        recorded(&store, SERIES, 4, 15, 2);
+        resolve(0, 11);
+        store.db.execute("DELETE FROM frames WHERE market_id = 14", []).unwrap();
+        store.db.execute("UPDATE rounds SET frames = 0 WHERE market_id = 14", []).unwrap();
+        recorded(&store, "eth-updown-5m", 1, 99, 2);
+        let end = |index: i64| T0 + index * 300 + 300;
+
+        // 收盘还不到 10 分钟的不算(结果本来就要过一会儿才有)
+        let totals = store.totals(SERIES, end(1) + BACKLOG_AFTER_S - 1).unwrap();
+        assert_eq!((totals.unresolved, totals.oldest_unresolved), (0, None));
+        let totals = store.totals(SERIES, end(1) + BACKLOG_AFTER_S).unwrap();
+        assert_eq!((totals.unresolved, totals.oldest_unresolved), (1, Some(T0 + 300)));
+        // 都过了 10 分钟: 第 1、2、4 轮(帧已经清掉的第 3 轮不算; 有结果的不算; 别的系列的不算)
+        let totals = store.totals(SERIES, end(4) + BACKLOG_AFTER_S).unwrap();
+        assert_eq!((totals.rounds, totals.resolved, totals.unresolved, totals.oldest_unresolved), (5, 1, 3, Some(T0 + 300)));
+        resolve(1, 12);
+        let totals = store.totals(SERIES, end(4) + BACKLOG_AFTER_S).unwrap();
+        assert_eq!((totals.unresolved, totals.oldest_unresolved), (2, Some(T0 + 600)));
+
+        // 要慢慢补结果的那些: 开始时间在给定的范围里, 同样不算帧已经清掉的
+        assert_eq!(store.backlog(SERIES, 0, i64::MAX).unwrap(), [T0 + 600, T0 + 1200]);
+        assert_eq!(store.backlog(SERIES, T0 + 600, T0 + 1200).unwrap(), [T0 + 600]);
+        assert_eq!(store.backlog(SERIES, T0 + 601, T0 + 1201).unwrap(), [T0 + 1200]);
+        assert!(store.backlog(SERIES, T0 + 1201, i64::MAX).unwrap().is_empty());
+        assert_eq!(store.backlog("eth-updown-5m", 0, i64::MAX).unwrap(), [T0 + 300]);
+
+        // 第 2 轮也有了结果: 没结果的还剩第 3 轮(帧已经清掉了)和第 4 轮; 说"最早的"时说第 4 轮, 不说清掉了的第 3 轮
+        resolve(2, 13);
+        let totals = store.totals(SERIES, end(4) + BACKLOG_AFTER_S).unwrap();
+        assert_eq!((totals.unresolved, totals.oldest_unresolved), (1, Some(T0 + 1200)));
+    }
+
+    #[test]
+    fn stats_can_be_worked_out_without_writing() {
+        let dir = TempDir::new("with-stats");
+        let store = Store::open(&dir.db()).unwrap();
+        // 第 0 轮统计过; 第 1 轮录制器被杀掉了(有帧, 没统计); 第 2 轮也没统计、一帧都没有; 第 3 轮还在录
+        let done = recorded(&store, SERIES, 0, 11, 5);
+        store.finish_round(SERIES, done.start).unwrap();
+        let killed = recorded(&store, SERIES, 1, 12, 3);
+        recorded(&store, SERIES, 2, 13, 0);
+        let live = recorded(&store, SERIES, 3, 14, 2);
+        let listed = store.rounds(SERIES, 0, i64::MAX).unwrap();
+        let before = listed.clone();
+        let filled = store.with_stats(listed, live.start + 30).unwrap();
+        assert_eq!(filled[0], before[0]);
+        assert_eq!((filled[1].frames, filled[1].first_ms, filled[1].last_ms), (Some(3), Some(killed.start * 1000 + 40), Some(killed.start * 1000 + 2040)));
+        assert_eq!(filled[1].gap_ms, Some(300_000 - 2040));
+        assert_eq!((filled[2].frames, filled[2].first_ms, filled[2].gap_ms), (Some(0), None, Some(300_000)));
+        assert_eq!(filled[3], before[3], "还没收盘的不算, 它还在录");
+        // 库里什么也没改
+        assert_eq!(store.rounds(SERIES, 0, i64::MAX).unwrap(), before);
+        // 和录制器下次启动时补记的是同样的数
+        assert_eq!(store.finish_stale_rounds(SERIES, live.start + 30).unwrap(), 2);
+        assert_eq!(store.rounds(SERIES, 0, i64::MAX).unwrap(), filled);
     }
 
     #[test]
@@ -590,12 +870,161 @@ pub mod tests {
         assert_eq!(store.round("btc-updown-5m", 1_796_286_900).unwrap().unwrap().frames, Some(1));
         assert_eq!(store.round("btc-updown-5m", 1_796_286_900 + 600).unwrap().unwrap().frames, None);
 
-        assert_eq!(store.prune_frames("btc-updown-5m", 1_796_286_900 + 300).unwrap(), 1);
+        assert_eq!(store.prune_frames("btc-updown-5m", 1_796_286_900 + 300, 10).unwrap(), Pruned { rounds: 1, frames: 1, more: false });
         assert!(store.snapshots(11).unwrap().is_empty());
         assert_eq!(store.snapshots(12).unwrap().len(), 1);
         let pruned = store.round("btc-updown-5m", 1_796_286_900).unwrap().unwrap();
         assert_eq!((pruned.frames, pruned.gap_ms), (Some(0), None));
-        assert_eq!(store.prune_frames("btc-updown-5m", 1_796_286_900 + 300).unwrap(), 0);
+        assert_eq!(store.prune_frames("btc-updown-5m", 1_796_286_900 + 300, 10).unwrap(), Pruned::default());
+    }
+
+    #[test]
+    fn pruning_goes_in_batches_from_the_oldest() {
+        let dir = TempDir::new("prune-batches");
+        let store = Store::open(&dir.db()).unwrap();
+        // 7 轮, 各录 3 帧; 前 5 轮过期了。另一个系列里同样早的一轮不该被动到
+        for index in 0..7 {
+            let round = recorded(&store, SERIES, index, 11 + index, 3);
+            store.finish_round(SERIES, round.start).unwrap();
+        }
+        recorded(&store, "eth-updown-5m", 0, 99, 3);
+        let before = T0 + 5 * 300;
+        let left = |store: &Store| (0..7).map(|index| frames_of(store, 11 + index)).collect::<Vec<_>>();
+
+        assert_eq!(store.prune_frames(SERIES, before, 2).unwrap(), Pruned { rounds: 2, frames: 6, more: true });
+        assert_eq!(left(&store), [0, 0, 3, 3, 3, 3, 3]);
+        assert_eq!(store.prune_frames(SERIES, before, 2).unwrap(), Pruned { rounds: 2, frames: 6, more: true });
+        assert_eq!(store.prune_frames(SERIES, before, 2).unwrap(), Pruned { rounds: 1, frames: 3, more: false });
+        assert_eq!(left(&store), [0, 0, 0, 0, 0, 3, 3]);
+        assert_eq!(store.prune_frames(SERIES, before, 2).unwrap(), Pruned::default());
+        // 正好装满一批、后面没有了: 不说"还有"
+        let exact = recorded(&store, SERIES, -1, 9, 2);
+        store.finish_round(SERIES, exact.start).unwrap();
+        assert_eq!(store.prune_frames(SERIES, before, 1).unwrap(), Pruned { rounds: 1, frames: 2, more: false });
+
+        // 清掉的轮次: 轮次本身和结果都在, 统计归零; 没过期的原样; 别的系列的原样
+        let rounds = store.rounds(SERIES, 0, i64::MAX).unwrap();
+        assert_eq!(rounds.len(), 8);
+        assert!(rounds[..6].iter().all(|round| (round.frames, round.first_ms, round.last_ms, round.gap_ms) == (Some(0), None, None, None)));
+        assert!(rounds[6..].iter().all(|round| round.frames == Some(3) && round.gap_ms.is_some()));
+        assert_eq!(frames_of(&store, 99), 3);
+        assert_eq!(store.totals(SERIES, T0).unwrap().frames, 6);
+    }
+
+    #[test]
+    fn frames_can_be_held_back_while_everything_else_goes_on() {
+        let dir = TempDir::new("hold");
+        let store = Store::open(&dir.db()).unwrap();
+        let mut round = recorded(&store, SERIES, 0, 11, 2);
+        let key = encode_frame(None, &book(&[(60, 500)], &[(63, 200)]));
+        assert!(!store.holding());
+        assert!(store.add_frame(11, round.start * 1000 + 5000, round.start * 1000 + 4990, &key).unwrap());
+
+        // 空间不够了: 新的帧不收(不算出错, 只是说一声"没存"), 已经存下的原样
+        store.hold_frames(true);
+        assert!(store.holding());
+        assert!(!store.add_frame(11, round.start * 1000 + 6000, round.start * 1000 + 5990, &key).unwrap());
+        assert_eq!(frames_of(&store, 11), 3);
+        // 轮次的信息、结算结果、统计、清理旧数据都照常
+        round.result = Some(RoundResult::Up);
+        store.save_round(SERIES, &round).unwrap();
+        store.save_round(SERIES, &info(T0 + 300, 12)).unwrap();
+        store.finish_round(SERIES, round.start).unwrap();
+        let saved = store.round(SERIES, round.start).unwrap().unwrap();
+        assert_eq!((saved.result, saved.frames), (Some(RoundResult::Up), Some(3)));
+        assert_eq!(store.prune_frames(SERIES, T0 + 300, 10).unwrap(), Pruned { rounds: 1, frames: 3, more: false });
+
+        // 有空间了: 接着存
+        store.hold_frames(false);
+        assert!(!store.holding());
+        assert!(store.add_frame(12, (T0 + 300) * 1000 + 40, (T0 + 300) * 1000, &key).unwrap());
+        assert_eq!(frames_of(&store, 12), 1);
+        // 这个开关只在这一次打开里有效: 重新打开就是放开的
+        store.hold_frames(true);
+        assert!(!Store::open(&dir.db()).unwrap().holding());
+    }
+
+    #[test]
+    fn room_freed_inside_the_file_is_counted() {
+        let dir = TempDir::new("spare");
+        let store = Store::open(&dir.db()).unwrap();
+        assert_eq!(store.spare_bytes().unwrap(), 0);
+        // 录 40 轮, 每轮 100 帧、每帧 2 KB(一共 8 MB 左右), 再把前 30 轮清掉
+        let big = vec![7u8; 2048];
+        for index in 0..40 {
+            let round = info(T0 + index * 300, 100 + index);
+            store.save_round(SERIES, &round).unwrap();
+            for second in 0..100 {
+                store.add_frame(100 + index, round.start * 1000 + second * 1000, 0, &big).unwrap();
+            }
+            store.finish_round(SERIES, round.start).unwrap();
+        }
+        let before = store.spare_bytes().unwrap();
+        assert!(before < 100 * 1024, "还没删过东西, 文件里几乎没有空着的: {before}");
+        let size = |store: &Store| std::fs::metadata(store.path()).unwrap().len();
+        // 先把预写日志里的内容落到库文件里, 文件的大小才是真的
+        store.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        let full = size(&store);
+        assert!(full > 8 * 1024 * 1024, "{full}");
+        while store.prune_frames(SERIES, T0 + 30 * 300, 12).unwrap().more {}
+        store.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        // 文件没有变小, 但腾出来的那 30 轮(约 6 MB)算作还能写的地方
+        assert_eq!(size(&store), full);
+        let spare = store.spare_bytes().unwrap();
+        assert!(spare > 5 * 1024 * 1024 && spare < full, "{spare} / {full}");
+        // 连同盘上剩的一起: 盘的大小读得出来, 库里空着的照数算进去
+        let space = store.space().expect("临时目录所在的盘读得出来");
+        assert_eq!(space.spare, spare);
+        assert!(space.total > 0 && space.free <= space.total && space.room() >= space.free + spare.min(1));
+        // 新存的帧先用腾出来的地方: 再录 20 轮(约 4 MB), 文件不变大, 空着的变少
+        for index in 40..60 {
+            let round = info(T0 + index * 300, 100 + index);
+            store.save_round(SERIES, &round).unwrap();
+            for second in 0..100 {
+                store.add_frame(100 + index, round.start * 1000 + second * 1000, 0, &big).unwrap();
+            }
+        }
+        store.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+        assert_eq!(size(&store), full);
+        let left = store.spare_bytes().unwrap();
+        assert!(left < spare - 3 * 1024 * 1024, "{left} / {spare}");
+    }
+
+    #[test]
+    fn a_failed_prune_changes_nothing_and_half_done_rounds_are_healed() {
+        let dir = TempDir::new("prune-atomic");
+        let store = Store::open(&dir.db()).unwrap();
+        for index in 0..3 {
+            let round = recorded(&store, SERIES, index, 11 + index, 4);
+            store.finish_round(SERIES, round.start).unwrap();
+        }
+        let before = T0 + 3 * 300;
+        let saved = store.rounds(SERIES, 0, i64::MAX).unwrap();
+
+        // 删帧之后、改统计的时候出了错(这里让改统计的那一句必定失败): 这一批整个不算数, 帧一帧都没少
+        store.db.execute_batch("CREATE TRIGGER broken BEFORE UPDATE ON rounds BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END").unwrap();
+        let err = store.prune_frames(SERIES, before, 10).unwrap_err();
+        assert!(err.to_string().contains("disk I/O error"), "{err}");
+        assert_eq!((0..3).map(|index| frames_of(&store, 11 + index)).collect::<Vec<_>>(), [4, 4, 4]);
+        assert_eq!(store.rounds(SERIES, 0, i64::MAX).unwrap(), saved);
+        // 重新打开也一样(没有留下半截的事务)
+        drop(store);
+        let store = Store::open(&dir.db()).unwrap();
+        assert_eq!((0..3).map(|index| frames_of(&store, 11 + index)).collect::<Vec<_>>(), [4, 4, 4]);
+        assert_eq!(store.rounds(SERIES, 0, i64::MAX).unwrap(), saved);
+        store.db.execute_batch("DROP TRIGGER broken").unwrap();
+
+        // 旧版本是先删帧、再另外改统计的: 中间断掉的话, 会留下"帧没了、统计还写着有"的轮次, 而且下一次删不到东西就不改统计。
+        // 造一个这样的轮次: 现在的清理看的是统计, 会把它改对
+        store.db.execute("DELETE FROM frames WHERE market_id = 11", []).unwrap();
+        assert_eq!(store.round(SERIES, T0).unwrap().unwrap().frames, Some(4));
+        assert_eq!(store.prune_frames(SERIES, T0 + 300, 10).unwrap(), Pruned { rounds: 1, frames: 0, more: false });
+        let healed = store.round(SERIES, T0).unwrap().unwrap();
+        assert_eq!((healed.frames, healed.first_ms, healed.last_ms, healed.gap_ms), (Some(0), None, None, None));
+        // 还没统计过的过期轮次(录制器被杀掉留下的)也照样清
+        store.db.execute("UPDATE rounds SET frames = NULL WHERE market_id = 12", []).unwrap();
+        assert_eq!(store.prune_frames(SERIES, before, 10).unwrap(), Pruned { rounds: 2, frames: 8, more: false });
+        assert_eq!(store.totals(SERIES, T0).unwrap().frames, 0);
     }
 
     #[test]

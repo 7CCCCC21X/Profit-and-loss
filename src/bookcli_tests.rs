@@ -209,6 +209,98 @@ fn a_partly_filled_sell_is_reported_as_such() {
 /// 仓库里存着的那份样本和现在写出来的是一回事: 读得出来(存盘格式没有悄悄变), 内容也一样。
 /// 改了 [`write_sample`] 之后, 用 `cargo test -- --ignored rewrite_the_sample_file` 重新写一遍那个文件。
 #[test]
+fn the_status_mentions_rounds_without_a_result_and_the_disk() {
+    let (_dir, common) = sample("book-status-extra");
+    // 第三轮收盘很久了(样本是 2026-12-03 的)还没有结果
+    let status = value(&common, "status", &[]).unwrap();
+    assert_eq!((&status["unresolved"], &status["oldestUnresolved"]), (&json!(1), &json!(FIRST + 600)));
+    // 磁盘: 读得出来(临时目录所在的盘), 数对得上
+    let disk = status["disk"].as_object().expect("磁盘的情况读得出来");
+    let number = |key: &str| disk[key].as_u64().unwrap();
+    assert!(number("total") > 0 && number("free") <= number("total"));
+    assert_eq!(number("room"), number("free") + number("spare"));
+    assert!(disk["low"].is_boolean() && disk["full"].is_boolean());
+
+    // 文字: 没有没结果的轮次就不说
+    let tz = util::parse_tz("UTC+08:00").unwrap();
+    let mut totals = store::Totals { unresolved: 2, oldest_unresolved: Some(FIRST), ..store::Totals::default() };
+    assert_eq!(
+        unresolved_line(&totals, &tz).unwrap(),
+        "结算结果: 有 2 轮收盘很久了还没拿到(最早的是 2026-12-03 11:30 那一轮); 录制器开着的时候会慢慢补收盘 30 天以内的"
+    );
+    totals.unresolved = 0;
+    assert_eq!(unresolved_line(&totals, &tz), None);
+    assert_eq!(unresolved_line(&store::Totals::default(), &tz), None);
+}
+
+/// 录制器被杀掉时留下的、还没统计过帧数的轮次: 列轮次时现算一份(只是看, 不改库)。
+/// 状态里"收盘很久了还没结果"的按秒算: 还没收盘的轮次不算。
+#[test]
+fn rounds_left_unfinished_are_counted_when_listed() {
+    let (_dir, common) = sample("book-unfinished");
+    let store = Store::open(&common.db_path()).unwrap();
+    let killed = FIRST + 900;
+    let later = util::now_ms() / 1000 + 3600; // 一个小时以后才开始的一轮
+    for (start, market) in [(killed, 9004), (later, 9005)] {
+        let info = RoundInfo {
+            slug: format!("{SERIES}-{start}"),
+            start,
+            end: start + 300,
+            market_id: market,
+            title: "样本".into(),
+            precision: 2,
+            fee_bps: 200,
+            status: "REGISTERED".into(),
+            trading_status: "OPEN".into(),
+            start_price: None,
+            end_price: None,
+            result: None,
+        };
+        store.save_round(SERIES, &info).unwrap();
+    }
+    let data = encode_frame(None, &book(&[(70, 1000)], &[(72, 1000)]));
+    for second in [0, 1, 5] {
+        store.add_frame(9004, (killed + second) * 1000 + 150, (killed + second) * 1000, &data).unwrap();
+    }
+    drop(store);
+
+    let listed = value(&common, "rounds", &DAY).unwrap();
+    let found = listed["rounds"].as_array().unwrap().iter().find(|round| round["start"] == json!(killed)).cloned().expect("列出来了");
+    assert_eq!(found["frames"], json!(3));
+    assert_eq!(Store::open(&common.db_path()).unwrap().round(SERIES, killed).unwrap().unwrap().frames, None, "库没有改");
+
+    let status = value(&common, "status", &[]).unwrap();
+    assert_eq!((&status["unresolved"], &status["oldestUnresolved"]), (&json!(2), &json!(FIRST + 600)));
+}
+
+#[test]
+fn the_disk_is_described_with_a_warning_only_when_space_is_short() {
+    const MB: u64 = 1024 * 1024;
+    let space = |free: u64, spare: u64| Space { total: 5120 * MB, free: free * MB, spare: spare * MB };
+    assert_eq!(disk_lines(&space(3000, 0)), ["磁盘: 一共 5.00 GB, 还剩 2.93 GB"]);
+    // 文件里空着的不到 1 MB 不提
+    assert_eq!(disk_lines(&Space { spare: MB - 1, ..space(3000, 0) }), ["磁盘: 一共 5.00 GB, 还剩 2.93 GB"]);
+    assert_eq!(
+        disk_lines(&space(3000, 120)),
+        ["磁盘: 一共 5.00 GB, 还剩 2.93 GB; 数据文件里另有 120.0 MB 是清理旧数据空出来的, 新的订单簿先用这部分"]
+    );
+    // 紧张: 提醒怎么办
+    assert_eq!(
+        disk_lines(&space(300, 0))[1],
+        "[注意] 磁盘快满了: 订单簿还能写 300.0 MB。可以用 --keep-days(或环境变量 PREDICT_BOOK_KEEP_DAYS)只保留最近几天的订单簿, 或者换一块大一点的盘"
+    );
+    // 见底: 说清楚录制器这时候在做什么
+    let full = disk_lines(&space(30, 10));
+    assert_eq!(full.len(), 2);
+    assert_eq!(
+        full[1],
+        "[注意] 能写的空间只剩 40.0 MB 了: 这时候录制器不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存"
+    );
+    // 盘满了, 但文件里腾出来的地方够用: 不提醒
+    assert_eq!(disk_lines(&space(30, 3000)).len(), 1);
+}
+
+#[test]
 fn the_sample_file_in_the_repository_is_current() {
     let (dir, common) = sample("current");
     let fresh = Store::open(&common.db_path()).unwrap();

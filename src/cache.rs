@@ -2,12 +2,12 @@
 //!
 //! 已经结算的轮次不会再变, 算完就存下来, 以后再看当天或昨天的排名都直接读缓存。
 //! 表结构和存法与原先的 Python 版完全相同, 所以以前攒下来的缓存文件可以原样接着用。
-//! 所有方法都加了锁, 多个线程可以共用同一个实例。
+//! 所有方法都加了锁, 多个线程可以共用同一个实例; 锁只在读写数据库的那一会儿拿着, 解压、解析都在锁外面做。
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use indexmap::IndexMap;
@@ -17,11 +17,16 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Res};
 use crate::py::{dumps, Json};
 use crate::rounds::{RoundResult, State, Stats, CACHE_VERSION, FIELDS, PAIR_VERSION};
+use crate::space::Space;
 
 /// 缓存文件的名字(放在数据目录里)
 pub const DB_FILE: &str = "predict_rank.sqlite3";
 /// 昵称缓存多久
 pub const NAME_TTL: i64 = 7 * 86400;
+/// 预写日志忙完以后收回到这个大小以内(字节)
+const WAL_KEEP_BYTES: i64 = 32 * 1024 * 1024;
+/// 清理过期缓存时, 一批最多删的对手方数据是轮次的这么多倍(一条只是一个地址在一轮里的, 很小)
+const PAIRS_PER_ROUND: usize = 20;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS rounds (
@@ -244,6 +249,30 @@ pub fn find_record(blob: &[u8], address: &str) -> Res<Option<Vec<i64>>> {
 
 pub struct Cache {
     db: Mutex<Connection>,
+    /// 缓存文件所在的目录(看磁盘还剩多少用); 只在内存里的是 `None`
+    folder: Option<PathBuf>,
+}
+
+/// 清理一批过期缓存的结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// 删了几轮
+    pub rounds: usize,
+    /// 删了几条对手方数据(某个地址在某一轮的)
+    pub pairs: usize,
+    /// 删了几天的汇总
+    pub days: usize,
+    /// 还有没删完的(下一批接着删)
+    pub more: bool,
+}
+
+impl Pruned {
+    pub fn add(&mut self, other: Pruned) {
+        self.rounds += other.rounds;
+        self.pairs += other.pairs;
+        self.days += other.days;
+        self.more = other.more;
+    }
 }
 
 impl Cache {
@@ -254,17 +283,23 @@ impl Cache {
                 .map_err(|err| Error::usage(format!("建不了缓存目录 {}: {err}", parent.display())))?;
         }
         let db = Connection::open(path).map_err(|err| Error::usage(format!("打不开缓存 {}: {err}", path.display())))?;
-        Cache::prepare(db)
+        let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+        Cache::prepare(db, Some(folder))
     }
 
     /// 只放在内存里的缓存(测试用)。
     #[cfg(test)]
     pub fn memory() -> Res<Cache> {
-        Cache::prepare(Connection::open_in_memory().map_err(db_error)?)
+        Cache::prepare(Connection::open_in_memory().map_err(db_error)?, None)
     }
 
-    fn prepare(db: Connection) -> Res<Cache> {
+    fn prepare(db: Connection, folder: Option<PathBuf>) -> Res<Cache> {
         db.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+        // 预写日志: 写的时候, 别的线程、别的进程(比如同时跑着的 predict rank)照样能读, 不用等。
+        // 改不了(比如文件在只读的目录里)就照旧用原来的方式, 不影响别的。
+        // synchronous 保持默认(FULL): 每次写完都落盘 —— 退出登录作废的凭证也记在这里, 不能因为断电就丢
+        let _ = db.pragma_update(None, "journal_mode", "WAL");
+        let _ = db.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES);
         let columns: Vec<String> = db
             .prepare("PRAGMA table_info(rounds)")
             .and_then(|mut query| query.query_map([], |row| row.get::<_, String>(1))?.collect())
@@ -276,7 +311,21 @@ impl Cache {
         db.execute_batch(SCHEMA).map_err(db_error)?;
         // 旧版本算出来的轮次缺少现在要用的字段, 读不了, 留着只占地方; 用到时会重新拉取
         db.execute("DELETE FROM rounds WHERE version <> ?", [CACHE_VERSION]).map_err(db_error)?;
-        Ok(Cache { db: Mutex::new(db) })
+        Ok(Cache { db: Mutex::new(db), folder })
+    }
+
+    /// 缓存文件里空着、可以直接再用的字节数(删掉的数据腾出来的; 文件本身不会变小)。
+    pub fn spare_bytes(&self) -> Res<u64> {
+        let db = self.db();
+        let pages: i64 = db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).map_err(db_error)?;
+        let size: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0)).map_err(db_error)?;
+        Ok(pages.max(0) as u64 * size.max(0) as u64)
+    }
+
+    /// 缓存眼下的空间: 盘上剩的, 加上文件里空着的。只在内存里、或者盘的情况读不出来时是 `None`。
+    pub fn space(&self) -> Option<Space> {
+        let folder = self.folder.as_deref()?;
+        Space::of(folder, self.spare_bytes().unwrap_or(0))
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -479,6 +528,53 @@ impl Cache {
         Ok(span.0.zip(span.1))
     }
 
+    /// 清理过期的缓存: 删掉开始时间早于 `before` 的轮次 —— 但只删在 `fetched_before`(Unix 秒)之前拉的
+    /// (刚在页面上点"拉取这一天"重新拉回来的旧日子, 至少留一天), 连同这些轮次的对手方数据; 轮次都删光了的日子,
+    /// 整天的汇总也删掉。一次最多删 `most` 轮(一批是一个事务), 删完一批就把库让出来, 别的线程不用等太久。
+    pub fn prune_before(&self, series: &str, before: i64, fetched_before: i64, most: usize) -> Res<Pruned> {
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        let mut pruned = Pruned::default();
+        {
+            let mut due: Vec<i64> = {
+                let mut query = batch
+                    .prepare_cached(
+                        "SELECT start FROM rounds WHERE series = ? AND start < ? AND fetched_at < ? ORDER BY start LIMIT ?",
+                    )
+                    .map_err(db_error)?;
+                let rows = query
+                    .query_map(params![series, before, fetched_before, most as i64 + 1], |row| row.get::<_, i64>(0))
+                    .map_err(db_error)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(db_error)?
+            };
+            pruned.more = due.len() > most;
+            due.truncate(most);
+            let mut delete = batch.prepare_cached("DELETE FROM rounds WHERE series = ? AND start = ?").map_err(db_error)?;
+            for start in &due {
+                pruned.rounds += delete.execute(params![series, start]).map_err(db_error)?;
+            }
+            // 对手方数据: 每个地址每一轮一条, 也是一批批删
+            let limit = most.max(1) * PAIRS_PER_ROUND;
+            pruned.pairs = batch
+                .execute(
+                    "DELETE FROM pairs WHERE rowid IN
+                     (SELECT rowid FROM pairs WHERE series = ? AND start < ? AND fetched_at < ? LIMIT ?)",
+                    params![series, before, fetched_before, limit as i64],
+                )
+                .map_err(db_error)?;
+            pruned.more |= pruned.pairs >= limit;
+            pruned.days = batch
+                .execute(
+                    "DELETE FROM days WHERE series = ? AND last < ? AND NOT EXISTS
+                     (SELECT 1 FROM rounds WHERE rounds.series = days.series AND rounds.start BETWEEN days.first AND days.last)",
+                    params![series, before],
+                )
+                .map_err(db_error)?;
+        }
+        batch.commit().map_err(db_error)?;
+        Ok(pruned)
+    }
+
     // -- 整天的汇总(网页看板用) --------------------------------------------- //
     /// 某一天(第一轮和最后一轮的开始时间)存下来的汇总: (当时的数据签名, 内容)。
     pub fn get_day(&self, series: &str, first: i64, last: i64) -> Res<Option<(String, Vec<u8>)>> {
@@ -574,25 +670,33 @@ impl Cache {
             return Ok(IndexMap::new());
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
-        let db = self.db();
-        let mut query = db
-            .prepare_cached(
-                "SELECT start, ok, data FROM pairs WHERE series = ? AND address = ? AND version = ?
-                 AND start BETWEEN ? AND ?",
-            )
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![series, address.to_lowercase(), PAIR_VERSION, first, last], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
-            })
-            .map_err(db_error)?;
-        let mut pairs = IndexMap::new();
-        for row in rows {
-            let (start, ok, blob) = row.map_err(db_error)?;
-            if wanted.contains(&start) {
-                let stats: Stats = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("对手方数据", err))?;
-                pairs.insert(start, (ok != 0, stats));
+        // 先把要的几行原样取出来就放开库; 解压、解析在锁外面做(一个地址一天的对手方数据能有几百轮)
+        let raw: Vec<(i64, i64, Vec<u8>)> = {
+            let db = self.db();
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, ok, data FROM pairs WHERE series = ? AND address = ? AND version = ?
+                     AND start BETWEEN ? AND ?",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, address.to_lowercase(), PAIR_VERSION, first, last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(db_error)?;
+            let mut raw = Vec::new();
+            for row in rows {
+                let row = row.map_err(db_error)?;
+                if wanted.contains(&row.0) {
+                    raw.push(row);
+                }
             }
+            raw
+        };
+        let mut pairs = IndexMap::new();
+        for (start, ok, blob) in raw {
+            let stats: Stats = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("对手方数据", err))?;
+            pairs.insert(start, (ok != 0, stats));
         }
         Ok(pairs)
     }
