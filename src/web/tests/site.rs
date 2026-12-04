@@ -170,7 +170,8 @@ impl Wire {
             })
             .collect();
         let mut reply = Reply { status, headers, body: Vec::new() };
-        if with_body {
+        // "没变"(304)的应答按规矩没有应答体
+        if with_body && status != 304 {
             let length: usize =
                 reply.header("Content-Length").and_then(|text| text.parse().ok()).unwrap_or_else(|| panic!("应答没有写明长度:\n{head}"));
             while self.pending.len() < length {

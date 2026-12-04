@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::support::*;
 use crate::py::{dumps, head, Json};
-use crate::web::watch::{Watchlist, FAIL_NEXT_RENAME};
+use crate::web::watch::{revision, Saved, Watchlist, FAIL_NEXT_RENAME};
 use crate::web::{Fail, MAX_WATCH};
 
 /// 文件夹里都有哪些文件(按名字排)。
@@ -102,6 +102,57 @@ fn failed_write_changes_nothing() {
     assert_eq!(Watchlist::open(Some(&path)).unwrap().addresses(), [ME]); // 文件也没变
     assert_eq!(listing(&bench.dir.0).iter().filter(|name| *name == "watchlist.json").count(), 1);
     assert!(!listing(&bench.dir.0).iter().any(|name| name.ends_with(".tmp"))); // 临时文件清掉了
+}
+
+#[test]
+fn a_page_working_on_an_old_version_is_given_the_current_list_instead_of_overwriting_it() {
+    let bench = Bench::new("watch-revision");
+    let path = bench.dir.0.join("watchlist.json");
+    let watch = Watchlist::open(Some(&path)).unwrap();
+    let (empty, first) = watch.current();
+    assert!(empty.is_empty());
+    assert_eq!(first, revision(&[]));
+    assert_eq!(first.len(), 16);
+    // 两个页面都是在空列表上打开的: 先存的存上了
+    let Saved::Done(items, second) = watch.save(&json!([{"address": ME}]), Some(&first)).unwrap() else { panic!("应当存上") };
+    assert_eq!(items, [json!({"address": ME, "label": "", "note": "", "addedAt": 0})]);
+    assert_ne!(second, first);
+    assert_eq!(watch.current(), (items.clone(), second.clone()));
+    // 后存的还拿着旧版本: 不存, 交回现在的那份
+    let stale = watch.save(&json!([{"address": ME2}]), Some(&first)).unwrap();
+    assert_eq!(stale, Saved::Stale(items.clone(), second.clone()));
+    assert_eq!(watch.addresses(), [ME]);
+    assert_eq!(Watchlist::open(Some(&path)).unwrap().addresses(), [ME]); // 文件也没被盖掉
+    // 在现在的这份上重新改了再存: 两边的改动都在
+    let Saved::Done(both, third) = watch.save(&json!([{"address": ME}, {"address": ME2}]), Some(&second)).unwrap() else {
+        panic!("应当存上")
+    };
+    assert_eq!(both.len(), 2);
+    // 版本号只看内容: 重启以后一样; 改回原来的样子, 版本号也回到原来的
+    assert_eq!(Watchlist::open(Some(&path)).unwrap().current().1, third);
+    let Saved::Done(_, back) = watch.save(&json!([{"address": ME}]), Some(&third)).unwrap() else { panic!("应当存上") };
+    assert_eq!(back, second);
+    // 个数没变、只改了标签, 也是新的版本: 拿着改之前的版本来改备注的页面, 一样不让它盖掉
+    let Saved::Done(_, labelled) = watch.save(&json!([{"address": ME, "label": "甲"}]), Some(&second)).unwrap() else { panic!("应当存上") };
+    assert_ne!(labelled, second);
+    assert!(matches!(watch.save(&json!([{"address": ME, "note": "乙"}]), Some(&second)).unwrap(), Saved::Stale(..)));
+    assert_eq!((watch.current().0[0]["label"].as_str(), watch.current().0[0]["note"].as_str()), (Some("甲"), Some("")));
+    // 不给版本(旧页面、脚本): 直接换
+    let Saved::Done(_, plain) = watch.save(&json!([]), None).unwrap() else { panic!("应当存上") };
+    assert_eq!(plain, first);
+    // 列表本身不对的, 不管版本对不对都是 400
+    assert!(matches!(watch.save(&json!([{"address": "0x12"}]), Some(&first)), Err(Fail::Bad(_))));
+    assert!(matches!(watch.save(&json!([{"address": "0x12"}]), Some("旧的")), Err(Fail::Bad(_))));
+}
+
+#[test]
+fn a_failed_save_keeps_the_version() {
+    let bench = Bench::new("watch-revision-failed");
+    let watch = Watchlist::open(Some(&bench.dir.0.join("watchlist.json"))).unwrap();
+    let (_, before) = watch.current();
+    FAIL_NEXT_RENAME.set(true);
+    assert!(matches!(watch.save(&json!([{"address": ME}]), Some(&before)), Err(Fail::Internal(_))));
+    assert_eq!(watch.current(), (Vec::new(), before));
 }
 
 #[test]

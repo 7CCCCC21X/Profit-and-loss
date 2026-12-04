@@ -386,8 +386,8 @@
     PB.guide.open({ status: flagStatus(), onImport: importFlags });
   };
   function importFlags() {
-    var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', 'aria-label': '查询结果', spellcheck: 'false' });
-    var file = h('input', { type: 'file', accept: '.csv,.txt,.json,text/csv,text/plain,application/json', 'aria-label': '选择结果文件' });
+    var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', spellcheck: 'false' });
+    var file = h('input', { type: 'file', accept: '.csv,.txt,.json,text/csv,text/plain,application/json' });
     var summary = h('p', { class: 'note', style: { 'margin-top': '8px' } }, '');
     var save = h('button', { class: 'btn primary', type: 'button', disabled: true }, '导入');
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
@@ -427,8 +427,8 @@
     ui.modal('导入 API 用户查询结果', h('div', null,
       h('p', { class: 'note', style: { 'margin-bottom': '10px' } },
         '"是不是 API 用户"只有 predict.fun 网站自己能查。看板自动查不了的时候, 要在 predict.fun 的页面上查好, 再把结果贴到这里, 或者直接选下载的 CSV 文件。 ', guideLink),
-      h('div', { class: 'form-row' }, h('label', null, '粘贴结果: CSV(表头里有"地址"和"API用户"两列), 或每行一个"地址 是/否", 或 JSON'), area),
-      h('div', { class: 'form-row' }, h('label', null, '或者选一个文件'), file),
+      ui.formRow('粘贴结果: CSV(表头里有"地址"和"API用户"两列), 或每行一个"地址 是/否", 或 JSON', area),
+      ui.formRow('或者选一个文件', file),
       summary), [cancel, save]);
   }
 

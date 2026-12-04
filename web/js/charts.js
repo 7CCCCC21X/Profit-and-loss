@@ -83,14 +83,21 @@
     var pad = (high - low) * 0.08;
     return [low === 0 && zero ? 0 : low - pad, high === 0 && zero ? 0 : high + pad];
   }
-  // 时间轴刻度: 整点或整天
+  // 时间轴刻度: 当地的整点或整天。offset 是这段时间开头那天午夜的偏移; 中间换了夏令时的话, 后面的刻度挪到当地的整点上
   function timeTicks(low, high, offset, maxCount) {
     var span = high - low, steps = [900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800], step = steps[steps.length - 1];
     for (var i = 0; i < steps.length; i++) if (span / steps[i] <= maxCount) { step = steps[i]; break; }
-    var out = [], first = Math.ceil((low + offset) / step) * step - offset;
-    for (var value = first; value <= high; value += step) out.push(value);
+    var reach = Math.max(step, 7200);           // 挪动最多两个小时: 范围两头外面的刻度也看一眼
+    var out = [], first = Math.ceil((low - reach + offset) / step) * step - offset;
+    for (var value = first; value <= high + reach; value += step) {
+      var shifted = value - (PB.offsetAt(value, offset) - offset);
+      if (shifted < low || shifted > high || out.indexOf(shifted) >= 0) continue;
+      if (((shifted + PB.offsetAt(shifted, offset)) % step + step) % step) continue;    // 挪过去正好跨了切换点: 不是整点, 不要
+      out.push(shifted);
+    }
     return { values: out, step: step };
   }
+  charts.timeTicks = timeTicks;
   charts.axisMoney = function (value) {      // 纵轴上的金额(单位 USDT, 传进来的是百万分之一)
     var usd = value / PB.MICRO, size = Math.abs(usd);
     if (size >= 1e8) return PB.fmt.num(usd / 1e8, 1) + '亿';

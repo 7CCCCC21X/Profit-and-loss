@@ -155,8 +155,13 @@
     });
     if (!fills.length) { box.appendChild(ui.empty('还没有成交', '这里只列观察的地址、聪明钱, 以及单笔 ' + fmt.int(PB.meta.bigFill) + ' USDT 以上的大单。')); return; }
     fills = fills.slice(0, 80);
+    // 要查昵称的: 成交的双方(大单的那一方不一定在观察列表或聪明钱里, 以前只查了对手)
     var peers = [];
-    fills.forEach(function (fill) { if (fill.peer && peers.length < 60 && peers.indexOf(fill.peer) < 0) peers.push(fill.peer); });
+    fills.forEach(function (fill) {
+      [fill.address, fill.peer].forEach(function (address) {
+        if (address && peers.length < 60 && peers.indexOf(address) < 0) peers.push(address);
+      });
+    });
     PB.data.wantNames(peers);
     var list = h('div', { class: 'fills' });
     fills.forEach(function (fill) {
@@ -278,11 +283,17 @@
       fmt.num(PB.sum(asks, function (level) { return level[1]; }), 0) + ' 份 / ' + asks.length + ' 档 · 只有各价位的总量, 看不到是谁挂的'));
   }
   function saveBook() { PB.store.set('book', { side: book.side, rows: book.rows, spend: book.spend }); }
+  // 下一次问订单簿: 只留一个定时器(先清掉之前排的), 免得同时有两串在问
+  function scheduleBook(delay) {
+    clearTimeout(bookTimer);
+    bookTimer = setTimeout(pollBook, delay);
+  }
   function pollBook() {
     clearTimeout(bookTimer);
     bookTimer = null;
     if (!parts || !parts.book || !parts.box.isConnected) return;      // 页面换掉了, 不再问
-    if (document.hidden || bookBusy) { bookTimer = setTimeout(pollBook, 1000); return; }
+    if (bookBusy) return;                                              // 正在问: 回来以后会排下一次
+    if (document.hidden) { scheduleBook(1000); return; }
     bookBusy = true;
     var asked = book.next;
     PB.source.book(asked).then(function (data) {
@@ -292,7 +303,8 @@
       bookBusy = false;
       if (!parts || !parts.book || !parts.box.isConnected) return;
       drawBook();
-      bookTimer = setTimeout(pollBook, 1000);
+      // 问的时候换成了另一轮: 这一份不是要的, 马上按新的再问一次
+      scheduleBook(asked === book.next ? 1000 : 0);
     });
   }
   function bookCard() {
@@ -302,7 +314,7 @@
       controls.appendChild(ui.seg([{ value: 'now', label: '本轮' }, { value: 'next', label: '下一轮', title: '下一轮开盘前就已经可以挂单和成交了' }],
         book.next ? 'next' : 'now', function (value) {
           book.next = value === 'next'; bookData = null; drawControls(); drawBook(true);
-          clearTimeout(bookTimer); bookTimer = setTimeout(pollBook, 0);
+          scheduleBook(0);
         }, '看哪一轮的订单簿'));
       controls.appendChild(ui.seg([{ value: 0, label: 'Up' }, { value: 1, label: 'Down' }], book.side, function (value) {
         book.side = +value; saveBook(); drawControls(); drawBook(true);
@@ -396,6 +408,7 @@
     fill(latest);
   }
   PB.on('names', refill);
+  PB.on('overlay', refill);       // 弹窗、浮层关了: 开着时攒下的最新数据马上画出来, 不用等下一次更新
   PB.on('flags', PB.throttle(refill, 1500));
 
   PB.views.live = {
@@ -453,8 +466,7 @@
       if (!timer) timer = setInterval(tick, 1000);
       bookKey = '';
       drawBook(true);
-      clearTimeout(bookTimer);
-      bookTimer = setTimeout(pollBook, 0);
+      scheduleBook(0);
     }
   };
 })();

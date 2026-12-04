@@ -234,11 +234,13 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         414 => "Request-URI Too Long",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -275,18 +277,21 @@ pub fn encode(reply: Reply, request: &Request, unread_body: bool) -> (Vec<u8>, B
     if unread_body {
         put("Connection", "close");
     }
-    put("Content-Type", content_type);
-    put("Content-Length", &body.bytes().len().to_string());
-    if gzipped {
-        put("Content-Encoding", "gzip");
+    // "没变"(304)只是告诉浏览器接着用它留着的那份: 不带内容, 也不能带内容的类型和长度(那是留着的那份的)
+    if status != 304 {
+        put("Content-Type", content_type);
+        put("Content-Length", &body.bytes().len().to_string());
+        if gzipped {
+            put("Content-Encoding", "gzip");
+        }
     }
     put("Vary", "Accept-Encoding");
-    put("Cache-Control", "no-store");
     put("X-Content-Type-Options", "nosniff");
     put("X-Frame-Options", "DENY");
     put("Cross-Origin-Resource-Policy", "same-origin");
-    // 这两样个别应答(登录页)会自己另给: 那就只发它给的, 不能两份都发 —— 两份策略同时生效, 取的是更严的那份
-    for (name, usual) in [("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", PAGE_CSP)] {
+    // 这几样个别应答会自己另给(登录页的两样, 脚本和样式的缓存办法): 那就只发它给的, 不能两份都发 ——
+    // 两份策略同时生效, 取的是更严的那份
+    for (name, usual) in [("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", PAGE_CSP)] {
         if !extra.iter().any(|(given, _)| given.eq_ignore_ascii_case(name)) {
             put(name, usual);
         }

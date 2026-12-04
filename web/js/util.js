@@ -50,6 +50,38 @@
     var negative = value < 0 && Number(fixed) !== 0;
     return (negative ? '-' : '') + group(parts[0]) + (parts[1] ? '.' + parts[1] : '');
   }
+
+  // ---------- 时区 ----------
+  // 某个时刻在看板时区里的 UTC 偏移(秒)。看板时区是 IANA 名字(比如 America/New_York)时逐个时刻算, 夏令时切换的那天也对;
+  // 固定偏移("UTC+08:00")、UTC、浏览器认不出来的名字, 都用 fallback(服务给的这一天午夜的偏移)
+  var zone = { name: null, format: null, cache: new Map() };
+  PB.offsetAt = function (seconds, fallback) {
+    fallback = fallback || 0;
+    var name = PB.meta && PB.meta.timezone;
+    if (typeof name !== 'string' || !name || /^utc/i.test(name) || !isFinite(seconds) || typeof Intl === 'undefined') return fallback;
+    if (zone.name !== name) {
+      zone.name = name; zone.cache = new Map(); zone.format = null;
+      try {
+        zone.format = new Intl.DateTimeFormat('en-US', { timeZone: name, hourCycle: 'h23', year: 'numeric', month: 'numeric',
+          day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+      } catch (error) { zone.format = null; }
+    }
+    if (!zone.format) return fallback;
+    // 偏移只在整刻钟上变: 按 15 分钟一格记下来
+    var slot = Math.floor(seconds / 900), known = zone.cache.get(slot);
+    if (known === undefined) {
+      var at = slot * 900, parts = {};
+      try {
+        zone.format.formatToParts(new Date(at * 1000)).forEach(function (part) { parts[part.type] = +part.value; });
+        known = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour % 24, parts.minute, parts.second) / 1000 - at;
+      } catch (error) { known = NaN; }
+      if (!isFinite(known)) return fallback;
+      if (zone.cache.size > 20000) zone.cache.clear();
+      zone.cache.set(slot, known);
+    }
+    return known;
+  };
+
   var fmt = PB.fmt = {
     num: num,
     int: function (value) { return value == null ? '–' : group(String(Math.round(value))); },
@@ -85,17 +117,17 @@
       if (size == null || !isFinite(size)) return '–';
       return size >= 1073741824 ? num(size / 1073741824, 2) + ' GB' : size >= 1048576 ? num(size / 1048576, 1) + ' MB' : num(size / 1024, 0) + ' KB';
     },
-    // 时间: 数据里是 Unix 秒, offset 是这一天的时区偏移(秒)
+    // 时间: 数据里是 Unix 秒, offset 是这一天(午夜)的时区偏移(秒); 夏令时切换的那天按 PB.offsetAt 逐个时刻改正
     clock: function (seconds, offset) {
-      var date = new Date((seconds + (offset || 0)) * 1000);
+      var date = new Date((seconds + PB.offsetAt(seconds, offset)) * 1000);
       return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes());
     },
     clockSeconds: function (seconds, offset) {
-      var date = new Date((seconds + (offset || 0)) * 1000);
+      var date = new Date((seconds + PB.offsetAt(seconds, offset)) * 1000);
       return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes()) + ':' + pad(date.getUTCSeconds());
     },
     monthDay: function (seconds, offset) {
-      var date = new Date((seconds + (offset || 0)) * 1000);
+      var date = new Date((seconds + PB.offsetAt(seconds, offset)) * 1000);
       return pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
     },
     dateTime: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clock(seconds, offset); },

@@ -40,14 +40,20 @@
       class: 'star' + (on ? ' on' : ''), type: 'button',
       title: on ? '已在观察列表里, 点一下移除' : '加入观察列表', 'aria-pressed': on ? 'true' : 'false'
     }, on ? '★' : '☆');
+    function paint(lit) {
+      button.className = 'star' + (lit ? ' on' : '');
+      button.textContent = lit ? '★' : '☆';
+      button.setAttribute('aria-pressed', lit ? 'true' : 'false');
+    }
     button.addEventListener('click', function (event) {
       event.stopPropagation();
       var now = !PB.watch.has(address);
-      PB.watch.toggle(address);
-      button.className = 'star' + (now ? ' on' : '');
-      button.textContent = now ? '★' : '☆';
-      button.setAttribute('aria-pressed', now ? 'true' : 'false');
-      PB.toast(now ? '已加入观察列表' : '已从观察列表移除');
+      paint(now);
+      // 存上了才说"已加入"; 没存上(观察列表那边会说原因)就把星标改回去
+      PB.watch.toggle(address).then(function (saved) {
+        if (saved) PB.toast(now ? '已加入观察列表' : '已从观察列表移除');
+        else paint(PB.watch.has(address));
+      });
     });
     return button;
   };
@@ -75,6 +81,13 @@
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
     return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link,
       options.tag === false ? null : ui.apiTag(address));
+  };
+
+  // 表单里的一行: 说明文字 + 输入框, 用 for / id 连起来(读屏软件念得出这个框是填什么的, 点说明文字光标也会进框)
+  var formRows = 0;
+  ui.formRow = function (text, control) {
+    if (!control.id) control.id = 'field-' + (++formRows);
+    return h('div', { class: 'form-row' }, h('label', { for: control.id }, text), control);
   };
 
   // 表格里的小比例条
@@ -107,7 +120,11 @@
     var box = h('div', { class: 'seg', role: 'group', 'aria-label': label || null });
     options.forEach(function (option) {
       var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null }, option.label);
-      button.addEventListener('click', function () { onChange(option.value); });
+      button.addEventListener('click', function () {
+        // 先自己标出选了哪个: 调用方只重画受影响的那一块的话, 这一排按钮(和它上面的焦点)原样留着
+        Array.prototype.forEach.call(box.children, function (other) { other.setAttribute('aria-pressed', other === button ? 'true' : 'false'); });
+        onChange(option.value);
+      });
       box.appendChild(button);
     });
     return box;
@@ -223,32 +240,53 @@
     var pages = Math.max(1, Math.ceil(total / state.size));
     if (state.page > pages) state.page = pages;
     var from = total ? (state.page - 1) * state.size + 1 : 0, to = Math.min(total, state.page * state.size);
-    function go(page) { state.page = PB.clamp(page, 1, pages); onChange(); }
-    function button(text, page, disabled, title) {
-      var node = h('button', { class: 'btn small', type: 'button', title: title, disabled: disabled ? true : null }, text);
+    var bar;
+    // 调用方翻页时会在原来的地方重画一个新的翻页条: 焦点在翻页按钮上的话, 挪到新翻页条上的同一个按钮
+    // (那个按钮用不了了, 比如翻到了最后一页, 就挪到页码框), 用键盘翻页的人不用从页面开头重新找
+    function change(sizeChanged) {
+      var parent = bar.parentNode, focused = document.activeElement;
+      var key = focused && bar.contains(focused) ? focused.getAttribute('data-pager') : null;
+      onChange(sizeChanged);
+      if (!key || !parent) return;
+      var again = parent.querySelector('[data-pager="' + key + '"]');
+      if (again && again.disabled) again = parent.querySelector('[data-pager="jump"]');
+      if (again && again !== focused) again.focus();
+    }
+    function go(page) { state.page = PB.clamp(page, 1, pages); change(); }
+    function button(text, page, disabled, title, key) {
+      var node = h('button', { class: 'btn small', type: 'button', title: title, disabled: disabled ? true : null, 'data-pager': key }, text);
       node.addEventListener('click', function () { go(page); });
       return node;
     }
-    var jump = h('input', { class: 'input', type: 'number', min: 1, max: pages, value: state.page, 'aria-label': '跳到第几页', style: { width: '64px', height: '26px' } });
-    jump.addEventListener('change', function () { go(parseInt(jump.value, 10) || 1); });
-    return h('div', { class: 'pager' },
+    // 页码框不挪焦点: 它是在失去焦点(点了别处)时才生效的, 那时候焦点该去用户点的地方
+    var jump = h('input', { class: 'input', type: 'number', min: 1, max: pages, value: state.page, 'aria-label': '跳到第几页', 'data-pager': 'jump', style: { width: '64px', height: '26px' } });
+    jump.addEventListener('change', function () { state.page = PB.clamp(parseInt(jump.value, 10) || 1, 1, pages); onChange(); });
+    var size = ui.select([25, 50, 100, 200].map(function (count) { return { value: count, label: '每页 ' + count }; }), state.size, function (value) {
+      state.size = parseInt(value, 10); state.page = 1; change(true);
+    }, '每页行数');
+    size.setAttribute('data-pager', 'size');
+    bar = h('div', { class: 'pager' },
       h('span', null, '第 ' + fmt.int(from) + '–' + fmt.int(to) + ' 条, 共 ' + fmt.int(total) + ' 条'),
       extra || null,
       h('span', { class: 'spacer' }),
-      ui.select([25, 50, 100, 200].map(function (size) { return { value: size, label: '每页 ' + size }; }), state.size, function (value) {
-        state.size = parseInt(value, 10); state.page = 1; onChange(true);
-      }, '每页行数'),
-      button('«', 1, state.page <= 1, '第一页'),
-      button('‹', state.page - 1, state.page <= 1, '上一页'),
+      size,
+      button('«', 1, state.page <= 1, '第一页', 'first'),
+      button('‹', state.page - 1, state.page <= 1, '上一页', 'prev'),
       jump, h('span', null, '/ ' + fmt.int(pages)),
-      button('›', state.page + 1, state.page >= pages, '下一页'),
-      button('»', pages, state.page >= pages, '最后一页'));
+      button('›', state.page + 1, state.page >= pages, '下一页', 'next'),
+      button('»', pages, state.page >= pages, '最后一页', 'last'));
+    return bar;
   };
 
   // ---------- 浮层 ----------
   var openPopover = null;
   function closePopover() {
-    if (openPopover) { openPopover.node.remove(); openPopover.button.setAttribute('aria-expanded', 'false'); openPopover = null; }
+    if (openPopover) {
+      openPopover.node.remove();
+      openPopover.button.setAttribute('aria-expanded', 'false');
+      openPopover = null;
+      PB.emit('overlay');
+    }
   }
   document.addEventListener('click', function (event) {
     if (openPopover && !openPopover.node.contains(event.target) && !openPopover.button.contains(event.target)) closePopover();
@@ -280,14 +318,56 @@
   ui.closePopover = closePopover;
 
   var openModal = null;
-  ui.closeModal = function () { if (openModal) { openModal.remove(); openModal = null; } };
+  var returnFocus = null;     // 打开弹窗之前焦点在哪, 关的时候还回去
+  // 弹窗开着的时候, 页面上别的部分点不到、Tab 也进不去(inert); 提示条除外, 要让读屏软件照样念出来
+  function setInert(on) {
+    Array.prototype.forEach.call(document.body.children, function (node) {
+      if (on) {
+        if (node === openModal || node.classList.contains('toasts') || node.inert) return;
+        node.inert = true;
+        node.setAttribute('data-modal-inert', '');
+      } else if (node.hasAttribute('data-modal-inert')) {
+        node.inert = false;
+        node.removeAttribute('data-modal-inert');
+      }
+    });
+  }
+  // 弹窗里能用 Tab 停留的控件(看得见、没被禁用的)
+  function focusables(box) {
+    return Array.prototype.filter.call(box.querySelectorAll('a[href], button, input, textarea, select, [tabindex]'), function (node) {
+      return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length > 0;
+    });
+  }
+  ui.closeModal = function () {
+    if (!openModal) return;
+    openModal.remove();
+    openModal = null;
+    setInert(false);
+    var back = returnFocus;
+    returnFocus = null;
+    if (back && back.isConnected && typeof back.focus === 'function') back.focus();
+    PB.emit('overlay');       // 浮层关了: 开着它时没重画的(实时监控)可以画了
+  };
   ui.modal = function (title, body, actions, wide) {
+    // 一个弹窗换成另一个时, 关掉以后焦点还是回到最初打开弹窗的地方
+    var opener = openModal ? returnFocus : document.activeElement;
     ui.closeModal();
     var box = h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('h2', null, title), body, h('div', { class: 'actions' }, actions));
     openModal = h('div', { class: 'modal-back' }, box);
     openModal.addEventListener('click', function (event) { if (event.target === openModal) ui.closeModal(); });
+    // Tab 在弹窗里转圈: 从最后一个往后跳回第一个, 从第一个往前跳到最后一个(Esc 关弹窗见上面的 keydown)
+    box.addEventListener('keydown', function (event) {
+      if (event.key !== 'Tab') return;
+      var list = focusables(box);
+      if (!list.length) { event.preventDefault(); return; }
+      var first = list[0], last = list[list.length - 1], at = document.activeElement;
+      if (event.shiftKey && (at === first || !box.contains(at))) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && (at === last || !box.contains(at))) { event.preventDefault(); first.focus(); }
+    });
     document.body.appendChild(openModal);
+    returnFocus = opener && opener !== document.body ? opener : null;
+    setInert(true);
     var first = box.querySelector('input, textarea, select, button');
     if (first) first.focus();
     return box;

@@ -27,7 +27,12 @@
       return fetch(path, options).then(function (response) {
         needLogin(response);
         return response.json().catch(function () { return null; }).then(function (data) {
-          if (!response.ok) throw new Error((data && data.error) || '请求失败(' + response.status + ')');
+          if (!response.ok) {
+            var error = new Error((data && data.error) || '请求失败(' + response.status + ')');
+            error.status = response.status;     // 调用的地方有的要看状态码和回答的内容(比如观察列表的 409)
+            error.data = data;
+            throw error;
+          }
           return data;
         });
       }, function () { throw new Error('连不上看板服务, 它还在运行吗?'); });
@@ -45,8 +50,9 @@
       round: function (start) { return request('/api/round?start=' + start); },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
       lookupNames: function (list) { return post('/api/names', { addresses: list }).then(function (data) { return data.names; }); },
-      watchlist: function () { return request('/api/watchlist').then(function (data) { return data.items; }); },
-      saveWatchlist: function (items) { return post('/api/watchlist', { items: items }).then(function (data) { return data.items; }); },
+      // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
+      watchlist: function () { return request('/api/watchlist'); },
+      saveWatchlist: function (items, base) { return post('/api/watchlist', base == null ? { items: items } : { items: items, base: base }); },
       sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
       live: function () { return request('/api/live'); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -136,8 +142,8 @@
       },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
-      watchlist: function () { return ok(PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || [])); },
-      saveWatchlist: function (items) { PB.store.set('snapshot-watch.' + (blob.meta.generatedAt || 0), items); return ok(items); },
+      watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },
+      saveWatchlist: function (items) { PB.store.set('snapshot-watch.' + (blob.meta.generatedAt || 0), items); return ok({ items: items, revision: null }); },
       sync: function () { return Promise.reject(new Error('快照是离线文件, 不能拉取数据')); },
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
       book: function () { return ok({ enabled: false, book: null }); },
@@ -193,7 +199,7 @@
       PB.R.daysWon = PB.meta.fields.length + 1;
       applyStatus(parts[1]);
       Object.keys(parts[2] || {}).forEach(function (key) { PB.names.set(key.toLowerCase(), parts[2][key]); });
-      PB.watch.load(parts[3] || []);
+      PB.watch.load((parts[3] || {}).items || [], (parts[3] || {}).revision);
     });
   };
 
@@ -712,42 +718,140 @@
   };
 
   // ---------- 观察列表 ----------
+  // 一次加进来好几个(粘贴、导入): 不在列表里的加到后面; 已经在的只更新填了的标签和备注。返回新的列表和加了、改了几个
+  function mergeWatch(items, found, now) {
+    var merged = items.slice(), index = {}, added = 0, updated = 0;
+    merged.forEach(function (item, position) { index[item.address.toLowerCase()] = position; });
+    found.forEach(function (entry) {
+      var key = entry.address.toLowerCase();
+      if (index[key] == null) {
+        index[key] = merged.length;
+        merged.push({ address: entry.address, label: entry.label || '', note: entry.note || '', addedAt: now });
+        added++;
+      } else if (entry.label || entry.note) {
+        var old = merged[index[key]];
+        merged[index[key]] = Object.assign({}, old, { label: entry.label || old.label, note: entry.note || old.note });
+        updated++;
+      }
+    });
+    return { items: merged, added: added, updated: updated };
+  }
+
+  // 改动先显示出来, 同时排队保存, 一次只发一个保存请求(连着点几下也不会乱序):
+  //   confirmed / revision 是看板确认过的那一份和它的版本号; ops 是还没存上的改动, 每一步是"对列表做什么"的一个函数;
+  //   页面上显示的(items)是 confirmed 依次套上 ops。存的时候把显示的这一份连同 revision 发过去:
+  //   - 存上了: 换成看板给的那一份;
+  //   - 别的页面刚存过(409): 换成看板现在的那一份, 把这几步改动在它上面重新做一遍再存 ——
+  //     两个页面各改各的地址, 两边的改动都留得下来; 重来 3 次还是被抢先, 就放弃这几步, 显示看板上最新的那一份;
+  //   - 别的原因没存上(断网、登录失效、磁盘满了): 还没存上的改动都作废, 页面回到看板确认过的那一份, 并说一声。
+  // 每一步改动返回一个 Promise: 存上了是 true; 没存上、或者根本不用改是 false。
   PB.watch = {
     items: [],
     map: new Map(),
-    load: function (items) {
-      this.items = items.slice();
+    confirmed: [],
+    revision: null,
+    ops: [],
+    saving: false,
+    removed: null,      // 最近一次移除的 { items, at }: 观察列表页给"撤销"用
+    load: function (items, revision) {
+      this.confirmed = (items || []).slice();
+      this.revision = revision == null ? null : revision;
+      this.show();
+    },
+    show: function () {
+      var items = this.confirmed;
+      this.ops.forEach(function (op) { items = op.apply(items); });
+      this.items = items;
       this.map = new Map();
-      for (var i = 0; i < this.items.length; i++) this.map.set(this.items[i].address.toLowerCase(), this.items[i]);
+      for (var i = 0; i < items.length; i++) this.map.set(items[i].address.toLowerCase(), items[i]);
     },
     has: function (address) { return this.map.has(address.toLowerCase()); },
     get: function (address) { return this.map.get(address.toLowerCase()) || null; },
     addresses: function () { return this.items.map(function (item) { return item.address; }); },
-    commit: function (items) {
-      var self = this;
-      this.load(items);
+    change: function (apply) {
+      var op = { apply: apply, done: null };
+      var promise = new Promise(function (resolve) { op.done = resolve; });
+      this.ops.push(op);
+      this.show();
       PB.emit('watch');
-      return PB.source.saveWatchlist(this.items).then(function (saved) {
-        self.load(saved);
-      }, function (error) { PB.toast('观察列表没保存上: ' + error.message, 'bad'); });
+      this.flush();
+      return promise;
+    },
+    flush: function () {
+      var self = this;
+      if (this.saving || !this.ops.length) return;
+      this.saving = true;
+      var tries = 0;
+      function attempt() {
+        var sending = self.ops.slice();
+        return PB.source.saveWatchlist(self.items, self.revision).then(function (saved) {
+          self.ops = self.ops.slice(sending.length);
+          self.load(saved.items, saved.revision);
+          sending.forEach(function (op) { op.done(true); });
+        }, function (error) {
+          var latest = error && error.status === 409 ? error.data : null;
+          if (latest && Array.isArray(latest.items) && tries < 3) {
+            tries++;
+            self.load(latest.items, latest.revision);      // 在看板现在的那一份上, 把还没存上的改动重新做一遍
+            PB.emit('watch');
+            return attempt();
+          }
+          var dropped = self.ops;
+          self.ops = [];
+          if (latest && Array.isArray(latest.items)) {
+            self.load(latest.items, latest.revision);
+            PB.toast('观察列表一直在被别的页面修改, 这次的改动没保存上; 现在显示的是看板上最新的列表', 'bad');
+          } else {
+            self.show();
+            PB.toast('观察列表没保存上, 已经恢复成保存前的样子: ' + (error && error.message || '原因不明'), 'bad');
+          }
+          dropped.forEach(function (op) { op.done(false); });
+        });
+      }
+      attempt().then(function () {
+        self.saving = false;
+        PB.emit('watch');
+        self.flush();
+      });
     },
     add: function (address, label, note) {
       if (this.has(address)) return this.update(address, { label: label || this.get(address).label, note: note || this.get(address).note });
-      if (this.items.length >= 300) { PB.toast('观察列表最多 300 个地址', 'bad'); return Promise.resolve(); }
-      return this.commit(this.items.concat([{ address: address, label: label || '', note: note || '', addedAt: Math.round(Date.now() / 1000) }]));
+      if (this.items.length >= 300) { PB.toast('观察列表最多 300 个地址', 'bad'); return Promise.resolve(false); }
+      var now = Math.round(Date.now() / 1000), entry = { address: address, label: label || '', note: note || '' };
+      this.removed = null;
+      return this.change(function (items) { return mergeWatch(items, [entry], now).items; });
+    },
+    // 一次加好几个: 返回 { added, updated, saved }(saved 是保存的 Promise); 超过 300 个时不加, 返回 null
+    merge: function (found) {
+      var now = Math.round(Date.now() / 1000), result = mergeWatch(this.items, found, now);
+      if (result.items.length > 300) { PB.toast('观察列表最多 300 个地址', 'bad'); return null; }
+      if (result.added) this.removed = null;
+      var saved = result.added || result.updated ? this.change(function (items) { return mergeWatch(items, found, now).items; }) : Promise.resolve(false);
+      return { added: result.added, updated: result.updated, saved: saved };
     },
     remove: function (address) {
-      var key = address.toLowerCase();
-      return this.commit(this.items.filter(function (item) { return item.address.toLowerCase() !== key; }));
+      var key = address.toLowerCase(), item = this.get(address);
+      if (!item) return Promise.resolve(false);
+      this.removed = { items: [item], at: Date.now() };
+      return this.change(function (items) { return items.filter(function (entry) { return entry.address.toLowerCase() !== key; }); });
+    },
+    // 把移除的加回来(撤销): 已经在列表里的不重复加
+    restore: function (list) {
+      this.removed = null;
+      return this.change(function (items) {
+        var present = new Set(items.map(function (item) { return item.address.toLowerCase(); }));
+        return items.concat(list.filter(function (item) { return !present.has(item.address.toLowerCase()); }));
+      });
     },
     toggle: function (address) { return this.has(address) ? this.remove(address) : this.add(address); },
     update: function (address, patch) {
       var key = address.toLowerCase();
-      return this.commit(this.items.map(function (item) {
-        return item.address.toLowerCase() === key ? Object.assign({}, item, patch) : item;
-      }));
+      return this.change(function (items) {
+        return items.map(function (item) { return item.address.toLowerCase() === key ? Object.assign({}, item, patch) : item; });
+      });
     }
   };
+  PB.watch.merged = mergeWatch;
 
   // ---------- 指标 ----------
   var calc = PB.calc = {
@@ -928,6 +1032,37 @@
       : book ? '能写的空间只剩 ' + room + ', 录制器现在不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存。' + tip
       : '能写的空间只剩 ' + room + ': 新的轮次先不拉了(在录订单簿的话, 订单簿也先不存), 已经缓存的照常能看; 腾出空间以后自动接着来。' + tip;
     return { title: '磁盘快满了', text: text, full: full };
+  };
+  // 用户填的一串数: 中文逗号、顿号、空格都认; "无 / 不设 / 不限"当作 none
+  calc.tidyList = function (text) {
+    return String(text == null ? '' : text).replace(/，|、/g, ',').replace(/无|不设|不限/g, 'none').replace(/\s+/g, '')
+      .replace(/^,+|,+$/g, '').toLowerCase();
+  };
+  var LIST = /^\d+(\.\d+)?(,\d+(\.\d+)?){0,19}$/, MAYBE = /^(none|\d+(\.\d+)?)(,(none|\d+(\.\d+)?)){0,19}$/, ONE = /^\d+(\.\d+)?$/;
+  // 策略页的回测表单 -> 请求参数。form: 表单里填的原文({ side: [...], from, to, ... }); end / days: 统计范围。
+  // 返回 { params, problem }: problem 是第一处没填或写法不对的地方, 都对就是 null。
+  // "和多少秒前比""至少变动"只有追涨 / 抄底用得上: 没选这两个方向时不看也不发(服务那边按默认值算)
+  calc.backtestRequest = function (form, end, days) {
+    var sides = Array.isArray(form.side) ? form.side : [];
+    var params = { date: end, days: days, side: sides.join(',') }, problem = sides.length ? null : '至少选一个方向';
+    function take(key, name, pattern, optional) {
+      var text = calc.tidyList(form[key]);
+      if (optional && text === 'none' && pattern === ONE) text = '';
+      if (!text) { if (!optional) problem = problem || name + '还没填'; return; }
+      if (!pattern.test(text)) {
+        problem = problem || name + '的写法不对: ' + (pattern === ONE ? '应当是一个数字'
+          : pattern === MAYBE ? '应当是数字或"不设", 多个用逗号隔开' : '应当是数字, 多个用逗号隔开');
+        return;
+      }
+      params[key] = text;
+    }
+    take('from', '进场窗口的开始', LIST); take('to', '进场窗口的结束', LIST);
+    take('min', '卖一价下限', LIST); take('max', '卖一价上限', LIST);
+    if (sides.indexOf('momentum') >= 0 || sides.indexOf('reversal') >= 0) { take('lookback', '回看秒数', LIST); take('move', '价格变动', LIST); }
+    take('stake', '每次投入', ONE); take('latency', '下单延迟', ONE);
+    take('spread', '价差上限', ONE, true);
+    take('tp', '止盈', MAYBE, true); take('sl', '止损', MAYBE, true); take('exit', '到点平仓', MAYBE, true);
+    return { params: params, problem: problem };
   };
   // 拿 spend USDT 从最便宜的一档开始往上吃卖盘: 能买到多少份、均价多少、吃到哪个价、吃了几档; short = 卖盘不够
   calc.sweep = function (asks, spend) {

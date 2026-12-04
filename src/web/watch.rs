@@ -84,16 +84,56 @@ impl Watchlist {
         locked(&self.items).iter().filter_map(|item| item["address"].as_str().map(str::to_string)).collect()
     }
 
+    /// 现在的列表和它的版本号。
+    pub fn current(&self) -> (Vec<Value>, String) {
+        let items = locked(&self.items);
+        (items.clone(), revision(&items))
+    }
+
     /// 换成新的一份(先校验; 写盘成功了才算数)。
-    pub fn replace(&self, items: &Value) -> Out<Vec<Value>> {
+    ///
+    /// `base`: 页面是在哪个版本上改的。和现在的对不上(另一个页面在这之间存过)就不换, 把现在的那份交回去, 让页面在它
+    /// 上面重新改 —— 不然两个页面各改各的, 后存的会把先存的改动整个盖掉。不给 `base`(旧版本的页面、自己写的脚本)就直接换。
+    pub fn save(&self, items: &Value, base: Option<&str>) -> Out<Saved> {
         let cleaned = Watchlist::clean(items)?;
         let mut current = locked(&self.items);
+        if let Some(base) = base {
+            let now = revision(&current);
+            if base != now {
+                return Ok(Saved::Stale(current.clone(), now));
+            }
+        }
         if let Some(path) = &self.path {
             write_file(path, &cleaned).map_err(|err| Fail::internal(format!("观察列表写不进 {}: {err}", path.display())))?;
         }
         *current = cleaned.clone();
-        Ok(cleaned)
+        let revision = revision(&cleaned);
+        Ok(Saved::Done(cleaned, revision))
     }
+
+    /// 不管版本, 直接换成新的一份(测试里准备数据用)。
+    #[cfg(test)]
+    pub fn replace(&self, items: &Value) -> Out<Vec<Value>> {
+        match self.save(items, None)? {
+            Saved::Done(items, _) | Saved::Stale(items, _) => Ok(items),
+        }
+    }
+}
+
+/// [`Watchlist::save`] 的结果。
+#[derive(Debug, PartialEq)]
+pub enum Saved {
+    /// 存上了: 存下来的列表(整理过的)和它的版本号
+    Done(Vec<Value>, String),
+    /// 没存: 页面是在旧的版本上改的。附上现在的列表和版本号
+    Stale(Vec<Value>, String),
+}
+
+/// 列表的版本号: 按内容算的 —— 同样的一份, 版本号就一样(看板重启以后也一样); 改了任何一处就不一样。
+pub fn revision(items: &[Value]) -> String {
+    let text = dumps(&Value::Array(items.to_vec()), Json::COMPACT);
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    digest.as_ref()[..8].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// 先写临时文件再改名, 中途断电也不会留下半个文件。

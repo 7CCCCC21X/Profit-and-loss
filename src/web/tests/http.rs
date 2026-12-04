@@ -16,6 +16,7 @@ use crate::web::engine::Engine;
 use crate::web::flags::{FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use crate::web::http::{DEVICE_SECONDS, DEVICE_TRIES, LOGIN_CSP, LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW, MAX_LOGIN_BODY, PAGE_CSP, SESSION_SECONDS};
 use crate::web::routes::LOGIN_MESSAGE_SLOT;
+use crate::web::watch::revision;
 use crate::web::{meeting_fields, record_fields, row_fields, versus_fields, Clock, MAX_ADDRESSES, MAX_BODY, MAX_FLAGS, ROUND_FIELDS};
 
 use super::site::*;
@@ -23,6 +24,11 @@ use super::site::*;
 /// 应答里的那句说明(没有就是空的)。
 fn error_of(answer: &Value) -> &str {
     answer["error"].as_str().unwrap_or_default()
+}
+
+/// 看板对观察列表的回答: 列表和它的版本号。
+fn listed(items: &Value) -> Value {
+    json!({"items": items, "revision": revision(items.as_array().expect("观察列表是个数组"))})
 }
 
 #[test]
@@ -59,6 +65,66 @@ fn page_and_assets() {
     // HEAD 只有应答头: 后面要是跟着应答体, send() 会当成多出来的字节报错
     let head = board.ask("HEAD", "/").send();
     assert_eq!((head.status, head.body.len()), (200, 0));
+}
+
+#[test]
+fn scripts_and_styles_are_sent_again_only_when_they_changed() {
+    let board = Board::offline("http-asset-cache");
+    let first = board.get("/js/app.js");
+    assert_eq!(first.status, 200);
+    // 浏览器可以留一份, 但每次用之前都要来问(这样看板更新以后不会接着用旧的); 只许浏览器自己留
+    assert_eq!(first.header_values("Cache-Control"), ["private, no-cache"]);
+    let tag = first.header("ETag").expect("脚本应当带指纹").to_string();
+    assert!(tag.starts_with("W/\"") && tag.ends_with('"') && tag.len() == 28, "{tag}");
+
+    // 浏览器拿着留下的那份来问: 没变, 只回一句"没变", 不带内容
+    let bare = tag.trim_start_matches("W/").to_string();
+    for asked in [tag.clone(), bare, format!("\"0123\", {tag}"), "*".to_string()] {
+        let again = board.ask("GET", "/js/app.js").header("If-None-Match", &asked).send();
+        assert_eq!((again.status, again.body.len()), (304, 0), "{asked}");
+        assert_eq!([again.header("Content-Length"), again.header("Content-Type"), again.header("Content-Encoding")], [None, None, None]);
+        assert_eq!(
+            [again.header("ETag"), again.header("Cache-Control"), again.header("X-Content-Type-Options")],
+            [Some(tag.as_str()), Some("private, no-cache"), Some("nosniff")]
+        );
+    }
+    let head = board.ask("HEAD", "/js/app.js").header("If-None-Match", &tag).send();
+    assert_eq!((head.status, head.body.len()), (304, 0));
+    // 留的是别的(比如看板更新以前的那份), 照常整个给
+    let older = board.ask("GET", "/js/app.js").header("If-None-Match", "W/\"0123456789abcdef01234567\"").send();
+    assert_eq!((older.status, older.body.len(), older.header("ETag")), (200, first.body.len(), Some(tag.as_str())));
+    // 压缩着发的是同一份内容, 指纹也一样; 每个文件有自己的指纹
+    let zipped = board.ask("GET", "/js/app.js").header("Accept-Encoding", "gzip").send();
+    assert_eq!((zipped.header("Content-Encoding"), zipped.header("ETag")), (Some("gzip"), Some(tag.as_str())));
+    let style = board.get("/app.css");
+    assert!(style.header("ETag").is_some_and(|other| other != tag), "{:?}", style.header("ETag"));
+    // 页面本身(没登录时同一个地址给的是登录页)和数据接口: 照旧不让留, 也从不答"没变"
+    for path in ["/", "/index.html", "/api/meta", "/api/status"] {
+        let reply = board.ask("GET", path).header("If-None-Match", "*").send();
+        assert_eq!((reply.status, reply.header("ETag")), (200, None), "{path}");
+        assert_eq!(reply.header_values("Cache-Control"), ["no-store"], "{path}");
+    }
+
+    // 设了访问密码、还没登录: 登录页用的文件一样可以答"没变"; 看板的文件得先登录, 指纹对得上也不答"没变"
+    let door = board.serve(Listen { exposed: true, password: Some("long enough password"), ..Listen::default() });
+    let login_style = door.ask("GET", "/login.css").host("board.example").send();
+    let login_tag = login_style.header("ETag").expect("登录页的样式也带指纹").to_string();
+    assert_eq!(door.ask("GET", "/login.css").host("board.example").header("If-None-Match", &login_tag).send().status, 304);
+    assert_eq!(door.ask("GET", "/js/app.js").host("board.example").header("If-None-Match", &tag).send().status, 401);
+
+    // 页面文件从目录里读的时候(--web-dir): 文件改了, 指纹跟着变, 浏览器留着的旧的不再算数
+    let mut kit = Kit::new("http-asset-cache-folder");
+    let root = kit.bench.dir.0.join("web");
+    std::fs::create_dir_all(root.join("js")).unwrap();
+    std::fs::write(root.join("js/app.js"), "// 第一版\n").unwrap();
+    kit.parts.assets = Assets::Folder(root.clone());
+    let board = kit.open();
+    let before = board.get("/js/app.js").header("ETag").expect("指纹").to_string();
+    assert_eq!(board.ask("GET", "/js/app.js").header("If-None-Match", &before).send().status, 304);
+    std::fs::write(root.join("js/app.js"), "// 第二版\n").unwrap();
+    let after = board.ask("GET", "/js/app.js").header("If-None-Match", &before).send();
+    assert_eq!((after.status, after.text().as_str()), (200, "// 第二版\n"));
+    assert!(after.header("ETag").is_some_and(|tag| tag != before));
 }
 
 #[test]
@@ -224,8 +290,8 @@ fn watchlist_can_be_saved_from_the_page_only() {
     let origin = format!("http://127.0.0.1:{port}");
     let items = json!([{"address": ME, "label": "做市商", "note": "", "addedAt": 5}]);
     let saved = board.post("/api/watchlist", &json!({"items": items})).header("Origin", &origin).expect(200);
-    assert_eq!(saved, json!({"items": items}));
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
+    assert_eq!(saved, listed(&items));
+    assert_eq!(board.get_json("/api/watchlist"), listed(&items));
     let stored: Value = serde_json::from_str(&std::fs::read_to_string(&board.watch_path).unwrap()).unwrap();
     assert_eq!(stored, json!({"items": items}));
 
@@ -256,7 +322,42 @@ fn watchlist_can_be_saved_from_the_page_only() {
     }
     let reply = board.ask("POST", "/api/watchlist").body(&vec![b'x'; MAX_BODY + 1]).header("Content-Type", "application/json").send();
     assert_eq!(reply.status, 400);
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items})); // 这些请求一个都没生效
+    assert_eq!(board.get_json("/api/watchlist"), listed(&items)); // 这些请求一个都没生效
+}
+
+/// 两个页面同时开着: 带着旧版本号来存的不覆盖, 回答 409 和现在的列表(页面在它上面把自己的改动重做一遍再存)。
+/// 没带版本号的(旧页面)照旧直接存; 版本号不是字符串的不收。
+#[test]
+fn a_page_holding_an_old_version_gets_the_current_list_back() {
+    let board = Board::offline("http-watch-version");
+    let origin = format!("http://127.0.0.1:{}", board.port);
+    let empty = board.get_json("/api/watchlist");
+    assert_eq!(empty, listed(&json!([])));
+    let first = json!([{"address": ME, "label": "甲", "note": "", "addedAt": 5}]);
+    let saved = board.post("/api/watchlist", &json!({"items": first, "base": empty["revision"]})).header("Origin", &origin).expect(200);
+    assert_eq!(saved, listed(&first));
+
+    // 另一个页面还拿着空列表的版本号
+    let other = json!([{"address": OTHER, "label": "乙", "note": "", "addedAt": 6}]);
+    let reply = board.post("/api/watchlist", &json!({"items": other, "base": empty["revision"]})).header("Origin", &origin).send();
+    assert_eq!(reply.status, 409);
+    let answer = reply.json();
+    assert_eq!((&answer["items"], &answer["revision"]), (&first, &saved["revision"]));
+    assert_eq!(error_of(&answer), "观察列表刚被别的页面改过");
+    assert_eq!(board.get_json("/api/watchlist"), listed(&first));
+
+    // 带上现在的版本号就存得上
+    let both = json!([first[0], other[0]]);
+    let again = board.post("/api/watchlist", &json!({"items": both, "base": answer["revision"]})).header("Origin", &origin).expect(200);
+    assert_eq!(again, listed(&both));
+    let none = board.post("/api/watchlist", &json!({"items": first, "base": null})).header("Origin", &origin).expect(200);
+    assert_eq!(none, listed(&first));
+    for base in [json!(5), json!(["x"]), json!({"a": 1}), json!(true)] {
+        let reply = board.post("/api/watchlist", &json!({"items": both, "base": base})).header("Origin", &origin).send();
+        assert_eq!(reply.status, 400, "{base}");
+        assert!(error_of(&reply.json()).contains("版本号"), "{base}");
+    }
+    assert_eq!(board.get_json("/api/watchlist"), listed(&first));
 }
 
 /// 托管平台、带 Host 转发的反向代理: 页面是 https 的, 到看板的请求是 http, Host 是对外的域名。
@@ -274,7 +375,7 @@ fn behind_an_https_proxy_that_passes_the_host_along() {
     ];
     for (host, origin) in accepted {
         let saved = door.post("/api/watchlist", &json!({"items": items})).header("Origin", origin).host(host).expect(200);
-        assert_eq!(saved, json!({"items": items}), "{host} {origin}");
+        assert_eq!(saved, listed(&items), "{host} {origin}");
     }
     assert_eq!(door.ask("GET", "/").host("board.example").send().status, 200);
     let refused = [
@@ -289,7 +390,7 @@ fn behind_an_https_proxy_that_passes_the_host_along() {
         // 提示里说了该怎么配
         assert!(error_of(&reply.json()).contains("--public-url"), "{host} {origin}");
     }
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
+    assert_eq!(board.get_json("/api/watchlist"), listed(&items));
 }
 
 /// 只监听本机、前面放反向代理: 用 --public-url 写明网页实际的地址。
@@ -320,7 +421,7 @@ fn public_url_names_the_address_the_page_is_opened_at() {
     for (host, origin) in accepted {
         assert_eq!(door.ask("GET", "/api/meta").host(host).send().status, 200, "{host}");
         let saved = door.post("/api/watchlist", &json!({"items": items})).header("Origin", origin).host(host).expect(200);
-        assert_eq!(saved, json!({"items": items}), "{host} {origin}");
+        assert_eq!(saved, listed(&items), "{host} {origin}");
     }
     for host in ["evil.example", "board.example.evil.example", "board.example:8443", "10.0.0.6:8080"] {
         assert_eq!(door.ask("GET", "/api/meta").host(host).send().status, 403, "{host}");
@@ -337,7 +438,7 @@ fn public_url_names_the_address_the_page_is_opened_at() {
         let reply = door.post("/api/watchlist", &json!({"items": []})).header("Origin", origin).host(host).send();
         assert_eq!(reply.status, 403, "{host} {origin}");
     }
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
+    assert_eq!(board.get_json("/api/watchlist"), listed(&items));
 }
 
 /// 没设访问密码(上面所有测试都是这样): 没有登录这回事。
@@ -437,7 +538,7 @@ fn login_page_stands_in_front_of_the_board() {
     let items = json!([{"address": ME, "label": "", "note": "", "addedAt": 5}]);
     let unsigned = door.post("/api/watchlist", &json!({"items": items})).header("Origin", "https://board.example").host("board.example").send();
     assert_eq!(unsigned.status, 401);
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": []})); // 没登录的保存没有生效
+    assert_eq!(board.get_json("/api/watchlist"), listed(&json!([]))); // 没登录的保存没有生效
     assert_eq!(door.post("/api/logout", &json!({})).host("board.example").send().status, 401);
 }
 
@@ -604,10 +705,10 @@ fn right_password_opens_the_board() {
     let items = json!([{"address": ME, "label": "", "note": "", "addedAt": 5}]);
     let signed = [("Cookie", cookie.as_str()), ("Origin", "https://board.example")];
     let saved = door.post("/api/watchlist", &json!({"items": items})).host("board.example").headers(&signed).expect(200);
-    assert_eq!(saved, json!({"items": items}));
+    assert_eq!(saved, listed(&items));
     let cross = [("Cookie", cookie.as_str()), ("Origin", "https://evil.example")];
     assert_eq!(door.post("/api/watchlist", &json!({"items": []})).host("board.example").headers(&cross).send().status, 403);
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
+    assert_eq!(board.get_json("/api/watchlist"), listed(&items));
     // 已经登录的人直接打开交表单的那个地址: 送回首页
     let stray = door.ask("GET", "/login").host("board.example").header("Cookie", &cookie).send();
     assert_eq!((stray.status, stray.header("Location")), (303, Some("/")));

@@ -17,14 +17,14 @@ use crate::web::flags::{ApiUsers, ACCOUNT_QUERY, API_USER_QUERY, FLAG_ATTEMPTS, 
 use crate::web::snapshot::pack;
 
 /// 页面的一个脚本文件, 写成 JS 里的字符串。
-fn script_file(name: &str) -> String {
+pub(super) fn script_file(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("web").join("js").join(name);
     assert!(path.is_file(), "找不到页面脚本 {}", path.display());
     Value::from(path.to_string_lossy().into_owned()).to_string()
 }
 
 /// 用 node 执行一段脚本: `payload` 从标准输入给它, 它往标准输出写一个 JSON。没有 node 时返回 None。
-fn run_node(script: &str, payload: &Value) -> Option<Value> {
+pub(super) fn run_node(script: &str, payload: &Value) -> Option<Value> {
     let spawned = Command::new("node").args(["-e", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match spawned {
         Ok(child) => child,
@@ -45,7 +45,7 @@ fn run_node(script: &str, payload: &Value) -> Option<Value> {
 }
 
 /// 只加载页面的工具函数和数据层, 再执行 `body`(用 input 取输入, 用 output(...) 交结果)。
-fn page(body: &str) -> String {
+pub(super) fn page(body: &str) -> String {
     let mut script = String::from("global.window = global;");
     for name in ["util.js", "data.js"] {
         script.push_str(&format!("require({});", script_file(name)));
@@ -611,7 +611,7 @@ fn a_nearly_full_disk_is_mentioned_on_the_board_and_the_recorder_card() {
 }
 
 /// 打进程序里的一个页面文件(名字是相对 web/ 的)。
-fn embedded(name: &str) -> &'static str {
+pub(super) fn embedded(name: &str) -> &'static str {
     EMBEDDED.iter().find(|(known, _)| *known == name).map(|(_, text)| *text).unwrap_or_else(|| panic!("{name} 没有打进程序里"))
 }
 

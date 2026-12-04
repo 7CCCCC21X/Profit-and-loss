@@ -59,10 +59,11 @@
       (reply.rows || []).forEach(function (row) {
         var key = row[at.address].toLowerCase(), item = index.get(key);
         if (!item) {
-          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0 };
+          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0, dates: [] };
           index.set(key, item);
           rows.push(item);
         }
+        if (item.dates.indexOf(date) < 0) item.dates.push(date);     // 哪几天碰到过(看逐轮往来时只问这几天)
         item.rounds += row[at.rounds];
         item.fills += row[at.fills];
         item.taker += row[at.taker_usd];
@@ -151,21 +152,25 @@
   // ---------- 进度和提示 ----------
   function paintProgress(holder, current, ctx) {
     PB.clear(holder);
-    var done = 0, rounds = 0, working = null;
+    // 进度条按天算: 拉完的天算一整份, 正在拉的那天按它自己的进度算一部分, 还没开始的算 0。
+    // 以前是"已完成轮数 / 已知的总轮数", 拉到下一天时总轮数一下子变多, 进度条会往回退
+    var done = 0, rounds = 0, working = null, share = 0;
     current.dates.forEach(function (date) {
       var reply = current.progress[date];
       if (!reply) { if (!working) working = date; return; }
       done += reply.done;
       rounds += reply.rounds;
       if (reply.pending > 0) working = date;
+      share += reply.pending > 0 && reply.rounds > 0 ? Math.min(1, reply.done / reply.rounds) : reply.pending > 0 ? 0 : 1;
     });
+    var fraction = current.dates.length ? share / current.dates.length : 0;
     if (current.running) {
       var position = working ? current.dates.indexOf(working) + 1 : current.dates.length;
       holder.appendChild(h('section', { class: 'card' }, h('div', { class: 'progress', role: 'status' },
         h('div', null, h('b', null, current.merged ? '正在更新…' : '正在拉取它的成交…'),
           h('span', { class: 'muted' }, ' ' + (working ? PB.dates.short(working) + ' · ' : '') + '已完成 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮' +
             (current.dates.length > 1 ? ' · 第 ' + position + ' / ' + current.dates.length + ' 天' : ''))),
-        h('div', { class: 'track' }, h('i', { style: { width: (rounds ? done / rounds * 100 : 3).toFixed(1) + '%' } })),
+        h('div', { class: 'track' }, h('i', { style: { width: Math.max(3, fraction * 100).toFixed(1) + '%' } })),
         h('div', { class: 'note' }, '第一次查一个地址要把它参与过的轮次逐个拉一遍(成交多的地址一天要十几秒到半分钟), 查过的会存下来, 下次直接看。'))));
       return;
     }
@@ -299,7 +304,14 @@
       return;
     }
     holder.appendChild(ui.table({
-      columns: [{ key: 'rank', title: '#', align: 'center', cls: 'center rank', tip: '按成交额排的名次', cell: function (item) { return String(item.rank); } }].concat(columns(merged, range)),
+      columns: [{ key: 'rank', title: '#', align: 'center', cls: 'center rank', tip: '按成交额排的名次', cell: function (item) { return String(item.rank); } }].concat(columns(merged, range), [{
+        // 点整行也能打开; 这个按钮让只用键盘的人也打得开
+        key: 'detail', title: '', align: 'left', cls: 'left nowrap', cell: function (item) {
+          var button = h('button', { class: 'btn small', type: 'button', title: '看它俩每一轮的成交' }, '明细');
+          button.addEventListener('click', function () { openPeer(item, current, range); });
+          return button;
+        }
+      }]),
       rows: slice, offset: from,
       sort: { key: state.sort, dir: state.dir },
       onSort: function (key) {
@@ -348,7 +360,7 @@
         h('span', { class: 'muted' }, '共 ' + fmt.int(merged.rows.length) + ' 个 · 点一行看逐轮的往来'),
         ui.seg([{ value: 'all', label: '全部' }, { value: 'api', label: 'API 用户', title: '只列已经查明是 API 用户的' }, { value: 'human', label: '非 API', title: '只列已经查明不是 API 用户的' },
           { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],
-          state.filter, function (value) { state.filter = value; state.page = 1; ctx.redraw(); }, '筛选对手方'),
+          state.filter, function (value) { state.filter = value; state.page = 1; drawTable(table, current, merged, range, ctx); }, '筛选对手方'),  // 筛选只影响下面的表格
         search, h('span', { class: 'spacer' }), exportButton),
       table));
     drawTable(table, current, merged, range, ctx);
@@ -374,9 +386,11 @@
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
         '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔 · 相遇 ' + fmt.int(item.rounds) + ' 轮 · ' + label(current.address) + ' 对它的输赢 ', ui.pnl(item.edge)),
       holder), [close], true);
+    // 只问它俩碰到过的那几天; 弹窗关了就不再往下问
     var meetings = [];
-    current.dates.reduce(function (chain, date) {
+    (item.dates && item.dates.length ? item.dates : current.dates).reduce(function (chain, date) {
       return chain.then(function () {
+        if (!holder.isConnected) return null;
         return PB.source.versus(date, current.address, { peer: item.address }).then(function (reply) {
           var at = fieldIndex(reply.fields);
           (reply.rows || []).forEach(function (row) {

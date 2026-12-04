@@ -6,9 +6,10 @@ use serde_json::{json, Map, Value};
 use crate::clock::shift_date;
 use crate::py::{self, dumps, Json};
 
-use super::assets::{content_type, HTML_TYPE, JSON_TYPE};
-use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Site, LOGIN_CSP, MAX_LOGIN_BODY};
+use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
+use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
+use super::watch::Saved;
 use super::{clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS};
 
 fn json_reply(data: &Value) -> Reply {
@@ -60,7 +61,7 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
         if !site.gate.logged_in(request, site.app.engine.now() as i64) {
             return match (posting, path.as_str()) {
                 (false, "/" | "/index.html") => login_page(site, given(&query, "login")),
-                (false, "/login.css" | "/login.js") => serve_static(site, &path),
+                (false, "/login.css" | "/login.js") => serve_static(site, request, &path),
                 _ => Err(Fail::Unauthorized("需要登录".into())),
             };
         }
@@ -74,7 +75,7 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
     if posting {
         return Err(Fail::not_found("没有这个接口"));
     }
-    serve_static(site, &path)
+    serve_static(site, request, &path)
 }
 
 /// 登录页里放"上一次为什么没登录成"的地方。
@@ -170,7 +171,7 @@ fn is_static_path(path: &str) -> bool {
     }
 }
 
-fn serve_static(site: &Site, path: &str) -> Out<Reply> {
+fn serve_static(site: &Site, request: &Request, path: &str) -> Out<Reply> {
     let path = if path == "/" { "/index.html" } else { path };
     if !is_static_path(path) || path.contains("..") {
         return Err(Fail::not_found("没有这个页面"));
@@ -178,7 +179,17 @@ fn serve_static(site: &Site, path: &str) -> Out<Reply> {
     let name = path.trim_start_matches('/');
     let text = site.app.assets.read(name)?;
     let kind = content_type(name).ok_or_else(|| Fail::not_found("没有这个页面"))?;
-    Ok(Reply::new(200, text.into_owned().into_bytes(), kind))
+    if name.ends_with(".html") {
+        // 页面本身每次都整个重新给: 同一个地址, 没登录时给的是登录页, 登录了给的是看板
+        return Ok(Reply::new(200, text.into_owned().into_bytes(), kind));
+    }
+    // 脚本和样式: 浏览器可以留一份, 但每次用之前都得来问一声变了没有(no-cache), 所以看板更新以后不会用到旧的;
+    // 没变就只回一句"没变"(304), 不再把内容发一遍。private: 只许浏览器自己留, 中间的代理不许留
+    let tag = assets::fingerprint(&text);
+    let fresh = assets::still_fresh(request.header("if-none-match"), &tag);
+    let extra = vec![("Cache-Control", "private, no-cache".to_string()), ("ETag", tag)];
+    let (status, body) = if fresh { (304, Vec::new()) } else { (200, text.into_owned().into_bytes()) };
+    Ok(Reply { extra, ..Reply::new(status, body, kind) })
 }
 
 fn given<'a>(query: &'a Params, key: &str) -> &'a str {
@@ -225,7 +236,10 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             engine.round_detail(start)?
         }
         "names" => json!({"names": engine.cache.all_names()?}),
-        "watchlist" => json!({"items": app.watchlist.get()}),
+        "watchlist" => {
+            let (items, revision) = app.watchlist.current();
+            json!({"items": items, "revision": revision})
+        }
         "live" => app.live_view()?,
         "book" => app.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
         "versus" => {
@@ -300,7 +314,21 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
             let addresses = if body.is_object() { clean_addresses(field("addresses"), MAX_ADDRESSES)? } else { Vec::new() };
             json!({"names": app.names(&addresses)?})
         }
-        "watchlist" => json!({"items": app.watchlist.replace(field("items"))?}),
+        "watchlist" => {
+            let base = match field("base") {
+                Value::Null => None,
+                Value::String(base) => Some(base.as_str()),
+                _ => return Err(Fail::bad("base 应当是观察列表的版本号(字符串)")),
+            };
+            match app.watchlist.save(field("items"), base)? {
+                Saved::Done(items, revision) => json!({"items": items, "revision": revision}),
+                // 页面是在旧的版本上改的: 不存, 把现在的那份交回去(409), 页面在它上面重新改了再存
+                Saved::Stale(items, revision) => {
+                    let body = json!({"error": "观察列表刚被别的页面改过", "items": items, "revision": revision});
+                    return Ok(Reply::new(409, dumps(&body, Json::COMPACT).into_bytes(), JSON_TYPE));
+                }
+            }
+        }
         "sync" => json!({"job": app.sync(parse_iso_day_value(field("date"))?)?}),
         // addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果
         _ => {

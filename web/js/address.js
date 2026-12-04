@@ -56,7 +56,8 @@
         group.buy += item.sideBuy;
         if (item.correct != null) { group.judged++; if (item.correct) group.right++; }
       }
-      var slot = out.hours[Math.floor((((item.start + item.offset) % 86400) + 86400) % 86400 / 3600)];
+      var local = item.start + PB.offsetAt(item.start, item.offset);     // 当地时间的第几个小时(夏令时那天也对)
+      var slot = out.hours[Math.floor(((local % 86400) + 86400) % 86400 / 3600)];
       slot.pnl += item.pnl;
       slot.rounds++;
       slot.buy += item.buy;
@@ -103,8 +104,8 @@
       Promise.resolve(done).then(function () { PB.emit('names'); });
     });
     ui.modal('标签和备注', h('div', null,
-      h('div', { class: 'form-row' }, h('label', null, '标签(显示在地址旁边, 最多 40 个字)'), label),
-      h('div', { class: 'form-row' }, h('label', null, '备注(最多 200 个字)'), note)), [cancel, save]);
+      ui.formRow('标签(显示在地址旁边, 最多 40 个字)', label),
+      ui.formRow('备注(最多 200 个字)', note)), [cancel, save]);
   }
 
   // ---------- 各块内容 ----------

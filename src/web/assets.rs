@@ -44,6 +44,22 @@ pub fn content_type(name: &str) -> Option<&'static str> {
     })
 }
 
+/// 一个页面文件的"指纹"(给浏览器的 ETag): 内容变了指纹就变。
+///
+/// 写成"弱"的(`W/` 开头): 同一份内容压缩不压缩发出去的字节不一样, 指纹却是同一个, 按规矩只能算弱的。
+pub fn fingerprint(text: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let hex: String = digest.as_ref()[..12].iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("W/\"{hex}\"")
+}
+
+/// 浏览器问"我留着的是这几份, 变了没有"(If-None-Match 的值)里, 有没有现在这一份。
+/// 只比指纹本身, 不管前面有没有 `W/`; `*` 表示"随便哪一份都行"。
+pub fn still_fresh(asked: &str, current: &str) -> bool {
+    let bare = |tag: &str| tag.trim().trim_start_matches("W/").to_string();
+    asked.split(',').any(|tag| tag.trim() == "*" || bare(tag) == bare(current))
+}
+
 pub const JSON_TYPE: &str = "application/json; charset=utf-8";
 pub const HTML_TYPE: &str = "text/html; charset=utf-8";
 

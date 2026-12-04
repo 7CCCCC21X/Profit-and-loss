@@ -6,8 +6,6 @@
 
   var SLOTS = ['accent', 'down', 's3', 's4'];        // 对比曲线的颜色, 一个地址占一个, 选定后不变
   var state = { sort: 'pnl', dir: 'desc', compare: [], touched: false, query: '' };
-  var previous = null;                               // 上一次画的时候列表里有哪些地址, 用来做"撤销移除"
-  var removed = [], removedAt = 0;
 
   function compared(address) {
     var key = address.toLowerCase();
@@ -52,37 +50,24 @@
     });
     return { items: items, bad: bad };
   }
-  function addMany(found) {
-    var now = Math.round(Date.now() / 1000), merged = PB.watch.items.slice(), index = {}, added = 0, updated = 0;
-    merged.forEach(function (item, position) { index[item.address.toLowerCase()] = position; });
-    found.forEach(function (entry) {
-      var key = entry.address.toLowerCase();
-      if (index[key] == null) {
-        index[key] = merged.length;
-        merged.push({ address: entry.address, label: entry.label || '', note: entry.note || '', addedAt: now });
-        added++;
-      } else if (entry.label || entry.note) {
-        var old = merged[index[key]];
-        merged[index[key]] = Object.assign({}, old, { label: entry.label || old.label, note: entry.note || old.note });
-        updated++;
-      }
-    });
-    if (merged.length > 300) { PB.toast('观察列表最多 300 个地址', 'bad'); return null; }
-    if (added || updated) PB.watch.commit(merged);
-    return { added: added, updated: updated };
+  // 一次加好几个; message(result) 是存上以后要说的话(没存上的话观察列表那边会说原因)
+  function addMany(found, message) {
+    var result = PB.watch.merge(found);
+    if (result) result.saved.then(function (saved) { if (saved || !(result.added || result.updated)) PB.toast(message(result)); });
+    return result;
   }
   function openImport() {
-    var area = h('textarea', { class: 'input', rows: 9, spellcheck: 'false', placeholder: '0x1234…abcd, 标签, 备注\n0x5678…ef01\n\n也可以直接贴导出的 JSON' });
+    var area = h('textarea', { class: 'input', rows: 9, spellcheck: 'false', 'aria-label': '要导入的地址, 一行一个', placeholder: '0x1234…abcd, 标签, 备注\n0x5678…ef01\n\n也可以直接贴导出的 JSON' });
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     var ok = h('button', { class: 'btn primary', type: 'button' }, '导入');
     cancel.addEventListener('click', ui.closeModal);
     ok.addEventListener('click', function () {
       var parsed = parseImport(area.value);
       if (!parsed.items.length) { PB.toast('没有找到地址', 'bad'); return; }
-      var result = addMany(parsed.items);
-      if (!result) return;
-      ui.closeModal();
-      PB.toast('新增 ' + result.added + ' 个' + (result.updated ? ', 更新 ' + result.updated + ' 个' : '') + (parsed.bad ? ', 有 ' + parsed.bad + ' 行没认出来' : ''));
+      var result = addMany(parsed.items, function (done) {
+        return '新增 ' + done.added + ' 个' + (done.updated ? ', 更新 ' + done.updated + ' 个' : '') + (parsed.bad ? ', 有 ' + parsed.bad + ' 行没认出来' : '');
+      });
+      if (result) ui.closeModal();
     });
     ui.modal('批量导入', h('div', null,
       h('p', { class: 'note', style: { 'margin-bottom': '8px' } }, '一行一个地址, 后面可以用逗号跟上标签和备注。已经在列表里的地址只更新标签和备注。'),
@@ -209,13 +194,14 @@
   }
 
   function drawUndo() {
-    if (!removed.length || Date.now() - removedAt > 60000) return null;
-    var gone = removed.slice();
+    // 最近一次移除(在哪个页面点的都算)的那几个, 一分钟以内、还没加回来的可以撤销
+    var removed = PB.watch.removed;
+    if (!removed || Date.now() - removed.at > 60000) return null;
+    var gone = removed.items.filter(function (item) { return !PB.watch.has(item.address); });
+    if (!gone.length) return null;
     var undo = h('button', { class: 'link', type: 'button' }, '撤销');
     undo.addEventListener('click', function () {
-      var back = gone.filter(function (item) { return !PB.watch.has(item.address); });
-      removed = [];
-      if (back.length) PB.watch.commit(PB.watch.items.concat(back));
+      PB.watch.restore(gone);
     });
     return h('div', { class: 'banner' }, '已从观察列表移除 ' + (gone.length === 1 ? (gone[0].label || fmt.short(gone[0].address)) : gone.length + ' 个地址') + '(标签和备注一起删掉了)。', undo);
   }
@@ -255,16 +241,6 @@
       var range = data.range, R = PB.R;
       PB.currentRange = range;
 
-      // 撤销移除: 和上一次画的时候比, 少了哪些
-      var now = new Map();
-      PB.watch.items.forEach(function (item) { now.set(item.address.toLowerCase(), item); });
-      if (previous) {
-        var gone = [];
-        previous.forEach(function (item, key) { if (!now.has(key)) gone.push(item); });
-        if (gone.length) { removed = gone; removedAt = Date.now(); } else if (now.size > previous.size) removed = [];
-      }
-      previous = now;
-
       var input = h('input', { class: 'input', placeholder: '粘贴地址, 可以一次贴多个', 'aria-label': '要添加的地址', spellcheck: 'false', style: { width: '360px', 'max-width': '100%' } });
       var label = h('input', { class: 'input', placeholder: '标签(可不填)', maxlength: 40, 'aria-label': '标签', style: { width: '160px' } });
       var add = h('button', { class: 'btn primary', type: 'button' }, '添加');
@@ -273,8 +249,7 @@
           return { address: address, label: position === 0 ? label.value.trim() : '', note: '' };
         });
         if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad'); return; }
-        var result = addMany(found);
-        if (result) PB.toast(result.added ? '已添加 ' + result.added + ' 个地址' : '这些地址已经在列表里了');
+        addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : '这些地址已经在列表里了'; });
       }
       add.addEventListener('click', submit);
       [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
@@ -294,7 +269,8 @@
       if (!PB.watch.items.length) {
         var quick = h('button', { class: 'btn', type: 'button' }, '把盈利榜前 10 名加进来');
         quick.addEventListener('click', function () {
-          addMany(range.rows.slice(0, 10).map(function (row) { return { address: row[0], label: '', note: '' }; }));
+          addMany(range.rows.slice(0, 10).map(function (row) { return { address: row[0], label: '', note: '' }; }),
+            function (done) { return '已添加 ' + done.added + ' 个地址'; });
         });
         root.appendChild(h('div', { class: 'card' }, ui.empty('还没有观察的地址',
           '在上面粘贴地址, 或者到排行榜里点地址前面的 ☆。加进来以后可以对比它们的盈亏曲线、给它们写备注, 实时监控里也会单独盯着它们。',

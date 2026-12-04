@@ -312,9 +312,9 @@
     var date = new Date(seconds * 1000);
     return date.getUTCFullYear() + '-' + PB.pad(date.getUTCMonth() + 1) + '-' + PB.pad(date.getUTCDate());
   }
-  // 这一轮属于哪一天: 先按今天的时区偏移猜, 不对就看前后一天
+  // 这一轮属于哪一天: 先按看板时区猜(这一刻的偏移; 浏览器算不了就用今天的), 不对就看前后一天
   function findDay(start) {
-    var guess = isoDate(start + (PB.meta.utcOffset || 0));
+    var guess = isoDate(start + PB.offsetAt(start, PB.meta.utcOffset || 0));
     var tries = [guess, PB.dates.add(guess, -1), PB.dates.add(guess, 1)];
     function attempt(index) {
       if (index >= tries.length) return Promise.resolve(null);
