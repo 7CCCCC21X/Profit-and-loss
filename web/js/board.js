@@ -7,7 +7,7 @@
   var saved = PB.store.get('board', {});
   var state = {
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
-    quick: 'all', query: '', minRounds: 0, minVolume: 0, role: 'all',
+    quick: 'all', query: '', minRounds: 0, minVolume: 0, role: 'all', kind: 'all', who: 'kind',
     hidden: saved.hidden || ['fees', 'rebates', 'stake', 'perRound', 'last']
   };
   function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden }); }
@@ -22,9 +22,19 @@
     { key: 'steady', label: '稳定榜', sort: 'days', dir: 'desc', minRounds: 30, minVolume: 0, multi: true, tip: '看多天时才有: 按盈利的天数排, 找天天都赚的地址(至少 30 轮)' }
   ];
 
+  // 交易类型的小标签: 名字; 轮数太少的(仅供参考)淡一些。提示里说像到什么程度
+  function kindTag(range, row) {
+    var judged = range.styleOf(row), verdict = judged.verdict, name = calc.STYLE_NAMES[verdict.kind];
+    var level = verdict.level === 'strong' ? '很像' : verdict.level === 'fair' ? '比较像' : '只有 ' + judged.m.rounds + ' 轮, 仅供参考';
+    return h('span', { class: 'kind-tag ' + verdict.level, title: name + ' · ' + level + ' · 按成交行为推断, 点地址进去看依据' }, name);
+  }
+  function kindOf(range, row) { return range.styleOf(row).verdict.kind; }
+
   function columns(range) {
     var R = PB.R;
     var list = [
+      { key: 'kind', title: '类型', align: 'left', cls: 'left', tip: '按成交行为推断像哪类交易者(做市商、散户……), 不是平台标的身份; 淡的是轮数太少、仅供参考。点地址进去看依据',
+        value: function (r) { return calc.STYLE_KINDS.indexOf(kindOf(range, r)); }, cell: function (r) { return kindTag(range, r); } },
       { key: 'pnl', title: '净盈亏', tip: '所选日期内已结算轮次的盈亏合计, 手续费和返佣都算在内', value: function (r) { return r[R.pnl]; }, cell: function (r) { return ui.pnl(r[R.pnl]); } },
       { key: 'rounds', title: '轮数', tip: '参与并已结算的轮数', value: function (r) { return r[R.rounds]; }, cell: function (r) { return fmt.int(r[R.rounds]); } },
       { key: 'winRate', title: '胜率', tip: '盈利的轮数 ÷ 参与的轮数', value: calc.winRate, cell: function (r) { return fmt.pct(calc.winRate(r)); } },
@@ -59,17 +69,18 @@
   // ---------- 筛选与排序 ----------
   var listCache = { key: null, rows: null };
   function listRows(range, cols) {
-    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role,
+    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind,
       state.quick === 'watch' ? PB.watch.items.length : 0].join('~');
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;
-    if (state.quick !== 'all' || query || state.minRounds || minVolume || state.role !== 'all') {
+    if (state.quick !== 'all' || query || state.minRounds || minVolume || state.role !== 'all' || state.kind !== 'all') {
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
         if (state.quick === 'win' && !(row[R.pnl] > 0)) return false;
         if (state.quick === 'lose' && !(row[R.pnl] < 0)) return false;
         if (state.minRounds && row[R.rounds] < state.minRounds) return false;
+        if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;
         if (minVolume && calc.volume(row) < minVolume) return false;
         if (state.role !== 'all') {
           var share = calc.makerShare(row);
@@ -108,18 +119,19 @@
     var R = PB.R, usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '盈亏比', '成交额', '买入额', '卖出额',
-      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃'];
+      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型'];
     var body = rows.map(function (row, index) {
       return [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
         ratio(calc.dirRate(row)), ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
         ratio(calc.avgBuy(row)), ratio(calc.margin(row)), ratio(calc.makerShare(row)), usd(row[R.fees]), usd(row[R.rebates]),
-        usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last]))];
+        usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
+        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];
     });
     PB.csv('predict-rank-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', header, body);
   }
 
   // ---------- 上半部分: 指标卡、盈亏分布、谁在赚钱 ----------
-  function drawSummary(range) {
+  function drawSummary(range, ctx) {
     var R = PB.R, sum = range.summary(), platform = 0 - sum.net;
     var kpis = h('div', { class: 'kpis' },
       ui.kpi('参与地址', fmt.int(sum.accounts), '盈利 ' + fmt.int(sum.winners) + ' · 亏损 ' + fmt.int(sum.losers),
@@ -148,36 +160,80 @@
     });
     var distribution = ui.card('盈亏分布', '按净盈亏(USDT)分档的地址数' + (hist.flat ? ' · 另有 ' + fmt.int(hist.flat) + ' 个不赚不亏' : ''), chart);
 
-    // 谁在赚钱: 按成交方式把地址分三类
-    var groups = [
-      { label: '吃单为主', hint: '挂单占比低于 20%', count: 0, pnl: 0, winners: 0 },
-      { label: '两种都有', hint: '挂单占比 20% ~ 80%', count: 0, pnl: 0, winners: 0 },
-      { label: '挂单为主', hint: '挂单占比高于 80%', count: 0, pnl: 0, winners: 0 }
-    ];
-    range.rows.forEach(function (row) {
-      var share = calc.makerShare(row);
-      if (share == null) return;
-      var group = groups[share < 0.2 ? 0 : share > 0.8 ? 2 : 1];
-      group.count++;
-      group.pnl += row[R.pnl];
-      if (row[R.pnl] > 0) group.winners++;
-    });
     var bottom = 0;
     for (var n = range.rows.length - 1; n >= Math.max(0, range.rows.length - 10); n--) if (range.rows[n][R.pnl] < 0) bottom += range.rows[n][R.pnl];
-    var who = ui.card('谁在赚钱', '按成交方式分组',
-      ui.table({
-        columns: [
-          { key: 'label', title: '类型', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } },
-          { key: 'count', title: '地址数', cell: function (g) { return fmt.int(g.count); } },
-          { key: 'win', title: '盈利占比', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null); } },
-          { key: 'pnl', title: '合计盈亏', cell: function (g) { return ui.pnl(g.pnl); } }
-        ],
-        rows: groups
-      }),
-      h('p', { class: 'note', style: { 'margin-top': '10px' } },
-        '盈利前 10 名合计 ', ui.pnl(sum.topGain), sum.gain ? '(占全部盈利的 ' + fmt.pct(sum.topGain / sum.gain, 0) + ')' : '',
-        ' · 亏损前 10 名合计 ', ui.pnl(bottom)));
+    var who = drawWho(range, ctx);
+    who.appendChild(h('p', { class: 'note', style: { 'margin-top': '10px' } },
+      '盈利前 10 名合计 ', ui.pnl(sum.topGain), sum.gain ? '(占全部盈利的 ' + fmt.pct(sum.topGain / sum.gain, 0) + ')' : '',
+      ' · 亏损前 10 名合计 ', ui.pnl(bottom)));
     return [kpis, h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];
+  }
+
+  // ---------- 谁在赚钱: 按交易类型(做市商、散户……)或按成交方式(挂单占比)分组 ----------
+  function drawWho(range, ctx) {
+    var R = PB.R, body = h('div');
+    var card = ui.card('谁在赚钱', '-', body), sub = card.querySelector('.card-head .sub');
+    card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' },
+      ui.seg([{ value: 'kind', label: '按交易类型' }, { value: 'role', label: '按成交方式' }], state.who, function (value) {
+        state.who = value;
+        show();
+      }, '怎么分组')));
+    function tally(groups, pick) {
+      range.rows.forEach(function (row) {
+        var group = pick(row);
+        if (!group) return;
+        group.count++;
+        group.pnl += row[R.pnl];
+        if (row[R.pnl] > 0) group.winners++;
+      });
+      return groups;
+    }
+    function show() {
+      var groups, columns = [
+        { key: 'count', title: '地址数', cell: function (g) { return fmt.int(g.count); } },
+        { key: 'win', title: '盈利占比', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null); } },
+        { key: 'pnl', title: '合计盈亏', cell: function (g) { return ui.pnl(g.pnl); } },
+        { key: 'each', title: '平均每个', tip: '合计盈亏 ÷ 地址数', cell: function (g) { return g.count ? ui.pnl(g.pnl / g.count) : '–'; } }
+      ];
+      if (state.who === 'kind') {
+        var byKind = {};
+        groups = calc.STYLE_KINDS.map(function (kind) { return (byKind[kind] = { kind: kind, label: calc.STYLE_NAMES[kind], count: 0, pnl: 0, winners: 0 }); });
+        tally(groups, function (row) { return byKind[kindOf(range, row)]; });
+        groups = groups.filter(function (g) { return g.count; });
+        columns.unshift({ key: 'label', title: '类型', align: 'left', cls: 'left', cell: function (g) {
+          return h('span', { title: state.kind === g.kind ? '下面的榜单正在只看' + g.label + ', 再点一次看全部' : '点一下, 下面的榜单只看' + g.label }, g.label);
+        } });
+      } else {
+        groups = [
+          { label: '吃单为主', hint: '挂单占比低于 20%', count: 0, pnl: 0, winners: 0 },
+          { label: '两种都有', hint: '挂单占比 20% ~ 80%', count: 0, pnl: 0, winners: 0 },
+          { label: '挂单为主', hint: '挂单占比高于 80%', count: 0, pnl: 0, winners: 0 }
+        ];
+        tally(groups, function (row) {
+          var share = calc.makerShare(row);
+          return share == null ? null : groups[share < 0.2 ? 0 : share > 0.8 ? 2 : 1];
+        });
+        columns.unshift({ key: 'label', title: '成交方式', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } });
+      }
+      sub.textContent = state.who === 'kind' ? '按成交行为推断的类型 · 点一行, 下面的榜单只看这一类(再点一次看全部)' : '按挂单占比分三组';
+      PB.clear(body).appendChild(ui.table({
+        columns: columns, rows: groups,
+        onRow: state.who === 'kind' ? function (g) {
+          var picking = state.kind !== g.kind;      // 再点一次正在看的那一类: 回到全部类型
+          Object.assign(state, { kind: picking ? g.kind : 'all', page: 1 });
+          ctx.redraw();
+          // 只看一类时, 榜单在下面看不到的话, 滚过去
+          var list = document.querySelector('.board-list');
+          if (picking && list && list.getBoundingClientRect().top > window.innerHeight - 80) {
+            var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            list.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+          }
+        } : null,
+        rowClass: function (g) { return state.who === 'kind' && state.kind === g.kind ? 'is-picked' : ''; }
+      }));
+    }
+    show();
+    return card;
   }
 
   // ---------- 平台每天净收的手续费(最近 30 天) ----------
@@ -365,7 +421,7 @@
       PB.currentRange = range;
       var all = columns(range);
       if (!all.some(function (column) { return column.key === state.sort; })) { state.sort = 'pnl'; state.dir = 'desc'; state.preset = 'profit'; state.minRounds = 0; }
-      root.appendChild(h('div', { class: 'stack' }, drawSummary(range)));
+      root.appendChild(h('div', { class: 'stack' }, drawSummary(range, ctx)));
 
       var holder = h('div');
       var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址', style: { width: '220px' } });
@@ -407,11 +463,13 @@
           state.minRounds, function (value) { set({ minRounds: +value, preset: '' }); }, '最少轮数'),
         ui.select([0, 100, 1000, 10000, 100000].map(function (value) { return { value: value, label: value ? '成交额 ≥ ' + fmt.int(value) : '成交额不限' }; }),
           state.minVolume, function (value) { set({ minVolume: +value, preset: '' }); }, '最低成交额'),
-        ui.select([{ value: 'all', label: '全部类型' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主' }],
+        ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.map(function (kind) { return { value: kind, label: calc.STYLE_NAMES[kind] }; })),
+          state.kind, function (value) { set({ kind: value }); }, '交易类型'),
+        ui.select([{ value: 'all', label: '成交方式不限' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主' }],
           state.role, function (value) { set({ role: value }); }, '成交方式'),
         h('span', { class: 'spacer' }), columnMenu, exportButton);
 
-      var table = h('section', { class: 'card flush', style: { 'margin-top': '14px' } }, toolbar, holder);
+      var table = h('section', { class: 'card flush board-list', style: { 'margin-top': '14px' } }, toolbar, holder);
       root.appendChild(table);
       drawTable(holder, range, ctx);
 
@@ -422,6 +480,7 @@
         ['盈亏比', '盈利轮次的总盈利 ÷ 亏损轮次的总亏损。大于 1 说明整体是赚的。'],
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],
         ['挂单占比', '以挂单(maker)方式成交的金额占比。高的通常是做市地址, 它们还会拆分/合并份额, 所以卖出额可能远大于买入额。'],
+        ['类型', '按成交行为推断像哪类交易者: 做市商、尾盘扫货、挂单押方向、套利、对冲、短线倒手、程序化押方向、大户、散户。不是平台标的身份; 轮数不到 10 的仅供参考(标签淡一些)。点地址进去能看到每一条依据。'],
         ['入场时间', '买入金额在一轮里的分布: 开盘前, 以及把一轮均分成 5 段(5 分钟市场就是每分钟一段)。'],
         ['市场成交额', '每笔成交只按吃单一侧计一次, 所以比各地址成交额相加要小。'],
         ['平台净收手续费', '所有地址的净盈亏加起来再取负: 大家互相输赢会抵消, 剩下亏掉的就是平台收走的手续费, 已经扣掉了返佣。按份额收的手续费, 平台实际收到多少要看结算时这些份额值多少, 所以和"手续费合计 − 返佣"会差一点。']

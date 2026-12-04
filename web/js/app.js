@@ -22,6 +22,7 @@
   var current = null;                        // 当前视图已经取到的数据, 重画时不用再取
   var pendingRefresh = false;
   var lastHash = null;
+  var started = false;                       // 数据层准备好了、页面外壳画好了没有: 之前地址栏变了、按了快捷键都先不管(启动时按那时的地址栏画)
 
   // ---------- 外观 ----------
   function applyLook() {
@@ -79,7 +80,7 @@
   };
   PB.span = function () { return { end: endDate(), days: span.days }; };
   window.addEventListener('hashchange', function () {
-    if (window.location.hash === lastHash) return;
+    if (!started || window.location.hash === lastHash) return;
     var parsed = parseHash(window.location.hash);
     route = { view: parsed.view, arg: parsed.arg };
     span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
@@ -587,7 +588,7 @@
 
   // 快捷键: / 搜地址, ← → 换日期(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
   document.addEventListener('keydown', function (event) {
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!started || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     var target = event.target;
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
     if (document.querySelector('.modal-back')) return;
@@ -618,6 +619,7 @@
       if (span.days > days.length) span.days = 1;
     }
     lastHash = window.location.hash;
+    started = true;
     drawBanner();
     render({});
     pollStatus();

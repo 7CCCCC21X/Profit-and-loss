@@ -306,7 +306,7 @@ fn board_of(cache: &Cache, first: i64) -> DayBoard {
     starts.sort_unstable();
     let mut board = DayBoard::default();
     for row in cache.raw_rounds(SERIES, &starts, true).unwrap() {
-        board.absorb(&row, stamps[&row.start].clone()).unwrap();
+        board.absorb(&row, stamps[&row.start].clone(), &shanghai()).unwrap();
     }
     board
 }

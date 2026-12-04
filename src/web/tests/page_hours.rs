@@ -287,20 +287,35 @@ fn page_glue_for_the_hourly_volume_card_is_in_place() {
             "cls: (view.mean != null && sum.value >= view.mean ? 'fill-vol' : 'fill-vol-soft') + (sum.partial ? ' bar-partial' : ''),",
             "text: view.top.indexOf(sum.hour) >= 0 ? shortMoney(sum.value) : null,",
             "onClick: function (item) { onPick(item.hour); }",
-            // 热力图: 深浅按收齐了的格子分 5 档, 没收齐的打斜纹
-            "class: 'hm-cell l' + (cell ? calc.heatLevel(cell.volume, view.scale) : 0) + (cell && !cell.finished ? ' partial' : '') + (picked ? ' sel' : ''),",
-            "node.addEventListener('click', function () { onCell(date, at); });",
+            // 热力图(ui.hourGrid 画): 深浅按收齐了的格子分 5 档, 没收齐的打斜纹
+            "cls: 'l' + (cell ? calc.heatLevel(cell.volume, view.scale) : 0) + (cell && !cell.finished ? ' partial' : ''),",
+            "label: '每天每个钟点的成交额, 颜色越深越多', current: current, onCell: onCell,",
             // 轮次表只看某个钟点; 换日子时看全部, 点热力图换过来的只看那个小时
             "return state.hour == null || calc.hourOf(r[D.start], day.utcOffset) === state.hour;",
             "mapState.hour = want && want.date === day.date ? want.hour : null;",
             "mapState.hour = mapState.hour === hour && !only ? null : hour;",
             "mapState.wantHour = { date: date, hour: hour };",
             "PB.setSpan({ end: date });",
-            // 方向键归热力图(走到边上也是), 页面的"← → 换日期"不再跟着动
+        ],
+    );
+    // 格子图(地址页的每小时盈亏也用它): 点一格; 正在看的那一格标出来; 方向键归格子图(走到边上也是), 页面的"← → 换日期"不再跟着动
+    expect(
+        "js/ui.js",
+        &[
+            "(function (date, at) { node.addEventListener('click', function () { config.onCell(date, at); }); })(row.date, hour);",
+            "var look = config.cell(row, hour), picked = !!row.marked && config.current === hour;",
             "      if (index < 0 || move == null) return;\n      event.preventDefault();",
         ],
     );
-    expect("js/app.js", &["if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;"]);
+    // 页面的控件用掉了的方向键不换日期; 启动完之前地址栏变了、按了快捷键都先不管(启动时按那时的地址栏画)
+    expect(
+        "js/app.js",
+        &[
+            "if (!started || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;",
+            "if (!started || window.location.hash === lastHash) return;",
+            "    started = true;\n    drawBanner();\n    render({});",
+        ],
+    );
     expect(
         "js/charts.js",
         &[

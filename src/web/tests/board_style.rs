@@ -1,0 +1,169 @@
+//! 排行榜每一行里判断交易类型用的几项(STYLE_FIELDS): 看板一轮一轮加出来的, 和这个地址逐轮的记录(/api/address 给页面的那份)
+//! 照原来页面的算法数出来的一样; 两边均价加起来正好是门槛时不算偏低; 夏令时结束那天两次 1 点算一个钟点; 页面写的门槛和看板一样。
+
+use std::collections::BTreeSet;
+
+use jiff::civil::Date;
+use serde_json::{json, Value};
+
+use super::page::{page, run_node};
+use super::support::*;
+use crate::clock::{resolve_zone, Zone};
+use crate::rounds::{RoundResult, State, FIELDS};
+use crate::web::engine::{add_style, Engine};
+use crate::web::{st, PAIR_LOW, STYLE_FIELDS};
+
+/// 一个地址逐轮的记录照原来页面上的算法(calc.styleMetrics 以前就是这么数的)数出 STYLE_FIELDS:
+/// 两边都有成交、卖出过、两边都买了、其中两边均价(小数)加起来不到 0.97、有成交的钟点有几个。
+fn counted(records: &[Vec<i64>], zone: &Zone) -> Vec<i64> {
+    let get = |values: &Vec<i64>, name: &str| values[record(name)];
+    let (mut both, mut sold, mut pairs, mut low, mut hours) = (0, 0, 0, 0, BTreeSet::new());
+    for values in records {
+        let (buy_a, sell_a, buy_b, sell_b) = (get(values, "buy_a"), get(values, "sell_a"), get(values, "buy_b"), get(values, "sell_b"));
+        let (shares_a, shares_b) = (get(values, "buy_shares_a"), get(values, "buy_shares_b"));
+        if buy_a + sell_a > 0 && buy_b + sell_b > 0 {
+            both += 1;
+        }
+        if sell_a + sell_b > 0 {
+            sold += 1;
+        }
+        if buy_a > 0 && buy_b > 0 && shares_a > 0 && shares_b > 0 {
+            pairs += 1;
+            if (buy_a as f64 / shares_a as f64 + buy_b as f64 / shares_b as f64) < 0.97 {
+                low += 1;
+            }
+        }
+        hours.insert(zone.hour_of(get(values, "start") * 1_000_000));
+    }
+    vec![both, sold, pairs, low, hours.len() as i64]
+}
+
+/// 榜单(/api/day 的 rows)里每个地址的 STYLE_FIELDS: 小写地址 -> 那几格。
+fn style_of(data: &Value) -> Vec<(String, Vec<i64>)> {
+    data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            let cells = STYLE_FIELDS.iter().map(|name| line[row(name)].as_i64().unwrap()).collect();
+            (line[0].as_str().unwrap().to_lowercase(), cells)
+        })
+        .collect()
+}
+
+/// 一轮里的几笔成交(都在开盘后第 60 ~ 120 秒), 存进缓存。
+fn trades(bench: &Bench, start: i64, winner: Option<&'static str>, make: impl Fn(&dyn Fn() -> Value, &dyn Fn(i64) -> String) -> Vec<Value>) {
+    let market = move || make_market(market_id_of(start), start, winner);
+    let when = move |second: i64| iso(start + second);
+    settle_events(&bench.cache, start, make(&market, &when));
+}
+
+/// 北京时间 12 月 3 日, ME:
+/// 0 点两轮两边都买(一轮两边均价加起来 0.95, 偏低; 一轮 1.07), 5 点买了 Up 又卖掉一部分, 12 点买 Up、挂着的 Down 卖单被人吃掉
+/// (两边都有成交, 但不是两边都买), 23 点只买 Down; 还有一轮没开出来。对手 OTHER / OTHER2 / ME2 各自也有记录。
+/// 看板每一行的那几格要和各自逐轮的记录数出来的一样。
+#[test]
+fn style_counts_on_the_board_match_the_rounds() {
+    let bench = Bench::new("board-style");
+    trades(&bench, MIDNIGHT, Some("Up"), |market, when| {
+        vec![
+            taker_buy_at(market(), ME, UP, "100", "0.45", &when(60)),
+            taker_buy_from(market(), ME, DOWN, "100", "0.48", OTHER2, &when(70)),
+        ]
+    });
+    trades(&bench, MIDNIGHT + 300, Some("Down"), |market, when| {
+        vec![
+            taker_buy_at(market(), ME, UP, "100", "0.55", &when(60)),
+            taker_buy_from(market(), ME, DOWN, "100", "0.5", OTHER2, &when(80)),
+        ]
+    });
+    trades(&bench, MIDNIGHT + 5 * 3600 + 600, Some("Up"), |market, when| {
+        vec![
+            taker_buy_at(market(), ME, UP, "100", "0.5", &when(60)),
+            make_match_at(market(), leg(ME, "sell", UP, "40", "0.6", &d("0.32")), vec![free(OTHER2, "buy", UP, "40", "0.6")], &when(100)),
+        ]
+    });
+    trades(&bench, MIDNIGHT + 12 * 3600, Some("tie"), |market, when| {
+        vec![
+            taker_buy_at(market(), ME, UP, "20", "0.5", &when(60)),
+            make_match_at(market(), leg(ME2, "buy", DOWN, "40", "0.25", &d("0.5")), vec![free(ME, "sell", DOWN, "40", "0.25")], &when(120)),
+        ]
+    });
+    settle(&bench.cache, MIDNIGHT + 23 * 3600 + 3300, &Trade { winner: Some("Down"), outcome: DOWN, ..Trade::default() });
+    bench.cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 1200, State::Missing), (MIDNIGHT + 2000) as f64).unwrap();
+
+    let engine = bench.engine();
+    let data = engine.day_data(day()).unwrap();
+    let board = style_of(&data);
+    let addresses: Vec<String> = board.iter().map(|(address, _)| address.clone()).collect();
+    assert_eq!(addresses.len(), 4, "ME、ME2、OTHER、OTHER2: {addresses:?}");
+    let records = engine.address_days(day(), &addresses).unwrap();
+    for (address, cells) in &board {
+        assert_eq!(cells, &counted(&records[address], &shanghai()), "{address} 的那几格");
+    }
+    let mine = &board.iter().find(|(address, _)| address == ME).unwrap().1;
+    // 两边都做: 0 点两轮 + 12 点那一轮; 卖出过: 5 点、12 点; 两边都买: 0 点两轮, 其中一轮偏低; 有成交的钟点: 0、5、12、23 点
+    assert_eq!(mine, &vec![3, 2, 2, 1, 4]);
+    let other2 = &board.iter().find(|(address, _)| address == OTHER2).unwrap().1;
+    assert_eq!(other2[st::SOLD_ROUNDS], 2, "OTHER2 在 0 点两轮挂单卖了 Down: {other2:?}");
+    let fields = data["fields"].as_array().unwrap();
+    assert_eq!(fields[fields.len() - STYLE_FIELDS.len()..], json!(STYLE_FIELDS).as_array().unwrap()[..], "这几格接在 last 后面");
+    assert_eq!(fields[fields.len() - STYLE_FIELDS.len() - 1], json!("last"));
+}
+
+/// 两边均价加起来正好是门槛(0.47 + 0.50 = 0.97)不算偏低, 差一点点(小于 0.97)才算; 乘开了比整数, 不受小数误差影响。
+/// 没成交的一边不算两边都买; 只卖不买的一边也算"这一边有成交"。钟点越界的当 0 点、23 点。
+#[test]
+fn the_pair_edge_is_exact() {
+    let values = |pairs: &[(&str, i64)]| {
+        let mut all = vec![0; FIELDS.len()];
+        for (name, value) in pairs {
+            all[FIELDS.iter().position(|field| field == name).unwrap()] = *value;
+        }
+        all
+    };
+    let run = |records: &[Vec<i64>], hours: &[i64]| {
+        let mut style = vec![0; STYLE_FIELDS.len()];
+        for (record, hour) in records.iter().zip(hours) {
+            add_style(&mut style, record, *hour);
+        }
+        style
+    };
+    let edge = values(&[("buy_a", 47_000_000), ("buy_shares_a", 100_000_000), ("buy_b", 50_000_000), ("buy_shares_b", 100_000_000)]);
+    let below = values(&[("buy_a", 46_999_999), ("buy_shares_a", 100_000_000), ("buy_b", 50_000_000), ("buy_shares_b", 100_000_000)]);
+    let one_side = values(&[("buy_a", 30_000_000), ("buy_shares_a", 100_000_000), ("sell_b", 1_000_000)]);
+    let big = values(&[("buy_a", 4_000_000_000_000), ("buy_shares_a", 9_000_000_000_000), ("buy_b", 4_000_000_000_000), ("buy_shares_b", 9_000_000_000_000)]);
+    assert_eq!(run(std::slice::from_ref(&edge), &[3]), vec![1, 0, 1, 0, 1 << 3], "正好 0.97 不算偏低");
+    assert_eq!(run(&[below], &[3]), vec![1, 0, 1, 1, 1 << 3], "差一点点就算");
+    assert_eq!(run(std::slice::from_ref(&one_side), &[-5]), vec![1, 1, 0, 0, 1], "Up 买、Down 卖: 两边都有成交、卖出过, 不算两边都买; 钟点小于 0 的当 0 点");
+    assert_eq!(run(&[big], &[30]), vec![1, 0, 1, 1, 1 << 23], "几百万 USDT 的也不溢出(0.89); 钟点超过 23 的当 23 点");
+    assert_eq!(run(&[edge, one_side], &[7, 7]), vec![2, 1, 1, 0, 1 << 7], "同一个钟点两轮: 钟点只算一个");
+    assert_eq!(PAIR_LOW, (97, 100));
+}
+
+/// 夏令时结束那天(纽约 11 月 1 日有 25 个小时): 两次 1:30 都算 1 点, 有成交的钟点是 1 点和 3 点两个(开盘后 4 个小时是冬令时 3 点)。
+#[test]
+fn hours_on_the_day_summer_time_ends() {
+    let bench = Bench::new("board-style-dst");
+    let midnight = 1_793_505_600; // 2026-11-01 00:00, 纽约(夏令时, 比 UTC 慢 4 小时)
+    for start in [midnight + 5400, midnight + 9000, midnight + 4 * 3600] {
+        settle(&bench.cache, start, &Trade::default());
+    }
+    let zone = resolve_zone("America/New_York").unwrap();
+    let engine = Engine::new(bench.cache.clone(), SERIES, zone.clone(), 300, 0, bench.clock.clock());
+    let date = Date::constant(2026, 11, 1);
+    let board = style_of(&engine.day_data(date).unwrap());
+    let mine = &board.iter().find(|(address, _)| address == ME).unwrap().1;
+    assert_eq!(mine[st::ACTIVE_HOURS], 2);
+    let records = engine.address_days(date, &[ME.to_string()]).unwrap();
+    assert_eq!(mine, &counted(&records[ME], &zone));
+}
+
+/// 页面判断类型时写的"两边均价加起来不到多少算在锁利润", 和看板数"偏低"用的门槛一样。
+#[test]
+fn the_page_uses_the_same_pair_edge() {
+    let Some(found) = run_node(&page("output(PB.calc.STYLE.pair);"), &json!({})) else {
+        return;
+    };
+    assert_eq!(found.as_f64().unwrap(), PAIR_LOW.0 as f64 / PAIR_LOW.1 as f64);
+}

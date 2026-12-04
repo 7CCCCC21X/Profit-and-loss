@@ -33,8 +33,8 @@ pub mod watch;
 pub const APP_VERSION: &str = "1.1";
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
-/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算
-pub const DAY_VERSION: i64 = 1;
+/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS)
+pub const DAY_VERSION: i64 = 2;
 /// 一轮结束后过这么多秒就去拉(比命令行更积极; 还没结算的过一会儿再试)
 pub const WEB_MARGIN: i64 = 60;
 /// 没拿到结果的轮次过多久再试
@@ -105,11 +105,30 @@ pub const ROUND_FIELDS: [&str; 18] = [
 /// 成交笔数、Up 赢的轮数、Down 赢的轮数。钟点按看板的时区; 夏令时拨慢的那一小时, 前后两次算在同一个钟点里。
 pub const HOUR_FIELDS: [&str; 7] = ["rounds", "volume", "fees", "accounts", "events", "up", "down"];
 
-/// 排行榜的一行: 地址 + 合计 + 最后一次成交所在轮次的开始时间
+/// 判断交易类型(页面的 PB.calc.style)要用的几项, 一个地址在一天里: 两边(Up、Down)都有成交的轮数、中途卖出过的轮数、
+/// 两边都买了的轮数、其中两边均价加起来不到 [`PAIR_LOW`] 的轮数(在锁利润)、有成交的钟点数(按看板的时区, 0 ~ 24)。
+/// 都只算已结算的轮次, 多天的可以直接相加(不同日子的钟点不会重复)。
+pub const STYLE_FIELDS: [&str; 5] = ["both_rounds", "sold_rounds", "pair_rounds", "pair_low", "active_hours"];
+
+/// [`STYLE_FIELDS`] 里各项的位置。
+pub mod st {
+    pub const BOTH_ROUNDS: usize = 0;
+    pub const SOLD_ROUNDS: usize = 1;
+    pub const PAIR_ROUNDS: usize = 2;
+    pub const PAIR_LOW: usize = 3;
+    pub const ACTIVE_HOURS: usize = 4;
+}
+
+/// 两边都买的一轮, 两边均价加起来不到 分子 / 分母(0.97)算"偏低": 不管开出哪边都稳赚一点, 是在锁利润(套利)。
+/// 页面上写的门槛(PB.calc.STYLE.pair)要和它一样(有测试盯着)。
+pub const PAIR_LOW: (i64, i64) = (97, 100);
+
+/// 排行榜的一行: 地址 + 合计 + 最后一次成交所在轮次的开始时间 + 判断交易类型用的几项
 pub fn row_fields() -> Vec<&'static str> {
     let mut fields = vec!["address"];
     fields.extend(SUM_FIELDS);
     fields.push("last");
+    fields.extend(STYLE_FIELDS);
     fields
 }
 

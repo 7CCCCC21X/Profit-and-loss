@@ -278,7 +278,7 @@
   // =====================================================================
   // 每小时成交额
   // =====================================================================
-  function hourSpan(hour) { return PB.pad(hour) + ':00–' + PB.pad((hour + 1) % 24) + ':00'; }
+  var hourSpan = ui.hourSpan;
   // 柱子上、热力图右边的金额: 58.3万、1.02亿
   function shortMoney(micro) {
     var usd = micro / PB.MICRO, size = Math.abs(usd);
@@ -359,60 +359,36 @@
   }
 
   // 日期 × 钟点: 一行一天(最近的在上面), 一格一个钟点, 颜色越深成交额越多, 右边是这一天的合计。
-  // 点一格: 换到那一天, 下面的表只看那个小时。整张图只占一个 Tab 位置, 方向键在格子间移动
+  // 点一格: 换到那一天, 下面的表只看那个小时。整张图只占一个 Tab 位置, 方向键在格子间移动(ui.hourGrid)
   function hourHeat(view, perHour, current, onCell) {
-    var grid = h('div', { class: 'hourmap', role: 'grid', 'aria-label': '每天每个钟点的成交额, 颜色越深越多' });
-    var head = h('div', { class: 'hm-row hm-head', role: 'row' }, h('span', { role: 'columnheader' }));
-    for (var hour = 0; hour < 24; hour++) head.appendChild(h('span', { role: 'columnheader', class: hour % 3 ? 'minor' : null }, PB.pad(hour)));
-    head.appendChild(h('span', { role: 'columnheader', class: 'hm-total' }, '合计'));
-    grid.appendChild(head);
-    var buttons = [], first = null;
-    view.days.slice().reverse().forEach(function (row) {
-      var finished = row.cells.filter(function (cell) { return cell && cell.finished; });
-      var mean = finished.length ? finished.reduce(function (total, cell) { return total + cell.volume; }, 0) / finished.length : null;
-      var weekday = PB.dates.weekday(row.date);
-      var line = h('div', { class: 'hm-row' + (row.marked ? ' marked' : ''), role: 'row' },
-        h('span', { class: 'hm-date', role: 'rowheader', title: row.date + ' ' + weekday + (row.marked ? ' · 正在看' : '') },
-          PB.dates.short(row.date), h('span', { class: 'wd' }, ' ' + weekday)));
-      for (var hour = 0; hour < 24; hour++) {
-        var cell = row.cells[hour] || null, picked = row.marked && current === hour;
-        var node = h('button', {
-          type: 'button', role: 'gridcell', tabindex: '-1',
-          class: 'hm-cell l' + (cell ? calc.heatLevel(cell.volume, view.scale) : 0) + (cell && !cell.finished ? ' partial' : '') + (picked ? ' sel' : ''),
-          'aria-label': row.date + ' ' + hourSpan(hour) + ' ' + (cell ? '成交额 ' + shortMoney(cell.volume) + (cell.finished ? '' : ', 还没结算完') : HEAT_EMPTY[row.state] || '没有已结算的轮次')
-        });
-        (function (date, at, data, node) {
-          PB.hint(node, function () {
-            var rows = data ? [
-              { label: '成交额', value: fmt.usd(data.volume) + ' USDT' },
-              { label: '已结算', value: data.finished ? data.rounds + ' 轮' : data.rounds + ' / ' + perHour + ' 轮(还没结算完)' }
+    return ui.hourGrid({
+      label: '每天每个钟点的成交额, 颜色越深越多', current: current, onCell: onCell,
+      rows: view.days.slice().reverse().map(function (row) {
+        var finished = row.cells.filter(function (cell) { return cell && cell.finished; });
+        return {
+          date: row.date, marked: row.marked, cells: row.cells, state: row.state,
+          mean: finished.length ? finished.reduce(function (total, cell) { return total + cell.volume; }, 0) / finished.length : null,
+          total: row.cells.length ? shortMoney(row.total) : row.state === 'pending' ? '…' : '–',
+          totalTitle: row.cells.length ? fmt.usd(row.total) + ' USDT' : HEAT_EMPTY[row.state] || null
+        };
+      }),
+      cell: function (row, hour) {
+        var cell = row.cells[hour] || null;
+        return {
+          cls: 'l' + (cell ? calc.heatLevel(cell.volume, view.scale) : 0) + (cell && !cell.finished ? ' partial' : ''),
+          label: cell ? '成交额 ' + shortMoney(cell.volume) + (cell.finished ? '' : ', 还没结算完') : HEAT_EMPTY[row.state] || '没有已结算的轮次',
+          hint: function () {
+            var rows = cell ? [
+              { label: '成交额', value: fmt.usd(cell.volume) + ' USDT' },
+              { label: '已结算', value: cell.finished ? cell.rounds + ' 轮' : cell.rounds + ' / ' + perHour + ' 轮(还没结算完)' }
             ] : [{ label: '这个钟点', value: HEAT_EMPTY[row.state] || '没有已结算的轮次' }];
-            if (data && mean && data.finished) rows.push({ label: '比这一天平均', value: fmt.signedPct(data.volume / mean - 1, 0) });
-            if (data) rows.push({ label: '平均每轮地址', value: fmt.int(data.accounts / data.rounds) }, { label: '结果', value: 'Up ' + data.up + ' · Down ' + data.down });
-            return { head: date + ' ' + PB.dates.weekday(date) + ' ' + hourSpan(at), rows: rows };
-          });
-          node.addEventListener('click', function () { onCell(date, at); });
-        })(row.date, hour, cell, node);
-        if (!first || (picked && !first.picked)) first = { node: node, picked: picked };
-        buttons.push(node);
-        line.appendChild(node);
+            if (cell && row.mean && cell.finished) rows.push({ label: '比这一天平均', value: fmt.signedPct(cell.volume / row.mean - 1, 0) });
+            if (cell) rows.push({ label: '平均每轮地址', value: fmt.int(cell.accounts / cell.rounds) }, { label: '结果', value: 'Up ' + cell.up + ' · Down ' + cell.down });
+            return { head: row.date + ' ' + PB.dates.weekday(row.date) + ' ' + hourSpan(hour), rows: rows };
+          }
+        };
       }
-      line.appendChild(h('span', { class: 'hm-total', title: row.cells.length ? fmt.usd(row.total) + ' USDT' : HEAT_EMPTY[row.state] || null },
-        row.cells.length ? shortMoney(row.total) : row.state === 'pending' ? '…' : '–'));
-      grid.appendChild(line);
     });
-    if (first) first.node.setAttribute('tabindex', '0');
-    grid.addEventListener('keydown', function (event) {
-      var index = buttons.indexOf(document.activeElement), move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -24, ArrowDown: 24 }[event.key];
-      if (index < 0 || move == null) return;
-      event.preventDefault();      // 方向键归热力图: 走到边上就停在那儿, 不会变成"换日期"、也不滚页面
-      var next = index + move;
-      if (next < 0 || next >= buttons.length || (Math.abs(move) === 1 && Math.floor(next / 24) !== Math.floor(index / 24))) return;
-      buttons[index].setAttribute('tabindex', '-1');
-      buttons[next].setAttribute('tabindex', '0');
-      buttons[next].focus();
-    });
-    return grid;
   }
   function heatLegend(view) {
     var steps = [1, 2, 3, 4, 5].map(function (level) { return h('i', { class: 'hm-cell l' + level }); });

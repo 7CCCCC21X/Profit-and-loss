@@ -1,6 +1,6 @@
-//! 地址的交易类型: 从逐轮记录算出判断用的数, 再按顺序看它像哪一类(做市商、尾盘扫货、挂单押方向、套利、对冲、
-//! 短线倒手、程序化押方向、大户、散户), 像到什么程度, 离门槛近的换一边会是哪一类。
-//! 用 node 跑页面的数据层; 机器上没有 node 时跳过。卡片怎么画在最后核对写法(界面另用无头浏览器实际走过)。
+//! 地址的交易类型: 从排行榜那一行(合计 + 看板数好的几项, 见 board_style)算出判断用的数, 再按顺序看它像哪一类(做市商、尾盘扫货、
+//! 挂单押方向、套利、对冲、短线倒手、程序化押方向、大户、散户), 像到什么程度, 离门槛近的换一边会是哪一类。
+//! 用 node 跑页面的数据层; 机器上没有 node 时跳过。卡片、排行榜那一列怎么画在最后核对写法(界面另用无头浏览器实际走过)。
 
 use serde_json::{json, Value};
 
@@ -21,25 +21,38 @@ const TRADER: &str = r#"
       return { date: '2026-12-0' + (day + 1), first, interval: STEP, settled: rounds.length, utcOffset: 0, rounds, roundIndex };
     };
     const ALL = Array.from({ length: 288 }, (_, slot) => slot);
-    // 一个地址: 在 days 里的每一天、slots 里的每一格都有成交, 每一轮的记录由 trade(slot, put) 填
+    // 一个地址: 在 days 里的每一天、slots 里的每一格都有成交, 每一轮的记录由 trade(slot, put) 填。
+    // 排行榜那一行: 各项合计, 判断类型用的几列照看板的算法(服务端 add_style)数; 它来了的那几天, 当天的榜单里有它
+    const ADDRESS = '0x' + 'a1'.repeat(20);
     const trader = (days, slots, trade) => {
-      const items = [], records = [];
+      const records = [];
       days.forEach((day) => {
         slots.forEach((slot) => {
           const values = {};
           trade(slot, values);
-          const record = input.recordFields.map((name) => name === 'start' ? day.first + slot * STEP : (values[name] || 0));
-          records.push(record);
-          items.push(PB.calc.join(record, day));
+          records.push(input.recordFields.map((name) => name === 'start' ? day.first + slot * STEP : (values[name] || 0)));
         });
       });
+      const get = (record, name) => record[PB.F[name]];
+      const style = { both_rounds: 0, sold_rounds: 0, pair_rounds: 0, pair_low: 0 }, hours = new Set();
+      records.forEach((record) => {
+        const a = get(record, 'buy_a'), b = get(record, 'buy_b'), sa = get(record, 'sell_a'), sb = get(record, 'sell_b');
+        const xa = get(record, 'buy_shares_a'), xb = get(record, 'buy_shares_b');
+        if (a + sa > 0 && b + sb > 0) style.both_rounds++;
+        if (sa + sb > 0) style.sold_rounds++;
+        if (a > 0 && b > 0 && xa > 0 && xb > 0) { style.pair_rounds++; if (a / xa + b / xb < 0.97) style.pair_low++; }
+        hours.add(Math.floor(get(record, 'start') / 3600));
+      });
+      style.active_hours = hours.size;
       const row = input.rowFields.map((name) => {
-        if (name === 'address') return '0x' + 'a1'.repeat(20);
+        if (name === 'address') return ADDRESS;
         if (name === 'rounds') return records.length;
+        if (name in style) return style[name];
         if (!(name in PB.F) || name === 'start') return 0;
         return records.reduce((sum, record) => sum + record[PB.F[name]], 0);
       });
-      return { items, row, days };
+      days.forEach((day) => { day.index = day.index || new Map(); day.index.set(ADDRESS, row); });
+      return { row, days };
     };
     // 吃单买一边: amount 金额, price 均价, phase 买在第几段(0 = 开盘前, 1 ~ 5)
     const buy = (values, side, amount, price, phase) => {
@@ -50,7 +63,7 @@ const TRADER: &str = r#"
       values.fills = (values.fills || 0) + 1;
     };
     const judge = (who) => {
-      const m = PB.calc.styleMetrics(who.items, who.row, who.days);
+      const m = PB.calc.styleMetrics(who.row, who.days);
       return { m, verdict: PB.calc.style(m) };
     };
     const brief = (who) => {
@@ -88,7 +101,7 @@ fn each_kind_of_trader() {
         output({{
           kinds: [maker, sniper, limit, arb, hedge, flip, bot, whale, retail, few].map(brief),
           maker: judge(maker).m,
-          pair: [arb, hedge].map((who) => judge(who).m.pair)
+          pair: [arb, hedge].map((who) => {{ const m = judge(who).m; return [m.pair, m.pairLow, m.pairs]; }})
         }});
     "#
     );
@@ -114,7 +127,7 @@ fn each_kind_of_trader() {
     let m = &found["maker"];
     assert_eq!(
         [&m["rounds"], &m["settled"], &m["days"], &m["hours"], &m["openHours"], &m["both"], &m["pair"], &m["pairs"], &m["sold"]],
-        [&json!(252), &json!(288), &json!(1), &json!(24), &json!(24), &json!(1), &json!(1), &json!(252), &json!(0)]
+        [&json!(252), &json!(288), &json!(1), &json!(24), &json!(24), &json!(1), &json!(0), &json!(252), &json!(0)]
     );
     let close = |key: &str, want: f64| assert!((m[key].as_f64().unwrap() - want).abs() < 1e-9, "{key}: {}", m[key]);
     close("part", 252.0 / 288.0);
@@ -124,19 +137,20 @@ fn each_kind_of_trader() {
     close("late", 55.0 / 115.0);
     assert_eq!(m["early"], json!(0));
     assert_eq!(m["resell"], json!(0));
-    let pair = |at: usize| found["pair"][at].as_f64().unwrap();
-    assert!((pair(0) - 0.93).abs() < 1e-6 && (pair(1) - 1.05).abs() < 1e-6, "两边均价合计是两边各自的均价相加: {}", found["pair"]);
+    // 两边均价加起来: 套利每一轮都是 0.93(不到 0.97), 对冲每一轮都是 1.05
+    assert_eq!(found["pair"], json!([[1, 40, 40], [0, 0, 40]]), "两边都买的轮次里, 两边均价合计不到 0.97 的占多少");
 }
 
 /// 离门槛很近的: 换到另一边会是哪一类就列出来, 这时最多算"比较像"。
-/// 挂单 57%(门槛 60%)、两边都买、两边均价合计 0.99(门槛 0.97): 算对冲, 也可能是做市商或套利。
+/// 挂单 57%(门槛 60%)、两边都买、两边均价合计不到 0.97 的轮次正好一半(过半才算套利): 算对冲, 也可能是做市商或套利。
 #[test]
 fn near_an_edge_names_the_other_kinds() {
     let body = format!(
         r#"{TRADER}
         const day = dayOf(0, ALL);
         const near = trader([day], ALL.slice(0, 60), (slot, v) => {{
-          buy(v, 'a', 50, 0.5, 1); buy(v, 'b', 49, 0.49, 2); v.maker_volume = Math.round(0.57 * 99 * M);
+          const price = slot % 2 ? 0.45 : 0.49;      // 一半的轮次两边均价合计 0.95, 一半 0.99
+          buy(v, 'a', 50, 0.5, 1); buy(v, 'b', 49, price, 2); v.maker_volume = Math.round(0.57 * 99 * M);
         }});
         // 每轮买入 180 USDT(门槛 200): 算散户, 也可能是大户
         const almost = trader([day], ALL.slice(0, 40), (slot, v) => buy(v, 'a', 180, 0.5, 2));
@@ -230,7 +244,7 @@ fn edges_and_order_of_the_rules() {
         output({
           maker: [kind({ maker: 0.6, both: 0.4 }), kind({ maker: 0.5999, both: 0.4 }), kind({ maker: 0.6, both: 0.3999 })],
           late: [kind({ late: 0.6, avg: 0.8 }), kind({ late: 0.5999, avg: 0.8 }), kind({ late: 0.6, avg: 0.7999 })],
-          pair: [kind({ both: 0.5, pair: 0.9699, pairs: 3 }), kind({ both: 0.5, pair: 0.97, pairs: 3 }), kind({ both: 0.5 })],
+          pair: [kind({ both: 0.5, pair: 0.51, pairs: 100 }), kind({ both: 0.5, pair: 0.5, pairs: 2 }), kind({ both: 0.5 })],
           flip: [kind({ sold: 0.5, resell: 0.5 }), kind({ sold: 0.4999, resell: 0.5 }), kind({ sold: 0.5, resell: 0.4999 }), kind({ sold: 0.6, resell: Infinity })],
           bot: [kind({ part: 0.5 }), kind({ part: 0.4999 }), kind({ allDay: 0.8 }), kind({ allDay: 0.7999 }),
             kind({ part: 0.9, rounds: 29 }), kind({ part: 0.9, rounds: 30 }), kind({ allDay: 0.9, openHours: 11 }), kind({ allDay: 0.9, openHours: 12 })],
@@ -238,7 +252,7 @@ fn edges_and_order_of_the_rules() {
           order: [kind({ maker: 0.9, both: 0.9, late: 0.9, avg: 0.9 }), kind({ maker: 0.9, late: 0.9, avg: 0.9 }), kind({ both: 0.5, sold: 0.9, resell: 0.9 }),
             kind({ sold: 0.9, resell: 0.9, part: 0.9 }), kind({ part: 0.9, stake: 500e6 }), kind({ maker: 0.9, sold: 0.9, resell: 0.9 })],
           near: [style({ maker: 0.515, both: 0.5 }).also, style({ maker: 0.525, both: 0.5 }).also, style({ stake: 160e6 }).also, style({ stake: 161e6 }).also,
-            style({ both: 0.5, pair: 0.9401, pairs: 2 }).also, style({ both: 0.5, pair: 0.9399, pairs: 2 }).also, style({ avg: 0.751, late: 0.9 }).also,
+            style({ both: 0.5, pair: 0.579, pairs: 100 }).also, style({ both: 0.5, pair: 0.581, pairs: 100 }).also, style({ avg: 0.751, late: 0.9 }).also,
             style({ avg: 0.74, late: 0.9 }).also],
           levels: [9, 10, 29, 30].map((rounds) => style({ rounds }).level),
           same: [style({ maker: 0.9, both: 0.9, stake: 190e6 }).also, style({ maker: 0.9, both: 0.9, stake: 190e6 }).level],
@@ -250,7 +264,7 @@ fn edges_and_order_of_the_rules() {
     };
     assert_eq!(found["maker"], json!(["maker", "hedge", "limit"]));
     assert_eq!(found["late"], json!(["sniper", "retail", "retail"]));
-    assert_eq!(found["pair"], json!(["arb", "hedge", "hedge"]), "两边均价合计不到 0.97 才算套利; 没有两边都买的轮次算对冲");
+    assert_eq!(found["pair"], json!(["arb", "hedge", "hedge"]), "两边均价合计不到 0.97 的轮次过半才算套利(正好一半不算); 没有两边都买的轮次算对冲");
     assert_eq!(found["flip"], json!(["flip", "retail", "retail", "flip"]));
     assert_eq!(found["bot"], json!(["bot", "retail", "bot", "retail", "retail", "bot", "retail", "bot"]));
     assert_eq!(found["big"], json!(["whale", "retail"]));
@@ -267,35 +281,130 @@ fn edges_and_order_of_the_rules() {
             [{"kind": "sniper", "checks": ["high"]}],
             []
         ]),
-        "挂单占比离 60% 不到 8 个百分点、每轮买入离 200 不到两成(正好两成不算)、均价离 0.80 不到 0.05 算接近, 两边均价合计离 0.97 要不到 0.03; 列出来的是差这一条就会变成的那一类"
+        "挂单占比离 60% 不到 8 个百分点、每轮买入离 200 不到两成(正好两成不算)、均价离 0.80 不到 0.05 算接近, 两边均价合计偏低的轮次离一半要不到 8 个百分点; 列出来的是差这一条就会变成的那一类"
     );
     assert_eq!(found["levels"], json!(["weak", "fair", "fair", "strong"]));
     assert_eq!(found["same"], json!([[], "strong"]), "离门槛近、但换过去还是同一类的, 不算");
     assert_eq!(found["tags"], json!([["early"], [], []]));
 }
 
-/// 地址页上的写法: 有逐轮明细才判断, 卡片放在总盈亏下面; 九类的名字; 依据表里的几行; 不用 innerHTML。
+/// 地址页上的写法: 按排行榜那一行判断(和排行榜同一份, 没有逐轮明细也能看), 卡片放在总盈亏下面; 九类的名字; 不用 innerHTML。
+/// 排行榜: "类型"一列(在最前面)、按类型筛选、导出里有类型、"谁在赚钱"按类型分组(点一行只看这一类)。
 #[test]
 fn page_glue_for_trader_kinds_is_in_place() {
-    let script = embedded("js/address.js");
-    for line in [
-        "      if (prof) box.appendChild(drawStyle(address, row, rounds, range));",
-        "    var m = calc.styleMetrics(rounds, row, range.days), verdict = calc.style(m), kind = KINDS[verdict.kind];",
-        "    maker: { name: '做市商',",
-        "    sniper: { name: '尾盘扫货',",
-        "    limit: { name: '挂单押方向',",
-        "    arb: { name: '套利',",
-        "    hedge: { name: '对冲',",
-        "    flip: { name: '短线倒手',",
-        "    bot: { name: '程序化押方向',",
-        "    whale: { name: '大户',",
-        "    retail: { name: '散户',",
-    ] {
-        assert!(script.contains(line), "js/address.js 里没有这一句: {line}");
-    }
-    assert!(!script.contains("innerHTML"), "地址页不用 innerHTML");
+    let expect = |file: &str, lines: &[&str]| {
+        let text = embedded(file);
+        for line in lines {
+            assert!(text.contains(line), "{file} 里没有这一句: {line}");
+        }
+        assert!(!text.contains("innerHTML"), "{file} 不用 innerHTML");
+    };
+    expect(
+        "js/address.js",
+        &[
+            "      box.appendChild(drawStyle(address, row, range));",
+            "    var S = calc.STYLE, judged = range.styleOf(row), m = judged.m, verdict = judged.verdict, kind = KINDS[verdict.kind], name = calc.STYLE_NAMES[verdict.kind];",
+        ],
+    );
+    expect(
+        "js/data.js",
+        &[
+            "  calc.STYLE_NAMES = { maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };",
+            "      var m = PB.calc.styleMetrics(row, this.days);",
+            "          for (var j = lastAt + 1; j < extra; j++) total[j] += row[j];",
+        ],
+    );
+    expect(
+        "js/board.js",
+        &[
+            "        value: function (r) { return calc.STYLE_KINDS.indexOf(kindOf(range, r)); }, cell: function (r) { return kindTag(range, r); } },",
+            "        if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;",
+            "    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind,",
+            "        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];",
+            "        tally(groups, function (row) { return byKind[kindOf(range, row)]; });",
+            "          Object.assign(state, { kind: picking ? g.kind : 'all', page: 1 });",
+        ],
+    );
     let style = embedded("app.css");
-    for line in [".style-checks tr.decide td:first-child {", ".style-name {"] {
+    for line in [".style-checks tr.decide td:first-child {", ".style-name {", ".kind-tag {", ".kind-tag.weak {"] {
         assert!(style.contains(line), "app.css 里没有这一句: {line}");
     }
+}
+
+/// 看几天时: 排行榜那一行的合计里, 判断类型用的几列(两边都做的轮数、卖出过的轮数、两边都买的轮数、其中偏低的、有成交的钟点)也是按天相加,
+/// 最近一次成交取最晚的那天; 判断时的参与率、全天候只看这个地址来过的那几天(没来的那天的轮次、钟点不算进去), 算过的记着。
+#[test]
+fn several_days_add_up_the_kind_counts() {
+    let body = r#"
+        const fields = input.rowFields, roundFields = input.roundFields;
+        const index = (names) => { const map = {}; names.forEach((name, i) => { map[name] = i; }); return map; };
+        PB.meta = { timezone: 'UTC', fields, roundFields };
+        PB.R = index(fields); PB.D = index(roundFields);
+        PB.R.daysActive = fields.length; PB.R.daysWon = fields.length + 1;
+        PB.status = { days: [] };
+        const FIRST = 1796083200, A = '0x' + 'a1'.repeat(20), B = '0x' + 'b2'.repeat(20), C = '0x' + 'c3'.repeat(20);
+        // 一个地址一天的那一行: 每个合计列是 列号 × scale(盈亏可以另给), last 和判断类型的几列照给的
+        const rowOf = (address, scale, last, style, pnl) => fields.map((name, i) =>
+          name === 'address' ? address : name === 'last' ? last : name in style ? style[name] : name === 'pnl' && pnl != null ? pnl : i * scale);
+        const style = (both, sold, pairs, low, hours) => ({ both_rounds: both, sold_rounds: sold, pair_rounds: pairs, pair_low: low, active_hours: hours });
+        // 第 n 天: 有结算的轮次在这些钟点(同一个钟点可以有几轮)
+        const dayOf = (n, hours, rows) => {
+          const first = FIRST + (n - 1) * 86400;
+          const rounds = hours.map((hour, i) => roundFields.map((name) => name === 'start' ? first + hour * 3600 + (i % 2) * 300 : 0));
+          return { date: '2026-12-0' + n, signature: 'v' + n, first, slots: 288, interval: 300, missing: [], settled: rounds.length, utcOffset: 0, rows, rounds };
+        };
+        const days = {
+          '2026-12-01': dayOf(1, [0, 1, 2, 3, 4, 5, 5], [rowOf(A, 1, 100, style(2, 1, 3, 1, 4)), rowOf(C, 10, 500, style(1, 0, 1, 0, 2))]),
+          '2026-12-02': dayOf(2, [0, 1, 2], [rowOf(B, 2, 200, style(0, 2, 0, 0, 1)), rowOf(C, 20, 400, style(2, 2, 2, 2, 2), -500)]),
+          '2026-12-03': dayOf(3, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [rowOf(A, 3, 50, style(5, 0, 4, 3, 7)), rowOf(C, 30, 600, style(0, 1, 0, 0, 3))])
+        };
+        PB.source = { day: (date) => Promise.resolve(JSON.parse(JSON.stringify(days[date]))) };
+        const metrics = (range, address) => {
+          const m = range.styleOf(range.row(address)).m;
+          return [m.days, m.settled, m.openHours, m.hours, m.rounds, m.pairs, m.pairLow];
+        };
+        (async () => {
+          const range = await PB.data.range('2026-12-03', 3), single = await PB.data.range('2026-12-03', 1);
+          output({
+            rows: [A, B, C].map((address) => range.row(address)),
+            metrics: [A, B, C].map((address) => metrics(range, address)),
+            remembered: range.styleOf(range.row(A)) === range.styleOf(range.row(A)),
+            allDay: range.styleOf(range.row(A)).m.allDay,
+            single: [single.row(A), metrics(single, A)]
+          });
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let fields = row_fields();
+    let Some(found) = run_node(&page(body), &json!({"rowFields": fields, "roundFields": ROUND_FIELDS})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    let at = |name: &str| fields.iter().position(|field| *field == name).unwrap();
+    let (last, style_at) = (at("last"), at("both_rounds"));
+    // 合计列是 列号 × (各天的 scale 加起来); 判断类型的几列是各天的相加; 最后两格是有成交的天数、盈利的天数
+    let merged = |address: &str, scales: i64, pnl: i64, last_trade: i64, style: [i64; 5], active: i64, won: i64| {
+        let mut row = vec![json!(address)];
+        row.extend((1..last).map(|i| json!(if i == at("pnl") { pnl } else { i as i64 * scales })));
+        row.push(json!(last_trade));
+        row.extend(style.iter().map(|value| json!(value)));
+        row.extend([json!(active), json!(won)]);
+        row
+    };
+    let (a, b, c) = ("0x".to_string() + &"a1".repeat(20), "0x".to_string() + &"b2".repeat(20), "0x".to_string() + &"c3".repeat(20));
+    assert_eq!(style_at, last + 1, "判断类型的几列接在 last 后面");
+    assert_eq!(found["rows"][0], json!(merged(&a, 4, at("pnl") as i64 * 4, 100, [7, 1, 7, 4, 11], 2, 2)), "A: 第 1、3 天");
+    assert_eq!(found["rows"][1], json!(merged(&b, 2, at("pnl") as i64 * 2, 200, [0, 2, 0, 0, 1], 1, 1)), "B: 只有第 2 天");
+    assert_eq!(found["rows"][2], json!(merged(&c, 60, at("pnl") as i64 * 40 - 500, 600, [3, 3, 3, 2, 7], 3, 2)), "C: 三天, 第 2 天亏");
+    let rounds = at("rounds") as i64;
+    // 来过的天数、那几天结算的轮数、那几天有结算的钟点数(第 1 天 5 点两轮算一个钟点)、有成交的钟点、轮数、两边都买的轮数、其中偏低的
+    assert_eq!(found["metrics"][0], json!([2, 7 + 10, 6 + 10, 11, rounds * 4, 7, 4]));
+    assert_eq!(found["metrics"][1], json!([1, 3, 3, 1, rounds * 2, 0, 0]));
+    assert_eq!(found["metrics"][2], json!([3, 7 + 3 + 10, 6 + 3 + 10, 7, rounds * 60, 3, 2]));
+    assert_eq!(found["remembered"], json!(true));
+    assert_eq!(found["allDay"].as_f64().unwrap(), 11.0 / 16.0);
+    // 只看一天: 就是当天那一行(不加天数那两格), 只算那一天
+    let mut day3 = vec![json!(a)];
+    day3.extend((1..last).map(|i| json!(i as i64 * 3)));
+    day3.extend([json!(50), json!(5), json!(0), json!(4), json!(3), json!(7)]);
+    assert_eq!(found["single"], json!([day3, [1, 10, 10, 7, rounds * 3, 4, 3]]));
 }

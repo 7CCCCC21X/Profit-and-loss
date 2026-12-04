@@ -249,6 +249,56 @@
     }));
   };
 
+  ui.hourSpan = function (hour) { return PB.pad(hour) + ':00–' + PB.pad((hour + 1) % 24) + ':00'; };
+
+  // 日期 × 钟点的格子图: 一行一天(按 rows 的先后从上往下), 一格一个钟点(按钮), 最右一列是这一天的合计。
+  // 整张图只占一个 Tab 位置, 方向键在格子间移动: 走到边上就停住(不会变成页面的"← → 换日期", 也不滚页面)。
+  // config: {
+  //   label: 整张图读出来的名字, rows: [{ date, marked(正在看的那一天), total(合计那一格的内容), totalTitle }],
+  //   cell(row, hour) -> { cls(颜色等, 接在 hm-cell 后面), label(读出来的这一格), hint() -> { head, rows }(悬停的提示) },
+  //   current: 正在看的钟点(在 marked 的那一行标出来), onCell(date, hour): 点了一格
+  // }
+  ui.hourGrid = function (config) {
+    var grid = h('div', { class: 'hourmap', role: 'grid', 'aria-label': config.label });
+    var head = h('div', { class: 'hm-row hm-head', role: 'row' }, h('span', { role: 'columnheader' }));
+    for (var hour = 0; hour < 24; hour++) head.appendChild(h('span', { role: 'columnheader', class: hour % 3 ? 'minor' : null }, PB.pad(hour)));
+    head.appendChild(h('span', { role: 'columnheader', class: 'hm-total' }, '合计'));
+    grid.appendChild(head);
+    var buttons = [], first = null;
+    config.rows.forEach(function (row) {
+      var weekday = PB.dates.weekday(row.date);
+      var line = h('div', { class: 'hm-row' + (row.marked ? ' marked' : ''), role: 'row' },
+        h('span', { class: 'hm-date', role: 'rowheader', title: row.date + ' ' + weekday + (row.marked ? ' · 正在看' : '') },
+          PB.dates.short(row.date), h('span', { class: 'wd' }, ' ' + weekday)));
+      for (var hour = 0; hour < 24; hour++) {
+        var look = config.cell(row, hour), picked = !!row.marked && config.current === hour;
+        var node = h('button', {
+          type: 'button', role: 'gridcell', tabindex: '-1', class: 'hm-cell ' + look.cls + (picked ? ' sel' : ''),
+          'aria-label': row.date + ' ' + ui.hourSpan(hour) + ' ' + look.label
+        });
+        if (look.hint) PB.hint(node, look.hint);
+        (function (date, at) { node.addEventListener('click', function () { config.onCell(date, at); }); })(row.date, hour);
+        if (!first || (picked && !first.picked)) first = { node: node, picked: picked };
+        buttons.push(node);
+        line.appendChild(node);
+      }
+      line.appendChild(h('span', { class: 'hm-total', title: row.totalTitle || null }, row.total));
+      grid.appendChild(line);
+    });
+    if (first) first.node.setAttribute('tabindex', '0');
+    grid.addEventListener('keydown', function (event) {
+      var index = buttons.indexOf(document.activeElement), move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -24, ArrowDown: 24 }[event.key];
+      if (index < 0 || move == null) return;
+      event.preventDefault();      // 方向键归这张图: 走到边上就停在那儿, 不会变成"换日期"、也不滚页面
+      var next = index + move;
+      if (next < 0 || next >= buttons.length || (Math.abs(move) === 1 && Math.floor(next / 24) !== Math.floor(index / 24))) return;
+      buttons[index].setAttribute('tabindex', '-1');
+      buttons[next].setAttribute('tabindex', '0');
+      buttons[next].focus();
+    });
+    return grid;
+  };
+
   ui.help = function (title, items) {
     return h('details', { class: 'help' }, h('summary', null, title),
       h('dl', null, items.map(function (item) { return [h('dt', null, item[0]), h('dd', null, item[1])]; })));

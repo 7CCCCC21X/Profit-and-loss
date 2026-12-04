@@ -367,7 +367,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "state.filter, function (value) { state.filter = value; state.page = 1; drawTable(table, current, merged, range, ctx); }, '筛选对手方'),",
         ],
     );
-    expect("js/address.js", &["var local = item.start + PB.offsetAt(item.start, item.offset);", "ui.formRow('备注(最多 200 个字)', note)"]);
+    expect("js/address.js", &["return calc.hourOf(item.start, item.offset) === state.hour;", "ui.formRow('备注(最多 200 个字)', note)"]);
     expect("js/rounds.js", &["var guess = isoDate(start + PB.offsetAt(start, PB.meta.utcOffset || 0));"]);
     expect("js/app.js", &["ui.formRow('或者选一个文件', file),"]);
     expect("js/watch.js", &["var removed = PB.watch.removed;", "PB.watch.restore(gone);"]);

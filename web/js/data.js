@@ -301,6 +301,7 @@
         } else {
           for (var i = 1; i < lastAt; i++) total[i] += row[i];
           if (row[lastAt] > total[lastAt]) total[lastAt] = row[lastAt];
+          for (var j = lastAt + 1; j < extra; j++) total[j] += row[j];     // last 后面是判断交易类型用的几列, 也是相加
           total[extra] += 1;
           if (row[1] > 0) total[extra + 1] += 1;
         }
@@ -361,6 +362,18 @@
       var row = day.index.get(key);
       return row ? row[1] : null;
     });
+  };
+  // 一个地址(它在这个区间里的那一行)像哪类交易者: { m: 判断用的数, verdict: PB.calc.style 的结果 }。排行榜和地址页都从这里取, 算过的记着
+  Range.prototype.styleOf = function (row) {
+    var key = row[0].toLowerCase();
+    if (!this.styles) this.styles = new Map();
+    var known = this.styles.get(key);
+    if (!known) {
+      var m = PB.calc.styleMetrics(row, this.days);
+      known = { m: m, verdict: PB.calc.style(m) };
+      this.styles.set(key, known);
+    }
+    return known;
   };
   Range.prototype.label = function () {
     return this.multi ? this.dates[0] + ' ~ ' + this.dates[this.dates.length - 1] + '(' + this.dates.length + ' 天)' : this.dates[0];
@@ -1238,6 +1251,89 @@
     return Math.max(1, Math.min(5, 1 + Math.floor((value - scale.low) / (scale.high - scale.low) * 5)));
   };
 
+  // ---------- 一个地址每个钟点的盈亏 ----------
+  // rounds: calc.join 拼好的逐轮(带 date、offset); dates: 所选的日期(从早到晚)。钟点按每一轮开始的时刻、看板的时区(夏令时那天也对, 和看板一样)。
+  // done(date, hour): 那一天的那个钟点结算完了没有(不给就当都结算完了)。返回 {
+  //   hours: 24 个钟点 { hour, pnl, rounds, wins, losses, buy, volume, days(有成交的天数), partial(有还没结算完的) },
+  //   days: 每天一行 { date, pnl, rounds, cells: 24 格(没成交的是 null, 有的是 { hour, pnl, rounds, wins, losses, buy, volume, partial }) },
+  //   active(有成交的钟点数), up / down(赚了 / 亏了的钟点数), best / worst(赚得最多 / 亏得最多的钟点; 没有赚的 / 亏的是 null),
+  //   peak(格子里盈亏的绝对值最大是多少, 热力图按它分深浅)
+  // }
+  var PNL_SUMS = ['pnl', 'rounds', 'wins', 'losses', 'buy', 'volume'];
+  calc.addressHours = function (rounds, dates, done) {
+    var hours = [], rows = new Map(), out = { hours: hours, days: [], active: 0, up: 0, down: 0, best: null, worst: null, peak: 0 };
+    function blank(hour) {
+      var cell = { hour: hour, partial: false };
+      PNL_SUMS.forEach(function (key) { cell[key] = 0; });
+      return cell;
+    }
+    function rowOf(date) {
+      var row = rows.get(date);
+      if (!row) {
+        row = { date: date, pnl: 0, rounds: 0, cells: [] };
+        for (var hour = 0; hour < 24; hour++) row.cells.push(null);
+        rows.set(date, row);
+        out.days.push(row);
+      }
+      return row;
+    }
+    for (var hour = 0; hour < 24; hour++) { hours.push(blank(hour)); hours[hour].days = 0; }
+    dates.forEach(rowOf);
+    rounds.forEach(function (item) {
+      var at = calc.hourOf(item.start, item.offset), row = rowOf(item.date), cell = row.cells[at], sum = hours[at];
+      if (!cell) {
+        cell = row.cells[at] = blank(at);
+        cell.partial = !!done && !done(item.date, at);
+        sum.days++;
+        if (cell.partial) sum.partial = true;
+      }
+      [cell, sum].forEach(function (target) {
+        target.pnl += item.pnl;
+        target.rounds++;
+        target.buy += item.buy;
+        target.volume += item.volume;
+        if (item.pnl > 0) target.wins++; else if (item.pnl < 0) target.losses++;
+      });
+      row.pnl += item.pnl;
+      row.rounds++;
+    });
+    out.days.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    hours.forEach(function (sum) {
+      if (!sum.rounds) return;
+      out.active++;
+      if (sum.pnl > 0) { out.up++; if (!out.best || sum.pnl > out.best.pnl) out.best = sum; }
+      if (sum.pnl < 0) { out.down++; if (!out.worst || sum.pnl < out.worst.pnl) out.worst = sum; }
+    });
+    out.days.forEach(function (row) {
+      row.cells.forEach(function (cell) { if (cell) out.peak = Math.max(out.peak, Math.abs(cell.pnl)); });
+    });
+    return out;
+  };
+  // 热力图一格的颜色: 赚的 g1 ~ g4、亏的 n1 ~ n4(越大越深), 不赚不亏的 z, 没成交的 ''。
+  // 按占 peak 的比例开平方分级(少数几格特别大时, 别的格子不至于全挤在最浅的一级):
+  // 不到 peak 的 1/16(含)是 1 级, 1/4(含)以内 2 级, 9/16(含)以内 3 级, 再大是 4 级
+  calc.pnlLevel = function (value, peak) {
+    if (value == null) return '';
+    if (!value || !(peak > 0)) return 'z';
+    return (value > 0 ? 'g' : 'n') + Math.max(1, Math.min(4, Math.ceil(Math.sqrt(Math.abs(value) / peak) * 4)));
+  };
+  // 每一天的每个钟点结算完了没有: 那一天都结算完了(或者没开出来), 或者那个钟点里的轮次都有了结果(结算了或没开出来)
+  calc.doneHours = function (days, interval) {
+    var D = PB.D, perHour = interval > 0 ? Math.max(1, Math.floor(3600 / interval)) : 12, open = new Map();
+    days.forEach(function (day) {
+      if (day.complete) return;
+      var counts = [];
+      for (var hour = 0; hour < 24; hour++) counts.push(0);
+      day.rounds.forEach(function (round) { counts[calc.hourOf(round[D.start], day.utcOffset)]++; });
+      (day.missing || []).forEach(function (start) { counts[calc.hourOf(start, day.utcOffset)]++; });
+      open.set(day.date, counts);
+    });
+    return function (date, hour) {
+      var counts = open.get(date);
+      return !counts || counts[hour] >= perHour;
+    };
+  };
+
   // 一天里的"连续": 时间上紧挨着、结果相同(都是 Up 赢或都是 Down 赢)的轮次连成一段, 按时间排。
   // 平局、没开出来的、还没结算或没拉到的轮次把它断开: 中间缺了一轮就不知道到底连没连上, 不往一起算。
   // 返回 { list: [{ win, from, to, length }], longest: { up, down }(最长连涨、连跌几轮), of: Map(开始时间 -> 所在的那一段) }
@@ -1384,7 +1480,8 @@
     both: 0.4,        // Up、Down 两边都有成交的轮次 ≥ 40%: 两边都做
     late: 0.6,        // 买入额里最后两段的占 60% 以上 ...
     high: 0.8,        // ... 而且均买价 ≥ 0.80: 尾盘扫货
-    pair: 0.97,       // 两边都买的轮次里, 两边均价加起来(取中位数)不到 0.97: 在锁利润(套利), 否则算对冲
+    pair: 0.97,       // 两边都买的轮次里, 两边均价加起来不到 0.97 的(看板数好了, 门槛和服务端 PAIR_LOW 一样) ...
+    pairShare: 0.5,   // ... 过半: 在锁利润(套利), 否则算对冲
     sold: 0.5,        // 中途卖出过的轮次 ≥ 50% ...
     resell: 0.5,      // ... 而且卖出额 ≥ 买入额的一半: 短线倒手
     busy: 0.5,        // 参与的轮次 ≥ 50% ...
@@ -1397,43 +1494,47 @@
     enough: 30        // 不到 30 轮: 最多算"比较像"
   };
 
-  // 判断要用的数。rounds: 这个地址的逐轮记录(calc.join 拼好的); row: 它在所选日期里的合计; days: 所选日期里取到了的每一天。
-  // 参与率、有成交的小时只算它有成交的那几天: 看 7 天时, 只来了一天、那天一整天都在的, 不会被平均成"偶尔来"。
-  calc.styleMetrics = function (rounds, row, days) {
-    var D = PB.D, R = PB.R, n = rounds.length, both = 0, sold = 0, pairs = [];
-    var dates = new Set(), mine = new Set(), open = new Set(), settled = 0;
-    function hour(start, offset) { return Math.floor((start + PB.offsetAt(start, offset)) / 3600); }
-    rounds.forEach(function (item) {
-      if (item.buyA + item.sellA > 0 && item.buyB + item.sellB > 0) both++;
-      if (item.sell > 0) sold++;
-      if (item.buyA > 0 && item.buyB > 0 && item.buySharesA > 0 && item.buySharesB > 0) {
-        pairs.push(item.buyA / item.buySharesA + item.buyB / item.buySharesB);
-      }
-      dates.add(item.date);
-      mine.add(hour(item.start, item.offset));
-    });
+  // 判断要用的数。row: 这个地址在所选日期里的那一行(排行榜的; 多天的已经合并, 判断类型用的几列看板按天数好了, 见服务端 STYLE_FIELDS);
+  // days: 所选日期里取到了的每一天。参与率、有成交的小时只算它有成交的那几天: 看 7 天时, 只来了一天、那天一整天都在的, 不会被平均成"偶尔来"。
+  calc.styleMetrics = function (row, days) {
+    var R = PB.R, key = row[0].toLowerCase(), n = row[R.rounds] || 0, active = 0, settled = 0, open = 0;
     days.forEach(function (day) {
-      if (!dates.has(day.date)) return;
+      if (!day.index || !day.index.has(key)) return;
+      active++;
       settled += day.settled;
-      day.rounds.forEach(function (round) { open.add(hour(round[D.start], day.utcOffset)); });
+      open += calc.openHours(day);
     });
-    var buy = calc.buy(row), sell = calc.sell(row);
+    var buy = calc.buy(row), sell = calc.sell(row), pairs = row[R.pair_rounds] || 0, hours = row[R.active_hours] || 0;
     return {
-      rounds: n, days: dates.size, settled: settled,
+      rounds: n, days: active, settled: settled,
       part: settled ? Math.min(1, n / settled) : null,             // 参与了它有成交的那几天里多少轮
-      hours: mine.size, openHours: open.size,                       // 有成交的小时 / 那几天里有结算轮次的小时
-      allDay: open.size ? Math.min(1, mine.size / open.size) : null,
+      hours: hours, openHours: open,                                // 有成交的小时 / 那几天里有结算轮次的小时
+      allDay: open ? Math.min(1, hours / open) : null,
       maker: calc.makerShare(row),
-      both: n ? both / n : null,
+      both: n ? row[R.both_rounds] / n : null,
       late: calc.lateShare(row),
       avg: calc.avgBuy(row),
-      pair: PB.median(pairs), pairs: pairs.length,
-      sold: n ? sold / n : null,
+      pairs: pairs, pairLow: row[R.pair_low] || 0,
+      pair: pairs ? row[R.pair_low] / pairs : null,                 // 两边都买的轮次里, 两边均价加起来不到 STYLE.pair 的占多少
+      sold: n ? row[R.sold_rounds] / n : null,
       resell: buy ? sell / buy : sell > 0 ? Infinity : null,
       early: buy ? row[R.buy_pre] / buy : null,
       stake: n ? buy / n : null                                      // 每轮买入(百万分之一 USDT)
     };
   };
+  // 一天里有已结算轮次的钟点有几个(算一次记在这一天上)
+  calc.openHours = function (day) {
+    if (day.openHours == null) {
+      var D = PB.D, seen = new Set();
+      for (var i = 0; i < day.rounds.length; i++) seen.add(calc.hourOf(day.rounds[i][D.start], day.utcOffset));
+      day.openHours = seen.size;
+    }
+    return day.openHours;
+  };
+
+  // 九类按判断的先后, 和各自的名字
+  calc.STYLE_KINDS = ['maker', 'sniper', 'limit', 'arb', 'hedge', 'flip', 'bot', 'whale', 'retail'];
+  calc.STYLE_NAMES = { maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };
 
   // 一条检查: 够不够门槛(pass), 离门槛近不近(near: 换一天很可能就落到另一边)。没有这个数的(比如没买过就没有均买价)算不够
   var UNMET = { pass: false, near: false };
@@ -1448,7 +1549,7 @@
       both: meets(m.both, STYLE.both, 0.08),
       late: meets(m.late, STYLE.late, 0.08),
       high: meets(m.avg, STYLE.high, 0.05),
-      pair: m.pair == null ? UNMET : { pass: m.pair < STYLE.pair, near: Math.abs(m.pair - STYLE.pair) < 0.03 },
+      pair: m.pair == null ? UNMET : { pass: m.pair > STYLE.pairShare, near: Math.abs(m.pair - STYLE.pairShare) < 0.08 },
       sold: meets(m.sold, STYLE.sold, 0.08),
       resell: meets(m.resell, STYLE.resell, 0.08),
       busy: bot ? meets(m.part, STYLE.busy, 0.08) : UNMET,

@@ -28,11 +28,21 @@
   --heat-3: #7561e3;
   --heat-4: #5d44c4;
   --heat-5: #4625a6;
+  --green-1: #67cc77;       /* 盈亏的格子图: 绿、红各 4 档, 由浅到深(最浅的一档和底色对比 ≥ 2:1) */
+  --green-2: #0aac23;
+  --green-3: #0d8f21;
+  --green-4: #10711f;
+  --red-1: #e98687;
+  --red-2: #dc3c3d;
+  --red-3: #b53536;
+  --red-4: #8e2e2f;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.06);
   --gain: var(--green);
   --loss: var(--red);
   --gain-text: var(--green-text);
   --loss-text: var(--red-text);
+  --gain-1: var(--green-1); --gain-2: var(--green-2); --gain-3: var(--green-3); --gain-4: var(--green-4);
+  --loss-1: var(--red-1); --loss-2: var(--red-2); --loss-3: var(--red-3); --loss-4: var(--red-4);
 }
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
@@ -61,6 +71,14 @@
     --heat-3: #887bf1;
     --heat-4: #a7a0ff;
     --heat-5: #c9c7fe;
+    --green-1: #106e1f;
+    --green-2: #0d8d21;
+    --green-3: #0aac23;
+    --green-4: #54c565;
+    --red-1: #8a2d2e;
+    --red-2: #b33535;
+    --red-3: #dc3c3d;
+    --red-4: #e67777;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
   }
 }
@@ -90,6 +108,14 @@
   --heat-3: #887bf1;
   --heat-4: #a7a0ff;
   --heat-5: #c9c7fe;
+  --green-1: #106e1f;
+  --green-2: #0d8d21;
+  --green-3: #0aac23;
+  --green-4: #54c565;
+  --red-1: #8a2d2e;
+  --red-2: #b33535;
+  --red-3: #dc3c3d;
+  --red-4: #e67777;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 /* 红盈绿亏(国内行情软件的习惯) */
@@ -98,6 +124,8 @@
   --loss: var(--green);
   --gain-text: var(--red-text);
   --loss-text: var(--green-text);
+  --gain-1: var(--red-1); --gain-2: var(--red-2); --gain-3: var(--red-3); --gain-4: var(--red-4);
+  --loss-1: var(--green-1); --loss-2: var(--green-2); --loss-3: var(--green-3); --loss-4: var(--green-4);
 }
 
 * { box-sizing: border-box; }
@@ -469,6 +497,12 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .style-checks tr.decide td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .style-checks tr.decide td.rule { font-weight: 400; }
 .style-checks .tag.near { margin-left: 6px; }
+/* 排行榜"类型"一列: 名字的小标签; 轮数太少、仅供参考的淡一些(虚线框) */
+.kind-tag {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 4px; white-space: nowrap;
+  font-size: 12px; background: var(--surface-2); color: var(--text); border: 1px solid transparent;
+}
+.kind-tag.weak { background: transparent; color: var(--text-2); border: 1px dashed var(--border-strong); }
 .style-foot { display: grid; gap: 6px; margin-top: 10px; }
 @media (max-width: 640px) {
   /* 窄屏: 依据表的"怎么算"挪到每一行的下面, 不用左右滑 */
@@ -562,6 +596,19 @@ details.trend-table .table-wrap { margin-top: 8px; max-height: 360px; overflow: 
 .hm-cell.l0 { background: none; box-shadow: inset 0 0 0 1px var(--grid); }
 .hm-cell.l1 { background-color: var(--heat-1); } .hm-cell.l2 { background-color: var(--heat-2); } .hm-cell.l3 { background-color: var(--heat-3); }
 .hm-cell.l4 { background-color: var(--heat-4); } .hm-cell.l5 { background-color: var(--heat-5); }
+/* 盈亏的格子图(地址页看近几天): 赚的 g1~g4、亏的 n1~n4, 越深越多; 不赚不亏的 z。红绿色弱的人分不清两边, 所以亏的格子中间再画一道"−" */
+.hm-cell.g1 { background-color: var(--gain-1); } .hm-cell.g2 { background-color: var(--gain-2); }
+.hm-cell.g3 { background-color: var(--gain-3); } .hm-cell.g4 { background-color: var(--gain-4); }
+.hm-cell.n1 { background-color: var(--loss-1); } .hm-cell.n2 { background-color: var(--loss-2); }
+.hm-cell.n3 { background-color: var(--loss-3); } .hm-cell.n4 { background-color: var(--loss-4); }
+.hm-cell.z { background-color: color-mix(in srgb, var(--neutral) 55%, var(--surface)); }
+.hm-cell.n1, .hm-cell.n2, .hm-cell.n3, .hm-cell.n4 { position: relative; }
+.hm-cell.n1::after, .hm-cell.n2::after, .hm-cell.n3::after, .hm-cell.n4::after {
+  content: ""; position: absolute; left: 50%; top: 50%; width: min(6px, 50%); height: 2px; transform: translate(-50%, -50%);
+  border-radius: 1px; background: var(--surface);
+}
+.trend-facts b.gain { color: var(--gain-text); } .trend-facts b.loss { color: var(--loss-text); }
+.hm-total .gain, .hm-total .loss { font-weight: 650; }
 /* 还没结算完的格子: 斜纹(数还会变, 颜色可能偏浅) */
 .hm-cell.partial { background-image: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in srgb, var(--surface) 60%, transparent) 3px 5px); }
 .hm-cell:not(.l0):hover { filter: brightness(1.12); }

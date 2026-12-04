@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -113,9 +114,13 @@ struct Played {
     files: Vec<(&'static str, Option<String>)>,
 }
 
+/// 重放过几次: 每次重放用自己的临时文件夹, 几个测试并行重放同一个场景时, 先做完的删掉文件夹不会碰到别人的。
+static PLAYS: AtomicUsize = AtomicUsize::new(0);
+
 /// 按场景里记录的接口问答跑一遍 `predict pnl <argv>`。
 fn play(number: usize, case: &Value, argv: &[String]) -> Played {
-    let folder = std::env::temp_dir().join(format!("predict-pnl-test-{}-{number}-{}", std::process::id(), argv.len()));
+    let serial = PLAYS.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("predict-pnl-test-{}-{number}-{serial}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let folder_text = folder.to_string_lossy().to_string();
     let argv: Vec<String> = argv.iter().map(|arg| arg.replace("@TMP@", &folder_text)).collect();

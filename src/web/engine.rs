@@ -15,9 +15,12 @@ use crate::clock::{shift_date, Zone};
 use crate::error::Res;
 use crate::py::{self, dumps, dumps_into, Json};
 use crate::rank::day_slots;
-use crate::rounds::{add_record, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
+use crate::rounds::{add_record, f, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
-use super::{gunzip, gzip, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, ROUND_FIELDS, SMART_COUNT};
+use super::{
+    gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, PAIR_LOW, ROUND_FIELDS, SMART_COUNT,
+    STYLE_FIELDS,
+};
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
 pub type Stamp = (i64, String, i64);
@@ -28,7 +31,7 @@ pub type Payload = (String, Arc<Vec<u8>>);
 /// 一天的排行榜数据。合计放在内存里, 每多结算一轮就把这一轮加进去, 不用整天重算。
 #[derive(Default)]
 pub struct DayBoard {
-    /// 小写地址 -> SUM_FIELDS 合计 + 最后成交的那一轮
+    /// 小写地址 -> SUM_FIELDS 合计 + 最后成交的那一轮 + STYLE_FIELDS(有成交的钟点先记成位图, 写出去时换成个数, 见 add_style)
     totals: IndexMap<String, Vec<i64>>,
     spelling: HashMap<String, String>,
     /// 开始时间 -> ROUND_FIELDS
@@ -48,8 +51,8 @@ fn item_or(value: Option<&Value>, index: usize, fallback: [Value; 2]) -> Value {
 }
 
 impl DayBoard {
-    /// 把缓存里的一轮(Cache::raw_rounds 的一行)加进来。
-    pub fn absorb(&mut self, row: &RawRound, stamp: Stamp) -> Res<()> {
+    /// 把缓存里的一轮(Cache::raw_rounds 的一行)加进来。`zone`: 看板的时区(数有成交的钟点用)。
+    pub fn absorb(&mut self, row: &RawRound, stamp: Stamp, zone: &Zone) -> Res<()> {
         let start = row.start;
         if self.stamps.contains_key(&start) {
             return Ok(());
@@ -66,19 +69,21 @@ impl DayBoard {
         let meta = row.meta()?;
         let win = win_of(&meta);
         let width = SUM_FIELDS.len();
+        let hour = zone.hour_of(start.saturating_mul(1_000_000));
         for (address, values) in decode_stats(row.data.as_deref())? {
             let key = address.to_lowercase();
             let total = match self.totals.entry(key) {
                 indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
                 indexmap::map::Entry::Vacant(entry) => {
                     self.spelling.insert(entry.key().clone(), address);
-                    entry.insert(vec![0; width + 1])
+                    entry.insert(vec![0; width + 1 + STYLE_FIELDS.len()])
                 }
             };
             add_record(total, &values, win);
             if start > total[width] {
                 total[width] = start;
             }
+            add_style(&mut total[width + 1..], &values, hour);
         }
         let field = |name: &str| meta.get(name).cloned().unwrap_or(Value::Null);
         let number = |name: &str| meta.get(name).cloned().unwrap_or_else(|| json!(0));
@@ -129,7 +134,7 @@ impl DayBoard {
             .map(|(address, total)| {
                 let mut row = Vec::with_capacity(total.len() + 1);
                 row.push(Value::from(address));
-                row.extend(total.iter().map(|value| Value::from(*value)));
+                row.extend(written(total).map(Value::from));
                 Value::Array(row)
             })
             .collect()
@@ -147,14 +152,43 @@ impl DayBoard {
             }
             out.push('[');
             dumps_into(out, &Value::from(address), Json::COMPACT);
-            for value in total {
+            for value in written(total) {
                 out.push(',');
-                dumps_into(out, &Value::from(*value), Json::COMPACT);
+                dumps_into(out, &Value::from(value), Json::COMPACT);
             }
             out.push(']');
         }
         out.push(']');
     }
+}
+
+/// 判断交易类型用的几项(STYLE_FIELDS), 一个地址的一轮加一次。`style` 是合计里 STYLE_FIELDS 那一段, `values` 是这一轮的记录(FIELDS),
+/// `hour` 是这一轮开始的钟点。有成交的钟点先记成位图(第几位就是几点), 写出去时才换成个数(见 [`written`])。
+pub(crate) fn add_style(style: &mut [i64], values: &[i64], hour: i64) {
+    let (buy_a, sell_a, buy_b, sell_b) = (values[f::BUY_A], values[f::SELL_A], values[f::BUY_B], values[f::SELL_B]);
+    let (shares_a, shares_b) = (values[f::BUY_SHARES_A], values[f::BUY_SHARES_B]);
+    if buy_a + sell_a > 0 && buy_b + sell_b > 0 {
+        style[st::BOTH_ROUNDS] += 1;
+    }
+    if sell_a + sell_b > 0 {
+        style[st::SOLD_ROUNDS] += 1;
+    }
+    if buy_a > 0 && buy_b > 0 && shares_a > 0 && shares_b > 0 {
+        style[st::PAIR_ROUNDS] += 1;
+        // 两边均价 buy_a / shares_a + buy_b / shares_b 和门槛比: 乘开了比整数, 不受小数误差影响
+        let (below, scale) = (i128::from(PAIR_LOW.0), i128::from(PAIR_LOW.1));
+        let (shares_a, shares_b) = (i128::from(shares_a), i128::from(shares_b));
+        if (i128::from(buy_a) * shares_b + i128::from(buy_b) * shares_a) * scale < below * shares_a * shares_b {
+            style[st::PAIR_LOW] += 1;
+        }
+    }
+    style[st::ACTIVE_HOURS] |= 1 << hour.clamp(0, 23);
+}
+
+/// 合计写到排行榜那一行里的样子: 有成交的钟点从位图换成个数, 别的照抄。
+fn written(total: &[i64]) -> impl Iterator<Item = i64> + '_ {
+    let hours_at = SUM_FIELDS.len() + 1 + st::ACTIVE_HOURS;
+    total.iter().enumerate().map(move |(index, value)| if index == hours_at { i64::from(value.count_ones()) } else { *value })
 }
 
 /// 一天的汇总里, 排行榜的一行只取三样: 地址、净盈亏、参与轮数; 别的格子跳过不读。
@@ -699,7 +733,7 @@ impl Engine {
             for batch in todo.chunks(100) {
                 for row in self.cache.raw_rounds(&self.series, batch, true)? {
                     if let Some(stamp) = stamps.get(&row.start) {
-                        board.absorb(&row, stamp.clone())?;
+                        board.absorb(&row, stamp.clone(), &self.zone)?;
                     }
                 }
             }
