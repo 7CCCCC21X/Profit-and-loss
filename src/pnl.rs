@@ -275,7 +275,7 @@ fn csv_text(fields: &[&str], rows: &[(String, Value)]) -> String {
     header.extend(fields);
     text.push_str(&csv_line(&header));
     for (account, row) in rows {
-        let mut cells = vec![account.clone()];
+        let mut cells = vec![py::inert_text(account)];
         cells.extend(fields.iter().map(|field| csv_cell(&row[*field])));
         text.push_str(&csv_line(&cells));
     }

@@ -157,6 +157,9 @@ fn stored_text_is_what_python_wrote() {
     let decoded = decode_stats(Some(&blob)).unwrap();
     assert_eq!(decoded["0xAbC"][..4], [1, -2, 3, 0]);
     assert_eq!(decoded["0xAbC"].len(), FIELDS.len());
+    // 只取某几个地址的记录时也一样补齐(以前原样返回, 按字段位置取值会越界)
+    let picked = find_records(&blob, &["0xabc"]).unwrap();
+    assert_eq!(picked["0xabc"], decoded["0xAbC"]);
     assert_eq!(decoded.keys().collect::<Vec<_>>(), ["0xAbC", "名字"], "地址的先后原样保留");
     assert!(decode_stats(Some(b"not zlib")).is_err());
     // 轮次信息: 中文原样写; Python 写的 NaN / Infinity 读成 null, 字符串里的不动
@@ -278,6 +281,34 @@ fn cache_can_be_shared_between_threads() {
         })
         .unwrap();
     assert_eq!(seen, starts);
+}
+
+/// 看板和另外跑着的 predict rank 共用一个缓存文件: 一边正在写, 另一边等它写完再写(最多等 5 秒), 不报"database is locked"。
+#[test]
+fn two_programs_writing_the_same_cache_take_turns() {
+    let folder = TempDir::new("rank-two-writers");
+    let path = folder.0.join("rank.sqlite3");
+    let cache = Cache::open(&path).unwrap();
+    let (began, wait) = std::sync::mpsc::channel();
+    let other = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let other = Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE; INSERT INTO names VALUES ('0xabc', 'x', 1)").unwrap();
+            began.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            other.execute_batch("COMMIT").unwrap();
+        })
+    };
+    wait.recv().unwrap();
+    let started = std::time::Instant::now();
+    cache.save_names(&[(ME, "alice")], 1.0).unwrap();
+    let waited = started.elapsed();
+    other.join().unwrap();
+    assert!(waited >= std::time::Duration::from_millis(300), "没有等另一边写完: {waited:?}");
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+    let names = cache.all_names().unwrap();
+    assert_eq!((names.get("0xabc").map(String::as_str), names.len()), (Some("x"), 2));
 }
 
 #[test]

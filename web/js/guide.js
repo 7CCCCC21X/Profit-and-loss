@@ -103,6 +103,9 @@
     });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', ui.closeModal);
+    // 明文 http、又不是在本机打开的看板: 网络上经过的人能把查询代码换掉, 在最上面先说清楚。
+    // (真被人从中间改了的话, 这句警告也能被一起删掉; 它是在出事之前提醒部署的人换成 https)
+    var exposed = PB.data.sentInTheClear(location.protocol, location.hostname);
 
     var body = h('div', { class: 'guide' },
       h('p', { class: 'lead' },
@@ -110,14 +113,22 @@
         + '(不是公开接口, 用 API Key 查不了)。看板会先自动去查; 自动查不了的时候 —— 看板部署在云服务器上通常是这样 —— '
         + '照下面四步, 在你自己的电脑上查好再导回来, 几分钟的事。'),
       options.status ? h('p', { class: 'note' }, '现在的情况: ' + options.status) : null,
+      exposed ? h('p', { class: 'caution danger' },
+        h('b', null, '这个看板是用 http:// 打开的, 没有加密。'),
+        '网络上经过的人能把查询代码换成别的, 粘到 predict.fun 上就能动你的账户。请换成 https:// 打开(Railway 给的地址就是 https), '
+        + '或者在你自己的电脑上运行看板、用 http://127.0.0.1 打开, 再来复制。') : null,
       h('ol', { class: 'steps' },
         step('复制查询代码',
+          h('p', { class: 'caution' }, h('b', null, '先确认: '),
+            '这段代码要粘到 predict.fun 的控制台里运行, 能做你在那个页面上能做的任何事。'
+            + '只从你自己部署的(或者你完全信任的人部署的)、用 https:// 打开的看板复制; 别人发来的、来历不明的代码不要粘。'),
           countNote,
           h('div', { class: 'row' }, copyButton, sizeBox),
           copied,
           codeBox),
         step('在电脑上打开 predict.fun, 再打开控制台',
-          text('查询不需要登录, 也不用连钱包。建议开一个无痕(隐身)窗口来做: 右键下面的链接, 选"在无痕窗口中打开"(Edge 叫 InPrivate, Firefox 叫隐私窗口)。'),
+          text('查询不需要登录, 也不用连钱包。请开一个无痕(隐身)窗口来做, 不要在登录着 Predict、连着钱包的普通标签页里粘贴: '
+            + '右键下面的链接, 选"在无痕窗口中打开"(Edge 叫 InPrivate, Firefox 叫隐私窗口)。'),
           h('div', { class: 'row' }, h('a', { class: 'btn', href: SITE, target: '_blank', rel: 'noopener noreferrer' }, '打开 predict.fun ↗')),
           text('页面打开以后按 ', key('F12'), '(Mac 按 ', key('⌥'), key('⌘'), key('J'), '), 在弹出的面板顶上点 Console(中文界面叫"控制台")。'),
           h('details', { class: 'help' }, h('summary', null, '各个浏览器怎么打开控制台'),

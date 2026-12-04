@@ -484,7 +484,12 @@ pub fn book_request(name: &str, query: &Params, today: Date) -> Out<Option<BookR
         "calibration" => {
             let mut options = book_window(query, today)?;
             options.extend(book_option(query, "at", "--at", Shape::Numbers)?);
-            options.extend(book_option(query, "buckets", "--buckets", Shape::Digits(2))?);
+            // 和 predict book analyze 一样是 2 到 100(以前这里最多只认两位数, 100 反而不让用)
+            let buckets = py::strip(given(query, "buckets"));
+            if !buckets.is_empty() && !buckets.parse::<u32>().is_ok_and(|count| (2..=100).contains(&count)) {
+                return Err(Fail::bad("参数 buckets 要在 2 到 100 之间"));
+            }
+            options.extend(book_option(query, "buckets", "--buckets", Shape::Digits(3))?);
             options.extend(book_option(query, "budgets", "--budgets", Shape::Numbers)?);
             options.extend(book_option(query, "stale", "--max-stale", Shape::Number)?);
             ("analyze", options, true)

@@ -457,6 +457,14 @@ fn extra_cases_from_a_file_if_given() {
 }
 
 #[test]
+fn csv_cells_that_look_like_formulas_are_kept_as_text() {
+    // 第一列是报表的名字(命令行上给的), 后面是各列的值: 公式样子的文字前面加 ', 负数照旧
+    let rows = [("=1+1".to_string(), json!({"title": "@SUM(A1)", "pnl": -1.5})), (ME.to_string(), json!({"title": "BTC", "pnl": 2}))];
+    let text = csv_text(&["title", "pnl"], &rows);
+    assert_eq!(text, format!("\u{feff}account,title,pnl\r\n'=1+1,'@SUM(A1),-1.5\r\n{ME},BTC,2\r\n"));
+}
+
+#[test]
 fn addresses_are_split_validated_and_deduplicated() {
     let upper = ME.to_uppercase().replace("0X", "0x");
     let given = [format!("{ME},{ME2}"), upper, format!(" {OTHER} ")];

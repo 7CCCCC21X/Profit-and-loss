@@ -75,6 +75,34 @@ fn common(dir: &Path) -> Common {
     }
 }
 
+#[test]
+fn day_counts_and_a_blank_base_url() {
+    let tz = util::parse_tz("UTC+08:00").unwrap();
+    assert_eq!(date_window("2026-12-03", 0, &tz).unwrap_err().0, "--days 至少是 1");
+    assert_eq!(date_window("2026-12-03", 3661, &tz).unwrap_err().0, "--days 最多是 3660(十年)"); // 以前也说"至少是 1"
+    assert!(date_window("2026-12-03", 3660, &tz).is_ok());
+    // --base-url 给了个空的: 和没给一样; 没有 API Key 时照样说要 Key, 不会拿空地址去连
+    let dir = TempDir::new("book-blank-url");
+    let mut common = common(&dir.0);
+    for blank in ["", "  "] {
+        common.base_url = Some(blank.into());
+        let refused = common.client().err().map(|failure| failure.0).unwrap_or_default();
+        assert!(refused.starts_with("没有 API Key"), "{blank:?}: {refused}");
+    }
+    common.base_url = Some("http://127.0.0.1:9/v1".into()); // 自己给了地址(比如测试用的服务): 不要求 Key
+    assert!(common.client().is_ok());
+    // pnl、rank、web 用的那一份也一样: 留空的不算, 前后的空白去掉
+    for blank in ["", "  "] {
+        common.base_url = Some(blank.into());
+        assert_eq!(common.base_url(), api::MAINNET_URL, "{blank:?}");
+        common.testnet = true;
+        assert_eq!(common.base_url(), api::TESTNET_URL, "{blank:?}");
+        common.testnet = false;
+    }
+    common.base_url = Some(" http://127.0.0.1:9/v1 ".into());
+    assert_eq!(common.base_url(), "http://127.0.0.1:9/v1");
+}
+
 /// 一个放着样本数据的临时目录。
 fn sample(name: &str) -> (TempDir, Common) {
     let dir = TempDir::new(name);

@@ -83,8 +83,16 @@ fn url_and_headers() {
 }
 
 #[test]
+fn the_key_is_sent_without_surrounding_blanks() {
+    let h = harness_with(vec![ok(json!([]), None)], Some(" test-key \r\n"), 5);
+    h.client.get("/series", &Query::new()).unwrap();
+    let (_, headers) = h.sent.lock().unwrap()[0].clone();
+    assert_eq!(headers.iter().find(|(name, _)| name == "x-api-key").map(|(_, value)| value.as_str()), Some("test-key"));
+}
+
+#[test]
 fn no_key_header_without_key() {
-    for key in [None, Some("")] {
+    for key in [None, Some(""), Some(" \t\r\n")] {
         let h = harness_with(vec![ok(json!([]), None)], key, 5);
         h.client.get("/series", &Query::new()).unwrap();
         let (url, headers) = h.sent.lock().unwrap()[0].clone();

@@ -344,7 +344,22 @@ pub fn csv_cell(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Array(_) | Value::Object(_) => dumps(value, Json::SPACED),
+        Value::String(text) => inert_text(text),
         other => text_of(other),
+    }
+}
+
+/// 表格软件(Excel、WPS、LibreOffice)会把 `=` `+` `-` `@` 开头(或者制表符、回车开头)的格子当成公式算。
+/// 文字格子(昵称、市场标题这些别人能改的)这样开头的, 前面加一个 `'`, 让它只当文字; 本来就是个数(比如 `-12.5`)的不动。
+/// 和网页上导出 CSV 的规矩一样(util.js 的 PB.csvCell, 有测试核对两边写出来一字不差)。
+pub fn inert_text(text: &str) -> String {
+    let risky = text.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    // 只认普通的十进制写法: inf、nan 这类 Rust 也能读成数的, 当文字
+    let number = text.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-')) && text.parse::<f64>().is_ok();
+    if risky && !number {
+        format!("'{text}")
+    } else {
+        text.to_string()
     }
 }
 

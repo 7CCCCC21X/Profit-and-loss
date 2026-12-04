@@ -289,6 +289,15 @@ fn failing_again_and_again_means_stop_trying() {
     let calls = graph.calls().len();
     assert_eq!(flags.resolve_now(ME2), None);
     assert_eq!(graph.calls().len(), calls);
+    // 歇够了再试: 重新数, 偶然错一次不会马上又歇半小时; 又连着错五次才再歇
+    bench.clock.advance(FLAG_REST + 1.0);
+    let later: Vec<String> = (6..11).map(|index| format!("0x{index:040x}")).collect();
+    for (count, address) in later.iter().enumerate() {
+        assert_eq!(flags.state().0, "ok", "歇完以后第 {} 次出错之前", count + 1);
+        graph.push(broken());
+        assert_eq!(flags.resolve_now(address), None);
+    }
+    assert_eq!(flags.state().0, "blocked");
 }
 
 #[test]

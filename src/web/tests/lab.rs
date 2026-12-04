@@ -157,6 +157,13 @@ fn page_requests_become_checked_arguments() {
     let analysis = request("/api/calibration?days=7&at=120,60&buckets=5&budgets=100,500&stale=4").unwrap();
     assert_eq!((analysis.command, analysis.heavy), ("analyze", true));
     assert_eq!(analysis.options, ["--date=2026-12-03", "--days=7", "--at=120,60", "--buckets=5", "--budgets=100,500", "--max-stale=4"]);
+    // 分几档: 和命令一样是 2 到 100(100 以前不让用)
+    assert_eq!(options("/api/calibration?buckets=100")[2], "--buckets=100");
+    assert_eq!(options("/api/calibration?buckets=2")[2], "--buckets=2");
+    for wrong in ["1", "101", "500", "0", "-5", "abc"] {
+        let refused = request(&format!("/api/calibration?buckets={wrong}"));
+        assert!(matches!(&refused, Err(Fail::Bad(message)) if message == "参数 buckets 要在 2 到 100 之间"), "{wrong}: {refused:?}");
+    }
 
     let test = request(
         "/api/backtest?side=Favorite,underdog&from=240,120&to=5&min=0.5&max=0.9,1&lookback=30&move=0.05\

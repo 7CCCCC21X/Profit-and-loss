@@ -850,6 +850,18 @@ pub fn run(
         }
         board.names = names;
     }
+    // 导出完整排名(CSV, 或者 --json --all)时, 榜上其余的地址也填上本地缓存里已经有的昵称(看板上也是这样显示的);
+    // 不为它们去接口查 —— 一次问几千个地址太多了
+    let exporting_all = options.csv.is_some() || (options.json && options.all);
+    if exporting_all && !options.no_names {
+        let ranked: HashSet<String> = board.ranking.iter().map(|trader| trader.address.to_lowercase()).collect();
+        for (address, name) in cache.all_names()? {
+            let key = address.to_lowercase();
+            if ranked.contains(&key) {
+                board.names.entry(key).or_insert(name);
+            }
+        }
+    }
 
     if let Some(path) = &options.csv {
         std::fs::write(path, board_csv(&board))

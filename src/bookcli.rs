@@ -271,13 +271,15 @@ impl Common {
     }
 
     fn client(&self) -> Outcome<api::Client> {
-        let base = match (&self.base_url, self.testnet) {
-            (Some(url), _) => url.clone(),
+        // --base-url 给了个空的, 和没给一样(和别的命令一样): 不能拿空串去连
+        let given = self.base_url.as_deref().map(str::trim).filter(|url| !url.is_empty());
+        let base = match (given, self.testnet) {
+            (Some(url), _) => url.to_string(),
             (None, true) => api::TESTNET_URL.to_string(),
             (None, false) => api::MAINNET_URL.to_string(),
         };
         let key = self.api_key.clone().filter(|key| !key.trim().is_empty());
-        if key.is_none() && !self.testnet && self.base_url.is_none() {
+        if key.is_none() && !self.testnet && given.is_none() {
             return Err(Failure(
                 "没有 API Key: 请设置环境变量 PREDICT_API_KEY(或写进当前目录的 .env), 在 https://developers.predict.fun 创建".into(),
             ));
@@ -556,8 +558,11 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
 
 /// `--date` 和 `--days` 圈出的时间范围(Unix 秒, 左闭右开)。
 fn date_window(date: &str, days: u32, tz: &TimeZone) -> Outcome<(i64, i64)> {
-    if days == 0 || days > 3660 {
+    if days == 0 {
         return Err(Failure("--days 至少是 1".into()));
+    }
+    if days > 3660 {
+        return Err(Failure("--days 最多是 3660(十年)".into()));
     }
     let last = util::resolve_day(date, util::now_ms() / 1000, tz)?;
     let first = util::shift_day(&last, -(days as i64 - 1))?;

@@ -672,6 +672,14 @@
     });
     return { code: template.replace(SCRIPT_SLOT, function () { return list.join(', '); }), count: list.length };
   };
+  // 看板是不是用明文 http、从别的机器打开的: 这样的页面, 网络上经过的人能把查询代码换掉, 引导里要另外警告。
+  // 本机(localhost、*.localhost、127.x.x.x、::1)不经过网络, 不算; https 和离线快照(file:)也不算。
+  data.sentInTheClear = function (protocol, hostname) {
+    if (protocol !== 'http:') return false;
+    var host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (host === 'localhost' || /\.localhost$/.test(host) || host === '::1') return false;
+    return !/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  };
   data.importFlags = function (results) {
     var keys = Object.keys(results), chunks = [];
     for (var i = 0; i < keys.length; i += 1000) chunks.push(keys.slice(i, i + 1000));

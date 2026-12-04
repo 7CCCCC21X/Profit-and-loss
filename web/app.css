@@ -438,6 +438,14 @@ details.help dd { margin: 0; }
 /* ---------- 分步引导("API 用户怎么查") ---------- */
 .guide .lead { color: var(--text-2); font-size: 13px; }
 .guide .note { margin-top: 6px; }
+/* 引导里的安全提醒: 比旁边的灰字醒目; 看板用明文 http 从别的机器打开时那一条是红的 */
+.guide p.caution {
+  margin: 8px 0; padding: 7px 10px; border-radius: 6px;
+  border: 1px solid var(--border-strong); border-left: 3px solid var(--text-2);
+  background: var(--surface-2); color: var(--text); font-size: 13px;
+}
+.guide p.caution b { font-weight: 650; }
+.guide p.caution.danger { border-left-color: var(--red); color: var(--red-text); }
 .steps { list-style: none; margin: 14px 0 12px; padding: 0; counter-reset: step; display: grid; gap: 16px; }
 .steps > li { counter-increment: step; position: relative; padding-left: 38px; min-width: 0; }
 .steps > li::before {

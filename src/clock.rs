@@ -71,7 +71,12 @@ pub fn resolve_zone(name: &str) -> Result<Zone, String> {
             sizes.contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
         };
         if plain(hours, 1..=2) && plain(minutes, 2..=2) {
-            let total = hours.parse::<i32>().unwrap_or(99) * 60 + minutes.parse::<i32>().unwrap_or(99);
+            let minutes = minutes.parse::<i32>().unwrap_or(99);
+            if minutes >= 60 {
+                // 不能把 UTC+01:90 悄悄进位成 UTC+02:30
+                return Err(format!("时区偏移的分钟数应当小于 60: {name}"));
+            }
+            let total = hours.parse::<i32>().unwrap_or(99) * 60 + minutes;
             if total > 14 * 60 {
                 return Err(format!("时区偏移超出范围: {name}"));
             }
@@ -143,7 +148,11 @@ pub fn parse_time(text: &str) -> Option<i64> {
                 return None;
             }
             let value = |index: usize| i64::from(digits[index] - b'0');
-            let seconds = (value(0) * 10 + value(1)) * 3600 + (value(2) * 10 + value(3)) * 60;
+            let (hours, minutes) = (value(0) * 10 + value(1), value(2) * 10 + value(3));
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3600 + minutes * 60;
             if *sign == b'+' { seconds } else { -seconds }
         }
         _ => return None,
@@ -281,10 +290,13 @@ mod tests {
         assert_eq!(parse_time(" 2026-12-03T00:00:00+08:00 "), Some(MIDNIGHT * 1_000_000));
         assert_eq!(parse_time("2026-12-03T00:00:00 +0800"), Some(MIDNIGHT * 1_000_000));
         assert_eq!(parse_time("2026-12-02T11:00:00-05:00"), Some(MIDNIGHT * 1_000_000));
+        assert_eq!(parse_time("2026-12-03T15:59:00+23:59"), Some(MIDNIGHT * 1_000_000));
         assert_eq!(parse_time("2026-12-02T16:00:00.5Z"), Some(MIDNIGHT * 1_000_000 + 500_000));
         assert_eq!(parse_time("2026-12-02T16:00:00.123456789Z"), Some(MIDNIGHT * 1_000_000 + 123_456));
         for bad in ["", "2026-12-02", "2026-12-02T16:00Z", "2026-13-02T16:00:00Z", "2026-12-02T16:00:00.Z", "昨天",
-                    "2026-12-02T16:00:00+8", "2026-12-02T25:00:00Z", "2026-12-02T16:00:00Zjunk"] {
+                    "2026-12-02T16:00:00+8", "2026-12-02T25:00:00Z", "2026-12-02T16:00:00Zjunk",
+                    // 偏移的小时最多 23、分钟最多 59(以前 +99:99 也认)
+                    "2026-12-02T16:00:00+99:99", "2026-12-02T16:00:00+08:60", "2026-12-02T16:00:00-2400"] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
     }
@@ -315,6 +327,12 @@ mod tests {
             assert_eq!(resolve_zone(name).unwrap_or_else(|err| panic!("{name}: {err}")).label, label, "{name}");
         }
         assert_eq!(resolve_zone("+15").unwrap_err(), "时区偏移超出范围: +15");
+        // 分钟数到 60 以上的不认(以前 UTC+01:90 会被进位成 UTC+02:30); +14:00 是最远的, 再多一分钟就超了
+        assert_eq!(resolve_zone("UTC+01:90").unwrap_err(), "时区偏移的分钟数应当小于 60: UTC+01:90");
+        assert_eq!(resolve_zone("+0160").unwrap_err(), "时区偏移的分钟数应当小于 60: +0160");
+        assert_eq!(resolve_zone("UTC+14:00").unwrap().label, "UTC+14:00");
+        assert_eq!(resolve_zone("UTC+14:01").unwrap_err(), "时区偏移超出范围: UTC+14:01");
+        assert!(resolve_zone("UTC++8").is_err());
         assert!(resolve_zone("Mars/Olympus").unwrap_err().starts_with("无法识别时区 'Mars/Olympus'"));
         let shanghai = resolve_zone("Asia/Shanghai").unwrap();
         assert_eq!(shanghai.date_of(MIDNIGHT * 1_000_000).to_string(), "2026-12-03");

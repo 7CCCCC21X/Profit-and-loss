@@ -173,6 +173,33 @@ fn csv_quotes_only_when_needed() {
     assert_eq!(csv_cell(&json!(0.5)), "0.5");
     assert_eq!(csv_cell(&json!(12)), "12");
     assert_eq!(csv_cell(&json!({"Up": 1.5, "Down": 0.0})), "{\"Up\": 1.5, \"Down\": 0.0}");
+    // 文字格子以 = + - @ 或者制表符、回车开头: 前面加 ', 表格软件不会当成公式算; 本来就是个数的不动(和网页导出的规矩一样)
+    let cases = [
+        ("=HYPERLINK(\"http://x\",\"点我\")", "'=HYPERLINK(\"http://x\",\"点我\")"),
+        ("@SUM(A1)", "'@SUM(A1)"),
+        ("-2+3+cmd|' /C calc'!A0", "'-2+3+cmd|' /C calc'!A0"),
+        ("+A1", "'+A1"),
+        ("\t=1", "'\t=1"),
+        ("\r=1", "'\r=1"),
+        ("-", "'-"),
+        ("-inf", "'-inf"),
+        ("+NaN", "'+NaN"),
+        ("-0x1f", "'-0x1f"),
+        ("-1+2", "'-1+2"), // 只由数字和正负号组成, 但不是一个数: 表格软件会算成 1
+        ("-Infinity", "'-Infinity"),
+        ("-12.5", "-12.5"),
+        ("+1", "+1"),
+        ("-1e-3", "-1e-3"),
+        ("alice", "alice"),
+        ("a=b", "a=b"),
+        ("", ""),
+    ];
+    for (given, written) in cases {
+        assert_eq!(csv_cell(&json!(given)), written, "{given:?}");
+    }
+    assert_eq!(csv_cell(&json!(-12.5)), "-12.5");
+    // 加了 ' 以后照样按 CSV 的规矩加引号
+    assert_eq!(csv_line(&[csv_cell(&json!("=1,2"))]), "\"'=1,2\"\r\n");
 }
 
 #[test]

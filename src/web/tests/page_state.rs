@@ -288,6 +288,19 @@ fn times_follow_daylight_saving_in_the_board_time_zone() {
     assert_eq!((&found["unknown"], &found["none"]), (&json!("02:00"), &json!("02:00")));
 }
 
+/// 地址栏、日期框里的日期: 写法对还不够, 得真有这一天(浏览器会把 2026-02-31 悄悄进位成 03-03)。
+#[test]
+fn only_real_days_count_as_dates() {
+    let body = r#"
+        output(['2026-02-28', '2028-02-29', '2026-12-31', '2026-02-29', '2026-02-31', '2026-04-31', '2026-13-01', '2026-00-10',
+                '2026-1-01', '2026-01-01 ', '', null, undefined].map((text) => PB.dates.valid(text)));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found, json!([true, true, true, false, false, false, false, false, false, false, false, false, false]));
+}
+
 /// 直接改页面元素的那几行: 跑不了浏览器, 核对写法还在。
 #[test]
 fn page_glue_for_state_and_keyboard_is_in_place() {
@@ -358,4 +371,79 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
     expect("js/rounds.js", &["var guess = isoDate(start + PB.offsetAt(start, PB.meta.utcOffset || 0));"]);
     expect("js/app.js", &["ui.formRow('或者选一个文件', file),"]);
     expect("js/watch.js", &["var removed = PB.watch.removed;", "PB.watch.restore(gone);"]);
+}
+
+/// 网页导出的 CSV 和看板程序(predict rank / pnl --csv)导出的, 防公式的规矩一样: 同一批格子, 两边写出来一个字不差。
+#[test]
+fn the_page_and_the_program_guard_csv_cells_the_same_way() {
+    let cells = [
+        "=HYPERLINK(\"http://x\")", "@SUM(A1)", "-2+3+cmd|' /C calc'!A0", "+A1", "\t=1", "\r=1", "-", "-inf", "+NaN", "-0x1f",
+        "-1+2", "--1", "-1e", "+.e1", "-Infinity", "+Infinity", "\t", "-1\n",
+        "-12.5", "+1", "-1e-3", "-.5", "-1.e5", "1.", ".5", "alice", "a=b", "", "a,b", "say \"hi\"", "=1,2", "名字",
+    ];
+    let Some(found) = run_node(&page("output(input.map((text) => PB.csvCell(text)));"), &json!(cells)) else {
+        return;
+    };
+    // 程序这边写成一行(后面跟一格 x, 避开"一行只有一个空格子"时 Python 特有的写法), 再取第一格
+    let program: Vec<String> = cells
+        .iter()
+        .map(|text| {
+            let line = crate::py::csv_line(&[crate::py::csv_cell(&json!(text)), "x".to_string()]);
+            line.strip_suffix(",x\r\n").unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(found, json!(program));
+    // 公式都加了 ', 数都没动
+    assert_eq!(found[0], "\"'=HYPERLINK(\"\"http://x\"\")\"");
+    assert_eq!((&found[10], &found[14], &found[18], &found[22]), (&json!("'-1+2"), &json!("'-Infinity"), &json!("-12.5"), &json!("-1.e5")));
+}
+
+/// 要粘到 predict.fun 控制台里的查询代码: 看板用明文 http、从别的机器打开时, 路上的人能把代码换掉, 引导要另外警告;
+/// 在本机打开(不经过网络)、用 https 打开、离线快照都不算。
+#[test]
+fn plain_http_from_another_machine_is_flagged_before_copying_the_query_code() {
+    let body = r#"
+        output(input.map(([protocol, host]) => PB.data.sentInTheClear(protocol, host)));
+    "#;
+    let cases = json!([
+        ["http:", "dashboard.example.com"],
+        ["http:", "192.168.1.20"],
+        ["http:", "10.0.0.5"],
+        ["http:", "localhost.example.com"],
+        ["http:", "127.0.0.1.nip.io"],
+        ["http:", "[fe80::1]"],
+        ["http:", "localhost"],
+        ["http:", "LOCALHOST"],
+        ["http:", "localhost."],
+        ["http:", "board.localhost"],
+        ["http:", "127.0.0.1"],
+        ["http:", "127.8.9.10"],
+        ["http:", "[::1]"],
+        ["https:", "dashboard.example.com"],
+        ["file:", ""],
+    ]);
+    let Some(found) = run_node(&page(body), &cases) else {
+        return;
+    };
+    let mut expected = vec![true; 6];
+    expected.extend([false; 9]);
+    assert_eq!(found, json!(expected));
+    // 引导里: 复制之前先提醒只从自己的、https 打开的看板复制; 让人用无痕窗口、别在登录着连着钱包的标签页里粘贴;
+    // 明文 http 从别处打开时, 最上面另有一条红字
+    let guide = embedded("js/guide.js");
+    for line in [
+        "var exposed = PB.data.sentInTheClear(location.protocol, location.hostname);",
+        "exposed ? h('p', { class: 'caution danger' },",
+        "h('p', { class: 'caution' }, h('b', null, '先确认: '),",
+        "只从你自己部署的(或者你完全信任的人部署的)、用 https:// 打开的看板复制; 别人发来的、来历不明的代码不要粘。",
+        "不要在登录着 Predict、连着钱包的普通标签页里粘贴",
+    ] {
+        assert!(guide.contains(line), "guide.js 里没有这一句: {line}");
+    }
+    assert!(embedded("app.css").contains(".guide p.caution.danger {"));
+    // 查询代码开头的说明里也写着(用户在控制台里粘贴之前能看到)
+    let script = embedded("tools/api-check.js");
+    let header = &script[..script.find("*/").unwrap()];
+    assert!(header.contains("不要在登录着 Predict、连着钱包的标签页里运行"), "{header}");
+    assert!(header.contains("只运行从你自己部署的(或者你完全信任的人部署的)、用 https 打开的看板复制来的这段代码"), "{header}");
 }

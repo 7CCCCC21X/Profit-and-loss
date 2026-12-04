@@ -235,7 +235,10 @@ pub fn find_records<A: AsRef<str>>(blob: &[u8], addresses: &[A]) -> Res<IndexMap
         };
         let begin = position + needle.len() - 1;
         let end = memchr::memchr(b']', &raw[begin..]).ok_or_else(|| data_error("明细", "记录没有结尾"))? + begin;
-        let values: Vec<i64> = serde_json::from_slice(&raw[begin..=end]).map_err(|err| data_error("明细", err))?;
+        let mut values: Vec<i64> = serde_json::from_slice(&raw[begin..=end]).map_err(|err| data_error("明细", err))?;
+        if values.len() < FIELDS.len() {
+            values.resize(FIELDS.len(), 0); // 和 decode_stats 一样: 更早的版本存的记录字段少, 补 0
+        }
         found.insert(key, values);
     }
     Ok(found)

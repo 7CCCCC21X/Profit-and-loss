@@ -401,6 +401,31 @@ fn json_and_csv() {
     assert_eq!(rows[5..], [[""]], "最后一行也以换行结束");
     let all = run_cli(&["--json", "--all", "--top", "1", "--quiet"], &today_api(), &cache).out;
     assert_eq!(ranking_of(&all).len(), 4);
+    // 导出完整排名时, 榜上没显示出来的地址也填上本地缓存里已经有的昵称(不为它们去接口查);
+    // 昵称写成公式样子的, CSV 里前面加 ', 表格软件不会去算它; 亏的钱照样是负数
+    cache.save_names(&[(ME, "=HYPERLINK(\"http://x\")"), (OTHER2, "carol")], NOW as f64).unwrap();
+    let api = today_api();
+    let named = run_cli(&["--json", "--all", "--top", "1", "--csv", path.to_str().unwrap(), "--quiet"], &api, &cache).out;
+    let names: Vec<Value> = ranking_of(&named).iter().map(|row| row["name"].clone()).collect();
+    assert_eq!(names, [Value::Null, json!("bob"), json!("=HYPERLINK(\"http://x\")"), json!("carol")]);
+    assert_eq!(api.count("/account/"), 0, "只显示第一名, 它的昵称已经缓存过了: 一个都不用去接口查");
+    let text = String::from_utf8(std::fs::read(&path).unwrap()[3..].to_vec()).unwrap();
+    let rows: Vec<Vec<&str>> = text.split("\r\n").map(|line| line.split(',').collect()).collect();
+    assert_eq!(rows[1..5].iter().map(|row| row[2]).collect::<Vec<_>>(), ["", "bob", "\"'=HYPERLINK(\"\"http://x\"\")\"", "carol"]);
+    assert_eq!(rows[3][3], "-2.0");
+    // 只要 --json --all、只要 --csv, 也都填上
+    let json_only = run_cli(&["--json", "--all", "--top", "1", "--quiet"], &today_api(), &cache).out;
+    assert_eq!(ranking_of(&json_only).iter().map(|row| row["name"].clone()).collect::<Vec<_>>(), names);
+    std::fs::remove_file(&path).unwrap();
+    run_cli(&["--top", "1", "--csv", path.to_str().unwrap(), "--quiet"], &today_api(), &cache);
+    let text = String::from_utf8(std::fs::read(&path).unwrap()[3..].to_vec()).unwrap();
+    let rows: Vec<Vec<&str>> = text.split("\r\n").map(|line| line.split(',').collect()).collect();
+    assert_eq!(rows[1..5].iter().map(|row| row[2]).collect::<Vec<_>>(), ["", "bob", "\"'=HYPERLINK(\"\"http://x\"\")\"", "carol"]);
+    // 只看前几名(不导出全部)时不用去填; 说了不要昵称就一个都不填
+    let top = run_cli(&["--json", "--top", "2", "--quiet"], &today_api(), &cache).out;
+    assert_eq!(ranking_of(&top).iter().map(|row| row["name"].clone()).collect::<Vec<_>>(), [Value::Null, json!("bob")]);
+    let bare = run_cli(&["--json", "--all", "--no-names", "--quiet"], &today_api(), &cache).out;
+    assert!(ranking_of(&bare).iter().all(|row| row["name"].is_null()));
     // 写不了文件: 报错而不是装作没事
     let nowhere = folder.0.join("no-such-folder").join("rank.csv");
     let failed = run_at(&["--csv", nowhere.to_str().unwrap(), "--quiet"], Some(&today_api()), Some(&cache), NOW);

@@ -2,42 +2,18 @@
 
 use std::fmt::Write as _;
 
-use jiff::tz::{Offset, TimeZone};
+use jiff::tz::TimeZone;
 use jiff::Timestamp;
 
 pub const DEFAULT_TZ: &str = "Asia/Shanghai";
 
-/// 支持 IANA 名称(Asia/Shanghai)以及 UTC、UTC+8、+08:00 这类固定偏移。
+/// 支持 IANA 名称(Asia/Shanghai)以及 UTC、UTC+8、+08:00 这类固定偏移。和 [`crate::clock::resolve_zone`] 是同一套规矩
+/// (以前这里另有一份, 会把 UTC++8 也认下来)。
 pub fn parse_tz(name: &str) -> Result<TimeZone, String> {
-    let text = name.trim();
-    if text.is_empty() {
+    if name.trim().is_empty() {
         return Err("时区不能为空".into());
     }
-    let upper = text.to_ascii_uppercase();
-    if matches!(upper.as_str(), "UTC" | "GMT" | "Z") {
-        return Ok(TimeZone::UTC);
-    }
-    let rest = upper.strip_prefix("UTC").or_else(|| upper.strip_prefix("GMT")).unwrap_or(&upper).trim_start();
-    if let Some(sign) = rest.chars().next().filter(|first| matches!(first, '+' | '-')) {
-        let digits = &rest[1..];
-        let (hours, minutes) = match digits.split_once(':') {
-            Some((hours, minutes)) => (hours, minutes),
-            None if digits.len() > 2 => digits.split_at(digits.len() - 2),
-            None => (digits, "0"),
-        };
-        let parsed = (hours.parse::<i32>(), minutes.parse::<i32>());
-        if let (Ok(hours), Ok(minutes)) = parsed {
-            let numeric = hours.to_string().len() <= 2 && (0..60).contains(&minutes);
-            let seconds = hours * 3600 + minutes * 60;
-            if numeric && (0..=14 * 3600).contains(&seconds) {
-                let offset = Offset::from_seconds(if sign == '-' { -seconds } else { seconds })
-                    .map_err(|_| format!("时区偏移超出范围: {name}"))?;
-                return Ok(TimeZone::fixed(offset));
-            }
-            return Err(format!("时区偏移超出范围: {name}"));
-        }
-    }
-    TimeZone::get(text).map_err(|_| format!("无法识别时区 {name:?}: 可以用 Asia/Shanghai 这样的名称, 或 UTC+8 这种写法"))
+    crate::clock::resolve_zone(name).map(|zone| zone.tz)
 }
 
 /// Unix 秒 -> 给定时区里的 `YYYY-MM-DD`。
@@ -271,9 +247,12 @@ mod tests {
         assert_eq!(format_time(1_796_286_900_000, &parse_tz("UTC").unwrap(), "%H:%M"), "08:35");
         assert_eq!(format_time(1_796_286_900_000, &parse_tz("-03:30").unwrap(), "%H:%M"), "05:05");
         assert_eq!(format_time(1_796_286_900_000, &parse_tz("America/New_York").unwrap(), "%H:%M"), "03:35");
-        for bad in ["", "Mars/Olympus", "+25", "UTC+8:99", "+abc"] {
+        // UTC++8 以前会被认成 +8; 分钟数 60 以上不再进位; 空白当没给
+        for bad in ["", "  ", "Mars/Olympus", "+25", "UTC+8:99", "UTC+01:60", "+abc", "UTC++8", "UTC+-8", "UTC+8:5"] {
             assert!(parse_tz(bad).is_err(), "{bad}");
         }
+        assert_eq!(parse_tz(" ").unwrap_err(), "时区不能为空");
+        assert_eq!(parse_tz("UTC+01:90").unwrap_err(), "时区偏移的分钟数应当小于 60: UTC+01:90");
     }
 
     #[test]

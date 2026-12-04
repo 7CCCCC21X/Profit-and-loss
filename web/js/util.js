@@ -156,7 +156,12 @@
       var date = new Date(Date.UTC(+parts[0], +parts[1] - 1, +parts[2] + days));
       return date.getUTCFullYear() + '-' + pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
     },
-    valid: function (iso) { return /^\d{4}-\d{2}-\d{2}$/.test(iso || '') && !isNaN(Date.parse(iso + 'T00:00:00Z')); },
+    // 写法对、而且真有这一天: 浏览器会把 2026-02-31 进位成 03-03 而不是报错, 所以换算回来要和原来一样
+    valid: function (iso) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return false;
+      var date = new Date(iso + 'T00:00:00Z');
+      return !isNaN(date.getTime()) && date.toISOString().slice(0, 10) === iso;
+    },
     list: function (end, count) {
       var out = [];
       for (var back = count - 1; back >= 0; back--) out.push(PB.dates.add(end, -back));
@@ -246,13 +251,17 @@
       return false;
     }
   };
+  // CSV 的一格。表格软件会把 = + - @ 开头(或者制表符、回车开头)的格子当成公式算: 这样开头、又不是普通十进制数(比如 -12.5)的,
+  // 前面加一个 ' 只当文字。和看板程序自己导出 CSV 的规矩一样(py.rs 的 inert_text); -Infinity 这类不算数
+  var DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+  PB.csvCell = function (value) {
+    var text = value == null ? '' : String(value);
+    if (/^[=+\-@\t\r]/.test(text) && !DECIMAL.test(text)) text = "'" + text;
+    return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
   // 表格导出成 CSV(带 BOM, Excel 打开中文不乱码)
   PB.csv = function (filename, header, rows) {
-    function cell(value) {
-      var text = value == null ? '' : String(value);
-      if (/^[=+\-@\t\r]/.test(text) && isNaN(Number(text))) text = "'" + text;   // 防止被表格软件当成公式
-      return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
-    }
+    var cell = function (value) { return PB.csvCell(value); };
     var lines = [header.map(cell).join(',')];
     for (var i = 0; i < rows.length; i++) lines.push(rows[i].map(cell).join(','));
     return PB.download(filename, '﻿' + lines.join('\r\n') + '\r\n', 'text/csv;charset=utf-8');

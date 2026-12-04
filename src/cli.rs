@@ -72,7 +72,7 @@ impl Common {
     /// 接口地址: `--base-url` 优先, 其次看 `--testnet`。
     pub fn base_url(&self) -> String {
         match (&self.base_url, self.testnet) {
-            (Some(url), _) if !url.is_empty() => url.clone(),
+            (Some(url), _) if !url.trim().is_empty() => url.trim().to_string(),
             (_, true) => api::TESTNET_URL.to_string(),
             (_, false) => api::MAINNET_URL.to_string(),
         }

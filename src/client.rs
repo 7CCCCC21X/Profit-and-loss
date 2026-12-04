@@ -292,7 +292,8 @@ impl PredictClient {
     pub fn new(base_url: &str, api_key: Option<String>, http: Box<dyn Http>) -> PredictClient {
         PredictClient {
             base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.filter(|key| !key.is_empty()),
+            // 和 api::Client 一样去掉首尾的空白(.env 里多出来的空格、Windows 的回车), 只剩空白就当没给
+            api_key: api_key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty()),
             timeout: 30.0,
             max_retries: 5,
             http,

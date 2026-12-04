@@ -321,6 +321,8 @@ impl ApiUsers {
             let mut state = locked(&self.state);
             let fresh = state.resting.0 <= self.now();
             state.resting = (self.now() + seconds, reason.clone());
+            // 歇完了重新数: 不然歇完以后头一回偶然出错, 就又要歇半小时
+            state.strikes = 0;
             state.queue.clear();
             state.queued.clear();
             state.spelling.clear();
