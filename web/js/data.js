@@ -1121,6 +1121,35 @@
     };
   };
 
+  // 一天里的"连续": 时间上紧挨着、结果相同(都是 Up 赢或都是 Down 赢)的轮次连成一段, 按时间排。
+  // 平局、没开出来的、还没结算或没拉到的轮次把它断开: 中间缺了一轮就不知道到底连没连上, 不往一起算。
+  // 返回 { list: [{ win, from, to, length }], longest: { up, down }(最长连涨、连跌几轮), of: Map(开始时间 -> 所在的那一段) }
+  calc.runs = function (day) {
+    var D = PB.D, list = [], of = new Map(), longest = { up: 0, down: 0 }, run = null;
+    day.rounds.forEach(function (round) {
+      var start = round[D.start], win = round[D.win];
+      if (win !== 0 && win !== 1) { run = null; return; }
+      if (run && run.win === win && start === run.to + day.interval) { run.to = start; run.length++; }
+      else { run = { win: win, from: start, to: start, length: 1 }; list.push(run); }
+      of.set(start, run);
+    });
+    list.forEach(function (item) {
+      if (item.win === 0) longest.up = Math.max(longest.up, item.length);
+      else longest.down = Math.max(longest.down, item.length);
+    });
+    return { list: list, longest: longest, of: of };
+  };
+
+  // 地图上要标出哪几段: 'longest' 是最长的连涨和最长的连跌(一样长的都标; 只有 1 轮的不算连续),
+  // 一个数 N(至少 2)是连续 N 轮以上的; 别的(比如 'none')一段都不标
+  calc.markedRuns = function (runs, mode) {
+    var least = mode === 'longest' ? 2 : (Number(mode) >= 2 ? Number(mode) : Infinity);
+    return runs.list.filter(function (run) {
+      if (run.length < least) return false;
+      return mode !== 'longest' || run.length === (run.win === 0 ? runs.longest.up : runs.longest.down);
+    });
+  };
+
   // 这几天里还没拉全的日子, 和一共还差多少轮。今天以后的不算; busy(date) 为真的也不算(比如已经在排队的);
   // 给了 fresh(比如昨天)的话, 从这天起只差一两轮(不超过 3 轮)的也不算: 刚结束的轮次看板马上会自动补上。
   // info(date) 是看板给的这一天的状态(没有就是一轮都还没拉, 按一整天 288 轮算)
