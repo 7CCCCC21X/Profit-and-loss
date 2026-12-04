@@ -585,9 +585,9 @@
     });
   }
 
-  // 快捷键: / 搜地址, ← → 换日期
+  // 快捷键: / 搜地址, ← → 换日期(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
   document.addEventListener('keydown', function (event) {
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     var target = event.target;
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
     if (document.querySelector('.modal-back')) return;

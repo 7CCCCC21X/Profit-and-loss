@@ -27,6 +27,11 @@ impl Zone {
         moment(micros).to_zoned_datetime(self.tz.clone()).date()
     }
 
+    /// 某个时刻在这个时区里是几点(0 ~ 23)。
+    pub fn hour_of(&self, micros: i64) -> i64 {
+        i64::from(self.tz.to_datetime(moment(micros)).hour())
+    }
+
     /// 某个时刻按 strftime 格式显示。
     pub fn format(&self, micros: i64, pattern: &str) -> String {
         moment(micros).to_zoned_datetime(self.tz.clone()).strftime(pattern).to_string()

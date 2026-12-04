@@ -5,9 +5,10 @@ use serde_json::{json, Value};
 
 use super::site::Board;
 use super::support::*;
-use crate::clock::shift_date;
+use crate::clock::{resolve_zone, shift_date};
 use crate::rounds::{RoundResult, State};
-use crate::web::engine::{DayTotals, Engine};
+use crate::web::engine::{DayTotals, Engine, HourSums};
+use crate::web::HOUR_FIELDS;
 
 /// 12 月 3 日往前数几天。
 fn days_ago(days: i64) -> Date {
@@ -17,6 +18,25 @@ fn days_ago(days: i64) -> Date {
 /// 榜单里某一列全部加起来。
 fn sum(rows: &Value, name: &str) -> i64 {
     rows.as_array().unwrap().iter().map(|line| line[row(name)].as_i64().unwrap()).sum()
+}
+
+/// 照着这一天各轮的概况, 按开始时间离零点几个小时(北京时间没有夏令时, 就是几点)一轮一轮加到各个钟点里。
+fn hours_of(data: &Value) -> Vec<HourSums> {
+    let rounds = data["rounds"].as_array().unwrap();
+    if rounds.is_empty() {
+        return Vec::new();
+    }
+    let mut hours = vec![[0; HOUR_FIELDS.len()]; 24];
+    for line in rounds {
+        let cell = &mut hours[((line[round("start")].as_i64().unwrap() - data["first"].as_i64().unwrap()) / 3600) as usize];
+        let win = line[round("win")].as_i64();
+        let values = [1, line[round("volume")].as_i64().unwrap(), line[round("fees")].as_i64().unwrap(), line[round("accounts")].as_i64().unwrap(),
+            line[round("events")].as_i64().unwrap(), i64::from(win == Some(0)), i64::from(win == Some(1))];
+        for (sum, value) in cell.iter_mut().zip(values) {
+            *sum += value;
+        }
+    }
+    hours
 }
 
 /// 照着这一天的榜单, 一行一行加出来的合计(应当和 day_totals 给的一样)。
@@ -35,6 +55,7 @@ fn added_up(engine: &Engine, day: Date) -> DayTotals {
         rebates: sum(rows, "rebates"),
         volume: sum(rows, "buy_a") + sum(rows, "sell_a") + sum(rows, "buy_b") + sum(rows, "sell_b"),
         maker: sum(rows, "maker_volume"),
+        hours: hours_of(&data),
     }
 }
 
@@ -66,15 +87,43 @@ fn day_totals_add_up_the_leaderboard() {
     assert!(totals.pnl < 0, "{totals:?}");
     // 三笔成交, 每笔买卖两边都算: 50 + 50 + 40, 两倍; 其中挂单一侧(OTHER)各算一次
     assert_eq!((totals.volume, totals.maker), (2 * usd("140"), usd("140")));
+    // 三轮都在 0 点那个小时: 市场成交额每笔只算吃单一侧(50 + 50 + 40); 每轮两个地址、一笔成交; Up 赢两轮、Down 赢一轮
+    let mut hours = vec![[0; HOUR_FIELDS.len()]; 24];
+    hours[0] = [3, usd("140"), totals.fees, 6, 3, 2, 1];
+    assert_eq!(totals.hours, hours);
     assert_eq!(
         totals.json(day()),
         json!({
             "date": "2026-12-03", "slots": 288, "settled": 3, "missing": 1, "complete": false, "accounts": 3,
             "pnl": totals.pnl, "fees": totals.fees, "rebates": totals.rebates, "volume": totals.volume, "maker": totals.maker,
+            "hours": hours,
         })
     );
     // 已经算过而且没有新数据: 不让算也拿得到
     assert_eq!(engine.day_totals(day(), false).unwrap(), Some(totals));
+}
+
+/// 钟点按看板的时区算, 是钟面上的几点: 纽约 2026-11-01 凌晨 2 点拨回 1 点, 这一天有 25 个小时;
+/// 前后两次 1 点半都算在 1 点, 拨回以后的 3 点还是 3 点(不按离零点几个小时算)。
+#[test]
+fn hours_follow_the_clock_on_the_day_summer_time_ends() {
+    let bench = Bench::new("totals-dst");
+    let zone = resolve_zone("America/New_York").unwrap();
+    let midnight = 1_793_505_600; // 2026-11-01 00:00, 纽约(夏令时, 比 UTC 慢 4 小时)
+    let starts = [midnight + 5400, midnight + 9000, midnight + 4 * 3600, midnight + 23 * 3600 + 3300]; // 1:30、又一次 1:30、3:00、22:55(离零点已经 23 小时 55 分)
+    for start in starts {
+        settle(&bench.cache, start, &Trade::default());
+    }
+    let engine = Engine::new(bench.cache.clone(), SERIES, zone, 300, 0, bench.clock.clock());
+    let date = Date::constant(2026, 11, 1);
+    let totals = engine.day_totals(date, true).unwrap().unwrap();
+    assert_eq!(json!([totals.slots, totals.settled]), json!([300, 4]));
+    let rounds: Vec<i64> = totals.hours.iter().map(|hour| hour[0]).collect();
+    let mut expected = vec![0; 24];
+    expected[1] = 2;
+    expected[3] = 1;
+    expected[22] = 1;
+    assert_eq!(rounds, expected);
 }
 
 #[test]
@@ -182,7 +231,8 @@ fn totals_endpoint_checks_its_parameters() {
     let reply = board.get_json("/api/totals?end=2026-12-03&days=3");
     let engine = &board.app.engine;
     let expected: Vec<Value> = (0..3).rev().map(|back| added_up(engine, days_ago(back)).json(days_ago(back))).collect();
-    assert_eq!(reply, json!({"end": "2026-12-03", "days": expected, "pending": 0}));
+    let fields = ["rounds", "volume", "fees", "accounts", "events", "up", "down"];
+    assert_eq!(reply, json!({"end": "2026-12-03", "days": expected, "pending": 0, "hourFields": fields}));
     assert_eq!(reply["days"][2]["accounts"], 2);
 
     // 最多 60 天; 明天(时区不同, 别处可能已经到了)也可以

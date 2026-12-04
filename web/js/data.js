@@ -149,7 +149,7 @@
       totals: function (end, count) {
         return attempt(function () {
           return {
-            end: end, pending: 0,
+            end: end, pending: 0, hourFields: PB.calc.HOUR_FIELDS,
             days: PB.dates.list(end, count).map(function (date) {
               return Object.prototype.hasOwnProperty.call(blob.days, date) ? PB.calc.dayTotals(getDay(date)) : { date: date, absent: true };
             })
@@ -383,9 +383,10 @@
   };
 
   // ---------- 每天全体地址的合计(平台每天净收的手续费) ----------
-  // 记住最近一次算完了的回答, 按"到哪天、几天、这几天各自的数据签名"认: 哪天有了新数据就重新要。
+  // 记住最近几次算完了的回答(看板的手续费走势、复盘页的近几天成交额来回切换时不用重新要),
+  // 按"到哪天、几天、这几天各自的数据签名"认: 哪天有了新数据就重新要。
   // 还有日子没算完(pending)的回答不记, 页面过一会儿再来要; 同样的请求还没回来时, 不再发第二个
-  var totalsDone = null, totalsAsking = null;
+  var TOTALS_KEEP = 6, totalsDone = new Map(), totalsAsking = null;
   function totalsKey(end, count) {
     return end + '|' + count + '|' + PB.dates.list(end, count).map(function (date) {
       var info = PB.dayInfo(date);
@@ -394,13 +395,22 @@
   }
   data.totals = function (end, count) {
     var key = totalsKey(end, count);
-    if (totalsDone && totalsDone.key === key) return Promise.resolve(totalsDone.value);
+    if (totalsDone.has(key)) {          // 用到的挪到最后, 满了先丢最久没用的
+      var kept = totalsDone.get(key);
+      totalsDone.delete(key);
+      totalsDone.set(key, kept);
+      return Promise.resolve(kept);
+    }
     if (totalsAsking && totalsAsking.key === key) return totalsAsking.promise;
     var asking = { key: key };
     function finish() { if (totalsAsking === asking) totalsAsking = null; }
     asking.promise = PB.source.totals(end, count).then(function (reply) {
       finish();
-      if (!reply.pending) totalsDone = { key: key, value: reply };
+      if (!reply.pending) {
+        totalsDone.delete(key);
+        totalsDone.set(key, reply);
+        if (totalsDone.size > TOTALS_KEEP) totalsDone.delete(totalsDone.keys().next().value);
+      }
       return reply;
     }, function (error) { finish(); throw error; });
     totalsAsking = asking;
@@ -1117,8 +1127,115 @@
     var sum = calc.summary(day.rows, []);
     return {
       date: day.date, slots: day.slots, settled: day.settled, missing: day.missing.length, complete: day.complete,
-      accounts: sum.accounts, pnl: sum.net, fees: sum.fees, rebates: sum.rebates, volume: sum.volume, maker: sum.maker
+      accounts: sum.accounts, pnl: sum.net, fees: sum.fees, rebates: sum.rebates, volume: sum.volume, maker: sum.maker,
+      hours: calc.dayHours(day)
     };
+  };
+
+  // ---------- 每小时成交额 ----------
+  // 一天里每个钟点一行(0 点到 23 点), 各列和看板 /api/totals 每一天的 hours 一样:
+  // 已结算的轮数、市场成交额(每笔成交只算吃单一侧)、手续费、地址数(每一轮的加起来)、成交笔数、Up 赢几轮、Down 赢几轮
+  calc.HOUR_FIELDS = ['rounds', 'volume', 'fees', 'accounts', 'events', 'up', 'down'];
+  // 某个时刻是几点(看板的时区)。offset 是那一天零点的偏移, 夏令时切换的那天按 PB.offsetAt 逐个时刻改正
+  calc.hourOf = function (seconds, offset) {
+    var local = seconds + PB.offsetAt(seconds, offset);
+    return Math.floor((((local % 86400) + 86400) % 86400) / 3600);
+  };
+  // 一天的各轮按开始时间是几点加到 24 个钟点里(和看板算的一样); 一轮都还没结算的日子是空的
+  calc.dayHours = function (day) {
+    var D = PB.D, hours = [];
+    if (!day.rounds.length) return hours;
+    for (var hour = 0; hour < 24; hour++) hours.push([0, 0, 0, 0, 0, 0, 0]);
+    day.rounds.forEach(function (round) {
+      var cell = hours[calc.hourOf(round[D.start], day.utcOffset)], win = round[D.win];
+      cell[0]++;
+      cell[1] += round[D.volume] || 0;
+      cell[2] += round[D.fees] || 0;
+      cell[3] += round[D.accounts] || 0;
+      cell[4] += round[D.events] || 0;
+      if (win === 0) cell[5]++; else if (win === 1) cell[6]++;
+    });
+    return hours;
+  };
+  // /api/totals 的回答里每一天是什么情况(和 platformDays 一样): pending 还在算、error 读不出来、absent 快照里没有、
+  // empty 一轮都还没结算、partial 还没结算完、done 结算完了
+  function totalsState(day) {
+    return day.pending ? 'pending' : day.error ? 'error' : day.absent ? 'absent' : !day.settled ? 'empty' : day.complete ? 'done' : 'partial';
+  }
+  // 近几天每一天, 交给 calc.hourView: marked 是正在看的日子
+  calc.hourDays = function (reply, marked) {
+    return ((reply && reply.days) || []).map(function (day) {
+      var state = totalsState(day), counted = state === 'done' || state === 'partial';
+      return { date: day.date, state: state, complete: !!day.complete, hours: counted ? day.hours || [] : [], marked: !!(marked && marked.indexOf(day.date) >= 0) };
+    });
+  };
+  // 每个钟点的成交额。days: [{ date, state, complete, hours, marked }](hours 每一行的各列是 fields); perHour: 一个小时几轮。
+  // 一个钟点"收齐了": 那一天结算完了, 或者这个钟点的轮次都结算了。平均每天只算收齐了的(今天还没到、正在进行的钟点不算进去)。
+  // 返回 {
+  //   days: 每天一行 { date, state, marked, total(这一天的成交额), cells: 24 格, 没有数据的是 null, 有的是 { hour, rounds, volume, fees, accounts, events, up, down, finished } },
+  //   hours: 24 个钟点 { hour, 各项的合计(volume 等, 有数据的都算), seen(有数据的天数), days(收齐了的天数), finished(收齐了的成交额),
+  //                    value(平均每天: 收齐了的; 一天都没收齐的按有的数算), partial(一天都没收齐) },
+  //   counted(有数据的天数), pending(还在算的天数), total(成交额合计), mean(各钟点平均每天的平均), top(平均每天最多的三个钟点),
+  //   low(最少的钟点), ranked(有收齐数据的钟点数), scale({ low, high }: 收齐了的格子里最少、最多的成交额, 热力图按它分深浅)
+  // }
+  var HOUR_SUMS = ['volume', 'rounds', 'events', 'accounts', 'fees', 'up', 'down'];
+  calc.hourView = function (days, fields, perHour) {
+    var at = {}, hours = [], low = Infinity, high = -Infinity;
+    var out = { days: [], hours: hours, counted: 0, pending: 0, total: 0, mean: null, top: [], low: null, ranked: 0, scale: null };
+    fields.forEach(function (name, index) { at[name] = index; });
+    for (var hour = 0; hour < 24; hour++) {
+      var blank = { hour: hour, seen: 0, days: 0, finished: 0 };
+      HOUR_SUMS.forEach(function (key) { blank[key] = 0; });
+      hours.push(blank);
+    }
+    days.forEach(function (day) {
+      var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, cells: [] };
+      out.days.push(row);
+      if (day.state === 'pending') out.pending++;
+      if (!day.hours || !day.hours.length) return;
+      out.counted++;
+      for (var hour = 0; hour < 24; hour++) {
+        var source = day.hours[hour], cell = null;
+        if (source && source[at.rounds] > 0) {
+          cell = { hour: hour };
+          HOUR_SUMS.forEach(function (key) { cell[key] = source[at[key]] || 0; });
+          cell.finished = !!day.complete || cell.rounds >= perHour;
+          var sum = hours[hour];
+          HOUR_SUMS.forEach(function (key) { sum[key] += cell[key]; });
+          sum.seen++;
+          if (cell.finished) {
+            sum.days++;
+            sum.finished += cell.volume;
+            low = Math.min(low, cell.volume);
+            high = Math.max(high, cell.volume);
+          }
+          row.total += cell.volume;
+          out.total += cell.volume;
+        }
+        row.cells.push(cell);
+      }
+    });
+    hours.forEach(function (sum) {
+      sum.partial = !sum.days && sum.seen > 0;
+      sum.value = sum.days ? sum.finished / sum.days : sum.seen ? sum.volume / sum.seen : 0;
+    });
+    var ranked = hours.filter(function (sum) { return sum.days > 0; });
+    out.ranked = ranked.length;
+    if (ranked.length) {
+      out.mean = ranked.reduce(function (total, sum) { return total + sum.value; }, 0) / ranked.length;
+      ranked.sort(function (a, b) { return b.value - a.value || a.hour - b.hour; });
+      out.top = ranked.slice(0, 3).map(function (sum) { return sum.hour; });
+      out.low = ranked[ranked.length - 1].hour;
+      out.scale = { low: low, high: high };
+    }
+    return out;
+  };
+  // 热力图的深浅: 按收齐了的格子里最少到最多, 均分成 5 级(1 最浅, 5 最深); 没有数据的是 0。
+  // 没收齐的格子比最少的还少, 算 1 级; 所有格子一样多时都算中间那一级
+  calc.heatLevel = function (value, scale) {
+    if (value == null || !scale) return 0;
+    if (!(scale.high > scale.low)) return 3;
+    return Math.max(1, Math.min(5, 1 + Math.floor((value - scale.low) / (scale.high - scale.low) * 5)));
   };
 
   // 一天里的"连续": 时间上紧挨着、结果相同(都是 Up 赢或都是 Down 赢)的轮次连成一段, 按时间排。
@@ -1179,13 +1296,9 @@
   calc.platformDays = function (reply, marked) {
     var out = { days: [], total: 0, counted: 0, complete: 0, average: null, pending: 0, partial: 0 }, completeSum = 0;
     ((reply && reply.days) || []).forEach(function (day) {
-      var item = { date: day.date, marked: !!(marked && marked.indexOf(day.date) >= 0) };
-      if (day.pending) { item.state = 'pending'; out.pending++; }
-      else if (day.error) item.state = 'error';
-      else if (day.absent) item.state = 'absent';
-      else if (!day.settled) item.state = 'empty';
-      else {
-        item.state = day.complete ? 'done' : 'partial';
+      var item = { date: day.date, marked: !!(marked && marked.indexOf(day.date) >= 0), state: totalsState(day) };
+      if (item.state === 'pending') out.pending++;
+      else if (item.state === 'done' || item.state === 'partial') {
         item.net = 0 - day.pnl;
         item.market = day.volume - day.maker;          // 每笔成交只算吃单一侧, 同"市场成交额"
         item.share = item.market > 0 ? item.net / item.market : null;

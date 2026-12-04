@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use super::page::{embedded, page, run_node};
 use super::support::*;
 use crate::rounds::{RoundResult, State};
+use crate::web::HOUR_FIELDS;
 
 /// 有几个地址、几轮的一天(12 月 3 日): 这一天的榜单数据, 和看板给它算的合计。
 fn sample_day() -> (Value, Value) {
@@ -21,14 +22,16 @@ fn sample_day() -> (Value, Value) {
     (engine.day_data(day()).unwrap(), totals)
 }
 
-/// 快照里没有看板可问, 页面用这一天的榜单自己加: 加出来要和看板算的一模一样。
+/// 快照里没有看板可问, 页面用这一天的榜单自己加: 加出来要和看板算的一模一样(连每个钟点的数)。
 #[test]
 fn the_page_adds_up_a_day_like_the_board() {
     let (raw, totals) = sample_day();
     assert!(totals["fees"].as_i64().unwrap() > 0 && totals["accounts"] == 4 && totals["missing"] == 1, "{totals}");
+    assert_eq!(totals["hours"].as_array().unwrap().len(), 24);
     let body = r#"
-        PB.R = {};
+        PB.R = {}; PB.D = {};
         input.day.fields.forEach((name, index) => { PB.R[name] = index; });
+        input.day.roundFields.forEach((name, index) => { PB.D[name] = index; });
         output(PB.calc.dayTotals(input.day));
     "#;
     let Some(found) = run_node(&page(body), &json!({"day": raw})) else {
@@ -171,8 +174,8 @@ fn snapshot_has_totals_only_for_the_days_it_carries() {
     assert_eq!(
         found,
         json!([
-            {"end": "2026-12-03", "pending": 0, "days": [{"date": "2026-12-01", "absent": true}, {"date": "2026-12-02", "absent": true}, totals]},
-            {"end": "2026-12-04", "pending": 0, "days": [totals, {"date": "2026-12-04", "absent": true}]},
+            {"end": "2026-12-03", "pending": 0, "hourFields": HOUR_FIELDS, "days": [{"date": "2026-12-01", "absent": true}, {"date": "2026-12-02", "absent": true}, totals]},
+            {"end": "2026-12-04", "pending": 0, "hourFields": HOUR_FIELDS, "days": [totals, {"date": "2026-12-04", "absent": true}]},
         ])
     );
 }

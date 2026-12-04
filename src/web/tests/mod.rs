@@ -10,6 +10,7 @@ mod live;
 mod online;
 mod page;
 mod page_fetch;
+mod page_hours;
 mod page_names;
 mod page_runs;
 mod page_state;

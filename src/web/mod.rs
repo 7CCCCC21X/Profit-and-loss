@@ -100,6 +100,11 @@ pub const ROUND_FIELDS: [&str; 18] = [
     "buyA", "buyB", "sharesA", "sharesB", "best", "bestPnl", "worst", "worstPnl", "path", "flow",
 ];
 
+/// 一天里每个钟点的合计(/api/totals 每一天的 hours: 一个钟点一行, 0 点到 23 点), 顺序即每一行的顺序:
+/// 已结算的轮数、市场成交额(每笔成交只算吃单一侧)、手续费、地址数(每一轮的加起来, 一个地址来了几轮就算几次)、
+/// 成交笔数、Up 赢的轮数、Down 赢的轮数。钟点按看板的时区; 夏令时拨慢的那一小时, 前后两次算在同一个钟点里。
+pub const HOUR_FIELDS: [&str; 7] = ["rounds", "volume", "fees", "accounts", "events", "up", "down"];
+
 /// 排行榜的一行: 地址 + 合计 + 最后一次成交所在轮次的开始时间
 pub fn row_fields() -> Vec<&'static str> {
     let mut fields = vec!["address"];

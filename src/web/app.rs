@@ -22,8 +22,8 @@ use super::remarks::Remarks;
 use super::versus::Versus;
 use super::watch::Watchlist;
 use super::{
-    locked, record_fields, release_memory, row_fields, Fail, Log, Out, SharedApi, Signal, APP_VERSION, BIG_FILL, BOOK_FIRST_WAIT, ROUND_FIELDS,
-    TIDY_EVERY,
+    locked, record_fields, release_memory, row_fields, Fail, Log, Out, SharedApi, Signal, APP_VERSION, BIG_FILL, BOOK_FIRST_WAIT, HOUR_FIELDS,
+    ROUND_FIELDS, TIDY_EVERY,
 };
 
 /// 搭一个看板要用到的东西。
@@ -209,6 +209,7 @@ impl App {
     }
 
     /// 到 `end` 为止 `count` 天, 每天全体地址的合计(看板上"平台每天净收的手续费"用), 从早到晚。
+    /// 每一天还带着每个钟点的合计(`hours`, 各列见回答里的 `hourFields`): 轮次复盘页看近几天的"每小时成交额"用。
     ///
     /// 没算过的日子要现算(一天零点几秒, 看板刚启动时 30 天都没算过): 从最近的一天往前算, 一次请求最多算 `wait` 秒
     /// (至少算完一天), 剩下的日子标上 `"pending": true`, 页面过一会儿再来要。`pending` 是还差几天。
@@ -247,7 +248,7 @@ impl App {
             (self.log)(&format!("[注意] 有 {} 天的合计算不出来, 比如 {day}: {detail}", broken.len()));
         }
         days.reverse();
-        Ok(json!({"end": end.to_string(), "days": days, "pending": pending}))
+        Ok(json!({"end": end.to_string(), "days": days, "pending": pending, "hourFields": HOUR_FIELDS}))
     }
 
     /// 让下一次 `status()` 重新算(排上了新的拉取任务以后; 测试里也用)。

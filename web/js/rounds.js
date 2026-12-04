@@ -52,7 +52,20 @@
     var saved = PB.store.get('round-runs', 'longest');
     return RUN_MODES.some(function (mode) { return mode.value === saved; }) ? saved : 'longest';
   }
-  var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns() };
+  // "每小时成交额"看一天还是最近几天(每个钟点平均每天多少, 再加一张日期 × 钟点的热力图)。选了哪种记在浏览器里
+  var HOUR_SPANS = [
+    { value: 1, label: '当天', title: '只看所选的这一天' },
+    { value: 7, label: '近 7 天', title: '最近 7 天里, 每个钟点平均每天的成交额' },
+    { value: 14, label: '近 14 天', title: '最近 14 天里, 每个钟点平均每天的成交额' },
+    { value: 30, label: '近 30 天', title: '最近 30 天里, 每个钟点平均每天的成交额' }
+  ];
+  function savedHourDays() {
+    var saved = Number(PB.store.get('hour-days', 1));
+    return HOUR_SPANS.some(function (option) { return option.value === saved; }) ? saved : 1;
+  }
+  // hour: 下面的轮次表只看哪个钟点(null 是全部); wantHour: 点热力图的一格换到别的日子时, 到了那一天只看哪个钟点
+  var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(),
+    hourDays: savedHourDays(), hour: null, wantHour: null, hourSort: 'hour', hourDir: 'asc', hourOpen: false };
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
 
   function dayStats(day) {
@@ -126,7 +139,7 @@
     map.appendChild(h('span'));
     for (var column = 0; column < perHour; column++) map.appendChild(h('span', { class: 'head' }, ':' + PB.pad(Math.round(column * interval / 60) % 60)));
     map.appendChild(h('span', { class: 'head sum', title: '这一个小时里涨了几轮、跌了几轮' }, '涨 · 跌'));
-    var cells = new Map(), missing = new Set(day.missing || []), waits = [], states = {}, row = null;
+    var cells = new Map(), missing = new Set(day.missing || []), waits = [], states = {}, row = null, labels = [];
     function waiting(start) {
       if (missing.has(start)) return 'gone';
       var now = PB.now();
@@ -153,7 +166,9 @@
       if (index % perHour === 0) {
         endRow();
         row = { up: 0, down: 0, tie: 0, from: start };
-        map.appendChild(h('span', { class: 'hour' }, fmt.clock(start, day.utcOffset).slice(0, 2)));
+        var label = h('span', { class: 'hour' }, fmt.clock(start, day.utcOffset).slice(0, 2));
+        labels.push({ hour: calc.hourOf(start, day.utcOffset), node: label });
+        map.appendChild(label);
       }
       var cell;
       if (round) {
@@ -190,7 +205,9 @@
       cells.forEach(function (cell, start) { cell.classList.toggle('on', on.has(start)); });
       return chosen;
     }
-    return { node: map, cells: cells, states: states, mark: mark, tick: function () { waits.forEach(showWait); } };
+    // 下面的轮次表只看某个钟点时, 地图上那一行的钟点加粗
+    function pickHour(hour) { labels.forEach(function (item) { item.node.classList.toggle('picked', item.hour === hour); }); }
+    return { node: map, cells: cells, states: states, mark: mark, pickHour: pickHour, tick: function () { waits.forEach(showWait); } };
   }
 
   // 地图下面的一行: 标出来的是哪几段(点时间选中那一段的第一轮)
@@ -258,30 +275,271 @@
     PB.charts.flush();
   }
 
-  function drawHours(day) {
-    var D = PB.D, hours = [], perHour = Math.max(1, Math.round(3600 / day.interval));
-    day.rounds.forEach(function (round) {
-      var slot = Math.floor((round[D.start] - day.first) / 3600);
-      var item = hours[slot] || (hours[slot] = { volume: 0, up: 0, down: 0, accounts: 0, rounds: 0, start: day.first + slot * 3600 });
-      item.volume += round[D.volume] || 0;
-      item.accounts += round[D.accounts] || 0;
-      item.rounds++;
-      if (round[D.win] === 0) item.up++; else if (round[D.win] === 1) item.down++;
-    });
-    var items = [];
-    for (var slot = 0; slot < Math.ceil(day.slots / perHour); slot++) {
-      var item = hours[slot] || { volume: 0, up: 0, down: 0, accounts: 0, rounds: 0, start: day.first + slot * 3600 };
-      items.push({
-        label: fmt.clock(item.start, day.utcOffset).slice(0, 2), value: item.volume,
-        head: fmt.clock(item.start, day.utcOffset) + '–' + fmt.clock(item.start + 3600, day.utcOffset),
-        rows: [{ label: '成交额', value: fmt.usd(item.volume) }, { label: '结果', value: 'Up ' + item.up + ' · Down ' + item.down },
-          { label: '平均每轮地址', value: item.rounds ? fmt.int(item.accounts / item.rounds) : '–' }]
-      });
-    }
-    var chart = h('div');
-    PB.charts.bars(chart, { label: '每小时成交额', height: 180, tone: 'fill-accent', yFormat: PB.charts.axisMoney, items: items });
-    return ui.card('每小时成交额', '看这一天什么时候最热闹(USDT)', chart);
+  // =====================================================================
+  // 每小时成交额
+  // =====================================================================
+  function hourSpan(hour) { return PB.pad(hour) + ':00–' + PB.pad((hour + 1) % 24) + ':00'; }
+  // 柱子上、热力图右边的金额: 58.3万、1.02亿
+  function shortMoney(micro) {
+    var usd = micro / PB.MICRO, size = Math.abs(usd);
+    if (size >= 1e8) return fmt.num(usd / 1e8, 2) + '亿';
+    if (size >= 1e4) return fmt.num(usd / 1e4, 1) + '万';
+    return fmt.num(usd, 0);
   }
+  var HEAT_EMPTY = { pending: '还在算', error: '这一天的数据读不出来', absent: '快照里没有这一天', empty: '这一天还没有已结算的轮次' };
+
+  // 一个钟点的提示: 看一天的是这一天的数; 看近几天的是平均每天(只算收齐了的日子), 再加上合计
+  function hourRows(view, sum, multi, perHour) {
+    if (!sum.seen) return [{ label: '这个钟点', value: '还没有已结算的轮次' }];
+    var rows = [];
+    if (multi) {
+      rows.push({ label: '平均每天', value: fmt.usd(sum.value) + ' USDT' });
+      rows.push({ label: '按几天算', value: sum.days ? sum.days + ' 天' + (sum.seen > sum.days ? '(还没结算完的 ' + (sum.seen - sum.days) + ' 天不算)' : '') : '还没有结算完的, 按已结算的算' });
+      rows.push({ label: '合计', value: fmt.usd(sum.volume) });
+    } else {
+      rows.push({ label: '成交额', value: fmt.usd(sum.volume) + ' USDT' });
+      if (sum.partial) rows.push({ label: '已结算', value: sum.rounds + ' / ' + perHour + ' 轮(还没结算完)' });
+      else if (view.total) rows.push({ label: '占这一天', value: fmt.pct(sum.volume / view.total) });
+    }
+    if (view.mean && !sum.partial) rows.push({ label: '比平均', value: fmt.signedPct(sum.value / view.mean - 1, 0) });
+    rows.push({ label: '平均每轮', value: fmt.usd(sum.volume / sum.rounds) });
+    rows.push({ label: '平均每轮地址', value: fmt.int(sum.accounts / sum.rounds) });
+    rows.push({ label: '结果', value: 'Up ' + sum.up + ' · Down ' + sum.down });
+    return rows;
+  }
+
+  // 上面一行: 最热闹的三个钟点、最冷清的一个(点钟点, 下面的表只看那个小时)、平均, 看近几天的再加上日期和合计
+  function hourFacts(view, multi, dates, onPick) {
+    function pick(hour) {
+      var button = h('button', { type: 'button', class: 'link', title: '下面的轮次表只看 ' + hourSpan(hour) }, PB.pad(hour) + ' 点');
+      button.addEventListener('click', function () { onPick(hour, true); });
+      return button;
+    }
+    var box = h('div', { class: 'trend-facts hour-facts' });
+    if (multi) box.appendChild(h('span', null, dates[0] + ' ~ ' + dates[dates.length - 1] + (view.counted < dates.length ? ' · 有数据的 ' + view.counted + ' 天' : '')));
+    if (view.top.length) {
+      box.appendChild(h('span', null, '最热闹 ', view.top.map(function (hour, index) {
+        return [index ? ' · ' : '', pick(hour), ' ', h('b', null, shortMoney(view.hours[hour].value))];
+      })));
+      if (view.ranked > 3) box.appendChild(h('span', null, '最冷清 ', pick(view.low), ' ', h('b', null, shortMoney(view.hours[view.low].value))));
+      box.appendChild(h('span', null, multi ? '每个钟点平均每天 ' : '平均每小时 ', h('b', null, shortMoney(view.mean))));
+    }
+    if (multi && view.counted) box.appendChild(h('span', { title: fmt.usd(view.total) + ' USDT' }, '合计 ', h('b', null, shortMoney(view.total))));
+    if (view.pending) box.appendChild(h('span', null, '还有 ' + view.pending + ' 天在算, 马上就好…'));
+    return box;
+  }
+
+  // 柱子: 高于平均的深紫、低于平均的浅紫, 虚线是平均; 最热闹的三根标上数; 还没结算完的小时画淡一些。点柱子: 下面的表只看那个小时
+  function hourChart(view, multi, perHour, onPick) {
+    var chart = h('div');
+    PB.charts.bars(chart, {
+      label: multi ? '每个钟点平均每天的成交额' : '每小时成交额', height: 200, yFormat: PB.charts.axisMoney,
+      labels: true, labelMin: 34, labelWidth: 26, guide: view.mean,
+      items: view.hours.map(function (sum) {
+        var picked = mapState.hour === sum.hour;
+        return {
+          hour: sum.hour, label: PB.pad(sum.hour), value: sum.value, marked: picked,
+          cls: (view.mean != null && sum.value >= view.mean ? 'fill-vol' : 'fill-vol-soft') + (sum.partial ? ' bar-partial' : ''),
+          text: view.top.indexOf(sum.hour) >= 0 ? shortMoney(sum.value) : null,
+          head: hourSpan(sum.hour) + (picked ? ' · 下面的表正在看' : ''), rows: hourRows(view, sum, multi, perHour)
+        };
+      }),
+      onClick: function (item) { onPick(item.hour); }
+    });
+    return chart;
+  }
+  function chartLegend(view, multi) {
+    var items = [{ cls: 'bg-vol', label: '高于平均' }, { cls: 'bg-vol-soft', label: '低于平均' }];
+    if (view.mean != null) items.push({ cls: 'guide-key', label: (multi ? '每个钟点平均每天的平均 ' : '平均每小时 ') + shortMoney(view.mean) });
+    if (view.hours.some(function (sum) { return sum.partial; })) items.push({ cls: 'bg-vol faded', label: '还没结算完的小时' });
+    if (mapState.hour != null) items.push({ cls: 'bg-mark', label: '下面的表正在看的小时' });
+    var legend = ui.legend(items);
+    legend.classList.add('trend-legend');
+    return legend;
+  }
+
+  // 日期 × 钟点: 一行一天(最近的在上面), 一格一个钟点, 颜色越深成交额越多, 右边是这一天的合计。
+  // 点一格: 换到那一天, 下面的表只看那个小时。整张图只占一个 Tab 位置, 方向键在格子间移动
+  function hourHeat(view, perHour, current, onCell) {
+    var grid = h('div', { class: 'hourmap', role: 'grid', 'aria-label': '每天每个钟点的成交额, 颜色越深越多' });
+    var head = h('div', { class: 'hm-row hm-head', role: 'row' }, h('span', { role: 'columnheader' }));
+    for (var hour = 0; hour < 24; hour++) head.appendChild(h('span', { role: 'columnheader', class: hour % 3 ? 'minor' : null }, PB.pad(hour)));
+    head.appendChild(h('span', { role: 'columnheader', class: 'hm-total' }, '合计'));
+    grid.appendChild(head);
+    var buttons = [], first = null;
+    view.days.slice().reverse().forEach(function (row) {
+      var finished = row.cells.filter(function (cell) { return cell && cell.finished; });
+      var mean = finished.length ? finished.reduce(function (total, cell) { return total + cell.volume; }, 0) / finished.length : null;
+      var weekday = PB.dates.weekday(row.date);
+      var line = h('div', { class: 'hm-row' + (row.marked ? ' marked' : ''), role: 'row' },
+        h('span', { class: 'hm-date', role: 'rowheader', title: row.date + ' ' + weekday + (row.marked ? ' · 正在看' : '') },
+          PB.dates.short(row.date), h('span', { class: 'wd' }, ' ' + weekday)));
+      for (var hour = 0; hour < 24; hour++) {
+        var cell = row.cells[hour] || null, picked = row.marked && current === hour;
+        var node = h('button', {
+          type: 'button', role: 'gridcell', tabindex: '-1',
+          class: 'hm-cell l' + (cell ? calc.heatLevel(cell.volume, view.scale) : 0) + (cell && !cell.finished ? ' partial' : '') + (picked ? ' sel' : ''),
+          'aria-label': row.date + ' ' + hourSpan(hour) + ' ' + (cell ? '成交额 ' + shortMoney(cell.volume) + (cell.finished ? '' : ', 还没结算完') : HEAT_EMPTY[row.state] || '没有已结算的轮次')
+        });
+        (function (date, at, data, node) {
+          PB.hint(node, function () {
+            var rows = data ? [
+              { label: '成交额', value: fmt.usd(data.volume) + ' USDT' },
+              { label: '已结算', value: data.finished ? data.rounds + ' 轮' : data.rounds + ' / ' + perHour + ' 轮(还没结算完)' }
+            ] : [{ label: '这个钟点', value: HEAT_EMPTY[row.state] || '没有已结算的轮次' }];
+            if (data && mean && data.finished) rows.push({ label: '比这一天平均', value: fmt.signedPct(data.volume / mean - 1, 0) });
+            if (data) rows.push({ label: '平均每轮地址', value: fmt.int(data.accounts / data.rounds) }, { label: '结果', value: 'Up ' + data.up + ' · Down ' + data.down });
+            return { head: date + ' ' + PB.dates.weekday(date) + ' ' + hourSpan(at), rows: rows };
+          });
+          node.addEventListener('click', function () { onCell(date, at); });
+        })(row.date, hour, cell, node);
+        if (!first || (picked && !first.picked)) first = { node: node, picked: picked };
+        buttons.push(node);
+        line.appendChild(node);
+      }
+      line.appendChild(h('span', { class: 'hm-total', title: row.cells.length ? fmt.usd(row.total) + ' USDT' : HEAT_EMPTY[row.state] || null },
+        row.cells.length ? shortMoney(row.total) : row.state === 'pending' ? '…' : '–'));
+      grid.appendChild(line);
+    });
+    if (first) first.node.setAttribute('tabindex', '0');
+    grid.addEventListener('keydown', function (event) {
+      var index = buttons.indexOf(document.activeElement), move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -24, ArrowDown: 24 }[event.key];
+      if (index < 0 || move == null) return;
+      event.preventDefault();      // 方向键归热力图: 走到边上就停在那儿, 不会变成"换日期"、也不滚页面
+      var next = index + move;
+      if (next < 0 || next >= buttons.length || (Math.abs(move) === 1 && Math.floor(next / 24) !== Math.floor(index / 24))) return;
+      buttons[index].setAttribute('tabindex', '-1');
+      buttons[next].setAttribute('tabindex', '0');
+      buttons[next].focus();
+    });
+    return grid;
+  }
+  function heatLegend(view) {
+    var steps = [1, 2, 3, 4, 5].map(function (level) { return h('i', { class: 'hm-cell l' + level }); });
+    var range = view.scale ? ' (' + shortMoney(view.scale.low) + ' ~ ' + shortMoney(view.scale.high) + ')' : '';
+    var partial = view.days.some(function (row) { return row.cells.some(function (cell) { return cell && !cell.finished; }); });
+    return h('div', { class: 'legend hm-legend', 'aria-hidden': 'true' },
+      h('span', { class: 'ramp' }, '少', steps, '多' + range),
+      h('span', null, h('i', { class: 'hm-cell l0' }), '没有数据'),
+      partial ? h('span', null, h('i', { class: 'hm-cell l2 partial' }), '还没结算完') : null,
+      h('span', null, '点一格: 换到那一天, 下面的表只看那个小时'));
+  }
+
+  // 逐小时明细: 可以按成交额排, 看哪几个钟点最多(图的另一种看法, 也给读屏用)。点一行: 下面的表只看那个小时
+  function hourTable(view, multi, onPick) {
+    function per(sum, key) { return sum.rounds ? sum[key] / sum.rounds : null; }
+    function versus(sum) { return view.mean && sum.days ? sum.value / view.mean - 1 : null; }
+    var columns = [
+      { key: 'hour', title: '钟点', align: 'left', cls: 'left num', sort: true, value: function (sum) { return sum.hour; }, cell: function (sum) { return hourSpan(sum.hour); } },
+      { key: 'value', title: multi ? '平均每天' : '成交额', sort: true, value: function (sum) { return sum.seen ? sum.value : null; },
+        cell: function (sum) { return sum.seen ? fmt.usd(sum.value) + (sum.partial ? ' (没结算完)' : '') : '–'; } },
+      { key: 'versus', title: '比平均', sort: true, value: versus, cell: function (sum) { return fmt.signedPct(versus(sum), 0); } }
+    ];
+    if (multi) columns.push({ key: 'days', title: '按几天算', sort: true, value: function (sum) { return sum.days; }, cell: function (sum) { return sum.days ? String(sum.days) : '–'; } });
+    columns.push(
+      { key: 'rounds', title: multi ? '轮数(合计)' : '轮数', sort: true, value: function (sum) { return sum.rounds; }, cell: function (sum) { return fmt.int(sum.rounds); } },
+      { key: 'round', title: '平均每轮', sort: true, value: function (sum) { return per(sum, 'volume'); }, cell: function (sum) { return fmt.usd(per(sum, 'volume')); } },
+      { key: 'accounts', title: '平均每轮地址', sort: true, value: function (sum) { return per(sum, 'accounts'); },
+        cell: function (sum) { var value = per(sum, 'accounts'); return value == null ? '–' : fmt.int(value); } },
+      { key: 'result', title: 'Up : Down', cell: function (sum) { return sum.rounds ? sum.up + ' : ' + sum.down : '–'; } });
+    var column = columns.filter(function (item) { return item.key === mapState.hourSort; })[0] || columns[0];
+    var sign = mapState.hourDir === 'asc' ? 1 : -1;
+    var rows = view.hours.slice().sort(function (a, b) {
+      var x = column.value(a), y = column.value(b);
+      if (x == null) return y == null ? a.hour - b.hour : 1;
+      if (y == null) return -1;
+      return x === y ? a.hour - b.hour : (x < y ? -sign : sign);
+    });
+    var holder = h('div');
+    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点表头可以按成交额排)'), holder);
+    holder.appendChild(ui.table({
+      columns: columns, rows: rows, sort: { key: column.key, dir: mapState.hourDir },
+      onSort: function (key) {
+        if (mapState.hourSort === key) mapState.hourDir = mapState.hourDir === 'desc' ? 'asc' : 'desc';
+        else { mapState.hourSort = key; mapState.hourDir = key === 'hour' ? 'asc' : 'desc'; }
+        var again = hourTable(view, multi, onPick), at = columns.map(function (item) { return item.key; }).indexOf(key);
+        var focused = details.contains(document.activeElement);
+        details.replaceWith(again);
+        var button = focused ? again.querySelectorAll('thead th')[at].querySelector('button') : null;
+        if (button) button.focus();
+      },
+      onRow: function (sum) { onPick(sum.hour, true); },
+      rowClass: function (sum) { return mapState.hour === sum.hour ? 'is-picked' : ''; }
+    }));
+    details.open = mapState.hourOpen;
+    details.addEventListener('toggle', function () { mapState.hourOpen = details.open; });
+    return details;
+  }
+
+  // 整张卡片。看一天: 用这一天的各轮自己加; 看近几天: 问看板每天的合计(每一天带着 24 个钟点), 画到今天(看的日子比这还早就画到看的那天)。
+  // onPick(hour, only): 下面的表只看这个钟点(再点一次同一个就是看全部; only 是一定只看它); onCell(date, hour): 点了热力图的一格
+  var hourCard = null;     // 页面上现在的那张; 重画以后换成新的, 旧的不再更新
+  function drawHours(day, onPick, onCell) {
+    var perHour = day.interval > 0 ? Math.max(1, Math.floor(3600 / day.interval)) : 12;
+    var body = h('div'), sub = h('span', { class: 'sub' });
+    var card = ui.card('每小时成交额', null, body);
+    var me = { card: card, timer: null, dates: [day.date], multi: false };
+    hourCard = me;
+    var head = card.querySelector('.card-head');
+    head.appendChild(sub);
+    head.appendChild(h('div', { class: 'map-tools' }, h('span', { class: 'muted' }, '看'),
+      ui.seg(HOUR_SPANS, mapState.hourDays, function (value) {
+        mapState.hourDays = Number(value);
+        PB.store.set('hour-days', mapState.hourDays);
+        me.show();
+      }, '看几天')));
+    var FOCUSABLE = 'button, summary, [tabindex]';
+    function render(view, multi, dates) {
+      var active = document.activeElement, spot = active && body.contains(active) ? Array.prototype.indexOf.call(body.querySelectorAll(FOCUSABLE), active) : -1;
+      PB.clear(body);
+      body.appendChild(hourFacts(view, multi, dates, onPick));
+      body.appendChild(hourChart(view, multi, perHour, onPick));
+      body.appendChild(chartLegend(view, multi));
+      if (multi) {
+        body.appendChild(hourHeat(view, perHour, mapState.hour, onCell));
+        body.appendChild(heatLegend(view));
+      }
+      body.appendChild(hourTable(view, multi, onPick));
+      PB.charts.flush();
+      var again = spot >= 0 ? body.querySelectorAll(FOCUSABLE)[spot] : null;
+      if (again) again.focus({ preventScroll: true });
+    }
+    me.show = function () {
+      clearTimeout(me.timer);
+      var count = mapState.hourDays;
+      if (count === 1) {
+        me.multi = false;
+        me.dates = [day.date];
+        sub.textContent = '这一天每个小时的成交额(USDT) · 点柱子, 下面的轮次表只看那个小时';
+        render(calc.hourView([{ date: day.date, state: day.complete ? 'done' : 'partial', complete: day.complete, hours: calc.dayHours(day), marked: true }],
+          calc.HOUR_FIELDS, perHour), false, me.dates);
+        return;
+      }
+      var end = PB.data.trendEnd(day.date, PB.today(), count), dates = PB.dates.list(end, count);
+      me.multi = true;
+      me.dates = dates;
+      sub.textContent = '每个钟点平均每天的成交额(USDT) · 点热力图的一格, 换到那一天那个小时';
+      if (!body.querySelector('.hourmap')) PB.clear(body).appendChild(h('p', { class: 'note trend-wait' }, '正在加载…'));
+      PB.data.totals(end, count).then(function (reply) {
+        if (hourCard !== me || mapState.hourDays !== count) return;
+        render(calc.hourView(calc.hourDays(reply, [day.date]), reply.hourFields || calc.HOUR_FIELDS, perHour), true, dates);
+        // 看板还有几天没算完: 过一会儿再要(换了页面、换了天数就不要了)
+        if (reply.pending) me.timer = setTimeout(function () { if (hourCard === me && card.isConnected && mapState.hourDays === count) me.show(); }, 800);
+      }, function (error) {
+        if (hourCard !== me || mapState.hourDays !== count) return;
+        var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+        retry.addEventListener('click', me.show);
+        PB.clear(body).appendChild(h('p', { class: 'note' }, '取不到每天的合计: ' + (error && error.message ? error.message : String(error)) + ' ', retry));
+      });
+    };
+    me.show();
+    return me;
+  }
+  // 看近几天时, 图里别的日子有了新数据(比如看昨天时今天又结算了一轮): 只把这张卡片重新要一次。正在看的日子变了的话整页会重画
+  PB.on('status', function (changed) {
+    if (!hourCard || !hourCard.multi || !hourCard.card.isConnected) return;
+    if (changed && changed.some(function (date) { return hourCard.dates.indexOf(date) >= 0; })) hourCard.show();
+  });
 
   function drawRoundsTable(holder, day, mine) {
     var D = PB.D, state = mapState;
@@ -316,7 +574,9 @@
     }
     var column = columns.filter(function (item) { return item.key === state.sort; })[0];
     if (!column || !column.value) { state.sort = 'start'; column = columns[0]; }
-    var sign = state.dir === 'asc' ? 1 : -1, rows = day.rounds.slice();
+    var sign = state.dir === 'asc' ? 1 : -1, rows = day.rounds.filter(function (r) {
+      return state.hour == null || calc.hourOf(r[D.start], day.utcOffset) === state.hour;
+    });
     rows.sort(function (a, b) {
       var x = column.value(a), y = column.value(b);
       if (x == null) return y == null ? 0 : 1;
@@ -368,7 +628,13 @@
         mine = new Map();
         data.records.forEach(function (record) { var item = calc.join(record, day); mine.set(item.start, item); mineTotal += item.pnl; });
       }
-      if (mapState.date !== day.date) { mapState.date = day.date; mapState.selected = null; mapState.page = 1; }
+      // 换了日子: 下面的轮次表看全部; 是点热力图的一格换过来的, 只看那个小时
+      if (mapState.date !== day.date) {
+        var want = mapState.wantHour;
+        mapState.date = day.date; mapState.selected = null; mapState.page = 1;
+        mapState.hour = want && want.date === day.date ? want.hour : null;
+        mapState.wantHour = null;
+      }
       if (mapState.selected == null || !day.roundIndex.has(mapState.selected)) {
         mapState.selected = day.rounds.length ? day.rounds[day.rounds.length - 1][D.start] : null;
       }
@@ -444,12 +710,51 @@
       mapCard.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, h('span', { class: 'muted' }, '标出连续'), picker));
       box.appendChild(h('div', { class: 'cols-2' }, mapCard, panel));
       drawSelected(panel, day, mapState.selected, mine);
-      box.appendChild(drawHours(day));
 
-      var holder = h('div');
-      box.appendChild(h('section', { class: 'card flush' },
-        h('div', { class: 'toolbar' }, h('h2', { style: { 'font-size': '14px' } }, '全部轮次'), h('span', { class: 'muted' }, '共 ' + fmt.int(day.rounds.length) + ' 轮, 点一行看那一轮')),
-        holder));
+      var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), tableCard = h('section', { class: 'card flush' }, tableHead, holder);
+      // 表头一行: 只看某个钟点时写明是哪个小时、几轮, 给一个"看全部"
+      function drawTableHead() {
+        PB.clear(tableHead).appendChild(h('h2', { style: { 'font-size': '14px' } }, '全部轮次'));
+        if (mapState.hour == null) {
+          tableHead.appendChild(h('span', { class: 'muted' }, '共 ' + fmt.int(day.rounds.length) + ' 轮, 点一行看那一轮'));
+          return;
+        }
+        var count = day.rounds.filter(function (round) { return calc.hourOf(round[D.start], day.utcOffset) === mapState.hour; }).length;
+        var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(day.rounds.length) + ' 轮');
+        all.addEventListener('click', function () {
+          pickHour(mapState.hour);
+          var title = tableHead.querySelector('h2');
+          title.setAttribute('tabindex', '-1');
+          title.focus({ preventScroll: true });
+        });
+        tableHead.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + hourSpan(mapState.hour) + ' · ' + count + ' 轮'));
+        tableHead.appendChild(all);
+      }
+      // 只看某个钟点(再点一次同一个是看全部; only: 一定只看它): 表、表头、柱子的底色、地图上那一行的钟点跟着变;
+      // 表在屏幕下面看不到的话, 滚过去
+      function pickHour(hour, only) {
+        mapState.hour = mapState.hour === hour && !only ? null : hour;
+        mapState.page = 1;
+        map.pickHour(mapState.hour);
+        drawTableHead();
+        drawRoundsTable(holder, day, mine);
+        hours.show();
+        if (mapState.hour != null && tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
+          var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          tableCard.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+        }
+      }
+      // 点了热力图的一格: 就是这一天的, 只看那个小时; 别的日子, 换过去再只看那个小时
+      function pickCell(date, hour) {
+        if (date === day.date) { pickHour(hour, true); return; }
+        mapState.wantHour = { date: date, hour: hour };
+        PB.setSpan({ end: date });
+      }
+      var hours = drawHours(day, pickHour, pickCell);
+      box.appendChild(hours.card);
+      box.appendChild(tableCard);
+      map.pickHour(mapState.hour);
+      drawTableHead();
       drawRoundsTable(holder, day, mine);
     }
   };

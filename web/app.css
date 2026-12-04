@@ -21,6 +21,13 @@
   --red-text: #c62f30;
   --neutral: #9a9a9a;
   --accent: #257de0;
+  --vol: #6a4ce2;           /* 成交额(和涨跌无关, 不用蓝橙): 紫; 低于平均的浅一些 */
+  --vol-soft: #aaa4ff;
+  --heat-1: #aaa4ff;        /* 热力图: 同一个紫, 由浅到深 5 级 */
+  --heat-2: #8e7ffe;
+  --heat-3: #7561e3;
+  --heat-4: #5d44c4;
+  --heat-5: #4625a6;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.06);
   --gain: var(--green);
   --loss: var(--red);
@@ -47,6 +54,13 @@
     --red-text: #f0706f;
     --neutral: #6f6f6f;
     --accent: #338ced;
+    --vol: #9887ef;
+    --vol-soft: #5f4dbe;
+    --heat-1: #523dad;
+    --heat-2: #6c5cce;
+    --heat-3: #887bf1;
+    --heat-4: #a7a0ff;
+    --heat-5: #c9c7fe;
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
   }
 }
@@ -69,6 +83,13 @@
   --red-text: #f0706f;
   --neutral: #6f6f6f;
   --accent: #338ced;
+  --vol: #9887ef;
+  --vol-soft: #5f4dbe;
+  --heat-1: #523dad;
+  --heat-2: #6c5cce;
+  --heat-3: #887bf1;
+  --heat-4: #a7a0ff;
+  --heat-5: #c9c7fe;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
 }
 /* 红盈绿亏(国内行情软件的习惯) */
@@ -520,6 +541,37 @@ details.help { color: var(--text-2); font-size: 13px; }
 .legend.trend-legend { margin-top: 6px; }
 details.trend-table { margin-top: 12px; }
 details.trend-table .table-wrap { margin-top: 8px; max-height: 360px; overflow: auto; }
+/* 每小时成交额: 用紫色(这个页面上蓝、橙是 Up / Down)。高于平均的深、低于平均的浅, 虚线是平均 */
+.fill-vol { fill: var(--vol); } .fill-vol-soft { fill: var(--vol-soft); }
+.bg-vol { background: var(--vol); } .bg-vol-soft { background: var(--vol-soft); }
+.chart .guide { stroke: var(--text-2); stroke-width: 1.5; stroke-dasharray: 4 3; pointer-events: none; }
+.legend i.guide-key { width: 16px; height: 0; border-radius: 0; border-top: 2px dashed var(--text-2); background: none; }
+.hour-facts .link { font-weight: 650; font-variant-numeric: tabular-nums; }
+.tbl tbody tr.is-picked td { background: color-mix(in srgb, var(--vol) 12%, var(--surface)); }
+.tbl tbody tr.is-picked td:first-child { box-shadow: inset 2px 0 0 var(--vol); }
+.chip.hour-pick { background: color-mix(in srgb, var(--vol) 16%, var(--surface)); color: var(--text); font-variant-numeric: tabular-nums; }
+.daymap .hour.picked { color: var(--vol); font-weight: 700; }
+/* 日期 × 钟点的热力图: 一行一天(最近的在上面), 一格一个钟点, 越深成交额越多(分 5 档); 右边是这一天的合计 */
+.hourmap { display: grid; gap: 2px; margin-top: 16px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.hourmap .hm-row { display: grid; grid-template-columns: 66px repeat(24, minmax(0, 1fr)) 52px; gap: 2px; align-items: center; }
+.hourmap .hm-head span { text-align: center; }
+.hourmap .hm-date { white-space: nowrap; overflow: hidden; }
+.hourmap .hm-total { text-align: right; white-space: nowrap; }
+.hourmap .hm-row.marked .hm-date, .hourmap .hm-row.marked .hm-total { color: var(--text); font-weight: 650; }
+.hm-cell { display: block; height: 16px; min-width: 0; border: 0; padding: 0; border-radius: 2px; cursor: pointer; }
+.hm-cell.l0 { background: none; box-shadow: inset 0 0 0 1px var(--grid); }
+.hm-cell.l1 { background-color: var(--heat-1); } .hm-cell.l2 { background-color: var(--heat-2); } .hm-cell.l3 { background-color: var(--heat-3); }
+.hm-cell.l4 { background-color: var(--heat-4); } .hm-cell.l5 { background-color: var(--heat-5); }
+/* 还没结算完的格子: 斜纹(数还会变, 颜色可能偏浅) */
+.hm-cell.partial { background-image: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in srgb, var(--surface) 60%, transparent) 3px 5px); }
+.hm-cell:not(.l0):hover { filter: brightness(1.12); }
+.hm-cell.sel { outline: 2px solid var(--text); outline-offset: 1px; }
+.hm-cell:focus-visible { outline-offset: 1px; }
+.legend.hm-legend { margin-top: 8px; }
+.legend.hm-legend .ramp { gap: 2px; }
+.legend.hm-legend .ramp i:first-of-type { margin-left: 4px; }
+.legend.hm-legend .ramp i:last-of-type { margin-right: 4px; }
+.legend i.hm-cell { width: 12px; height: 12px; cursor: default; }
 details.help summary { cursor: pointer; color: var(--text); font-weight: 600; }
 details.help dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 10px 0 0; }
 details.help dt { color: var(--text); white-space: nowrap; }
@@ -620,6 +672,12 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
   .daymap .sum { font-size: 10px; gap: 2px; }
   .daymap .sum i { width: 5px; height: 5px; margin-left: 3px; }
   .daymap .cell .run-len { left: 1px; min-width: 12px; padding: 0 2px; }
+  /* 热力图: 不写星期、不要合计那一栏, 钟点只写 0、3、6…… */
+  .hourmap .hm-row { grid-template-columns: 38px repeat(24, minmax(0, 1fr)); gap: 1px; }
+  .hourmap .hm-total, .hourmap .wd { display: none; }
+  .hourmap .hm-head .minor { visibility: hidden; }
+  .hourmap .hm-head span { font-size: 9px; }
+  .hm-cell { height: 13px; border-radius: 1px; }
 }
 @media print {
   .topbar, .rangebar, .toolbar, .pager, .toasts { display: none !important; }

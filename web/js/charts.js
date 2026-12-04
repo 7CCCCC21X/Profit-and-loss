@@ -211,7 +211,8 @@
 
   // ---------- 柱状(以 0 为基线, 正的朝上负的朝下) ----------
   // options: { items: [{ label, value, cls, head, rows, marked }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
-  //            xLabels: 'all' | 'sparse' | 'none', labelEnd: true 横轴标签隔几个标一个时从最后一根数起, onClick(item) }
+  //            labelMin: 柱位窄于这么多像素就不标数值, xLabels: 'all' | 'sparse' | 'none', labelWidth: 横轴一个标签至少占几像素(默认 64),
+  //            labelEnd: true 横轴标签隔几个标一个时从最后一根数起, guide: 在这个数的高度画一条虚线(比如平均), onClick(item) }
   // marked 的柱位垫一块浅底色(比如"正在看的日子")
   function barPath(x, y0, y1, width) {
     var radius = Math.min(4, width / 2, Math.abs(y1 - y0)), up = y1 < y0, r = up ? -radius : radius;
@@ -227,6 +228,7 @@
       root.appendChild(svg);
       if (!items.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有数据')); return; }
       var values = items.map(function (item) { return item.value; });
+      if (options.guide != null) values.push(options.guide);
       var domain = padRange(Math.min.apply(null, values), Math.max.apply(null, values), true);
       var yTicks = ticks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
       domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
@@ -242,7 +244,7 @@
         if (value !== 0) svg.appendChild(s('line', { class: 'gridline', x1: left, x2: width - right, y1: y, y2: y }));
         if (left > 0) svg.appendChild(s('text', { x: left - 8, y: y + 4, 'text-anchor': 'end' }, yFormat(value)));
       });
-      var every = options.xLabels === 'all' ? 1 : Math.max(1, Math.ceil(items.length / Math.max(1, Math.floor(plotW / 64))));
+      var every = options.xLabels === 'all' ? 1 : Math.max(1, Math.ceil(items.length / Math.max(1, Math.floor(plotW / (options.labelWidth || 64)))));
       items.forEach(function (item, index) {
         var x = left + band * index + (band - barW) / 2, y = py(item.value);
         var cls = item.cls || (options.tone === 'sign' || !options.tone ? (item.value >= 0 ? 'fill-gain' : 'fill-loss') : options.tone);
@@ -251,7 +253,7 @@
           bar = s('path', { class: cls, d: barPath(+x.toFixed(2), zero, +y.toFixed(2), +barW.toFixed(2)) });
           svg.appendChild(bar);
         }
-        if (options.labels && item.text) {
+        if (options.labels && item.text && band >= (options.labelMin || 0)) {
           svg.appendChild(s('text', { class: 'label-strong', x: x + barW / 2, y: (item.value >= 0 ? y - 5 : y + 13), 'text-anchor': 'middle' }, item.text));
         }
         if (options.xLabels !== 'none' && item.label && (options.labelEnd ? items.length - 1 - index : index) % every === 0) {
@@ -277,6 +279,10 @@
         svg.appendChild(hit);
       });
       svg.appendChild(s('line', { class: 'axisline', x1: left, x2: width - right, y1: zero, y2: zero }));
+      if (options.guide != null) {
+        var guide = Math.round(py(options.guide)) + 0.5;
+        svg.appendChild(s('line', { class: 'guide', x1: left, x2: width - right, y1: guide, y2: guide }));
+      }
     });
   };
 

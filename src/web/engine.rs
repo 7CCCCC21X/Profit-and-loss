@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use jiff::civil::Date;
-use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{Deserializer, Error as _, IgnoredAny, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -17,7 +17,7 @@ use crate::py::{self, dumps, dumps_into, Json};
 use crate::rank::day_slots;
 use crate::rounds::{add_record, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
-use super::{gunzip, gzip, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, ROUND_FIELDS, SMART_COUNT};
+use super::{gunzip, gzip, locked, micros_of, row_fields, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, ROUND_FIELDS, SMART_COUNT};
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
 pub type Stamp = (i64, String, i64);
@@ -280,7 +280,81 @@ impl<'de> Deserialize<'de> for SumRows {
     }
 }
 
-/// 一天的汇总里, 算合计要用的: 轮数、排行榜加起来的几项。
+/// ROUND_FIELDS 里某一项的位置。编译时就查好: 那边改了名字, 这里编译不过。
+const fn round_field(name: &str) -> usize {
+    let want = name.as_bytes();
+    let mut index = 0;
+    while index < ROUND_FIELDS.len() {
+        let have = ROUND_FIELDS[index].as_bytes();
+        let mut at = 0;
+        while at < have.len() && at < want.len() && have[at] == want[at] {
+            at += 1;
+        }
+        if at == have.len() && at == want.len() {
+            return index;
+        }
+        index += 1;
+    }
+    panic!("ROUND_FIELDS 里没有这一项");
+}
+
+/// 算每个钟点的合计, 要读一轮里的这几格: 开始时间、结果、成交额、手续费、地址数、成交笔数。
+const HOUR_SOURCES: [usize; 6] =
+    [round_field("start"), round_field("win"), round_field("volume"), round_field("fees"), round_field("accounts"), round_field("events")];
+
+/// 一轮(ROUND_FIELDS 那一行)里只取 HOUR_SOURCES 那几格, 别的格子跳过不读。没有数(null)的当 0, 结果没有的是 None。
+struct SumRound {
+    start: i64,
+    win: Option<i64>,
+    volume: i64,
+    fees: i64,
+    accounts: i64,
+    events: i64,
+}
+
+impl<'de> Deserialize<'de> for SumRound {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Cells;
+        impl<'de> Visitor<'de> for Cells {
+            type Value = SumRound;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("一轮的概况")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<SumRound, A::Error> {
+                let mut found = [None; HOUR_SOURCES.len()];
+                let mut index = 0;
+                loop {
+                    match HOUR_SOURCES.iter().position(|column| index == *column) {
+                        Some(slot) => match cells.next_element::<Option<i64>>()? {
+                            Some(value) => found[slot] = value,
+                            None => break,
+                        },
+                        None => {
+                            if cells.next_element::<IgnoredAny>()?.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+                let [start, win, volume, fees, accounts, events] = found;
+                Ok(SumRound {
+                    start: start.ok_or_else(|| A::Error::custom("一轮的概况里没有开始时间"))?,
+                    win,
+                    volume: volume.unwrap_or(0),
+                    fees: fees.unwrap_or(0),
+                    accounts: accounts.unwrap_or(0),
+                    events: events.unwrap_or(0),
+                })
+            }
+        }
+        deserializer.deserialize_seq(Cells)
+    }
+}
+
+/// 一天的汇总里, 算合计要用的: 轮数、排行榜加起来的几项、每一轮的概况(按钟点加)。
 #[derive(Deserialize)]
 struct SumDay {
     slots: i64,
@@ -289,7 +363,26 @@ struct SumDay {
     missing: Vec<IgnoredAny>,
     complete: bool,
     #[serde(default)]
+    rounds: Vec<SumRound>,
+    #[serde(default)]
     rows: SumRows,
+}
+
+/// 每个钟点(0 ~ 23 点)的合计, 一个钟点一行, 各列见 HOUR_FIELDS。
+pub type HourSums = [i64; HOUR_FIELDS.len()];
+
+/// 把一天的各轮按开始时间是几点(看板的时区)加到 24 个钟点里。
+fn hour_sums(rounds: &[SumRound], zone: &Zone) -> Vec<HourSums> {
+    let mut hours: Vec<HourSums> = vec![[0; HOUR_FIELDS.len()]; 24];
+    for round in rounds {
+        let hour = zone.hour_of(round.start.saturating_mul(1_000_000)).clamp(0, 23) as usize;
+        let cell = &mut hours[hour];
+        let won = [i64::from(round.win == Some(0)), i64::from(round.win == Some(1))];
+        for (sum, value) in cell.iter_mut().zip([1, round.volume, round.fees, round.accounts, round.events, won[0], won[1]]) {
+            *sum = sum.saturating_add(value);
+        }
+    }
+    hours
 }
 
 /// 一天里全体地址的合计, 就是把这一天排行榜的每一行加起来(和页面上"当天概况"那几张卡片用的同一份数)。
@@ -312,11 +405,13 @@ pub struct DayTotals {
     pub volume: i64,
     /// 其中以挂单方式成交的部分: 市场成交额(每笔成交只算吃单一侧) = volume - maker
     pub maker: i64,
+    /// 每个钟点(0 ~ 23 点)的合计; 一轮都还没结算的日子是空的
+    pub hours: Vec<HourSums>,
 }
 
 impl DayTotals {
-    /// 从一天的汇总(day_payload 给的那份压缩数据)加出来。
-    fn from_payload(signature: &str, payload: &[u8]) -> Out<DayTotals> {
+    /// 从一天的汇总(day_payload 给的那份压缩数据)加出来。钟点按 `zone` 算。
+    fn from_payload(signature: &str, payload: &[u8], zone: &Zone) -> Out<DayTotals> {
         let raw = gunzip(payload).map_err(Fail::internal)?;
         let day: SumDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let [pnl, maker, fees, rebates, buy_a, sell_a, buy_b, sell_b] = day.rows.sums;
@@ -332,6 +427,7 @@ impl DayTotals {
             rebates,
             volume: buy_a.saturating_add(sell_a).saturating_add(buy_b).saturating_add(sell_b),
             maker,
+            hours: hour_sums(&day.rounds, zone),
         })
     }
 
@@ -359,6 +455,7 @@ impl DayTotals {
             "rebates": self.rebates,
             "volume": self.volume,
             "maker": self.maker,
+            "hours": self.hours,
         })
     }
 }
@@ -674,7 +771,7 @@ impl Engine {
             return Ok(None);
         }
         let (signature, payload) = self.day_payload(day)?;
-        let totals = DayTotals::from_payload(&signature, &payload)?;
+        let totals = DayTotals::from_payload(&signature, &payload, &self.zone)?;
         let mut cache = locked(&self.totals_cache);
         if cache.len() > 400 {
             cache.clear();
