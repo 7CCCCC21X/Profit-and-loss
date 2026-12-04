@@ -3,10 +3,29 @@
   'use strict';
   var PB = window.PB;
 
+  // 看板服务说"需要登录"(登录过期了, 或者在别的标签页里退出了登录): 刷新页面 —— 没登录时服务给出来的就是登录页,
+  // 登录后回到现在看的这一页。一个页面只刷新一次; 十秒内刚刷新过也不再刷新, 免得万一哪里不对时刷个没完。
+  var leaving = false;
+  PB.loggedOut = function () {
+    if (leaving) return true;
+    var now = Date.now(), last = 0;
+    try { last = +window.sessionStorage.getItem('predict-board.relogin') || 0; } catch (error) { last = 0; }
+    if (now - last < 10000) return false;
+    try { window.sessionStorage.setItem('predict-board.relogin', String(now)); } catch (error) { /* 记不下来就算了 */ }
+    leaving = true;
+    window.location.reload();
+    return true;
+  };
+  function needLogin(response) {
+    if (response.status !== 401) return;
+    throw new Error(PB.loggedOut() ? '登录已经失效, 正在回到登录页…' : '登录已经失效, 请刷新页面重新登录');
+  }
+
   // ---------- 数据来源 ----------
   function httpSource() {
     function request(path, options) {
       return fetch(path, options).then(function (response) {
+        needLogin(response);
         return response.json().catch(function () { return null; }).then(function (data) {
           if (!response.ok) throw new Error((data && data.error) || '请求失败(' + response.status + ')');
           return data;
@@ -45,9 +64,12 @@
       },
       lookupFlags: function (list) { return post('/api/flags', { addresses: list }); },
       saveFlags: function (results, source) { return post('/api/flags', { results: results, source: source }); },
+      // 退出登录(设了访问密码才有): 让这个浏览器不再带着登录的 Cookie
+      logout: function () { return post('/api/logout', {}); },
       // 在 predict.fun 页面上手动查"是不是 API 用户"用的那段代码(原文; 引导里把待查的地址填进去再给用户复制)
       checkScript: function () {
         return fetch('/tools/api-check.js', { cache: 'no-cache' }).then(function (response) {
+          needLogin(response);
           if (!response.ok) throw new Error('取不到查询代码(' + response.status + ')');
           return response.text();
         }, function () { throw new Error('连不上看板服务, 它还在运行吗?'); });

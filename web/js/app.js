@@ -324,6 +324,19 @@
         h('a', { class: 'btn', href: '/api/snapshot?end=' + current.end + '&days=' + Math.min(current.days, 14), download: '' }, '导出离线快照'),
         h('span', { class: 'note' }, '当前日期范围, 单个网页文件')));
     }
+    if (PB.meta.login) {      // 设了访问密码才有
+      panel.appendChild(h('h3', null, '登录'));
+      var leaveButton = h('button', { class: 'btn small', type: 'button', title: '让这个浏览器不再记着登录; 下次打开要重新输入访问密码' }, '退出登录');
+      leaveButton.addEventListener('click', function () {
+        leaveButton.disabled = true;
+        // 退出之后刷新一下: 没登录时, 看板服务给出来的就是登录页
+        PB.source.logout().then(function () { window.location.reload(); }, function (error) {
+          leaveButton.disabled = false;
+          PB.toast('没能退出登录: ' + error.message, 'bad');
+        });
+      });
+      panel.appendChild(h('div', { class: 'row' }, leaveButton, h('span', { class: 'note' }, '登录一次, 这个浏览器记住 30 天')));
+    }
     panel.appendChild(h('p', { class: 'note', style: { margin: '10px 4px 2px' } },
       '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · v' + PB.meta.version));
   }

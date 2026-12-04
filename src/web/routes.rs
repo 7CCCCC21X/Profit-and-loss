@@ -7,7 +7,7 @@ use crate::clock::shift_date;
 use crate::py::{self, dumps, Json};
 
 use super::assets::{content_type, HTML_TYPE, JSON_TYPE};
-use super::http::{split_target, Body, Exchange, Reply, Site, LOGIN_CHALLENGE};
+use super::http::{expired_cookie, over_https, split_target, unquote, Body, Exchange, Login, Reply, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
 use super::{clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS};
 
@@ -27,10 +27,8 @@ pub fn respond(site: &Site, exchange: &mut Exchange) -> Option<Reply> {
         Ok(reply) => reply,
         Err(Fail::Bad(message)) => failure(400, &message),
         Err(Fail::Forbidden(message)) => failure(403, &message),
-        Err(Fail::Unauthorized(message)) => {
-            let body = dumps(&json!({"error": message}), Json::SPACED).into_bytes();
-            Reply { extra: vec![("WWW-Authenticate", LOGIN_CHALLENGE.to_string())], ..Reply::new(401, body, JSON_TYPE) }
-        }
+        // 没登录: 不带 WWW-Authenticate —— 带了的话浏览器会弹它自己的登录框(还要填用户名); 登录用的是看板自己的登录页
+        Err(Fail::Unauthorized(message)) => failure(401, &message),
         Err(Fail::NotFound(message)) => failure(404, &message),
         Err(Fail::Api(err)) => failure(502, &format!("接口错误: {err}")),
         Err(Fail::Gone) => return None,
@@ -45,9 +43,24 @@ pub fn respond(site: &Site, exchange: &mut Exchange) -> Option<Reply> {
 fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
     let request = exchange.request;
     site.gate.check_host(request)?;
-    site.gate.check_login(request)?;
     let (path, query) = split_target(&request.target);
     let posting = request.method == "POST";
+    if site.gate.locked() {
+        // 设了访问密码: 登录页和它用的两个文件谁都能取, 交密码的地方谁都能交; 别的一律要先登录
+        match (posting, path.as_str()) {
+            (true, "/login") => return login(site, exchange),
+            // 这个地址只用来交表单; 有人直接打开它, 就送回首页(没登录的话, 首页出来的就是登录页)
+            (false, "/login") => return Ok(redirect("/")),
+            _ => {}
+        }
+        if !site.gate.logged_in(request, site.app.engine.now() as i64) {
+            return match (posting, path.as_str()) {
+                (false, "/" | "/index.html") => login_page(site, given(&query, "login")),
+                (false, "/login.css" | "/login.js") => serve_static(site, &path),
+                _ => Err(Fail::Unauthorized("需要登录".into())),
+            };
+        }
+    }
     if let Some(name) = path.strip_prefix("/api/") {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return Err(Fail::not_found("没有这个接口"));
@@ -58,6 +71,67 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
         return Err(Fail::not_found("没有这个接口"));
     }
     serve_static(site, &path)
+}
+
+/// 登录页里放"上一次为什么没登录成"的地方。
+pub const LOGIN_MESSAGE_SLOT: &str = "<!--message-->";
+
+/// 让浏览器改去看板里的另一个地址。交完表单之后用: 这样刷新页面不会把表单再交一遍。
+fn redirect(target: &'static str) -> Reply {
+    Reply { extra: vec![("Location", target.to_string())], ..Reply::new(303, Vec::new(), "text/plain; charset=utf-8") }
+}
+
+/// 登录页: 只有一个密码框。`why`: 上一次没登录成的原因(交完表单被送回 `/?login=wrong` 这样的地址)。
+fn login_page(site: &Site, why: &str) -> Out<Reply> {
+    let message = match why {
+        "wrong" => "密码不对, 再输一次。",
+        "busy" => "密码输错的次数太多了, 请过一分钟再试。",
+        _ => "",
+    };
+    let page = site.app.assets.read("login.html")?.replace(LOGIN_MESSAGE_SLOT, message);
+    // 这一页要能把表单交回看板(平常的页面不许交表单); 交的时候让浏览器照实说来源 —— 来源是 https 的, 登录的 Cookie 就标上"只走 HTTPS"
+    let extra = vec![("Content-Security-Policy", LOGIN_CSP.to_string()), ("Referrer-Policy", "same-origin".to_string())];
+    Ok(Reply { extra, ..Reply::new(200, page.into_bytes(), HTML_TYPE) })
+}
+
+/// 登录: 登录页把密码放在表单里交上来(`password=…`)。密码对了就发一个 Cookie。
+/// 不管成没成, 都让浏览器回首页 —— 没成的话首页出来的还是登录页, 上面带着一句为什么。
+///
+/// 登录不看请求的来源(Origin), 和别的 POST 不一样: 登录凭的是密码 —— 别的网站就算替人交了这个表单, 也得先知道密码,
+/// 而知道密码的人本来就能登录。看了反而坏事: 前面的反向代理改写了 Host 时, 人会被挡在登录页外面, 连看板都打不开。
+fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
+    let request = exchange.request;
+    let content_type = request.header("content-type").split(';').next().map(py::strip).unwrap_or_default().to_lowercase();
+    if content_type != "application/x-www-form-urlencoded" {
+        return Err(Fail::bad("登录要用登录页上的表单"));
+    }
+    let raw = exchange.read_sized(MAX_LOGIN_BODY)?;
+    let form = String::from_utf8_lossy(&raw);
+    let password = form
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == "password")
+        .map(|(_, value)| unquote(&value.replace('+', " ")))
+        .unwrap_or_default();
+    Ok(match site.gate.try_password(&password) {
+        Login::Granted => {
+            let mut reply = redirect("/");
+            if let Some(cookie) = site.gate.session_cookie(site.app.engine.now() as i64, over_https(request)) {
+                reply.extra.push(("Set-Cookie", cookie));
+            }
+            reply
+        }
+        Login::Wrong => redirect("/?login=wrong"),
+        Login::Busy { first } => {
+            if first {
+                (site.app.log)(&format!(
+                    "[注意] 访问密码在 {:.0} 秒里被输错了 {} 次, 先不接受登录, 过一会儿自动恢复(已经登录的不受影响)",
+                    site.gate.login_window, site.gate.login_tries
+                ));
+            }
+            redirect("/?login=busy")
+        }
+    })
 }
 
 /// `/js/app.js`、`/index.html` 这样的路径: 最多一层目录, 只有字母、数字、下划线、连字符和点, 扩展名是页面用得到的那几种。
@@ -106,7 +180,11 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
     let engine = &app.engine;
     let data = match name {
-        "meta" => app.meta(),
+        "meta" => {
+            let mut meta = app.meta();
+            meta["login"] = json!(site.gate.locked()); // 设了访问密码: 页面上给一个"退出登录"
+            meta
+        }
         "status" => return Ok(json_reply(&*app.status()?)),
         "day" => {
             let day = parse_iso_day(given(query, "date"))?;
@@ -175,10 +253,15 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
     let app = &site.app;
-    if !matches!(name, "names" | "watchlist" | "sync" | "flags") {
+    if !matches!(name, "names" | "watchlist" | "sync" | "flags") && !(name == "logout" && site.gate.locked()) {
         return Err(Fail::not_found("没有这个接口"));
     }
     let body = exchange.read_json(&site.gate)?;
+    if name == "logout" {
+        // 退出登录: 让这个浏览器把 Cookie 删掉
+        let cookie = expired_cookie(over_https(exchange.request));
+        return Ok(Reply { extra: vec![("Set-Cookie", cookie)], ..json_reply(&json!({"ok": true})) });
+    }
     let field = |key: &str| body.as_object().and_then(|fields| fields.get(key)).unwrap_or(&Value::Null);
     let data = match name {
         "names" => {

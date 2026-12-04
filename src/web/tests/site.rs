@@ -53,6 +53,16 @@ impl Reply {
         serde_json::from_slice(&self.body).unwrap_or_else(|err| panic!("应答体不是 JSON({err}): {}", self.excerpt()))
     }
 
+    /// 某个应答头的所有值, 按收到的先后。
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str()).collect()
+    }
+
+    /// 应答让浏览器记下的 Cookie, 写成之后请求里带回来的样子(`名字=值`); 没让记就是 `None`。
+    pub fn cookie(&self) -> Option<String> {
+        self.header("Set-Cookie").map(|set| set.split(';').next().unwrap_or_default().to_string())
+    }
+
     /// 应答体开头的一小段(断言不成立时拿来看)。
     fn excerpt(&self) -> String {
         String::from_utf8_lossy(&self.body[..self.body.len().min(200)]).into_owned()
@@ -251,11 +261,13 @@ pub struct Listen<'a> {
     pub password: Option<&'a str>,
     /// 密码不对时等多久再回答。测试里默认不等; `None` 表示不改, 用服务自己定的。
     pub login_delay: Option<f64>,
+    /// 多少秒之内最多可以输错几次: (次数, 秒数)。`None` 表示不改, 用服务自己定的。
+    pub login_limit: Option<(usize, f64)>,
 }
 
 impl Default for Listen<'_> {
     fn default() -> Self {
-        Listen { exposed: false, public_urls: &[], password: None, login_delay: Some(0.0) }
+        Listen { exposed: false, public_urls: &[], password: None, login_delay: Some(0.0), login_limit: None }
     }
 }
 
@@ -285,6 +297,9 @@ impl Door {
         if let Some(delay) = listen.login_delay {
             gate.login_delay = delay;
         }
+        if let Some((tries, window)) = listen.login_limit {
+            (gate.login_tries, gate.login_window) = (tries, window);
+        }
         let (site, stop) = (server.site.clone(), server.stopper());
         let (alive, done) = mpsc::channel::<()>();
         let thread = crate::web::spawn("test-accept", move || {
@@ -307,6 +322,19 @@ impl Door {
     /// 页面发的那种 POST: 请求体是 JSON, Content-Type 是 application/json。
     pub fn post(&self, path: &str, body: &Value) -> Ask {
         self.ask("POST", path).header("Content-Type", "application/json").json(body)
+    }
+
+    /// 登录页交上来的那种 POST: 一个表单, 里面只有密码(照浏览器的办法编码: 空格写成 +, 别的符号和汉字写成 %XX)。
+    pub fn login(&self, password: &str) -> Ask {
+        let mut form = String::from("password=");
+        for byte in password.bytes() {
+            match byte {
+                b' ' => form.push('+'),
+                byte if byte.is_ascii_alphanumeric() || matches!(byte, b'*' | b'-' | b'.' | b'_') => form.push(char::from(byte)),
+                byte => form.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        self.ask("POST", "/login").header("Content-Type", "application/x-www-form-urlencoded").body(form.as_bytes())
     }
 
     fn close(&mut self) {

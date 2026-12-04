@@ -24,6 +24,10 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/util.js", include_str!("../../web/js/util.js")),
     ("js/versus.js", include_str!("../../web/js/versus.js")),
     ("js/watch.js", include_str!("../../web/js/watch.js")),
+    // 登录页(设了访问密码才用得上): 不在 index.html 里引用, 没登录时由服务直接给
+    ("login.html", include_str!("../../web/login.html")),
+    ("login.css", include_str!("../../web/login.css")),
+    ("login.js", include_str!("../../web/login.js")),
     // 不是看板自己运行的脚本: "API 用户怎么查"的引导里, 让用户复制到 predict.fun 页面的控制台去运行的查询代码
     ("tools/api-check.js", include_str!("../../web/tools/api-check.js")),
 ];

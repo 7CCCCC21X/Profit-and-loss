@@ -48,9 +48,11 @@ fn snapshot_is_one_self_contained_page() {
     assert!(page.contains("default-src 'none'"));
     assert!(page.find("Content-Security-Policy").unwrap() < page.find("<script").unwrap());
     assert!(page.contains("PB.inflateRaw"));
+    assert!(!page.contains("id=\"login\"") && !page.contains("正在登录")); // 登录页和它的脚本不在里面
 
     let data = data_of(&page);
     let meta = &data["meta"];
+    assert_eq!(meta.get("login"), None); // 快照是一个离线文件, 没有登录这回事(页面上也就没有"退出登录")
     assert_eq!((meta["snapshot"].as_bool(), meta["online"].as_bool(), meta["generatedAt"].as_f64()), (Some(true), Some(false), Some(now)));
     assert_eq!(each(&data["status"]["days"], |info| info["date"].clone()), json!(["2026-12-02", "2026-12-03"]));
     let mut days: Vec<&str> = data["days"].as_object().unwrap().keys().map(String::as_str).collect();

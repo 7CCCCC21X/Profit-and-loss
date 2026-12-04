@@ -1,4 +1,4 @@
-//! 网页服务(离线的看板): 页面和它引用的文件、各个数据接口, 以及谁的请求可以进来(Host、来源、访问密码)。
+//! 网页服务(离线的看板): 页面和它引用的文件、各个数据接口, 以及谁的请求可以进来(Host、来源、访问密码和登录)。
 //! 每个请求都是通过真的连接发到本机随机端口上的服务。
 
 use std::collections::BTreeSet;
@@ -14,7 +14,8 @@ use crate::py::{dumps, Json};
 use crate::web::assets::Assets;
 use crate::web::engine::Engine;
 use crate::web::flags::{FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
-use crate::web::http::LOGIN_DELAY;
+use crate::web::http::{LOGIN_CSP, LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW, MAX_LOGIN_BODY, PAGE_CSP, SESSION_SECONDS};
+use crate::web::routes::LOGIN_MESSAGE_SLOT;
 use crate::web::{meeting_fields, record_fields, row_fields, versus_fields, Clock, MAX_ADDRESSES, MAX_BODY, MAX_FLAGS, ROUND_FIELDS};
 
 use super::site::*;
@@ -295,84 +296,416 @@ fn public_url_names_the_address_the_page_is_opened_at() {
     assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
 }
 
-/// 设了访问密码: 页面、接口、保存都要带着它; 没设的时候(上面所有测试)什么都不问。
+/// 没设访问密码(上面所有测试都是这样): 没有登录这回事。
 #[test]
-fn access_password() {
-    let basic = |password: &str, user: &str| format!("Basic {}", STANDARD.encode(format!("{user}:{password}")));
-    let board = Board::offline("http-password");
-    assert_eq!(board.door.gate().password_digest, None);
-    // 密码里可以有空格、冒号、中文; 平台的变量框里多带的空白不算
-    let secret = "对的密码 horse:battery";
+fn without_a_password_nobody_logs_in() {
+    let board = Board::offline("http-no-password");
+    assert!(!board.door.gate().locked());
+    assert_eq!(board.get_json("/api/meta")["login"], false); // 页面不会给出"退出登录"
+    // 交密码的地方、退出登录的接口都不存在
+    assert_eq!(board.door.login("whatever it is").send().status, 404);
+    assert_eq!(board.post("/api/logout", &json!({})).send().status, 404);
+    assert_eq!(board.get("/login").status, 404);
+    // 带着"上次输错了"的地址打开的也是看板, 谁也不会收到 Cookie
+    let page = board.get("/?login=wrong");
+    assert!(page.status == 200 && page.text().contains("id=\"app\"") && !page.text().contains("id=\"login\""));
+    assert_eq!(page.header("Set-Cookie"), None);
+    assert_eq!(board.door.gate().session_token(4_000_000_000), None);
+    assert!(!board.door.gate().session_valid("v1.4000000000.00", 0));
+}
+
+/// 设了访问密码: 没登录时打开看板, 出来的是登录页 —— 只有一个密码框, 没有用户名; 别的什么都取不到。
+#[test]
+fn login_page_stands_in_front_of_the_board() {
+    let board = Board::offline("http-login-page");
+    let door = board.serve(Listen { exposed: true, password: Some("long enough password"), ..Listen::default() });
+    assert!(door.gate().locked());
+
+    let plain = door.ask("GET", "/").host("board.example").send();
+    assert_eq!((plain.status, plain.header("Content-Type")), (200, Some("text/html; charset=utf-8")));
+    // 不发 WWW-Authenticate: 发了的话浏览器会弹它自己的登录框(那个框里有"用户名")
+    assert_eq!(plain.header("WWW-Authenticate"), None);
+    assert_eq!(plain.header("Set-Cookie"), None);
+    // 登录页要能把表单交回看板; 这两样应答头各只有一份(两份都发的话, 浏览器按更严的那份办, 表单就交不出去了)
+    assert_eq!(plain.header_values("Content-Security-Policy"), [LOGIN_CSP]);
+    assert!(LOGIN_CSP.contains("form-action 'self'") && LOGIN_CSP.contains("default-src 'none'") && !LOGIN_CSP.contains("connect-src"));
+    assert_eq!(plain.header_values("Referrer-Policy"), ["same-origin"]);
+    assert_eq!([plain.header("X-Frame-Options"), plain.header("Cache-Control")], [Some("DENY"), Some("no-store")]);
+    let page = plain.text();
+    assert!(page.contains(r#"<form id="login" method="post" action="/login">"#), "{page}");
+    assert_eq!(page.matches("<input").count(), 1, "只应当有一个输入框");
+    assert!(page.contains(r#"name="password" type="password" autocomplete="current-password""#), "{page}");
+    for absent in ["id=\"app\"", "username", "用户名", "type=\"text\"", LOGIN_MESSAGE_SLOT] {
+        assert!(!page.contains(absent), "登录页里不该有 {absent}");
+    }
+    assert!(page.contains(r#"<p id="message" class="error" role="alert"></p>"#)); // 还没输错过: 那句提示是空的
+    // 登录页只引用它自己的两个文件, 没登录也取得到
+    assert_eq!(references(&page), ["/login.js", "/login.css"]);
+    for (path, kind) in [("/login.js", "text/javascript; charset=utf-8"), ("/login.css", "text/css; charset=utf-8")] {
+        let reply = door.ask("GET", path).host("board.example").send();
+        assert_eq!((reply.status, reply.header("Content-Type")), (200, Some(kind)), "{path}");
+        assert!(!reply.body.is_empty());
+    }
+    // 同一个登录页: /index.html、HEAD、带着别的参数
+    for path in ["/index.html", "/?login=", "/?login=other", "/?login=%3Cscript%3Ealert(1)%3C/script%3E", "/?x=1"] {
+        assert_eq!(door.ask("GET", path).host("board.example").send().body, plain.body, "{path}"); // 网址里的东西不会被写进页面
+    }
+    let head = door.ask("HEAD", "/").host("board.example").send();
+    assert_eq!((head.status, head.body.len(), head.header_values("Content-Security-Policy")), (200, 0, vec![LOGIN_CSP]));
+    // 上一次为什么没登录成
+    let wrong = door.ask("GET", "/?login=wrong").host("board.example").send().text();
+    assert!(wrong.contains(r#"role="alert">密码不对, 再输一次。</p>"#), "{wrong}");
+    let busy = door.ask("GET", "/?login=busy").host("board.example").send().text();
+    assert!(busy.contains(r#"role="alert">密码输错的次数太多了, 请过一分钟再试。</p>"#), "{busy}");
+    // 直接打开交表单的那个地址: 送回首页
+    let stray = door.ask("GET", "/login").host("board.example").send();
+    assert_eq!((stray.status, stray.header("Location")), (303, Some("/")));
+
+    // 没登录时别的什么都不给: 页面文件、数据、引导里的查询代码、登录页的原文
+    let old_way = format!("Basic {}", STANDARD.encode("me:long enough password")); // 以前是浏览器弹框(HTTP Basic), 现在不认了
+    let stale: [&[(&str, &str)]; 6] = [
+        &[],
+        &[("Authorization", old_way.as_str())],
+        &[("Cookie", "predict_session=")],
+        &[("Cookie", "predict_session=long enough password")],
+        &[("Cookie", "predict_session=v1.4000000000.0000000000000000000000000000000000000000000000000000000000000000")],
+        &[("Cookie", "other=1; theme=dark")],
+    ];
+    for path in ["/api/meta", "/api/status", "/js/util.js", "/app.css", "/tools/api-check.js", "/api/watchlist", "/login.html", "/nope", "/api/snapshot"] {
+        for headers in stale {
+            let reply = door.ask("GET", path).host("board.example").headers(headers).send();
+            assert_eq!(reply.status, 401, "{path} {headers:?}");
+            assert_eq!(reply.json(), json!({"error": "需要登录"}), "{path}");
+            assert_eq!((reply.header("WWW-Authenticate"), reply.header("Set-Cookie")), (None, None), "{path}");
+        }
+    }
+    for headers in &stale[1..] {
+        // 带着不作数的东西打开首页: 还是登录页
+        assert_eq!(door.ask("GET", "/").host("board.example").headers(headers).send().body, plain.body, "{headers:?}");
+    }
+    let items = json!([{"address": ME, "label": "", "note": "", "addedAt": 5}]);
+    let unsigned = door.post("/api/watchlist", &json!({"items": items})).header("Origin", "https://board.example").host("board.example").send();
+    assert_eq!(unsigned.status, 401);
+    assert_eq!(board.get_json("/api/watchlist"), json!({"items": []})); // 没登录的保存没有生效
+    assert_eq!(door.post("/api/logout", &json!({})).host("board.example").send().status, 401);
+}
+
+/// 输对密码, 浏览器拿到一个 Cookie; 之后带着它, 页面、数据、保存都照常。
+#[test]
+fn right_password_opens_the_board() {
+    let board = Board::offline("http-login");
+    // 密码里可以有空格、冒号、加号、百分号、等号、& 和中文; 平台的变量框里多带的空白不算
+    let secret = "对的密码 horse:battery+50%&a=b";
     let typed = format!("  {secret}\n");
-    // 对外监听时的来路检查, 见 behind_an_https_proxy_that_passes_the_host_along
     let door = board.serve(Listen { exposed: true, password: Some(&typed), ..Listen::default() });
     // 服务里只留摘要, 不留原文: 留下的正是去掉两头空白后那个密码的 SHA-256
     let digest = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
     assert_eq!(door.gate().password_digest.as_ref().map(|kept| &kept[..]), Some(digest.as_ref()));
+    let now = board.bench.clock.get() as i64;
 
-    let refused = [
-        None,
-        Some(basic("wrong password", "me")),
-        Some(basic("", "me")),
-        Some(basic(&secret[..secret.len() - 1], "me")),
-        Some(basic(&format!("{secret}x"), "me")),
-        Some(basic(&secret.to_uppercase(), "me")),
-        Some(basic("me", secret)), // 密码写到了用户名里
-        Some(format!("Bearer {}", STANDARD.encode(format!("me:{secret}")))),
-        Some("Basic".to_string()),
-        Some("Basic !!!not-base64!!!".to_string()),
-        Some("Basic caf\u{e9}".to_string()),
-        Some(format!("Basic {}", STANDARD.encode(secret))), // 没有"用户名:"
+    // 输错的各种样子: 都是送回登录页并说"输错了", 不发 Cookie
+    let wrong = [
+        "wrong password".to_string(),
+        String::new(),
+        secret[..secret.len() - 1].to_string(),
+        format!("{secret}x"),
+        secret.to_uppercase(),
+        secret.replace(' ', ""),
+        secret.replace('+', " "),
     ];
-    for path in ["/", "/api/meta", "/js/util.js", "/api/watchlist", "/nope"] {
-        for authorization in &refused {
-            let ask = door.ask("GET", path).host("board.example");
-            let reply = match authorization {
-                Some(value) => ask.header("Authorization", value).send(),
-                None => ask.send(),
-            };
-            assert_eq!(reply.status, 401, "{path} {authorization:?}");
-            assert_eq!(reply.header("WWW-Authenticate"), Some(r#"Basic realm="Predict Board", charset="UTF-8""#));
-            assert_eq!(reply.json(), json!({"error": "需要访问密码"})); // 没登录时什么数据都不给
-        }
+    for guess in &wrong {
+        let reply = door.login(guess).host("board.example").send();
+        assert_eq!((reply.status, reply.header("Location"), reply.header("Set-Cookie")), (303, Some("/?login=wrong"), None), "{guess:?}");
+        assert!(reply.body.is_empty());
     }
+    let named = |form: &str| door.ask("POST", "/login").host("board.example").header("Content-Type", "application/x-www-form-urlencoded").body(form.as_bytes()).send();
+    // 表单里没有 password 这一项、写成了别的名字、是空的: 都算输错
+    for form in ["", "username=me", "pass=long", "password", "password=", "Password=x"] {
+        assert_eq!(named(form).header("Location"), Some("/?login=wrong"), "{form}");
+    }
+
+    // 输对了: 送回首页, 带着 Cookie
+    let granted = door.login(secret).host("board.example").send();
+    assert_eq!((granted.status, granted.header("Location")), (303, Some("/")));
+    assert_eq!(granted.header("WWW-Authenticate"), None);
+    let set = granted.header("Set-Cookie").expect("输对了应当发 Cookie").to_string();
+    let token = door.gate().session_token(now + SESSION_SECONDS).unwrap();
+    // 30 天; 页面里的脚本读不到(HttpOnly); 别的网站发起的请求不带它(SameSite); 这里是 http, 不标 Secure
+    assert_eq!(set, format!("predict_session={token}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"));
+    assert_eq!(SESSION_SECONDS, 30 * 86_400);
+    // Cookie 里是"到什么时候为止"和签名, 没有密码, 也没有密码的摘要
+    let (stamp, tag) = token.strip_prefix("v1.").and_then(|rest| rest.split_once('.')).expect("凭证的样子不对");
+    assert_eq!(stamp, (now + SESSION_SECONDS).to_string());
+    assert!(tag.len() == 64 && tag.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{tag}");
+    let digest_hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert!(!set.contains(secret) && !set.contains("horse") && !set.contains(&digest_hex));
+    // 两头多带的空白不算(和读环境变量时一样); 同名的字段给了几个时认第一个; 别的字段不管
+    assert!(door.login(&format!(" {secret}\t")).host("board.example").send().cookie().is_some());
+    let encoded = String::from_utf8(door.login(secret).bytes()).unwrap();
+    let form = encoded.rsplit("\r\n\r\n").next().unwrap();
+    assert!(form.starts_with("password=%E5%AF%B9") && form.contains("+horse%3Abattery%2B50%25%26a%3Db"), "{form}");
+    assert!(named(&format!("remember=1&{form}&password=other")).cookie().is_some());
+    assert!(named(&format!("password=other&{form}")).cookie().is_none());
+
+    // 浏览器是经 HTTPS 打开的(反向代理这么说, 或者浏览器带来的来源是 https 的): Cookie 标上 Secure
+    let secure: [&[(&str, &str)]; 4] = [
+        &[("X-Forwarded-Proto", "https")],
+        &[("X-Forwarded-Proto", "HTTPS , http")],
+        &[("Origin", "https://board.example")],
+        &[("Origin", "https://board.example"), ("X-Forwarded-Proto", "http")],
+    ];
+    for headers in secure {
+        let set = door.login(secret).host("board.example").headers(headers).send().header("Set-Cookie").map(str::to_string);
+        assert!(set.as_deref().is_some_and(|set| set.ends_with("; HttpOnly; SameSite=Lax; Secure")), "{headers:?}: {set:?}");
+    }
+    let insecure: [&[(&str, &str)]; 3] = [&[("X-Forwarded-Proto", "http")], &[("Origin", "http://board.example")], &[("X-Forwarded-Proto", "http, https")]];
+    for headers in insecure {
+        let set = door.login(secret).host("board.example").headers(headers).send().header("Set-Cookie").map(str::to_string);
+        assert!(set.as_deref().is_some_and(|set| set.ends_with("; HttpOnly; SameSite=Lax")), "{headers:?}: {set:?}");
+    }
+
+    // 带着 Cookie: 首页是看板(平常那套应答头), 数据、页面文件都取得到
+    let cookie = granted.cookie().unwrap();
+    assert_eq!(cookie, format!("predict_session={token}"));
+    let page = door.ask("GET", "/").host("board.example").header("Cookie", &cookie).send();
+    assert_eq!(page.status, 200);
+    assert!(page.text().contains("id=\"app\"") && !page.text().contains("id=\"login\""));
+    assert_eq!(page.header_values("Content-Security-Policy"), [PAGE_CSP]);
+    assert!(PAGE_CSP.contains("form-action 'none'"));
+    assert_eq!(page.header_values("Referrer-Policy"), ["no-referrer"]);
+    let meta = door.ask("GET", "/api/meta").host("board.example").header("Cookie", &cookie).expect(200);
+    assert_eq!(meta["login"], true); // 页面据此给出"退出登录"
+    for path in ["/js/util.js", "/app.css", "/tools/api-check.js", "/?login=wrong", "/index.html"] {
+        let reply = door.ask("GET", path).host("board.example").header("Cookie", &cookie).send();
+        assert_eq!((reply.status, reply.header("Set-Cookie")), (200, None), "{path}");
+        assert!(!reply.text().contains("id=\"login\""), "{path}");
+    }
+    // Cookie 和别的 Cookie 混在一起、分成几个请求头、同名的有好几个(只要有一个作数): 都认
+    let mixed = [
+        vec![("Cookie", format!("theme=dark; {cookie}; other=1"))],
+        vec![("Cookie", format!("theme=dark;{cookie}"))],
+        vec![("Cookie", "theme=dark".to_string()), ("Cookie", cookie.clone())],
+        vec![("Cookie", format!("predict_session=stale; {cookie}"))],
+    ];
+    for headers in &mixed {
+        let pairs: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        assert_eq!(door.ask("GET", "/api/meta").host("board.example").headers(&pairs).send().status, 200, "{headers:?}");
+    }
+    // 名字得一模一样
+    for other in [cookie.replace("predict_session", "Predict_Session"), cookie.replace("predict_session", "xpredict_session"), format!("session={token}")] {
+        assert_eq!(door.ask("GET", "/api/meta").host("board.example").header("Cookie", &other).send().status, 401, "{other}");
+    }
+
+    // 保存: 登录了才行, 而且照样挡跨站请求
     let items = json!([{"address": ME, "label": "", "note": "", "addedAt": 5}]);
-    let reply =
-        door.post("/api/watchlist", &json!({"items": items})).header("Origin", "https://board.example").host("board.example").send();
-    assert_eq!(reply.status, 401);
-    assert_eq!(board.get_json("/api/watchlist"), json!({"items": []})); // 没带密码的保存没有生效
-
-    let right = basic(secret, "me");
-    for authorization in [right.clone(), basic(secret, ""), basic(secret, "随便"), format!("basic   {}", &right[6..])] {
-        let reply = door.ask("GET", "/").host("board.example").header("Authorization", &authorization).send();
-        assert_eq!(reply.status, 200, "{authorization}");
-        assert_eq!(reply.header("WWW-Authenticate"), None);
-        assert!(reply.text().to_lowercase().contains("<!doctype html>"));
-        assert_eq!(door.ask("GET", "/api/meta").host("board.example").header("Authorization", &authorization).send().status, 200);
-    }
-    let login = [("Authorization", right.as_str()), ("Origin", "https://board.example")];
-    let saved = door.post("/api/watchlist", &json!({"items": items})).host("board.example").headers(&login).expect(200);
+    let signed = [("Cookie", cookie.as_str()), ("Origin", "https://board.example")];
+    let saved = door.post("/api/watchlist", &json!({"items": items})).host("board.example").headers(&signed).expect(200);
     assert_eq!(saved, json!({"items": items}));
-    // 有密码也挡跨站请求
-    let cross = [("Authorization", right.as_str()), ("Origin", "https://evil.example")];
+    let cross = [("Cookie", cookie.as_str()), ("Origin", "https://evil.example")];
     assert_eq!(door.post("/api/watchlist", &json!({"items": []})).host("board.example").headers(&cross).send().status, 403);
+    assert_eq!(board.get_json("/api/watchlist"), json!({"items": items}));
+    // 已经登录的人直接打开交表单的那个地址: 送回首页
+    let stray = door.ask("GET", "/login").host("board.example").header("Cookie", &cookie).send();
+    assert_eq!((stray.status, stray.header("Location")), (303, Some("/")));
 
-    // 密码不对时会等一下再回答; 没带密码的第一次请求(浏览器还没弹框)和密码对的请求都不等。
-    // 这里量的是真的时间, 所以用两个服务:
+    // 退出登录: 让浏览器把 Cookie 删掉。只有看板自己的页面能让人退出
+    let leave = door.post("/api/logout", &json!({})).host("board.example").headers(&signed).send();
+    assert_eq!((leave.status, leave.json()), (200, json!({"ok": true})));
+    assert_eq!(leave.header("Set-Cookie"), Some("predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"));
+    let leave = door.post("/api/logout", &json!({})).host("board.example").header("Cookie", &cookie).send();
+    assert_eq!(leave.header("Set-Cookie"), Some("predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
+    let pushed = door.post("/api/logout", &json!({})).host("board.example").headers(&cross).send();
+    assert_eq!((pushed.status, pushed.header("Set-Cookie")), (403, None));
+}
+
+/// 登录凭证: 签过名, 改一个字就不认; 到期就不认; 换了密码全部作废; 看板重启不受影响。
+#[test]
+fn sessions_are_signed_and_expire() {
+    let board = Board::offline("http-session");
+    let secret = "long enough password";
+    let door = board.serve(Listen { password: Some(secret), ..Listen::default() });
+    let gate = door.gate();
+    let now = board.bench.clock.get() as i64;
+    let expires = now + SESSION_SECONDS;
+    let token = gate.session_token(expires).unwrap();
+    assert!(gate.session_valid(&token, now));
+    // 到期的那一秒起就不认了
+    assert!(gate.session_valid(&token, expires - 1));
+    assert!(!gate.session_valid(&token, expires));
+    assert!(!gate.session_valid(&token, expires + 86_400));
+    // 改到期时间(签名对不上)、改签名、换写法: 都不认
+    let (stamp, tag) = token.strip_prefix("v1.").and_then(|rest| rest.split_once('.')).unwrap();
+    let last = if tag.ends_with('0') { '1' } else { '0' };
+    let forged = [
+        format!("v1.{}.{tag}", expires + 1),
+        format!("v1.{}.{tag}", expires + 86_400 * 365),
+        format!("v1.{stamp}.{}{last}", &tag[..63]),
+        format!("v1.{stamp}.{}", tag.to_uppercase()),
+        format!("v1.{stamp}.{}", &tag[..62]),
+        format!("v1.{stamp}.{tag}00"),
+        format!("v1.{stamp}."),
+        format!("v1.{stamp}"),
+        format!("v2.{stamp}.{tag}"),
+        format!("V1.{stamp}.{tag}"),
+        format!("v1.0{stamp}.{tag}"),
+        format!("v1.+{stamp}.{tag}"),
+        format!("v1. {stamp}.{tag}"),
+        format!("v1.{stamp}.{tag}.extra"),
+        format!(" {token}"),
+        format!("\"{token}\""),
+        format!("v1..{tag}"),
+        format!("v1.99999999999999999999.{tag}"),
+        format!("v1.{stamp}.{}", "g".repeat(64)),
+        String::new(),
+        "v1".to_string(),
+        secret.to_string(),
+    ];
+    for fake in &forged {
+        assert!(!gate.session_valid(fake, now), "{fake}");
+        let reply = door.ask("GET", "/api/meta").header("Cookie", &format!("predict_session={fake}")).send();
+        assert_eq!(reply.status, 401, "{fake}");
+    }
+    // 没到期的凭证, 签名的人不是这个看板(密码不一样): 不认
+    let other = board.serve(Listen { password: Some("another long password"), ..Listen::default() });
+    let foreign = other.gate().session_token(expires).unwrap();
+    assert_ne!(foreign, token);
+    assert!(!gate.session_valid(&foreign, now) && !other.gate().session_valid(&token, now));
+    // 同一个密码再起一个服务(相当于看板重启、重新部署, 监听方式和对外地址也可以不一样): 原来的登录照样作数
+    let again = board.serve(Listen { exposed: true, public_urls: &["https://board.example"], password: Some(&format!(" {secret}\n")), ..Listen::default() });
+    assert_eq!(again.gate().session_token(expires).unwrap(), token);
+    assert_eq!(again.ask("GET", "/api/meta").host("board.example").header("Cookie", &format!("predict_session={token}")).send().status, 200);
+
+    // 同名的 Cookie 塞了一大串来的: 只看前 8 个
+    let stuffed = |spare: usize| format!("{}predict_session={token}", "predict_session=x; ".repeat(spare));
+    let seen = |cookie: &str| door.ask("GET", "/api/meta").header("Cookie", cookie).send().status;
+    assert_eq!((seen(&stuffed(7)), seen(&stuffed(8))), (200, 401));
+
+    // 经过服务: 登录拿到的 Cookie, 30 天之内作数, 之后不作数(不用重启, 到点就不认)
+    let cookie = door.login(secret).send().cookie().expect("登录应当成功");
+    assert_eq!(cookie, format!("predict_session={token}"));
+    let ask = || door.ask("GET", "/api/meta").header("Cookie", &cookie).send().status;
+    assert_eq!(ask(), 200);
+    board.bench.clock.advance((SESSION_SECONDS - 2) as f64);
+    assert_eq!(ask(), 200);
+    board.bench.clock.advance(2.0);
+    assert_eq!(ask(), 401);
+    let expired = door.ask("GET", "/").header("Cookie", &cookie).send();
+    assert!(expired.status == 200 && expired.text().contains("id=\"login\"")); // 过期以后打开首页, 出来的是登录页
+    // 这时候重新登录, 拿到的是从现在起算的新凭证
+    let renewed = door.login(secret).send().cookie().expect("登录应当成功");
+    assert_ne!(renewed, cookie);
+    assert_eq!(door.ask("GET", "/api/meta").header("Cookie", &renewed).send().status, 200);
+}
+
+/// 登录的表单: 只收登录页交的那一种(大小有限); 凭的是密码, 不看是从哪儿交来的; 输错了要等一下。
+#[test]
+fn login_form_rules() {
+    let board = Board::offline("http-login-form");
+    let secret = "long enough password";
+    let door = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
+    let form = format!("password={}", secret.replace(' ', "+"));
+    let post = |headers: &[(&str, &str)], body: &[u8]| door.ask("POST", "/login").host("board.example").headers(headers).body(body).send();
+    let typed = ("Content-Type", "application/x-www-form-urlencoded");
+
+    // 登录不看来源(别的 POST 都看): 凭的是密码。浏览器不肯说来源的(null)、没带来源的,
+    // 还有前面的反向代理把 Host 改写了、来源和 Host 对不上的, 都照样能登录 —— 不然人会被挡在登录页外面
+    for origin in ["https://board.example", "http://board.example", "null", "", "https://the-name-people-type.example", "https://board.example:8443"] {
+        let headers: Vec<(&str, &str)> = if origin.is_empty() { vec![typed] } else { vec![typed, ("Origin", origin)] };
+        let reply = post(&headers, form.as_bytes());
+        assert_eq!((reply.status, reply.header("Location")), (303, Some("/")), "{origin}");
+        let cookie = reply.cookie().unwrap_or_else(|| panic!("{origin}: 密码对, 应当发 Cookie"));
+        assert_eq!(door.ask("GET", "/api/meta").host("board.example").header("Cookie", &cookie).send().status, 200, "{origin}");
+        // 密码不对的, 从哪儿交来的都一样: 送回登录页, 不发 Cookie
+        let wrong = post(&headers, b"password=nope");
+        assert_eq!((wrong.status, wrong.header("Location"), wrong.header("Set-Cookie")), (303, Some("/?login=wrong"), None), "{origin}");
+    }
+    // 登录以后的保存照样看来源(见 right_password_opens_the_board)
+
+    // 请求体: 必须是表单; 太大的、分块传的、没写长度的不读
+    for kind in ["application/json", "text/plain", "multipart/form-data; boundary=x", ""] {
+        let headers: Vec<(&str, &str)> = if kind.is_empty() { Vec::new() } else { vec![("Content-Type", kind)] };
+        let reply = post(&headers, form.as_bytes());
+        assert_eq!((reply.status, reply.header("Set-Cookie")), (400, None), "{kind}");
+        assert_eq!(error_of(&reply.json()), "登录要用登录页上的表单", "{kind}");
+    }
+    assert!(post(&[("Content-Type", "Application/X-WWW-Form-Urlencoded; charset=UTF-8")], form.as_bytes()).cookie().is_some());
+    let padded = format!("{form}&filler={}", "x".repeat(MAX_LOGIN_BODY));
+    let huge = post(&[typed], padded.as_bytes());
+    assert_eq!((huge.status, error_of(&huge.json()).to_string(), huge.header("Set-Cookie")), (400, "请求体太大".to_string(), None));
+    let fits = format!("{form}&filler={}", "x".repeat(MAX_LOGIN_BODY - form.len() - 8));
+    assert_eq!(fits.len(), MAX_LOGIN_BODY);
+    assert!(post(&[typed], fits.as_bytes()).cookie().is_some());
+    let chunked = door.ask("POST", "/login").host("board.example").headers(&[typed, ("Transfer-Encoding", "chunked")]).send();
+    assert_eq!((chunked.status, chunked.header("Connection")), (400, Some("close")));
+    assert_eq!(door.ask("POST", "/login").host("board.example").headers(&[typed]).send().status, 400);
+    // 交密码的地方只有这一个
+    for path in ["/login/", "/Login", "/login.html", "/api/login", "/"] {
+        let reply = door.ask("POST", path).host("board.example").headers(&[typed]).body(form.as_bytes()).send();
+        assert_eq!((reply.status, reply.header("Set-Cookie")), (401, None), "{path}");
+    }
+
+    // 密码不对时会等一下再回答; 打开登录页、输对密码都不等。这里量的是真的时间, 所以用两个服务:
     // 一个要等很久 —— 不该等的请求远远用不了那么久; 一个只等一小会儿 —— 该等的请求不会比它更快
     let patient = board.serve(Listen { password: Some(secret), login_delay: Some(5.0), ..Listen::default() });
     let began = Instant::now();
+    assert_eq!(patient.ask("GET", "/").send().status, 200);
     assert_eq!(patient.ask("GET", "/api/meta").send().status, 401);
-    assert_eq!(patient.ask("GET", "/api/meta").header("Authorization", &right).send().status, 200);
-    assert!(began.elapsed() < Duration::from_secs(5), "没带密码的和密码对的请求不该等");
+    assert_eq!(patient.ask("GET", "/api/meta").header("Cookie", "predict_session=v1.1.00").send().status, 401);
+    let cookie = patient.login(secret).send().cookie().expect("登录应当成功");
+    assert_eq!(patient.ask("GET", "/api/meta").header("Cookie", &cookie).send().status, 200);
+    assert!(began.elapsed() < Duration::from_secs(5), "打开登录页、没登录的请求、输对密码都不该等");
     let brisk = board.serve(Listen { password: Some(secret), login_delay: Some(0.2), ..Listen::default() });
-    for authorization in [basic("wrong password", "me"), "Basic !!!".to_string()] {
+    for guess in ["wrong password", ""] {
         let began = Instant::now();
-        assert_eq!(brisk.ask("GET", "/api/meta").header("Authorization", &authorization).send().status, 401);
-        assert!(began.elapsed() >= Duration::from_secs_f64(0.2), "{authorization}");
+        assert_eq!(brisk.login(guess).send().header("Location"), Some("/?login=wrong"));
+        assert!(began.elapsed() >= Duration::from_secs_f64(0.2), "{guess:?}");
     }
-    // 没有另外设的话, 等的就是 LOGIN_DELAY
-    assert_eq!(board.serve(Listen { password: Some(secret), login_delay: None, ..Listen::default() }).gate().login_delay, LOGIN_DELAY);
+    // 没有另外设的话, 等的就是 LOGIN_DELAY, 一分钟里最多输错 LOGIN_TRIES 次
+    let usual = board.serve(Listen { password: Some(secret), login_delay: None, ..Listen::default() });
+    assert_eq!((usual.gate().login_delay, usual.gate().login_tries, usual.gate().login_window), (LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW));
+    assert_eq!((LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW), (0.5, 30, 60.0));
+}
+
+/// 一阵子里密码输错得太多: 先不接受登录(连对的密码也不核对), 过一会儿自己恢复; 已经登录的不受影响。
+#[test]
+fn too_many_wrong_passwords_pause_the_login() {
+    let board = Board::offline("http-login-limit");
+    let secret = "long enough password";
+    // 这一阵有多长: 要比下面连着发的那几个请求花的时间长得多(不然还没发完就恢复了), 又不能让测试等太久
+    const WINDOW: Duration = Duration::from_secs(2);
+    let door = board.serve(Listen { password: Some(secret), login_limit: Some((3, WINDOW.as_secs_f64())), ..Listen::default() });
+    let outcome = |guess: &str| {
+        let reply = door.login(guess).send();
+        (reply.header("Location").unwrap_or_default().to_string(), reply.cookie())
+    };
+    // 输对的不算在里面: 连着登录多少次都行
+    let mut cookie = None;
+    for _ in 0..5 {
+        let (target, issued) = outcome(secret);
+        assert_eq!(target, "/");
+        cookie = issued;
+    }
+    let cookie = cookie.expect("登录应当成功");
+    let began = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(outcome("not the password"), ("/?login=wrong".to_string(), None));
+    }
+    assert!(board.lines.all().iter().all(|line| !line.contains("输错")), "还没到上限, 不该记日志");
+    // 第四次起: 不管对不对, 都不核对了
+    assert_eq!(outcome("not the password"), ("/?login=busy".to_string(), None));
+    assert_eq!(outcome(secret), ("/?login=busy".to_string(), None));
+    assert_eq!(outcome(""), ("/?login=busy".to_string(), None));
+    // 运行窗口里记一行, 只记一行; 里面没有密码
+    let noted: Vec<String> = board.lines.all().into_iter().filter(|line| line.contains("输错")).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].starts_with("[注意] 访问密码在 2 秒里被输错了 3 次") && !noted[0].contains(secret), "{}", noted[0]);
+    // 已经登录的照常用; 登录页照常打开, 上面说明了原因
+    assert_eq!(door.ask("GET", "/api/meta").header("Cookie", &cookie).send().status, 200);
+    assert!(door.ask("GET", "/?login=busy").send().text().contains("次数太多"));
+    // 过了这一阵, 自己恢复
+    std::thread::sleep(WINDOW.saturating_sub(began.elapsed()));
+    assert!(wait_up_to(5.0, || outcome(secret).1.is_some()), "过了这一阵应当又能登录了");
+    assert_eq!(outcome("not the password").0, "/?login=wrong");
 }
 
 #[test]
@@ -383,7 +716,7 @@ fn refused_post_with_a_password_closes_the_connection_cleanly() {
     wire.send(&door.post("/api/watchlist", &json!({"items": []})).bytes());
     let reply = wire.reply().expect("服务应当回答");
     assert_eq!((reply.status, reply.header("Connection")), (401, Some("close"))); // 请求体没读: 不留在连接上
-    assert_eq!(reply.json(), json!({"error": "需要访问密码"}));
+    assert_eq!(reply.json(), json!({"error": "需要登录"}));
     assert_eq!(wire.rest(), b""); // 说完就断开了
 }
 

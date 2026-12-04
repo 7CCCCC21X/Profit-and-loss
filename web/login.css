@@ -1,0 +1,88 @@
+/* 登录页的样式。颜色和看板(app.css)用的是同一套, 浅色/深色跟着系统走。 */
+
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --border: rgba(11, 11, 11, 0.10);
+  --border-strong: rgba(11, 11, 11, 0.22);
+  --text: #191919;
+  --text-2: #666666;
+  --red-text: #c62f30;
+  --accent: #257de0;
+  --up: #257de0;
+  --down: #f47230;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --border: rgba(255, 255, 255, 0.10);
+    --border-strong: rgba(255, 255, 255, 0.24);
+    --text: #efefef;
+    --text-2: #9c9c9c;
+    --red-text: #f0706f;
+    --accent: #338ced;
+    --up: #338ced;
+    --down: #e76624;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.5);
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+main {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px 16px 12vh;
+}
+form {
+  width: 100%; max-width: 340px;
+  display: flex; flex-direction: column;
+  padding: 24px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+/* 和看板左上角一样: 上蓝(Up)下橙(Down)的记号, 后面是名字 */
+h1 {
+  display: flex; align-items: center; gap: 8px;
+  margin: 0 0 20px;
+  font-size: 14px; font-weight: 650; white-space: nowrap;
+}
+h1 small { font-size: inherit; font-weight: 400; color: var(--text-2); }
+.mark {
+  flex: none; width: 22px; height: 22px; border-radius: 6px;
+  background: linear-gradient(var(--up) 0 55%, var(--down) 55% 100%);
+}
+label { margin-bottom: 6px; font-size: 13px; color: var(--text-2); }
+input, button { font: inherit; color: inherit; }
+input {
+  height: 38px; padding: 0 10px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface);
+  font-size: 16px; /* 手机上小于 16px 的输入框, 一点它页面就会被放大 */
+}
+button {
+  height: 38px; margin-top: 16px;
+  border: 1px solid var(--accent); border-radius: 8px;
+  background: var(--accent); color: #fff;
+  font-weight: 600; cursor: pointer;
+}
+button:hover { filter: brightness(1.06); }
+button:disabled { opacity: 0.6; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+p { margin: 0; }
+.error { margin-top: 8px; color: var(--red-text); font-size: 13px; }
+.error:empty { display: none; }
+.note { margin-top: 14px; color: var(--text-2); font-size: 12px; text-align: center; }

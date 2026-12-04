@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>登录 · BTC 5 分钟盈亏看板</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%23257de0'/%3E%3Crect y='9' width='16' height='7' fill='%23f47230'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/login.css">
+</head>
+<body>
+<main>
+  <form id="login" method="post" action="/login">
+    <h1><span class="mark" aria-hidden="true"></span>BTC 5 分钟 <small>盈亏看板</small></h1>
+    <label for="password">访问密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required autofocus aria-describedby="message">
+    <p id="message" class="error" role="alert"><!--message--></p>
+    <button type="submit">登录</button>
+    <p class="note">登录后这个浏览器会记住 30 天。</p>
+  </form>
+</main>
+<script src="/login.js"></script>
+</body>
+</html>

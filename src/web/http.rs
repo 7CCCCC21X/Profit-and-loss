@@ -1,15 +1,18 @@
 //! HTTP 服务: 一个连接一个线程, 只认 GET / HEAD / POST, 支持长连接。
 //!
-//! 这一层只管协议: 读请求、写应答、压缩, 以及三道检查(Host、访问密码、来源)。请求交给谁处理见 routes.rs。
+//! 这一层只管协议: 读请求、写应答、压缩, 以及三道检查(Host、登录、来源)。请求交给谁处理见 routes.rs。
+//!
+//! 登录: 设了访问密码时, 先在登录页输一次密码, 之后浏览器带着一个签过名的 Cookie(见 `Gate`)。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
+use ring::{hmac, pbkdf2};
 use subtle::ConstantTimeEq as _;
 
 use crate::py;
@@ -19,12 +22,25 @@ use super::{gunzip, gzip, Fail, Out, MAX_BODY};
 
 pub const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self' https://graphql.predict.fun; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// 登录页用的: 和上面一样严, 只是允许把表单交回看板自己(登录就是交一个表单)
+pub const LOGIN_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; \
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 pub const PUBLIC_URL_ENV: &str = "PREDICT_PUBLIC_URL";
 pub const PASSWORD_ENV: &str = "PREDICT_WEB_PASSWORD";
 pub const PASSWORD_MIN: usize = 8;
-pub const LOGIN_CHALLENGE: &str = "Basic realm=\"Predict Board\", charset=\"UTF-8\"";
 /// 密码不对时等这么久再回答
 pub const LOGIN_DELAY: f64 = 0.5;
+/// 登录之后浏览器带着的那个 Cookie 的名字
+pub const SESSION_COOKIE: &str = "predict_session";
+/// 登录一次管多久(秒): 30 天
+pub const SESSION_SECONDS: i64 = 30 * 86_400;
+/// `LOGIN_WINDOW` 秒之内, 密码最多可以输错这么多次(所有来访的人合在一起算); 再多就先不让登录
+pub const LOGIN_TRIES: usize = 30;
+pub const LOGIN_WINDOW: f64 = 60.0;
+/// 登录的表单最多这么多字节(里面只有一个密码)
+pub const MAX_LOGIN_BODY: usize = 4096;
+/// 从密码的摘要算出"给登录状态签名的钥匙"时, 来回算多少遍: 有人拿到一个 Cookie 想反推密码, 每猜一次都得这么算一遍
+const SESSION_KEY_ROUNDS: u32 = 200_000;
 /// 一个连接多久没动静就断开
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 请求行、每一行请求头最长多少字节
@@ -152,23 +168,29 @@ impl<'a> Exchange<'a> {
             return Err(Fail::bad("请求体必须是 application/json"));
         }
         gate.check_origin(self.request)?;
+        let raw = self.read_sized(MAX_BODY)?;
+        serde_json::from_slice(&raw).map_err(|_| Fail::bad("请求体不是合法的 JSON"))
+    }
+
+    /// 按 Content-Length 读出整个请求体, 最多 `limit` 个字节。
+    pub fn read_sized(&mut self, limit: usize) -> Out<Vec<u8>> {
         if !self.request.header("transfer-encoding").is_empty() {
             return Err(Fail::bad("不支持分块传输的请求体"));
         }
         let length = py::parse_int(self.request.header("content-length")).ok_or_else(|| Fail::bad("缺少 Content-Length"))?;
-        let length = usize::try_from(length).ok().filter(|length| *length <= MAX_BODY).ok_or_else(|| Fail::bad("请求体太大"))?;
-        let raw = match self.read_body(length) {
-            Ok(raw) => raw,
-            Err(BodyError::Short) => return Err(Fail::bad("请求体不完整")),
-            Err(BodyError::Gone) => return Err(Fail::Gone),
-        };
-        serde_json::from_slice(&raw).map_err(|_| Fail::bad("请求体不是合法的 JSON"))
+        let length = usize::try_from(length).ok().filter(|length| *length <= limit).ok_or_else(|| Fail::bad("请求体太大"))?;
+        match self.read_body(length) {
+            Ok(raw) => Ok(raw),
+            Err(BodyError::Short) => Err(Fail::bad("请求体不完整")),
+            Err(BodyError::Gone) => Err(Fail::Gone),
+        }
     }
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -218,9 +240,13 @@ pub fn encode(reply: Reply, request: &Request, unread_body: bool) -> (Vec<u8>, B
     put("Cache-Control", "no-store");
     put("X-Content-Type-Options", "nosniff");
     put("X-Frame-Options", "DENY");
-    put("Referrer-Policy", "no-referrer");
     put("Cross-Origin-Resource-Policy", "same-origin");
-    put("Content-Security-Policy", PAGE_CSP);
+    // 这两样个别应答(登录页)会自己另给: 那就只发它给的, 不能两份都发 —— 两份策略同时生效, 取的是更严的那份
+    for (name, usual) in [("Referrer-Policy", "no-referrer"), ("Content-Security-Policy", PAGE_CSP)] {
+        if !extra.iter().any(|(given, _)| given.eq_ignore_ascii_case(name)) {
+            put(name, usual);
+        }
+    }
     for (name, value) in &extra {
         put(name, value);
     }
@@ -231,6 +257,25 @@ pub fn encode(reply: Reply, request: &Request, unread_body: bool) -> (Vec<u8>, B
 // --------------------------------------------------------------------------- //
 // 三道检查
 // --------------------------------------------------------------------------- //
+/// 输一次访问密码的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Login {
+    /// 密码对
+    Granted,
+    /// 密码不对
+    Wrong,
+    /// 最近输错的次数太多, 这一次没有核对。`first`: 这一阵里头一回这样(记一行日志用)
+    Busy { first: bool },
+}
+
+/// 最近输错密码的那些时刻。
+#[derive(Default)]
+struct Attempts {
+    recent: VecDeque<Instant>,
+    /// 上一次因为"输错太多"而说要记日志是什么时候
+    warned: Option<Instant>,
+}
+
 /// 谁的请求可以进来。
 pub struct Gate {
     /// 只在本机监听时, Host 必须是这里面的一个; `None` 表示不检查(看板对外开放了)
@@ -239,8 +284,14 @@ pub struct Gate {
     pub allowed_origins: BTreeSet<String>,
     /// 访问密码的 SHA-256; `None` 表示不要求登录
     pub password_digest: Option<[u8; 32]>,
+    /// 给登录状态签名的钥匙。它是从密码的摘要算出来的: 看板重启以后, 已经登录的浏览器不用重新登录; 换了密码就全部失效
+    session_key: Option<hmac::Key>,
     /// 密码不对时等多久再回答(不让人很快地一个个试)
     pub login_delay: f64,
+    /// `login_window` 秒之内最多可以输错 `login_tries` 次
+    pub login_tries: usize,
+    pub login_window: f64,
+    attempts: Mutex<Attempts>,
 }
 
 impl Gate {
@@ -259,13 +310,31 @@ impl Gate {
                 allowed.extend(hosts.iter().cloned());
             }
         }
-        Gate { allowed_hosts, allowed_origins, password_digest, login_delay: LOGIN_DELAY }
+        Gate {
+            allowed_hosts,
+            allowed_origins,
+            session_key: password_digest.as_ref().map(session_key),
+            password_digest,
+            login_delay: LOGIN_DELAY,
+            login_tries: LOGIN_TRIES,
+            login_window: LOGIN_WINDOW,
+            attempts: Mutex::default(),
+        }
     }
 
     /// 什么都不拦(测试里用)。
     #[cfg(test)]
     pub fn open() -> Gate {
-        Gate { allowed_hosts: None, allowed_origins: BTreeSet::new(), password_digest: None, login_delay: 0.0 }
+        Gate {
+            allowed_hosts: None,
+            allowed_origins: BTreeSet::new(),
+            password_digest: None,
+            session_key: None,
+            login_delay: 0.0,
+            login_tries: LOGIN_TRIES,
+            login_window: LOGIN_WINDOW,
+            attempts: Mutex::default(),
+        }
     }
 
     /// 只在本机监听时, Host 必须是本机地址(或 --public-url 写明的地址) —— 防止恶意网页通过 DNS 重绑定读到这里的数据。
@@ -278,28 +347,88 @@ impl Gate {
         }
     }
 
-    /// 设了访问密码时, 每个请求都要带着它: HTTP Basic 认证, 浏览器会自己弹框来问, 用户名随便填。
-    pub fn check_login(&self, request: &Request) -> Out<()> {
+    /// 设没设访问密码(设了才要登录)。
+    pub fn locked(&self) -> bool {
+        self.session_key.is_some()
+    }
+
+    /// 核对一次输入的访问密码(两头的空白不算, 和读环境变量时一样)。
+    ///
+    /// 输错了会等一下再回答; 一阵子里输错得太多(所有人合在一起算), 就连核对都不做了 —— 哪怕这一次是对的,
+    /// 不然"试密码"照样试得下去。
+    pub fn try_password(&self, supplied: &str) -> Login {
         let Some(expected) = &self.password_digest else {
-            return Ok(());
+            return Login::Wrong;
         };
-        let header = py::strip(request.header("authorization"));
-        let (scheme, encoded) = header.split_once(' ').unwrap_or((header, ""));
-        let encoded = py::strip(encoded);
-        if scheme.eq_ignore_ascii_case("basic") && !encoded.is_empty() {
-            let decoded = BASIC.decode(encoded).unwrap_or_default();
-            let supplied: &[u8] = match decoded.iter().position(|byte| *byte == b':') {
-                Some(colon) => &decoded[colon + 1..],
-                None => &[],
-            };
-            // 比的是摘要: 花的时间和密码对了几位、有多长都没有关系
-            let digest = ring::digest::digest(&ring::digest::SHA256, supplied);
-            if bool::from(digest.as_ref().ct_eq(expected)) {
-                return Ok(());
+        // 先占一个"输错"的名额, 密码对了再退掉: 这样同时来的一大批也超不过上限
+        {
+            let mut attempts = self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let expired = |at: &Instant| now.duration_since(*at).as_secs_f64() >= self.login_window;
+            while attempts.recent.front().is_some_and(expired) {
+                attempts.recent.pop_front();
             }
-            std::thread::sleep(Duration::from_secs_f64(self.login_delay.clamp(0.0, 10.0)));
+            if attempts.recent.len() >= self.login_tries {
+                let first = !attempts.warned.is_some_and(|at| !expired(&at));
+                if first {
+                    attempts.warned = Some(now);
+                }
+                return Login::Busy { first };
+            }
+            attempts.recent.push_back(now);
         }
-        Err(Fail::Unauthorized("需要访问密码".into()))
+        // 比的是摘要: 花的时间和密码对了几位、有多长都没有关系
+        let digest = ring::digest::digest(&ring::digest::SHA256, py::strip(supplied).as_bytes());
+        if bool::from(digest.as_ref().ct_eq(expected)) {
+            self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recent.pop_back();
+            return Login::Granted;
+        }
+        std::thread::sleep(Duration::from_secs_f64(self.login_delay.clamp(0.0, 10.0)));
+        Login::Wrong
+    }
+
+    /// 登录凭证: 写明到什么时候(Unix 秒)为止有效, 后面跟着用钥匙签的名。没设密码就没有。
+    pub fn session_token(&self, expires: i64) -> Option<String> {
+        let key = self.session_key.as_ref()?;
+        let tag = hmac::sign(key, signed_text(expires).as_bytes());
+        Some(format!("v1.{expires}.{}", hex(tag.as_ref())))
+    }
+
+    /// 这个凭证是不是这里签发的, 而且还没过期。只认 `session_token` 写出来的那一种写法。
+    pub fn session_valid(&self, token: &str, now: i64) -> bool {
+        let Some(key) = &self.session_key else {
+            return false;
+        };
+        let mut parts = token.split('.');
+        let (Some("v1"), Some(expires), Some(tag), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let plain = !expires.is_empty() && expires.len() <= 12 && expires.bytes().all(|byte| byte.is_ascii_digit()) && !expires.starts_with('0');
+        let (Some(expires), Some(tag)) = (plain.then(|| expires.parse::<i64>().ok()).flatten(), unhex(tag)) else {
+            return false;
+        };
+        hmac::verify(key, signed_text(expires).as_bytes(), &tag).is_ok() && expires > now
+    }
+
+    /// 这个请求算不算登录了: 带着一个有效的登录凭证(Cookie)。没设访问密码时, 谁都算。
+    pub fn logged_in(&self, request: &Request, now: i64) -> bool {
+        if !self.locked() {
+            return true;
+        }
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "cookie")
+            .flat_map(|(_, value)| value.split(';'))
+            .filter_map(|pair| pair.trim_matches([' ', '\t']).split_once('='))
+            .filter(|(name, _)| *name == SESSION_COOKIE)
+            .take(8) // 同名的 Cookie 正常只有一个; 塞一大串来的, 只看前几个
+            .any(|(_, token)| self.session_valid(token, now))
+    }
+
+    /// 登录成功时发给浏览器的 Cookie。`secure`: 页面是经 HTTPS 打开的 —— 那就只许它经 HTTPS 带回来。
+    pub fn session_cookie(&self, now: i64, secure: bool) -> Option<String> {
+        Some(cookie_text(&self.session_token(now + SESSION_SECONDS)?, SESSION_SECONDS, secure))
     }
 
     /// 浏览器给 POST 带的来源必须是看板自己的页面: 主机就是这次请求的 Host, 或者是 --public-url 写明的地址。
@@ -317,13 +446,53 @@ impl Gate {
     }
 }
 
-/// Basic 认证里那段 base64: 标准字符表, 必须带补位; 末尾多出来的几位不计较。
-const BASIC: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
-    &base64::alphabet::STANDARD,
-    base64::engine::GeneralPurposeConfig::new()
-        .with_decode_allow_trailing_bits(true)
-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireCanonical),
-);
+/// 让浏览器把登录的 Cookie 删掉(退出登录)。
+pub fn expired_cookie(secure: bool) -> String {
+    cookie_text("", 0, secure)
+}
+
+/// HttpOnly: 页面里的脚本读不到它; SameSite=Lax: 别的网站发起的请求(除了点链接过来)不带它。
+fn cookie_text(value: &str, max_age: i64, secure: bool) -> String {
+    format!("{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{}", if secure { "; Secure" } else { "" })
+}
+
+/// 浏览器是不是经 HTTPS 打开看板的: 前面的反向代理这么说了, 或者浏览器带来的来源就是 https 的。
+/// (看板自己只说 http; 这里只用来决定登录的 Cookie 要不要标上"只走 HTTPS"。)
+pub fn over_https(request: &Request) -> bool {
+    let forwarded = request.header("x-forwarded-proto").split(',').next().map(py::strip).unwrap_or_default();
+    forwarded.eq_ignore_ascii_case("https") || request.header("origin").to_ascii_lowercase().starts_with("https://")
+}
+
+/// 凭证里被签名的那句话。
+fn signed_text(expires: i64) -> String {
+    format!("predict-board/session/v1/{expires}")
+}
+
+/// 从密码的摘要算出给登录状态签名的钥匙。
+fn session_key(digest: &[u8; 32]) -> hmac::Key {
+    let mut key = [0u8; 32];
+    let rounds = NonZeroU32::new(SESSION_KEY_ROUNDS).unwrap_or(NonZeroU32::MIN);
+    pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, rounds, b"predict-board/session-key/v1", digest, &mut key);
+    hmac::Key::new(hmac::HMAC_SHA256, &key)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 64 位小写十六进制 -> 32 个字节; 别的写法一律不认。
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let raw = text.as_bytes();
+    if raw.len() != 64 {
+        return None;
+    }
+    raw.chunks(2).map(|pair| Some((digit(pair[0])? << 4) | digit(pair[1])?)).collect()
+}
 
 /// 访问密码(环境变量 PREDICT_WEB_PASSWORD)。没设就是 `None`: 不要求登录。只留摘要, 不留原文。
 pub fn password_digest(password: Option<&str>) -> Result<Option<[u8; 32]>, String> {

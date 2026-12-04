@@ -146,7 +146,7 @@ pub fn silent() -> Log {
 pub enum Fail {
     /// 请求参数不对(400)
     Bad(String),
-    /// 设了访问密码, 这个请求没带对(401)
+    /// 设了访问密码, 这个请求还没登录(401)
     Unauthorized(String),
     /// 这个请求不允许(403)
     Forbidden(String),

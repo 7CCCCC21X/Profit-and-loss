@@ -314,7 +314,10 @@ pub fn run(options: &Options) -> Result<(), Halt> {
         log(&format!("对外的地址(经反向代理): {}", shown.join("、")));
     }
     if gate.password_digest.is_some() {
-        log(&format!("已设置访问密码({PASSWORD_ENV}): 打开页面时浏览器会问, 用户名随便填。密码是明文传的, 只应该在 HTTPS 后面用"));
+        log(&format!(
+            "已设置访问密码({PASSWORD_ENV}): 打开页面先要在登录页输入它(只有密码, 没有用户名), 之后这个浏览器记住 30 天。\
+             密码是明文传的, 只应该在 HTTPS 后面用"
+        ));
     } else if gate.allowed_hosts.is_none() || !gate.allowed_origins.is_empty() {
         log(&format!(
             "[注意] 看板对外开放了, 但没有设访问密码: 能连上的人都能打开它、修改观察列表、触发数据拉取。\

@@ -367,3 +367,142 @@ fn order_book_views_and_the_buy_estimate() {
         assert!(alike(found, expected), "第 {position} 个估算: {found} 应当是 {expected}");
     }
 }
+
+/// 打进程序里的一个页面文件(名字是相对 web/ 的)。
+fn embedded(name: &str) -> &'static str {
+    EMBEDDED.iter().find(|(known, _)| *known == name).map(|(_, text)| *text).unwrap_or_else(|| panic!("{name} 没有打进程序里"))
+}
+
+const RELOGIN: &str = "登录已经失效, 正在回到登录页…";
+
+/// 看板开着的时候登录失效了(过期了, 或者在别的标签页里退出了): 页面自己刷新一下 —— 刷新出来的就是登录页。
+/// 只刷新一次; 刚刷新过又遇到的话不再刷新(万一哪里不对, 不能刷个没完), 改成请人自己刷新。
+#[test]
+fn expired_login_reloads_the_page_once() {
+    let body = "const vm = require('vm');\
+        let now = 5000000, reloads = 0, status = 401, blocked = false;\
+        const stored = {}, asked = [];\
+        Date.now = () => now;\
+        Object.defineProperty(global, 'sessionStorage', { configurable: true, writable: true, value: {\
+          getItem: (key) => { if (blocked) throw new Error('blocked'); return key in stored ? stored[key] : null; },\
+          setItem: (key, value) => { if (blocked) throw new Error('blocked'); stored[key] = String(value); } } });\
+        global.location = { reload: () => { reloads += 1; } };\
+        global.document = { getElementById: () => null };\
+        global.fetch = (path, options) => {\
+          options = options || {};\
+          asked.push([path, options.method || 'GET', options.body || null, (options.headers || {})['Content-Type'] || null]);\
+          return Promise.resolve({ status, ok: status >= 200 && status < 300,\
+            json: () => Promise.resolve(status === 200 ? { ok: true } : { error: '服务说的话' }),\
+            text: () => Promise.resolve('查询代码') });\
+        };\
+        /* 相当于浏览器把页面重新打开了一遍: 数据层从头来过 */\
+        const reopen = () => { vm.runInThisContext(input.data); return PB.data.init().then(() => 'ok', (error) => error.message); };\
+        const failure = (promise) => promise.then(() => 'ok', (error) => error.message);\
+        (async () => {\
+          const seen = {};\
+          seen.first = [await reopen(), reloads, asked.length];\
+          seen.again = [await failure(PB.source.status()), await failure(PB.source.checkScript()), await failure(PB.source.saveWatchlist([])), reloads];\
+          seen.stored = Object.keys(stored);\
+          now += 3000;\
+          seen.soon = [await reopen(), reloads];\
+          now += 6999;\
+          seen.stillSoon = [await reopen(), reloads];\
+          now += 1;\
+          seen.later = [await reopen(), reloads];\
+          now += 60000; status = 500;\
+          seen.broken = [await reopen(), reloads];\
+          status = 403;\
+          seen.forbidden = [await failure(PB.source.status()), await failure(PB.source.checkScript()), reloads];\
+          blocked = true; status = 401;\
+          seen.blocked = [await reopen(), reloads];\
+          blocked = false; status = 200; now += 60000;\
+          await reopen();\
+          asked.length = 0;\
+          seen.logout = [await PB.source.logout(), asked.slice(), await PB.source.checkScript(), reloads];\
+          output(seen);\
+        })();";
+    let Some(found) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) else {
+        return;
+    };
+    // 页面一打开同时发出去 5 个请求, 都被告知"需要登录": 只刷新一次
+    assert_eq!(found["first"], json!([RELOGIN, 1, 5]));
+    assert_eq!(found["again"], json!([RELOGIN, RELOGIN, RELOGIN, 1]));
+    assert_eq!(found["stored"], json!(["predict-board.relogin"]));
+    // 刷新出来的页面(10 秒之内)又遇到: 不再刷新
+    let ask = "登录已经失效, 请刷新页面重新登录";
+    assert_eq!((&found["soon"], &found["stillSoon"]), (&json!([ask, 1]), &json!([ask, 1])));
+    assert_eq!(found["later"], json!([RELOGIN, 2]));
+    // 别的错误不是"没登录": 照原样报错, 不刷新
+    assert_eq!(found["broken"], json!(["服务说的话", 2]));
+    assert_eq!(found["forbidden"], json!(["服务说的话", "取不到查询代码(403)", 2]));
+    // 浏览器不让记"刚刷新过"(存储被禁用): 照样刷新
+    assert_eq!(found["blocked"], json!([RELOGIN, 3]));
+    // 退出登录: 向看板服务发一个页面自己的 POST
+    assert_eq!(found["logout"], json!([{"ok": true}, [["/api/logout", "POST", "{}", "application/json"]], "查询代码", 3]));
+}
+
+/// 登录页的那点脚本: 登录后回到原来要看的那一页; 浏览器禁用了 Cookie 时把原因说明白。
+#[test]
+fn login_page_script_keeps_the_view_and_explains_blocked_cookies() {
+    let script = "const vm = require('vm');\
+        const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));\
+        global.window = global;\
+        const visit = (hash, cookies, said, bare) => {\
+          const button = { textContent: '登录', disabled: false };\
+          const message = { textContent: said };\
+          const handlers = {};\
+          const form = { action: '/login', querySelector: (what) => (what === 'button' && !bare ? button : null),\
+                         setAttribute: (name, value) => { form[name] = value; },\
+                         addEventListener: (name, fn) => { handlers[name] = fn; } };\
+          global.document = { getElementById: (id) => (id === 'login' ? form : id === 'message' && !bare ? message : null) };\
+          global.location = { hash };\
+          global.addEventListener = (name, fn) => { handlers[name] = fn; };\
+          Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: { cookieEnabled: cookies } });\
+          vm.runInThisContext(input.script);\
+          const shown = message.textContent;\
+          handlers.submit();\
+          const during = [form.action, button.disabled, button.textContent];\
+          handlers.pageshow();\
+          return { shown, during, after: [button.disabled, button.textContent] };\
+        };\
+        const seen = input.visits.map((item) => visit(item[0], item[1], item[2], item[3]));\
+        /* 不是登录页(没有那个表单): 什么都不做, 也不出错 */\
+        global.document = { getElementById: () => null };\
+        let quiet = true;\
+        global.addEventListener = () => { quiet = false; };\
+        vm.runInThisContext(input.script);\
+        process.stdout.write(JSON.stringify({ seen, quiet }));";
+    let long = format!("#{}", "x".repeat(1998));
+    let too_long = format!("#{}", "x".repeat(1999));
+    let visits = json!([
+        ["", true, "", false],
+        ["#", true, "", false],
+        ["#/rounds?day=2026-12-03", true, "", false],
+        [long, true, "", false],
+        [too_long, true, "", false],
+        ["", false, "", false],
+        ["", false, "密码不对, 再输一次。", false],
+        ["", null, "", false],
+        ["#/a", false, "", true],
+    ]);
+    let Some(found) = run_node(script, &json!({"script": embedded("login.js"), "visits": visits})) else {
+        return;
+    };
+    let seen = found["seen"].as_array().cloned().unwrap_or_default();
+    assert_eq!(seen.len(), 9);
+    // 交表单的时候: 按钮不能再点; 从别的页面退回来时恢复原样
+    for visit in &seen[..8] {
+        assert_eq!((&visit["during"][1], &visit["during"][2], &visit["after"]), (&json!(true), &json!("正在登录…"), &json!([false, "登录"])), "{visit}");
+    }
+    // 地址栏里 # 后面记着要看哪一页: 带在交表单的地址上(太长的就算了)
+    let targets: Vec<&Value> = seen.iter().map(|visit| &visit["during"][0]).collect();
+    let kept = format!("/login{long}");
+    assert_eq!(targets[..5], [&json!("/login"), &json!("/login"), &json!("/login#/rounds?day=2026-12-03"), &json!(kept), &json!("/login")]);
+    // 浏览器不让用 Cookie: 说明白登录不了; 服务已经写了一句为什么的, 不盖掉; 不知道让不让用的, 不说
+    let hint = "这个浏览器不允许网站使用 Cookie, 登录不了。请先在浏览器设置里允许, 再回来登录。";
+    let shown: Vec<&Value> = seen.iter().map(|visit| &visit["shown"]).collect();
+    assert_eq!(shown[..8], [&json!(""), &json!(""), &json!(""), &json!(""), &json!(""), &json!(hint), &json!("密码不对, 再输一次。"), &json!("")]);
+    // 页面上找不到按钮和那句提示(页面被改过): 照样能交表单
+    assert_eq!(seen[8], json!({"shown": "", "during": ["/login#/a", false, "登录"], "after": [false, "登录"]}));
+    assert_eq!(found["quiet"], true);
+}
