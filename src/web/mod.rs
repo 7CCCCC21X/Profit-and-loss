@@ -89,6 +89,10 @@ pub const TIDY_EVERY: f64 = 20.0;
 pub const MAX_FLAGS: usize = 400;
 /// 一次最多导入多少条 API 用户查询结果
 pub const MAX_FLAG_ITEMS: usize = 5000;
+/// 每天全体地址的合计(平台每天净收的手续费)一次最多要多少天
+pub const MAX_TOTAL_DAYS: usize = 60;
+/// 每天的合计: 没算过的日子要现算, 一次请求最多算几秒(剩下的页面过一会儿再来要)
+pub const TOTALS_WAIT: f64 = 2.5;
 
 /// 一轮的概况, 顺序即按天汇总里 rounds 每一行的顺序
 pub const ROUND_FIELDS: [&str; 18] = [

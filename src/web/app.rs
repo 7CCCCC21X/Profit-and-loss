@@ -12,7 +12,7 @@ use crate::dec::Dec;
 use crate::{clock, rank};
 
 use super::assets::Assets;
-use super::engine::Engine;
+use super::engine::{DayTotals, Engine};
 use super::flags::{ApiUsers, Poster, UreqPoster, GRAPHQL_URL};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
@@ -206,6 +206,48 @@ impl App {
         let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk}));
         *locked(&self.status_cache) = Some((began, data.clone()));
         Ok(data)
+    }
+
+    /// 到 `end` 为止 `count` 天, 每天全体地址的合计(看板上"平台每天净收的手续费"用), 从早到晚。
+    ///
+    /// 没算过的日子要现算(一天零点几秒, 看板刚启动时 30 天都没算过): 从最近的一天往前算, 一次请求最多算 `wait` 秒
+    /// (至少算完一天), 剩下的日子标上 `"pending": true`, 页面过一会儿再来要。`pending` 是还差几天。
+    /// 某一天读不出来(缓存里的数据坏了之类)不连累别的日子: 那一天标上 `"error"`, 细节只记在运行窗口里。
+    pub fn totals(&self, end: Date, count: usize, wait: f64) -> Out<Value> {
+        let began = Instant::now();
+        let mut days = Vec::with_capacity(count);
+        let (mut computed, mut pending) = (false, 0);
+        let mut broken: Vec<(Date, String)> = Vec::new();
+        for back in 0..count as i64 {
+            let Some(day) = clock::shift_date(end, -back) else {
+                break;
+            };
+            // 不用现算的(没有数据的日子、算过而且没变的)直接拿; 要现算的, 时间还够(或者这次一天都还没算)才算
+            let mut attempt = || -> Out<Option<DayTotals>> {
+                let found = self.engine.day_totals(day, false)?;
+                if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
+                    return Ok(found);
+                }
+                computed = true;
+                self.engine.day_totals(day, true)
+            };
+            match attempt() {
+                Ok(Some(totals)) => days.push(totals.json(day)),
+                Ok(None) => {
+                    pending += 1;
+                    days.push(json!({"date": day.to_string(), "pending": true}));
+                }
+                Err(fail) => {
+                    broken.push((day, fail.to_string()));
+                    days.push(json!({"date": day.to_string(), "error": "这一天的数据读不出来, 详情见运行窗口"}));
+                }
+            }
+        }
+        if let Some((day, detail)) = broken.last() {
+            (self.log)(&format!("[注意] 有 {} 天的合计算不出来, 比如 {day}: {detail}", broken.len()));
+        }
+        days.reverse();
+        Ok(json!({"end": end.to_string(), "days": days, "pending": pending}))
     }
 
     /// 让下一次 `status()` 重新算(测试里用)。

@@ -208,6 +208,161 @@ struct SlimDay {
     rows: Vec<SlimRow>,
 }
 
+/// 一天的合计要把排行榜每一行的这几格加起来(下标是 SUM_FIELDS 里的; 行里第 0 格是地址, 所以要再加 1)。
+const SUMMED: [usize; 8] = [s::PNL, s::MAKER_VOLUME, s::FEES, s::REBATES, s::BUY_A, s::SELL_A, s::BUY_B, s::SELL_B];
+
+/// 排行榜的一行里只取要相加的那几格(顺序同 SUMMED), 别的格子跳过不读。
+struct SumRow([i64; SUMMED.len()]);
+
+impl<'de> Deserialize<'de> for SumRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Cells;
+        impl<'de> Visitor<'de> for Cells {
+            type Value = SumRow;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("排行榜的一行")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<SumRow, A::Error> {
+                let mut row = SumRow([0; SUMMED.len()]);
+                let mut index = 0;
+                loop {
+                    match SUMMED.iter().position(|column| index == column + 1) {
+                        Some(slot) => match cells.next_element::<i64>()? {
+                            Some(value) => row.0[slot] = value,
+                            None => break,
+                        },
+                        None => {
+                            if cells.next_element::<IgnoredAny>()?.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    index += 1;
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_seq(Cells)
+    }
+}
+
+/// 排行榜的全部行加起来(不把每一行留下来)。
+#[derive(Default)]
+struct SumRows {
+    accounts: i64,
+    sums: [i64; SUMMED.len()],
+}
+
+impl<'de> Deserialize<'de> for SumRows {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> Visitor<'de> for Rows {
+            type Value = SumRows;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("排行榜")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<SumRows, A::Error> {
+                let mut total = SumRows::default();
+                while let Some(SumRow(cells)) = rows.next_element::<SumRow>()? {
+                    total.accounts += 1;
+                    for (sum, value) in total.sums.iter_mut().zip(cells) {
+                        *sum = sum.saturating_add(value);
+                    }
+                }
+                Ok(total)
+            }
+        }
+        deserializer.deserialize_seq(Rows)
+    }
+}
+
+/// 一天的汇总里, 算合计要用的: 轮数、排行榜加起来的几项。
+#[derive(Deserialize)]
+struct SumDay {
+    slots: i64,
+    settled: i64,
+    #[serde(default)]
+    missing: Vec<IgnoredAny>,
+    complete: bool,
+    #[serde(default)]
+    rows: SumRows,
+}
+
+/// 一天里全体地址的合计, 就是把这一天排行榜的每一行加起来(和页面上"当天概况"那几张卡片用的同一份数)。
+/// 金额都是百万分之一 USDT。大家互相输赢会抵消, 所以全体的净盈亏取负数就是平台净收的手续费(已经扣掉返佣)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DayTotals {
+    /// 是按哪一版数据算的(同 DayInfo.signature)
+    pub signature: String,
+    pub slots: i64,
+    pub settled: i64,
+    pub missing: i64,
+    pub complete: bool,
+    /// 有成交的地址数
+    pub accounts: i64,
+    /// 全体地址的净盈亏合计
+    pub pnl: i64,
+    pub fees: i64,
+    pub rebates: i64,
+    /// 各地址的买入额和卖出额加在一起(一笔成交两边各算一次)
+    pub volume: i64,
+    /// 其中以挂单方式成交的部分: 市场成交额(每笔成交只算吃单一侧) = volume - maker
+    pub maker: i64,
+}
+
+impl DayTotals {
+    /// 从一天的汇总(day_payload 给的那份压缩数据)加出来。
+    fn from_payload(signature: &str, payload: &[u8]) -> Out<DayTotals> {
+        let raw = gunzip(payload).map_err(Fail::internal)?;
+        let day: SumDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        let [pnl, maker, fees, rebates, buy_a, sell_a, buy_b, sell_b] = day.rows.sums;
+        Ok(DayTotals {
+            signature: signature.to_string(),
+            slots: day.slots,
+            settled: day.settled,
+            missing: day.missing.len() as i64,
+            complete: day.complete,
+            accounts: day.rows.accounts,
+            pnl,
+            fees,
+            rebates,
+            volume: buy_a.saturating_add(sell_a).saturating_add(buy_b).saturating_add(sell_b),
+            maker,
+        })
+    }
+
+    /// 一轮都还没结算的日子: 各项都是 0。
+    fn empty(info: &DayInfo) -> DayTotals {
+        DayTotals {
+            signature: info.signature.clone(),
+            slots: info.total as i64,
+            missing: info.missing,
+            complete: info.complete,
+            ..DayTotals::default()
+        }
+    }
+
+    pub fn json(&self, day: Date) -> Value {
+        json!({
+            "date": day.to_string(),
+            "slots": self.slots,
+            "settled": self.settled,
+            "missing": self.missing,
+            "complete": self.complete,
+            "accounts": self.accounts,
+            "pnl": self.pnl,
+            "fees": self.fees,
+            "rebates": self.rebates,
+            "volume": self.volume,
+            "maker": self.maker,
+        })
+    }
+}
+
 /// 一个地址在某一天的逐轮记录, 以及已经查过哪些轮次(新结算的轮次只需要补查)。
 #[derive(Clone, Default)]
 struct AddressDay {
@@ -288,6 +443,8 @@ pub struct Engine {
     /// (日期, 小写地址) -> 逐轮记录, 最近用过的排在后面
     address_cache: Mutex<IndexMap<(Date, String), AddressDay>>,
     top_cache: Mutex<HashMap<String, Arc<Vec<Value>>>>,
+    /// 每天全体地址的合计(连同算的时候的数据签名)
+    totals_cache: Mutex<HashMap<Date, DayTotals>>,
 }
 
 impl Engine {
@@ -304,6 +461,7 @@ impl Engine {
             day_locks: Mutex::default(),
             address_cache: Mutex::default(),
             top_cache: Mutex::default(),
+            totals_cache: Mutex::default(),
         }
     }
 
@@ -498,6 +656,31 @@ impl Engine {
         board.write_rows(&mut text);
         text.push('}');
         gzip(text.as_bytes(), 5)
+    }
+
+    /// 某一天全体地址的合计(见 [`DayTotals`])。一轮都还没结算的日子直接是 0, 不去汇总。
+    ///
+    /// 算过的按数据签名记在内存里, 这一天没有新数据就直接用。要现算时(得先有这一天的汇总, 没存过的话要从各轮重新加,
+    /// 一天零点几秒), `may_compute` 为 false 就不算, 交回 None。
+    pub fn day_totals(&self, day: Date, may_compute: bool) -> Out<Option<DayTotals>> {
+        let info = self.day_info(day)?;
+        if info.settled == 0 {
+            return Ok(Some(DayTotals::empty(&info)));
+        }
+        if let Some(known) = locked(&self.totals_cache).get(&day).filter(|known| known.signature == info.signature) {
+            return Ok(Some(known.clone()));
+        }
+        if !may_compute {
+            return Ok(None);
+        }
+        let (signature, payload) = self.day_payload(day)?;
+        let totals = DayTotals::from_payload(&signature, &payload)?;
+        let mut cache = locked(&self.totals_cache);
+        if cache.len() > 400 {
+            cache.clear();
+        }
+        cache.insert(day, totals.clone());
+        Ok(Some(totals))
     }
 
     pub fn day_data(&self, day: Date) -> Out<Value> {

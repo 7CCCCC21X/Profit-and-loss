@@ -210,8 +210,9 @@
   };
 
   // ---------- 柱状(以 0 为基线, 正的朝上负的朝下) ----------
-  // options: { items: [{ label, value, cls, head, rows }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
-  //            xLabels: 'all' | 'sparse' | 'none', onClick(item) }
+  // options: { items: [{ label, value, cls, head, rows, marked }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
+  //            xLabels: 'all' | 'sparse' | 'none', labelEnd: true 横轴标签隔几个标一个时从最后一根数起, onClick(item) }
+  // marked 的柱位垫一块浅底色(比如"正在看的日子")
   function barPath(x, y0, y1, width) {
     var radius = Math.min(4, width / 2, Math.abs(y1 - y0)), up = y1 < y0, r = up ? -radius : radius;
     return 'M' + x + ' ' + y0 + 'V' + (y1 - r) + 'Q' + x + ' ' + y1 + ' ' + (x + radius) + ' ' + y1 +
@@ -233,6 +234,9 @@
       var band = plotW / items.length, barW = Math.max(1, Math.min(24, band - (band > 6 ? 2 : band > 3 ? 1 : 0)));
       function py(y) { return top + (1 - (y - domain[0]) / (domain[1] - domain[0])) * plotH; }
       var yFormat = options.yFormat || String, zero = Math.round(py(0)) + 0.5;
+      items.forEach(function (item, index) {
+        if (item.marked) svg.appendChild(s('rect', { class: 'bar-mark', x: left + band * index, y: top, width: band, height: plotH }));
+      });
       yTicks.forEach(function (value) {
         var y = Math.round(py(value)) + 0.5;
         if (value !== 0) svg.appendChild(s('line', { class: 'gridline', x1: left, x2: width - right, y1: y, y2: y }));
@@ -250,7 +254,7 @@
         if (options.labels && item.text) {
           svg.appendChild(s('text', { class: 'label-strong', x: x + barW / 2, y: (item.value >= 0 ? y - 5 : y + 13), 'text-anchor': 'middle' }, item.text));
         }
-        if (options.xLabels !== 'none' && item.label && index % every === 0) {
+        if (options.xLabels !== 'none' && item.label && (options.labelEnd ? items.length - 1 - index : index) % every === 0) {
           // 柱位太窄放不下完整的名字时, 用短名
           svg.appendChild(s('text', { x: x + barW / 2, y: height - 6, 'text-anchor': 'middle' }, band < 72 && item.short ? item.short : item.label));
         }

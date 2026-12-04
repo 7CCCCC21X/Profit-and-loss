@@ -10,7 +10,10 @@ use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
 use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
 use super::watch::Saved;
-use super::{clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS};
+use super::{
+    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS, MAX_TOTAL_DAYS,
+    TOTALS_WAIT,
+};
 
 fn json_reply(data: &Value) -> Reply {
     Reply::new(200, dumps(data, Json::COMPACT).into_bytes(), JSON_TYPE)
@@ -234,6 +237,17 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         "round" => {
             let start = py::parse_int(given(query, "start")).filter(|start| (0..1i64 << 40).contains(start)).ok_or_else(|| Fail::bad(WRONG_START))?;
             engine.round_detail(start)?
+        }
+        // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天
+        "totals" => {
+            let end = parse_iso_day(given(query, "end"))?;
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = py::parse_int(given(query, "days"))
+                .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
+                .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
+            app.totals(end, count as usize, TOTALS_WAIT)?
         }
         "names" => json!({"names": engine.cache.all_names()?}),
         "watchlist" => {

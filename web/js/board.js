@@ -120,14 +120,17 @@
 
   // ---------- 上半部分: 指标卡、盈亏分布、谁在赚钱 ----------
   function drawSummary(range) {
-    var R = PB.R, sum = range.summary();
+    var R = PB.R, sum = range.summary(), platform = 0 - sum.net;
     var kpis = h('div', { class: 'kpis' },
       ui.kpi('参与地址', fmt.int(sum.accounts), '盈利 ' + fmt.int(sum.winners) + ' · 亏损 ' + fmt.int(sum.losers),
         { title: '在已结算的轮次里有过成交的地址数' }),
       ui.kpi('盈利地址占比', fmt.pct(sum.accounts ? sum.winners / sum.accounts : null), '赚钱的地址占多少'),
       ui.kpi('市场成交额', fmt.compact(sum.marketVolume), '每笔成交只算一次(吃单一侧)', { title: fmt.usd(sum.marketVolume) + ' USDT' }),
       ui.kpi('手续费合计', fmt.compact(sum.fees), '其中返佣给挂单方 ' + fmt.compact(sum.rebates), { title: fmt.usd(sum.fees) + ' USDT' }),
-      ui.kpi('全体合计盈亏', fmt.compact(sum.net, true), '也就是平台净收的手续费', { tone: ui.tone(sum.net), title: '所有地址的盈亏加起来: ' + fmt.signed(sum.net) + ' USDT。大家互相输赢会抵消, 剩下亏掉的就是平台净收的手续费' }),
+      ui.kpi('平台净收手续费', fmt.compact(platform), sum.marketVolume > 0 ? '约占市场成交额 ' + fmt.pct(platform / sum.marketVolume, 2) : '已经扣掉返佣', {
+        title: fmt.usd(platform) + ' USDT。所有地址的盈亏加起来是 ' + fmt.signed(sum.net) + ' USDT: 大家互相输赢会抵消, 剩下亏掉的就是平台收走的手续费(已经扣掉返佣)。'
+          + '有的手续费是按份额收的, "手续费合计"里按成交价折成 USDT, 平台实际收到多少要看结算时这些份额值多少, 所以和"手续费合计 − 返佣"会差一点'
+      }),
       ui.kpi('已结算轮次', fmt.int(range.settled) + (range.total ? ' / ' + fmt.int(range.total) : ''),
         'Up ' + sum.up + ' · Down ' + sum.down + (sum.tie ? ' · 平 ' + sum.tie : '')));
 
@@ -174,8 +177,110 @@
       h('p', { class: 'note', style: { 'margin-top': '10px' } },
         '盈利前 10 名合计 ', ui.pnl(sum.topGain), sum.gain ? '(占全部盈利的 ' + fmt.pct(sum.topGain / sum.gain, 0) + ')' : '',
         ' · 亏损前 10 名合计 ', ui.pnl(bottom)));
-    return [kpis, h('div', { class: 'cols-main' }, distribution, who)];
+    return [kpis, h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];
   }
+
+  // ---------- 平台每天净收的手续费(最近 30 天) ----------
+  var TREND_DAYS = 30;
+  var trend = null;            // 页面上现在的那张走势图; 重画以后换成新的, 旧的不再更新
+  var trendOpen = false;       // "逐日明细"展开着没有(图重画时保持原样)
+  function trendRows(day) {
+    if (day.state === 'pending') return [{ label: '这一天', value: '还在算…' }];
+    if (day.state === 'error') return [{ label: '这一天', value: '数据读不出来' }];
+    if (day.state === 'absent') return [{ label: '这一天', value: '快照里没有' }];
+    if (day.state === 'empty') return [{ label: '这一天', value: '还没有已结算的轮次' }];
+    return [
+      { label: '平台净收', value: fmt.usd(day.net) + ' USDT' },
+      { label: '已结算轮次', value: fmt.int(day.settled) + ' / ' + fmt.int(day.expected) + (day.state === 'partial' ? '(还没结算完)' : '') },
+      { label: '市场成交额', value: fmt.usd(day.market) },
+      { label: '手续费', value: fmt.usd(day.fees) },
+      { label: '返佣', value: fmt.usd(day.rebates) },
+      { label: '约占成交额', value: fmt.pct(day.share, 2) }
+    ];
+  }
+  function trendTable(days) {
+    var rows = days.filter(function (day) { return day.state === 'done' || day.state === 'partial'; }).reverse();
+    if (!rows.length) return null;
+    var details = h('details', { class: 'help trend-table' }, h('summary', null, '逐日明细'), ui.table({
+      columns: [
+        { key: 'date', title: '日期', align: 'left', cls: 'left', cell: function (day) { return day.date + ' ' + PB.dates.weekday(day.date) + (day.state === 'partial' ? ' (还没结算完)' : ''); } },
+        { key: 'net', title: '平台净收', cell: function (day) { return fmt.usd(day.net); } },
+        { key: 'rounds', title: '已结算轮次', cell: function (day) { return fmt.int(day.settled) + ' / ' + fmt.int(day.expected); } },
+        { key: 'market', title: '市场成交额', cell: function (day) { return fmt.usd(day.market); } },
+        { key: 'fees', title: '手续费', cell: function (day) { return fmt.usd(day.fees); } },
+        { key: 'rebates', title: '返佣', cell: function (day) { return fmt.usd(day.rebates); } },
+        { key: 'share', title: '约占成交额', cell: function (day) { return fmt.pct(day.share, 2); } }
+      ],
+      rows: rows,
+      onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }
+    }));
+    details.open = trendOpen;
+    details.addEventListener('toggle', function () { trendOpen = details.open; });
+    return details;
+  }
+  function drawTrend(range) {
+    var end = PB.data.trendEnd(range.end, PB.today(), TREND_DAYS), dates = PB.dates.list(end, TREND_DAYS);
+    var body = h('div', null, h('p', { class: 'note trend-wait' }, '正在加载…'));
+    var card = ui.card('平台每天净收的手续费', '最近 ' + TREND_DAYS + ' 天 · 点一根柱子只看那一天', body);
+    card.classList.add('trend-card');
+    var me = { card: card, dates: dates, timer: null };
+    trend = me;
+    function show(reply) {
+      var info = PB.calc.platformDays(reply, range.dates);
+      var marking = info.days.some(function (day) { return day.marked; }) && info.days.some(function (day) { return !day.marked; });
+      var chart = h('div');
+      PB.charts.bars(chart, {
+        label: '平台每天净收的手续费', height: 200, yFormat: PB.charts.axisMoney, labelEnd: true,
+        items: info.days.map(function (day) {
+          var counted = day.state === 'done' || day.state === 'partial';
+          return {
+            date: day.date, label: PB.dates.short(day.date), value: counted ? day.net : 0, marked: marking && day.marked,
+            cls: day.state === 'partial' ? 'fill-accent bar-partial' : 'fill-accent',
+            head: day.date + ' ' + PB.dates.weekday(day.date) + (marking && day.marked ? ' · 正在看' : ''), rows: trendRows(day)
+          };
+        }),
+        onClick: function (item) { PB.setSpan({ end: item.date, days: 1 }); }
+      });
+      var facts = h('div', { class: 'trend-facts' },
+        h('span', null, dates[0] + ' ~ ' + end),
+        info.counted ? h('span', null, '合计 ', h('b', null, fmt.compact(info.total)), ' USDT') : null,
+        info.average != null ? h('span', { title: '只算结算完了的日子(' + info.complete + ' 天)' }, '平均每天 ', h('b', null, fmt.compact(info.average))) : null,
+        info.pending ? h('span', null, '还有 ' + info.pending + ' 天在算, 马上就好…') : null);
+      var legend = [];
+      if (info.partial) legend.push({ cls: 'bg-accent faded', label: '还没结算完的日子(比如今天), 数还会变' });
+      if (marking) legend.push({ cls: 'bg-mark', label: '正在看的日子' });
+      PB.clear(body);
+      body.appendChild(facts);
+      body.appendChild(chart);
+      if (legend.length) body.appendChild(ui.legend(legend)).classList.add('trend-legend');
+      var table = trendTable(info.days);
+      if (table) body.appendChild(table);
+      PB.charts.flush();
+    }
+    function load() {
+      clearTimeout(me.timer);
+      PB.data.totals(end, TREND_DAYS).then(function (reply) {
+        if (trend !== me) return;
+        show(reply);
+        // 看板还有几天没算完: 过一会儿再要(换了页面就不要了)
+        if (reply.pending) me.timer = setTimeout(function () { if (trend === me && card.isConnected) load(); }, 800);
+      }, function (error) {
+        if (trend !== me) return;
+        var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+        retry.addEventListener('click', load);
+        PB.clear(body).appendChild(h('p', { class: 'note' }, '取不到每天的合计: ' + (error && error.message ? error.message : String(error)) + ' ', retry));
+      });
+    }
+    me.reload = load;
+    load();
+    return card;
+  }
+  // 走势图里哪一天有了新数据(比如今天又结算了一轮): 只把这张图重新要一次。
+  // 正在看的日子也变了的话整页会重画, 新画的图自己去要(同样的请求还没回来时不会再发)
+  PB.on('status', function (changed) {
+    if (!trend || !trend.card.isConnected || !changed || !changed.length) return;
+    if (changed.some(function (date) { return trend.dates.indexOf(date) >= 0; })) trend.reload();
+  });
 
   // ---------- 表格 ----------
   function drawTable(holder, range, ctx) {
@@ -286,7 +391,8 @@
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],
         ['挂单占比', '以挂单(maker)方式成交的金额占比。高的通常是做市地址, 它们还会拆分/合并份额, 所以卖出额可能远大于买入额。'],
         ['入场时间', '买入金额在一轮里的分布: 开盘前, 以及把一轮均分成 5 段(5 分钟市场就是每分钟一段)。'],
-        ['市场成交额', '每笔成交只按吃单一侧计一次, 所以比各地址成交额相加要小。']
+        ['市场成交额', '每笔成交只按吃单一侧计一次, 所以比各地址成交额相加要小。'],
+        ['平台净收手续费', '所有地址的净盈亏加起来再取负: 大家互相输赢会抵消, 剩下亏掉的就是平台收走的手续费, 已经扣掉了返佣。按份额收的手续费, 平台实际收到多少要看结算时这些份额值多少, 所以和"手续费合计 − 返佣"会差一点。']
       ])));
     }
   };

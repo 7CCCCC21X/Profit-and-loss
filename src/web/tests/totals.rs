@@ -1,0 +1,216 @@
+//! 每天全体地址的合计(看板上"平台每天净收的手续费"): 加出来的数、算过的记住、一次算不完下次接着算、接口参数。
+
+use jiff::civil::Date;
+use serde_json::{json, Value};
+
+use super::site::Board;
+use super::support::*;
+use crate::clock::shift_date;
+use crate::rounds::{RoundResult, State};
+use crate::web::engine::{DayTotals, Engine};
+
+/// 12 月 3 日往前数几天。
+fn days_ago(days: i64) -> Date {
+    shift_date(day(), -days).unwrap()
+}
+
+/// 榜单里某一列全部加起来。
+fn sum(rows: &Value, name: &str) -> i64 {
+    rows.as_array().unwrap().iter().map(|line| line[row(name)].as_i64().unwrap()).sum()
+}
+
+/// 照着这一天的榜单, 一行一行加出来的合计(应当和 day_totals 给的一样)。
+fn added_up(engine: &Engine, day: Date) -> DayTotals {
+    let data = engine.day_data(day).unwrap();
+    let rows = &data["rows"];
+    DayTotals {
+        signature: engine.day_info(day).unwrap().signature,
+        slots: data["slots"].as_i64().unwrap(),
+        settled: data["settled"].as_i64().unwrap(),
+        missing: data["missing"].as_array().unwrap().len() as i64,
+        complete: data["complete"].as_bool().unwrap(),
+        accounts: rows.as_array().unwrap().len() as i64,
+        pnl: sum(rows, "pnl"),
+        fees: sum(rows, "fees"),
+        rebates: sum(rows, "rebates"),
+        volume: sum(rows, "buy_a") + sum(rows, "sell_a") + sum(rows, "buy_b") + sum(rows, "sell_b"),
+        maker: sum(rows, "maker_volume"),
+    }
+}
+
+/// 一天 24 轮(一小时一轮)全部结算完的一天: 汇总会存进缓存。
+fn whole_day(bench: &Bench) -> Vec<i64> {
+    let starts: Vec<i64> = (0..24).map(|hour| MIDNIGHT + hour * 3600).collect();
+    for start in &starts {
+        settle_events_every(&bench.cache, *start, round_events(*start, &Trade::default()), 3600);
+    }
+    starts
+}
+
+#[test]
+fn day_totals_add_up_the_leaderboard() {
+    let bench = Bench::new("totals-sum");
+    settle(&bench.cache, MIDNIGHT, &Trade::default()); // ME 买 Up 赢了
+    settle(&bench.cache, MIDNIGHT + 300, &Trade { winner: Some("Down"), ..Trade::default() }); // ME 买 Up 输了
+    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, outcome: DOWN, price: "0.4", ..Trade::default() });
+    bench.cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 900, State::Missing), (MIDNIGHT + 2000) as f64).unwrap(); // 这一轮没开出来
+    let engine = bench.engine();
+    let totals = engine.day_totals(day(), true).unwrap().expect("让算就应当算出来");
+    assert_eq!(totals, added_up(&engine, day()));
+    assert_eq!(
+        json!([totals.slots, totals.settled, totals.missing, totals.complete, totals.accounts]),
+        json!([288, 3, 1, false, 3])
+    );
+    // 吃单的手续费按份数收, 按成交价折成 USDT; 挂单的 OTHER 拿返佣。大家的输赢抵消以后, 全体合计是亏的
+    assert!(totals.fees > 0 && totals.rebates > 0, "{totals:?}");
+    assert!(totals.pnl < 0, "{totals:?}");
+    // 三笔成交, 每笔买卖两边都算: 50 + 50 + 40, 两倍; 其中挂单一侧(OTHER)各算一次
+    assert_eq!((totals.volume, totals.maker), (2 * usd("140"), usd("140")));
+    assert_eq!(
+        totals.json(day()),
+        json!({
+            "date": "2026-12-03", "slots": 288, "settled": 3, "missing": 1, "complete": false, "accounts": 3,
+            "pnl": totals.pnl, "fees": totals.fees, "rebates": totals.rebates, "volume": totals.volume, "maker": totals.maker,
+        })
+    );
+    // 已经算过而且没有新数据: 不让算也拿得到
+    assert_eq!(engine.day_totals(day(), false).unwrap(), Some(totals));
+}
+
+#[test]
+fn days_without_settled_rounds_are_just_zero() {
+    let bench = Bench::new("totals-empty");
+    settle(&bench.cache, MIDNIGHT, &Trade::default());
+    let engine = bench.engine();
+    let tomorrow = shift_date(day(), 1).unwrap();
+    for day in [days_ago(5), tomorrow] {
+        // 不用去汇总(不让算也有), 各项都是 0
+        let totals = engine.day_totals(day, false).unwrap().expect("没有数据的日子不用算");
+        assert_eq!(totals, DayTotals { signature: engine.day_info(day).unwrap().signature, slots: 288, ..DayTotals::default() });
+        assert_eq!(totals.json(day)["date"], day.to_string());
+    }
+    // 只有没开出来的轮次的一天: 也是 0, 但记着缺了几轮
+    let gone = MIDNIGHT - 86400;
+    bench.cache.save_round(&RoundResult::new(SERIES, gone, State::Missing), (gone + 1000) as f64).unwrap();
+    let totals = engine.day_totals(days_ago(1), false).unwrap().unwrap();
+    assert_eq!(json!([totals.settled, totals.missing, totals.accounts, totals.pnl]), json!([0, 1, 0, 0]));
+}
+
+#[test]
+fn totals_are_remembered_until_the_day_changes() {
+    let bench = Bench::new("totals-memory");
+    let engine = bench.engine_every(3600);
+    let starts = whole_day(&bench);
+    let (first, last) = (starts[0], starts[23]);
+    let totals = engine.day_totals(day(), true).unwrap().unwrap();
+    assert_eq!(json!([totals.settled, totals.complete, totals.accounts]), json!([24, true, 2]));
+    assert!(bench.cache.get_day(SERIES, first, last).unwrap().is_some(), "完整的一天应当存下了汇总");
+
+    // 把存下来的汇总弄坏: 算过的(内存里记着)照样答得上来, 刚启动的看板要去读它, 就读不出来了
+    assert_eq!(bench.cache.execute("UPDATE days SET payload = x'00'").unwrap(), 1);
+    assert_eq!(engine.day_totals(day(), false).unwrap(), Some(totals.clone()));
+    assert_eq!(engine.day_totals(day(), true).unwrap(), Some(totals.clone()));
+    let fresh = bench.engine_every(3600);
+    assert_eq!(fresh.day_totals(day(), false).unwrap(), None); // 没算过, 又不让算
+    assert!(fresh.day_totals(day(), true).is_err());
+
+    // 有一轮重新拉过(成交变成 200 份): 数据变了, 记着的作废, 要重新算
+    let bigger = Trade { shares: "200", ..Trade::default() };
+    settle_events_every(&bench.cache, first, round_events(first, &bigger), 3600);
+    assert_eq!(engine.day_totals(day(), false).unwrap(), None);
+    let again = engine.day_totals(day(), true).unwrap().unwrap();
+    assert_ne!(again.signature, totals.signature);
+    assert!(again.fees > totals.fees && again.volume > totals.volume, "{again:?}");
+    assert_eq!(again, added_up(&engine, day()));
+    assert_eq!(fresh.day_totals(day(), true).unwrap(), Some(again)); // 新存的汇总是好的
+}
+
+#[test]
+fn days_not_counted_yet_come_in_later_requests() {
+    let board = Board::offline("totals-pending");
+    // 12 月 3 日有两轮(Kit 里的), 再给 1 天前、3 天前各一轮; 2 天前、4 天前没有数据
+    settle(&board.bench.cache, MIDNIGHT - 86400, &Trade::default());
+    settle(&board.bench.cache, MIDNIGHT - 3 * 86400, &Trade { shares: "10", ..Trade::default() });
+    let dates: Vec<String> = (0..5).rev().map(|back| days_ago(back).to_string()).collect();
+    let pending = |reply: &Value| -> Vec<bool> { reply["days"].as_array().unwrap().iter().map(|day| day["pending"] == true).collect() };
+    let listed = |reply: &Value| -> Vec<String> { reply["days"].as_array().unwrap().iter().map(|day| day["date"].as_str().unwrap().to_string()).collect() };
+
+    // 一点时间都不给: 每次请求只算最近的一天(没算过的), 别的留着下次
+    let reply = board.app.totals(day(), 5, 0.0).unwrap();
+    assert_eq!(json!([reply["end"], reply["pending"]]), json!(["2026-12-03", 2]));
+    assert_eq!(listed(&reply), dates); // 从早到晚
+    assert_eq!(pending(&reply), [false, true, false, true, false]);
+    assert_eq!(reply["days"][1], json!({"date": days_ago(3).to_string(), "pending": true}));
+    assert_eq!(json!([reply["days"][4]["settled"], reply["days"][4]["accounts"]]), json!([2, 2]));
+    assert_eq!(json!([reply["days"][0]["settled"], reply["days"][0]["pnl"], reply["days"][2]["slots"]]), json!([0, 0, 288]));
+
+    let reply = board.app.totals(day(), 5, 0.0).unwrap();
+    assert_eq!((reply["pending"].clone(), pending(&reply)), (json!(1), vec![false, true, false, false, false]));
+    assert_eq!(reply["days"][3]["settled"], 1);
+    let reply = board.app.totals(day(), 5, 0.0).unwrap();
+    assert_eq!((reply["pending"].clone(), pending(&reply)), (json!(0), vec![false; 5]));
+    let expected: Vec<Value> = (0..5).rev().map(|back| added_up(&board.app.engine, days_ago(back)).json(days_ago(back))).collect();
+    assert_eq!(reply["days"], json!(expected));
+
+    // 时间够的话一次就都算完
+    let other = Board::offline("totals-at-once");
+    settle(&other.bench.cache, MIDNIGHT - 86400, &Trade::default());
+    let reply = other.app.totals(day(), 3, 60.0).unwrap();
+    assert_eq!(json!([reply["pending"], reply["days"][1]["settled"], reply["days"][2]["settled"]]), json!([0, 1, 2]));
+}
+
+#[test]
+fn a_day_that_cannot_be_read_does_not_spoil_the_others() {
+    let board = Board::offline("totals-broken");
+    let yesterday = MIDNIGHT - 86400;
+    settle(&board.bench.cache, yesterday, &Trade::default());
+    let sql = format!("UPDATE rounds SET data = x'00' WHERE series = '{SERIES}' AND start = {yesterday}");
+    assert_eq!(board.bench.cache.execute(&sql).unwrap(), 1);
+    let reply = board.get_json("/api/totals?end=2026-12-03&days=3");
+    assert_eq!(reply["pending"], 0);
+    assert_eq!(reply["days"][1], json!({"date": "2026-12-02", "error": "这一天的数据读不出来, 详情见运行窗口"}));
+    assert_eq!(json!([reply["days"][0]["settled"], reply["days"][2]["settled"]]), json!([0, 2]));
+    // 出错的细节只记在运行窗口里
+    let said = board.lines.joined();
+    assert!(said.contains("[注意] 有 1 天的合计算不出来, 比如 2026-12-02: "), "{said}");
+    assert_eq!(board.lines.all().len(), 1, "{said}");
+}
+
+#[test]
+fn totals_endpoint_checks_its_parameters() {
+    let board = Board::offline("totals-http");
+    let reply = board.get_json("/api/totals?end=2026-12-03&days=3");
+    let engine = &board.app.engine;
+    let expected: Vec<Value> = (0..3).rev().map(|back| added_up(engine, days_ago(back)).json(days_ago(back))).collect();
+    assert_eq!(reply, json!({"end": "2026-12-03", "days": expected, "pending": 0}));
+    assert_eq!(reply["days"][2]["accounts"], 2);
+
+    // 最多 60 天; 明天(时区不同, 别处可能已经到了)也可以
+    assert_eq!(board.get_json("/api/totals?end=2026-12-03&days=60")["days"].as_array().unwrap().len(), 60);
+    assert_eq!(board.get_json("/api/totals?end=2026-12-04&days=1")["days"][0]["settled"], 0);
+
+    let days_wrong = "days 应当是 1 ~ 60 天";
+    let cases = [
+        ("/api/totals?end=2026-12-03", days_wrong),
+        ("/api/totals?end=2026-12-03&days=0", days_wrong),
+        ("/api/totals?end=2026-12-03&days=61", days_wrong),
+        ("/api/totals?end=2026-12-03&days=-3", days_wrong),
+        ("/api/totals?end=2026-12-03&days=abc", days_wrong),
+        ("/api/totals?end=2026-12-03&days=3.5", days_wrong),
+        ("/api/totals?end=2026-12-03&days=99999999999999999999", days_wrong),
+        ("/api/totals?end=2026-12-05&days=3", "这一天还没到"),
+        ("/api/totals?end=9999-12-31&days=3", "日期超出范围: 9999-12-31"),
+        ("/api/totals?end=0001-01-01&days=3", "日期超出范围: 0001-01-01"),
+        ("/api/totals?end=1999-12-31&days=3", "日期超出范围: 1999-12-31"),
+        ("/api/totals?days=3", "日期要写成 YYYY-MM-DD"),
+        ("/api/totals?end=2026-12-03%0A&days=3", "日期要写成 YYYY-MM-DD"),
+        ("/api/totals?end=12/03/2026&days=3", "日期要写成 YYYY-MM-DD"),
+    ];
+    for (path, message) in cases {
+        let answer = board.ask("GET", path).expect(400);
+        assert_eq!(answer["error"].as_str().unwrap_or_default(), message, "{path}");
+    }
+    // 往前数到了 2000 年以前也没关系(只有 end 要在范围里)
+    assert_eq!(board.get_json("/api/totals?end=2000-01-02&days=5")["days"][0]["date"], "1999-12-29");
+    assert_eq!(board.post("/api/totals?end=2026-12-03&days=3", &json!({})).send().status, 404);
+}

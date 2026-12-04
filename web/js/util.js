@@ -167,7 +167,8 @@
       for (var back = count - 1; back >= 0; back--) out.push(PB.dates.add(end, -back));
       return out;
     },
-    short: function (iso) { return iso.slice(5); }
+    short: function (iso) { return iso.slice(5); },
+    weekday: function (iso) { return '周' + '日一二三四五六'.charAt(new Date(iso + 'T00:00:00Z').getUTCDay()); }
   };
 
   // ---------- 本地设置(浏览器不让存的时候就只留在内存里) ----------

@@ -48,6 +48,8 @@
         return request('/api/address?date=' + date + '&address=' + list.join(',')).then(function (data) { return data.addresses; });
       },
       round: function (start) { return request('/api/round?start=' + start); },
+      // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天, 从早到晚; 看板还没算完的日子带着 pending
+      totals: function (end, days) { return request('/api/totals?end=' + end + '&days=' + days); },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
       lookupNames: function (list) { return post('/api/names', { addresses: list }).then(function (data) { return data.names; }); },
       // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
@@ -141,6 +143,17 @@
           });
           rows.sort(function (a, b) { return b[1] - a[1]; });
           return { start: start, rows: rows, partial: true };
+        });
+      },
+      // 每天的合计: 快照里没有看板可问, 用带进来的那几天自己加; 没带的日子标上 absent
+      totals: function (end, count) {
+        return attempt(function () {
+          return {
+            end: end, pending: 0,
+            days: PB.dates.list(end, count).map(function (date) {
+              return Object.prototype.hasOwnProperty.call(blob.days, date) ? PB.calc.dayTotals(getDay(date)) : { date: date, absent: true };
+            })
+          };
         });
       },
       names: function () { return ok(blob.names || {}); },
@@ -367,6 +380,36 @@
       rangeCache.length = Math.min(rangeCache.length, 3);
       return range;
     });
+  };
+
+  // ---------- 每天全体地址的合计(平台每天净收的手续费) ----------
+  // 记住最近一次算完了的回答, 按"到哪天、几天、这几天各自的数据签名"认: 哪天有了新数据就重新要。
+  // 还有日子没算完(pending)的回答不记, 页面过一会儿再来要; 同样的请求还没回来时, 不再发第二个
+  var totalsDone = null, totalsAsking = null;
+  function totalsKey(end, count) {
+    return end + '|' + count + '|' + PB.dates.list(end, count).map(function (date) {
+      var info = PB.dayInfo(date);
+      return info ? info.signature : '';
+    }).join(',');
+  }
+  data.totals = function (end, count) {
+    var key = totalsKey(end, count);
+    if (totalsDone && totalsDone.key === key) return Promise.resolve(totalsDone.value);
+    if (totalsAsking && totalsAsking.key === key) return totalsAsking.promise;
+    var asking = { key: key };
+    function finish() { if (totalsAsking === asking) totalsAsking = null; }
+    asking.promise = PB.source.totals(end, count).then(function (reply) {
+      finish();
+      if (!reply.pending) totalsDone = { key: key, value: reply };
+      return reply;
+    }, function (error) { finish(); throw error; });
+    totalsAsking = asking;
+    return asking.promise;
+  };
+  // 走势图画到哪一天: 一般到今天(点柱子换日子时, 图不跟着挪); 看的日子比这 count 天还早, 就画到看的那天
+  data.trendEnd = function (rangeEnd, today, count) {
+    if (!today) return rangeEnd;
+    return rangeEnd && rangeEnd < PB.dates.add(today, 1 - count) ? rangeEnd : today;
   };
 
   // ---------- 地址的逐轮记录 ----------
@@ -1051,6 +1094,47 @@
       if (win === 0) out.up++; else if (win === 1) out.down++; else out.tie++;
       out.roundVolume += rounds[k][D.volume] || 0;
     }
+    return out;
+  };
+
+  // 一天里全体地址的合计(和看板 /api/totals 给的每一天一样), 快照里用
+  calc.dayTotals = function (day) {
+    var sum = calc.summary(day.rows, []);
+    return {
+      date: day.date, slots: day.slots, settled: day.settled, missing: day.missing.length, complete: day.complete,
+      accounts: sum.accounts, pnl: sum.net, fees: sum.fees, rebates: sum.rebates, volume: sum.volume, maker: sum.maker
+    };
+  };
+
+  // 走势图上的每一天。平台净收 = 全体地址的净盈亏取负(大家互相输赢抵消以后, 剩下的就是平台收走的, 已经扣掉返佣)。
+  // state: done 结算完了 / partial 还有轮次没结算(比如今天), 数还会变 / empty 一轮都还没结算 /
+  //        absent 快照里没有这一天 / error 看板读不出这一天 / pending 看板还在算
+  // marked: 正在看的那几天。另外给出合计(有数据的日子)和日均(只算结算完的日子)
+  calc.platformDays = function (reply, marked) {
+    var out = { days: [], total: 0, counted: 0, complete: 0, average: null, pending: 0, partial: 0 }, completeSum = 0;
+    ((reply && reply.days) || []).forEach(function (day) {
+      var item = { date: day.date, marked: !!(marked && marked.indexOf(day.date) >= 0) };
+      if (day.pending) { item.state = 'pending'; out.pending++; }
+      else if (day.error) item.state = 'error';
+      else if (day.absent) item.state = 'absent';
+      else if (!day.settled) item.state = 'empty';
+      else {
+        item.state = day.complete ? 'done' : 'partial';
+        item.net = 0 - day.pnl;
+        item.market = day.volume - day.maker;          // 每笔成交只算吃单一侧, 同"市场成交额"
+        item.share = item.market > 0 ? item.net / item.market : null;
+        item.fees = day.fees;
+        item.rebates = day.rebates;
+        item.accounts = day.accounts;
+        item.settled = day.settled;
+        item.expected = day.slots - day.missing;       // 开出来了的轮数(没开出来的不算)
+        out.total += item.net;
+        out.counted++;
+        if (day.complete) { out.complete++; completeSum += item.net; } else out.partial++;
+      }
+      out.days.push(item);
+    });
+    out.average = out.complete ? completeSum / out.complete : null;
     return out;
   };
 

@@ -561,7 +561,7 @@ fn login_page_stands_in_front_of_the_board() {
         &[("Cookie", "predict_session=v1.4000000000.0000000000000000000000000000000000000000000000000000000000000000")],
         &[("Cookie", "other=1; theme=dark")],
     ];
-    for path in ["/api/meta", "/api/status", "/js/util.js", "/app.css", "/tools/api-check.js", "/api/watchlist", "/login.html", "/nope", "/api/snapshot"] {
+    for path in ["/api/meta", "/api/status", "/js/util.js", "/app.css", "/tools/api-check.js", "/api/watchlist", "/login.html", "/nope", "/api/snapshot", "/api/totals?end=2026-12-03&days=3"] {
         for headers in stale {
             let reply = door.ask("GET", path).host("board.example").headers(headers).send();
             assert_eq!(reply.status, 401, "{path} {headers:?}");
