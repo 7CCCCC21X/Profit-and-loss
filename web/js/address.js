@@ -818,7 +818,7 @@
     var interval = PB.meta.interval || 300, offset = item.offset;
     var when = (range.multi ? item.date + ' ' : '') + fmt.clock(item.start, offset) + '–' + fmt.clock(item.start + interval, offset);
     var holder = h('div', { class: 'round-peers' }, h('p', { class: 'note', role: 'status' }, '正在读取这一轮的对手…'));
-    var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把这一轮全部对手的地址复制下来(按它的输赢从赢到输), 一行一个' }, '复制对手地址');
+    var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把这一轮全部对手的地址复制下来(和表格现在的顺序一样), 一行一个' }, '复制对手地址');
     var day = PB.link('/versus/' + address + '?end=' + item.date + '&days=1', { class: 'btn', title: '它这一天和每个对手的往来' }, '看这一天的全部对手方');
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', ui.closeModal);
@@ -853,7 +853,7 @@
       var rows = (reply.rows || []).map(function (line) {
         var taker = line[at.taker_usd], maker = line[at.maker_usd];
         return { address: line[at.address], fills: line[at.fills], taker: taker, maker: maker, usd: taker + maker, buy: line[at.buy_usd], sell: taker + maker - line[at.buy_usd],
-          edge: line[at.edge], first: line[at.t_first], last: line[at.t_last], self: line[at.address].toLowerCase() === address.toLowerCase() };
+          shares: line[at.shares], edge: line[at.edge], first: line[at.t_first], last: line[at.t_last], self: line[at.address].toLowerCase() === address.toLowerCase() };
       });
       PB.clear(holder);
       if (!rows.length) {
@@ -863,35 +863,52 @@
         holder.appendChild(ui.empty('没有这一轮的对手', why));
         return;
       }
-      peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
-      copy.disabled = !peers.length;
+      var others = rows.filter(function (row) { return !row.self; }).length;
+      copy.disabled = !others;
       PB.data.wantNames(rows.map(function (row) { return row.address; }));
       var won = rows.filter(function (row) { return !row.self && row.edge > 0; }).length, lost = rows.filter(function (row) { return !row.self && row.edge < 0; }).length;
       var edges = PB.sum(rows, function (row) { return row.edge; });
-      holder.appendChild(h('p', { class: 'note' }, fmt.int(peers.length) + ' 个对手: 它赢了 ' + won + ' 个、输给 ' + lost + ' 个 · 对各个对手的输赢合计 ', ui.pnl(edges),
+      holder.appendChild(h('p', { class: 'note' }, fmt.int(others) + ' 个对手: 它赢了 ' + won + ' 个、输给 ' + lost + ' 个 · 对各个对手的输赢合计 ', ui.pnl(edges),
         '(按结算价算, 不含手续费和返佣; 再扣掉手续费、加上返佣, 就是这一轮的净盈亏 ', ui.pnl(item.pnl), ')'));
       if (reply.mismatch > 0) holder.appendChild(h('p', { class: 'note loss' }, '拉回来的成交和排行榜里这一轮的记录对不上(多半是后来又有成交补进来了), 下面的数仅供参考。'));
-      holder.appendChild(ui.table({
-        columns: [
-          { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
-            return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
-          } },
-          { key: 'kind', title: '类型', align: 'left', cls: 'left', cell: function (row) {
-            var line = range.row(row.address);
-            return line ? ui.kindTag(range, line) : h('span', { class: 'muted', title: '所选日期的排行榜里没有它, 判断不了' }, '–');
-          } },
-          { key: 'edge', title: '它的输赢', tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对方的输赢正好相反', cell: function (row) { return ui.pnl(row.edge); } },
-          { key: 'usd', title: '成交额', cell: function (row) { return fmt.usd(row.usd); } },
-          { key: 'fills', title: '笔数', cell: function (row) { return fmt.int(row.fills); } },
-          { key: 'taker', title: '它吃单占比', tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
-          { key: 'buy', title: '它买入', cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
-          { key: 'sell', title: '它卖出', cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
-          { key: 'time', title: '成交时间', align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交, 距开盘多久', cell: function (row) {
-            return row.first === row.last ? fmt.offset(row.first) : fmt.offset(row.first) + ' – ' + fmt.offset(row.last);
-          } }
-        ],
-        rows: rows
-      }));
+      // "开盘前"的成交也是这一轮的: 这一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了
+      if (rows.some(function (row) { return row.first < 0; })) {
+        holder.appendChild(h('p', { class: 'note' }, '成交时间按这一轮开盘(' + fmt.clock(item.start, offset) + ')算; 写着"开盘前"的, 是这一轮的市场开盘以前就成交了的(早早挂着的单被吃了), 也算在这一轮里。'));
+      }
+      // 默认按份额从多到少; 点表头换一列排, 再点一次倒过来
+      var sort = { key: 'shares', dir: 'desc' }, tableBox = h('div');
+      holder.appendChild(tableBox);
+      function clock(seconds) { return fmt.clockSeconds(item.start + seconds, offset); }
+      function drawTable() {
+        var sorted = calc.sortPeers(rows, sort.key, sort.dir);
+        peers = sorted.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
+        PB.clear(tableBox).appendChild(ui.table({
+          columns: [
+            { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
+              return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
+            } },
+            { key: 'kind', title: '类型', align: 'left', cls: 'left', cell: function (row) {
+              var line = range.row(row.address);
+              return line ? ui.kindTag(range, line) : h('span', { class: 'muted', title: '所选日期的排行榜里没有它, 判断不了' }, '–');
+            } },
+            { key: 'shares', title: '份额', sort: true, tip: '它和这个对手在这一轮成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (row) { return fmt.usd(row.shares, 0); } },
+            { key: 'edge', title: '它的输赢', sort: true, tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对方的输赢正好相反', cell: function (row) { return ui.pnl(row.edge); } },
+            { key: 'usd', title: '成交额', sort: true, cell: function (row) { return fmt.usd(row.usd); } },
+            { key: 'fills', title: '笔数', sort: true, cell: function (row) { return fmt.int(row.fills); } },
+            { key: 'taker', title: '它吃单占比', sort: true, tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
+            { key: 'buy', title: '它买入', sort: true, cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
+            { key: 'sell', title: '它卖出', sort: true, cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
+            { key: 'time', title: '成交时间', sort: true, align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交, 距这一轮开盘多久(鼠标停上去看几点几分几秒)', cell: function (row) {
+              return h('span', { title: row.first === row.last ? clock(row.first) : clock(row.first) + ' – ' + clock(row.last) },
+                row.first === row.last ? fmt.offset(row.first) : fmt.offset(row.first) + ' – ' + fmt.offset(row.last));
+            } }
+          ],
+          rows: sorted,
+          sort: sort,
+          onSort: function (key) { sort = calc.nextPeerSort(sort, key); drawTable(); }
+        }));
+      }
+      drawTable();
     }
     ask();
   }

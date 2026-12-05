@@ -47,7 +47,12 @@ fn page_glue_for_round_counterparties_is_in_place() {
         "        button.addEventListener('click', function () { openRoundPeers(state.address, i, range); });",
         "      PB.source.versusRound(item.start, address).then(function (reply) {",
         "        if (reply.pending > 0 && tries++ < ROUND_PEER_TRIES) {",
-        "      peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });",
+        // 默认按份额从多到少; 点表头换一列、再点倒过来; 复制的地址和表格现在的顺序一样
+        "      var sort = { key: 'shares', dir: 'desc' }, tableBox = h('div');",
+        "        var sorted = calc.sortPeers(rows, sort.key, sort.dir);",
+        "        peers = sorted.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });",
+        "          onSort: function (key) { sort = calc.nextPeerSort(sort, key); drawTable(); }",
+        "            { key: 'shares', title: '份额', sort: true, tip: '它和这个对手在这一轮成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (row) { return fmt.usd(row.shares, 0); } },",
     ] {
         assert!(address.contains(line), "address.js 里没有这一句: {line}");
     }
@@ -112,7 +117,9 @@ fn page_glue_for_live_counterparties_is_in_place() {
         "        if (view.round === 'now' && view.start != null && reply.round && reply.round.start !== view.start) {",
         "        var again = reply.enabled !== false && !(reply.round && reply.win != null);",
         "        row.edge = win === 0 ? row.ifA : win === 1 ? row.ifB : win === 2 ? (row.ifA + row.ifB) / 2 : null;",
-        "      holder.appendChild(ui.table({ columns: columns, rows: rows.slice(0, PEERS_SHOWN) }));",
+        "    var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false, sort: { key: 'shares', dir: 'desc' } };",
+        "        var sorted = PB.calc.sortPeers(rows, key, view.sort.dir);",
+        "        PB.clear(tableBox).appendChild(ui.table({ columns: columns, rows: sorted.slice(0, PEERS_SHOWN), sort: { key: key, dir: view.sort.dir },",
     ] {
         assert!(live.contains(line), "live.js 里没有这一句: {line}");
     }
@@ -122,4 +129,37 @@ fn page_glue_for_live_counterparties_is_in_place() {
     assert!(data.contains("      livePeers: function () { return ok({ enabled: false, round: null }); },"));
     let style = embedded("app.css");
     assert!(style.contains(".peer-find { display: flex;") && style.contains(".live-peers-head { display: flex;") && style.contains("  .fill-row .peer { flex-wrap: wrap; row-gap: 2px; }"));
+}
+
+/// 一轮的对手方怎么排: 默认份额从多到少; 换一列先从大到小, 再点倒过来; 一样大的按成交额、再按地址, 每次排出来都一样。
+#[test]
+fn round_counterparties_sort_by_shares_by_default() {
+    let body = r#"
+        const row = (address, shares, edge, usd, first) => ({ address, shares, edge, ifA: edge, ifB: -edge, usd, fills: 1, taker: usd / 2, buy: usd, sell: 0, first });
+        const rows = [row('0xb2', 300, -5, 100, -30), row('0xa1', 900, 12, 400, 10), row('0xc3', 300, 40, 150, -5), row('0xd4', 300, 40, 150, 20), row('0xe5', 50, null, 20, 0)];
+        const order = (key, dir) => PB.calc.sortPeers(rows, key, dir).map((r) => r.address);
+        let sort = { key: 'shares', dir: 'desc' };
+        const clicks = [];
+        for (const key of ['shares', 'shares', 'edge', 'edge', 'time']) { sort = PB.calc.nextPeerSort(sort, key); clicks.push(sort.key + ':' + sort.dir); }
+        output({
+          byShares: order('shares', 'desc'), fewestShares: order('shares', 'asc'), byDefault: order(undefined, 'desc'),
+          byEdge: order('edge', 'desc'), worstFirst: order('edge', 'asc'), earliest: order('time', 'asc'),
+          untouched: rows.map((r) => r.address), clicks, keys: PB.calc.PEER_SORTS
+        });
+    "#;
+    let Some(found) = super::page::run_node(&super::page::page(body), &serde_json::json!({})) else {
+        return;
+    };
+    // 份额一样(300)的三个: 成交额大的在前(150 > 100), 再一样就按地址
+    assert_eq!(found["byShares"], serde_json::json!(["0xa1", "0xc3", "0xd4", "0xb2", "0xe5"]));
+    assert_eq!(found["fewestShares"], serde_json::json!(["0xe5", "0xc3", "0xd4", "0xb2", "0xa1"]));
+    assert_eq!(found["byDefault"], found["byShares"]); // 不认识的列按份额排
+    // 输赢: 没有数的(还没结算之类)排在最后(从大到小时)/ 最前(从小到大时)
+    assert_eq!(found["byEdge"], serde_json::json!(["0xc3", "0xd4", "0xa1", "0xb2", "0xe5"]));
+    assert_eq!(found["worstFirst"], serde_json::json!(["0xe5", "0xb2", "0xa1", "0xc3", "0xd4"]));
+    assert_eq!(found["earliest"], serde_json::json!(["0xb2", "0xc3", "0xe5", "0xa1", "0xd4"]));
+    assert_eq!(found["untouched"], serde_json::json!(["0xb2", "0xa1", "0xc3", "0xd4", "0xe5"])); // 原来的数组不动
+    // 点表头: 正在排的那一列倒过来, 换一列先从大到小
+    assert_eq!(found["clicks"], serde_json::json!(["shares:asc", "shares:desc", "edge:desc", "edge:asc", "time:desc"]));
+    assert_eq!(found["keys"], serde_json::json!(["shares", "edge", "ifA", "ifB", "usd", "fills", "taker", "buy", "sell", "time"]));
 }

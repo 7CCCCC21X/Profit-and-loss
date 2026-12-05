@@ -330,6 +330,7 @@
       { key: 'share', title: '占比', sort: true, align: 'left', cls: 'left num', tip: '占它全部成交额的比例; 条的长度是和最大的那个对手比', cell: function (item) {
         return h('span', { class: 'addr-row' }, ui.mini(biggest ? item.usd / biggest : 0), fmt.pct(total ? item.usd / total : null, 1));
       } },
+      { key: 'shares', title: '份额', sort: true, tip: '它和这个对手之间成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (item) { return fmt.usd(item.shares, 0); } },
       { key: 'fills', title: '笔数', sort: true, cell: function (item) { return fmt.int(item.fills); } },
       { key: 'rounds', title: '相遇轮数', sort: true, tip: '有多少轮里它俩成交过', cell: function (item) { return fmt.int(item.rounds); } },
       { key: 'taker', title: '它吃单占比', sort: true, tip: '它俩的成交里, 有多少是它主动去吃对方挂的单(其余是对方来吃它挂的单)', cell: function (item) { return fmt.pct(item.usd ? item.taker / item.usd : null, 0); } },

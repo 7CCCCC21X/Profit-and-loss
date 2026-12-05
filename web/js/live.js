@@ -243,11 +243,12 @@
   // 用看板已经拉下来的实时成交算(不另外去问 predict.fun), 弹窗开着时每几秒更新一次
   var PEERS_EVERY = 3000, PEERS_SHOWN = 200;
   function openPeers(address, which) {
-    var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false };
+    // sort: 表格按哪一列排(默认份额从多到少), 每 3 秒更新时照旧
+    var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false, sort: { key: 'shares', dir: 'desc' } };
     var input = h('input', { class: 'input mono', type: 'text', value: view.address, placeholder: '粘贴一个地址(0x 开头)', 'aria-label': '看哪个地址的对手方', spellcheck: 'false', autocomplete: 'off' });
     var find = h('button', { class: 'btn', type: 'button' }, '查');
     var tabs = h('div'), head = h('div', { class: 'addr-row live-peers-head' }), holder = h('div', { class: 'round-peers', role: 'status' });
-    var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把对手的地址复制下来(和表格的顺序一样), 一行一个' }, '复制对手地址');
+    var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把全部对手的地址复制下来(和表格现在的顺序一样), 一行一个' }, '复制对手地址');
     var open = h('button', { class: 'btn', type: 'button', disabled: !PB.isAddress(view.address), title: '打开这个地址的页面' }, '打开地址页');
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     var peers = [];
@@ -336,14 +337,13 @@
       var smart = new Set(((latest && latest.smart) || []).map(function (item) { return String(item.address).toLowerCase(); }));
       var rows = (reply.rows || []).map(function (line) {
         var row = { address: line[at.address], fills: line[at.fills], taker: line[at.taker_usd], maker: line[at.maker_usd], buy: line[at.buy_usd], sell: line[at.sell_usd],
-          ifA: line[at.if_a], ifB: line[at.if_b], first: line[at.t_first], last: line[at.t_last] };
+          shares: line[at.shares], ifA: line[at.if_a], ifB: line[at.if_b], first: line[at.t_first], last: line[at.t_last] };
         row.usd = row.taker + row.maker;
         row.self = row.address.toLowerCase() === me;
         row.edge = win === 0 ? row.ifA : win === 1 ? row.ifB : win === 2 ? (row.ifA + row.ifB) / 2 : null;
         row.group = PB.watch.has(row.address) ? 'watch' : smart.has(row.address.toLowerCase()) ? 'smart' : null;
         return row;
       });
-      if (win != null) rows.sort(function (a, b) { return b.edge - a.edge; });       // 结算了: 和地址页一样, 它赢得多的在前
       var p = reply.position;
       if (p) {
         holder.appendChild(h('p', { class: 'note' }, '它的持仓: Up ' + fmt.usd(p.sharesA, 0) + ' 份 · Down ' + fmt.usd(p.sharesB, 0) + ' 份 · ',
@@ -355,11 +355,10 @@
         holder.appendChild(ui.empty('它' + (view.round === 'prev' ? '上一轮' : '这一轮') + '还没有成交', '有成交以后, 这里每几秒更新一次。'));
         return;
       }
-      peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
-      copy.disabled = !peers.length;
-      PB.data.wantNames(rows.slice(0, 60).map(function (row) { return row.address; }));
+      var others = rows.filter(function (row) { return !row.self; }).length;
+      copy.disabled = !others;
       var total = PB.sum(rows, function (row) { return row.usd; });
-      var summary = [fmt.int(peers.length) + ' 个对手 · 成交额 ' + fmt.usd(total) + ' · '];
+      var summary = [fmt.int(others) + ' 个对手 · 成交额 ' + fmt.usd(total) + ' · '];
       if (win == null) {
         summary.push('对各个对手的输赢合计: 若 Up 赢 ', ui.pnl(PB.sum(rows, function (row) { return row.ifA; })), ' · 若 Down 赢 ', ui.pnl(PB.sum(rows, function (row) { return row.ifB; })));
       } else {
@@ -371,26 +370,41 @@
       var columns = [
         { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
           return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), groupChip(row.group), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
-        } }
+        } },
+        { key: 'shares', title: '份额', sort: true, tip: '它和这个对手成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (row) { return fmt.usd(row.shares, 0); } }
       ];
       if (win == null) {
-        columns.push({ key: 'ifA', title: '若 Up 赢', tip: '如果这一轮收涨, 它和这个对手的这些成交赚多少(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.ifA); } });
-        columns.push({ key: 'ifB', title: '若 Down 赢', tip: '如果这一轮收跌, 它和这个对手的这些成交赚多少(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.ifB); } });
+        columns.push({ key: 'ifA', title: '若 Up 赢', sort: true, tip: '如果这一轮收涨, 它和这个对手的这些成交赚多少(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.ifA); } });
+        columns.push({ key: 'ifB', title: '若 Down 赢', sort: true, tip: '如果这一轮收跌, 它和这个对手的这些成交赚多少(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.ifB); } });
       } else {
-        columns.push({ key: 'edge', title: '它的输赢', tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.edge); } });
+        columns.push({ key: 'edge', title: '它的输赢', sort: true, tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对手正好相反', cell: function (row) { return ui.pnl(row.edge); } });
       }
       columns.push(
-        { key: 'usd', title: '成交额', cell: function (row) { return fmt.usd(row.usd); } },
-        { key: 'fills', title: '笔数', cell: function (row) { return fmt.int(row.fills); } },
-        { key: 'taker', title: '它吃单占比', tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
-        { key: 'buy', title: '它买入', cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
-        { key: 'sell', title: '它卖出', cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
-        { key: 'time', title: '成交时间', align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交在开盘后多久', cell: function (row) {
+        { key: 'usd', title: '成交额', sort: true, cell: function (row) { return fmt.usd(row.usd); } },
+        { key: 'fills', title: '笔数', sort: true, cell: function (row) { return fmt.int(row.fills); } },
+        { key: 'taker', title: '它吃单占比', sort: true, tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
+        { key: 'buy', title: '它买入', sort: true, cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
+        { key: 'sell', title: '它卖出', sort: true, cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
+        { key: 'time', title: '成交时间', sort: true, align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交在开盘后多久("盘前"是这一轮开盘以前就成交了的, 也算这一轮)', cell: function (row) {
           return row.first === row.last ? moment(row.first) : moment(row.first) + ' – ' + moment(row.last);
         } });
-      holder.appendChild(ui.table({ columns: columns, rows: rows.slice(0, PEERS_SHOWN) }));
-      if (rows.length > PEERS_SHOWN) holder.appendChild(h('p', { class: 'note' }, '只列出前 ' + PEERS_SHOWN + ' 个对手; "复制对手地址"复制的是全部 ' + fmt.int(peers.length) + ' 个。'));
+      var tableBox = h('div'), more = h('p', { class: 'note' });
+      holder.appendChild(tableBox);
+      holder.appendChild(more);
       holder.appendChild(h('p', { class: 'note' }, win == null ? '用看板已经拉下来的实时成交算, 每 ' + PEERS_EVERY / 1000 + ' 秒更新一次。' : '这一轮已经结算。'));
+      // 排序: 默认份额从多到少, 点表头换一列、再点倒过来; 结算前后"若涨 / 若跌"和"它的输赢"互相换着用
+      function drawTable() {
+        var key = view.sort.key;
+        if (win != null && (key === 'ifA' || key === 'ifB')) key = 'edge';
+        if (win == null && key === 'edge') key = 'ifA';
+        var sorted = PB.calc.sortPeers(rows, key, view.sort.dir);
+        peers = sorted.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
+        PB.data.wantNames(sorted.slice(0, 60).map(function (row) { return row.address; }));
+        PB.clear(tableBox).appendChild(ui.table({ columns: columns, rows: sorted.slice(0, PEERS_SHOWN), sort: { key: key, dir: view.sort.dir },
+          onSort: function (picked) { view.sort = PB.calc.nextPeerSort({ key: key, dir: view.sort.dir }, picked); drawTable(); } }));
+        more.textContent = rows.length > PEERS_SHOWN ? '只列出排在前面的 ' + PEERS_SHOWN + ' 个对手; "复制对手地址"复制的是全部 ' + fmt.int(peers.length) + ' 个(和表格的顺序一样)。' : '';
+      }
+      drawTable();
     }
     ask(true);
   }

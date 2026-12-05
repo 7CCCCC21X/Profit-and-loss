@@ -1931,6 +1931,31 @@
     return calc.STYLE_KINDS.concat(['unknown']).map(function (key) { return groups[key]; }).filter(Boolean);
   };
 
+  // 一轮的对手方(地址页"这一轮的对手方"、实时监控的"对手方")按哪一列排: 份额(默认)、输赢、若涨 / 若跌的输赢、成交额、
+  // 笔数、它吃单占比、买入、卖出、第一笔成交的时间。rows 里每个对手是 { address, shares, edge, ifA, ifB, usd, fills, taker, buy, sell, first };
+  // dir 是 'asc'(从小到大)或 'desc'。一样大的按成交额从大到小、再按地址排, 每次排出来的先后都一样。不改原来的数组
+  var PEER_SORT = {
+    shares: function (row) { return row.shares; }, edge: function (row) { return row.edge; }, ifA: function (row) { return row.ifA; }, ifB: function (row) { return row.ifB; },
+    usd: function (row) { return row.usd; }, fills: function (row) { return row.fills; }, taker: function (row) { return row.usd ? row.taker / row.usd : 0; },
+    buy: function (row) { return row.buy; }, sell: function (row) { return row.sell; }, time: function (row) { return row.first; }
+  };
+  calc.PEER_SORTS = Object.keys(PEER_SORT);
+  calc.sortPeers = function (rows, key, dir) {
+    var pick = PEER_SORT[key] || PEER_SORT.shares, sign = dir === 'asc' ? 1 : -1;
+    function value(row) { var number = pick(row); return typeof number === 'number' && isFinite(number) ? number : -Infinity; }
+    return rows.slice().sort(function (a, b) {
+      var x = value(a), y = value(b);
+      if (x !== y) return x < y ? -sign : sign;
+      if (a.usd !== b.usd) return b.usd - a.usd;
+      var p = String(a.address).toLowerCase(), q = String(b.address).toLowerCase();
+      return p < q ? -1 : p > q ? 1 : 0;
+    });
+  };
+  // 点表头: 点的是正在排的那一列就倒过来, 换了一列就先从大到小
+  calc.nextPeerSort = function (sort, key) {
+    return sort && sort.key === key ? { key: key, dir: sort.dir === 'desc' ? 'asc' : 'desc' } : { key: key, dir: 'desc' };
+  };
+
   // ---------- 策略: 从各轮的概况里找规律 ----------
   // 一轮的价格走势(path)是开盘前 + 把一轮十等分, 每一格里 Up 的成交均价(那一格没有成交是 null); 买 Down 的价格按 1 − Up 算。
   calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];
