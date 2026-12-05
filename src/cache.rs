@@ -74,6 +74,24 @@ const SCHEMA: &str = "
         data BLOB NOT NULL,
         PRIMARY KEY (series, address, start)
     );
+    -- 对手方数据是照着哪一份记录拉的(这个地址在这一轮的排行记录, 逗号隔开): 这一轮后来重拉过、记录变了, 这份对手方数据就作废。
+    -- 单独一张表: 旧版本不认识它, 照样读写 pairs
+    CREATE TABLE IF NOT EXISTS pair_basis (
+        series TEXT NOT NULL,
+        address TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        basis TEXT NOT NULL,
+        PRIMARY KEY (series, address, start)
+    );
+    -- 刚收盘就拉下来、还要再核对一次的轮次(看板重启了也接着核对): 什么时候核对、拉的时候最新那笔成交、出错后又试了几次
+    CREATE TABLE IF NOT EXISTS round_checks (
+        series TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        due REAL NOT NULL,
+        newest TEXT,
+        tries INTEGER NOT NULL,
+        PRIMARY KEY (series, start)
+    );
     CREATE TABLE IF NOT EXISTS api_users (
         address TEXT PRIMARY KEY,
         flag INTEGER NOT NULL,
@@ -260,6 +278,12 @@ pub struct Cache {
     /// 缓存文件所在的目录(看磁盘还剩多少用); 只在内存里的是 `None`
     folder: Option<PathBuf>,
 }
+
+/// 一个地址在一些轮次里存着的对手方数据: 开始时间 -> (和记录对得上吗, 对手 -> 数值, 拉的时候照着的记录)。
+pub type PairRows = IndexMap<i64, (bool, Stats, Option<String>)>;
+
+/// 一轮要再核对: (开始时间, 什么时候核对, 拉的时候最新那笔成交, 出错后又试了几次)。
+pub type RoundCheck = (i64, f64, Option<String>, u32);
 
 /// 清理一批过期缓存的结果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -571,6 +595,16 @@ impl Cache {
                 )
                 .map_err(db_error)?;
             pruned.more |= pruned.pairs >= limit;
+            // 对手方数据照着的记录: 对手方数据删了的就不用留着(没有 fetched_at, 按对应的那条还在不在)
+            batch
+                .execute(
+                    "DELETE FROM pair_basis WHERE rowid IN
+                     (SELECT b.rowid FROM pair_basis b WHERE b.series = ? AND b.start < ? AND NOT EXISTS
+                      (SELECT 1 FROM pairs p WHERE p.series = b.series AND p.address = b.address AND p.start = b.start) LIMIT ?)",
+                    params![series, before, limit as i64],
+                )
+                .map_err(db_error)?;
+            batch.execute("DELETE FROM round_checks WHERE series = ? AND start < ?", params![series, before]).map_err(db_error)?;
             pruned.days = batch
                 .execute(
                     "DELETE FROM days WHERE series = ? AND last < ? AND NOT EXISTS
@@ -672,24 +706,26 @@ impl Cache {
     }
 
     // -- 对手方(网页看板用) ------------------------------------------------- //
-    /// 某个地址在这些轮次里已经存下来的对手方数据: 开始时间 -> (和缓存里的记录是否对得上, 对手 -> 数值)。
-    pub fn get_pairs(&self, series: &str, address: &str, starts: &[i64]) -> Res<IndexMap<i64, (bool, Stats)>> {
+    /// 某个地址在这些轮次里已经存下来的对手方数据: 开始时间 -> (和缓存里的记录是否对得上, 对手 -> 数值, 拉的时候照着的记录)。
+    /// 最后一项是 [`Cache::save_pairs`] 存的 `basis`; 旧版本存的没有。
+    pub fn get_pairs(&self, series: &str, address: &str, starts: &[i64]) -> Res<PairRows> {
         let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
             return Ok(IndexMap::new());
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
         // 先把要的几行原样取出来就放开库; 解压、解析在锁外面做(一个地址一天的对手方数据能有几百轮)
-        let raw: Vec<(i64, i64, Vec<u8>)> = {
+        let raw: Vec<(i64, i64, Vec<u8>, Option<String>)> = {
             let db = self.db();
             let mut query = db
                 .prepare_cached(
-                    "SELECT start, ok, data FROM pairs WHERE series = ? AND address = ? AND version = ?
-                     AND start BETWEEN ? AND ?",
+                    "SELECT p.start, p.ok, p.data, b.basis FROM pairs p LEFT JOIN pair_basis b
+                     ON b.series = p.series AND b.address = p.address AND b.start = p.start
+                     WHERE p.series = ? AND p.address = ? AND p.version = ? AND p.start BETWEEN ? AND ?",
                 )
                 .map_err(db_error)?;
             let rows = query
                 .query_map(params![series, address.to_lowercase(), PAIR_VERSION, first, last], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?, row.get::<_, Option<String>>(3)?))
                 })
                 .map_err(db_error)?;
             let mut raw = Vec::new();
@@ -702,22 +738,70 @@ impl Cache {
             raw
         };
         let mut pairs = IndexMap::new();
-        for (start, ok, blob) in raw {
+        for (start, ok, blob, basis) in raw {
             let stats: Stats = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("对手方数据", err))?;
-            pairs.insert(start, (ok != 0, stats));
+            pairs.insert(start, (ok != 0, stats, basis));
         }
         Ok(pairs)
     }
 
+    /// 存一个地址在一轮里的对手方数据。`basis`: 拉的时候照着的那份排行记录(见 [`Cache::get_pairs`]), 和它一起存。
     #[allow(clippy::too_many_arguments)]
-    pub fn save_pairs(&self, series: &str, address: &str, start: i64, pairs: &Stats, ok: bool, events: i64, now: f64) -> Res<()> {
+    pub fn save_pairs(&self, series: &str, address: &str, start: i64, pairs: &Stats, ok: bool, events: i64, now: f64, basis: &str) -> Res<()> {
         let blob = encode_stats(pairs);
-        self.db()
+        let key = address.to_lowercase();
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        batch
             .execute(
                 "INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![series, address.to_lowercase(), start, PAIR_VERSION, i64::from(ok), events, now as i64, blob],
+                params![series, key, start, PAIR_VERSION, i64::from(ok), events, now as i64, blob],
             )
             .map_err(db_error)?;
+        batch
+            .execute("INSERT OR REPLACE INTO pair_basis VALUES (?, ?, ?, ?)", params![series, key, start, basis])
+            .map_err(db_error)?;
+        batch.commit().map_err(db_error)
+    }
+
+    /// 去掉对手方数据照着的记录(测试里装作是旧版本存的)。
+    #[cfg(test)]
+    pub fn drop_pair_basis(&self, series: &str, address: &str, start: i64) {
+        self.db()
+            .execute("DELETE FROM pair_basis WHERE series = ? AND address = ? AND start = ?", params![series, address.to_lowercase(), start])
+            .unwrap();
+    }
+
+    /// 弄坏作废登录凭证那张表(测试里装作写盘出错)。
+    #[cfg(test)]
+    pub fn break_signed_out(&self) {
+        self.db().execute("DROP TABLE signed_out", []).unwrap();
+    }
+
+    // -- 收盘后的核对(网页看板用) --------------------------------------------- //
+    /// 还没核对的轮次: (开始时间, 什么时候核对, 拉的时候最新那笔成交, 出错后又试了几次)。
+    pub fn round_checks(&self, series: &str) -> Res<Vec<RoundCheck>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT start, due, newest, tries FROM round_checks WHERE series = ? ORDER BY start").map_err(db_error)?;
+        let rows = query
+            .query_map([series], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?.clamp(0, 1_000) as u32))
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+    }
+
+    /// 记下(或者更新)一轮要再核对。
+    pub fn save_round_check(&self, series: &str, start: i64, due: f64, newest: Option<&str>, tries: u32) -> Res<()> {
+        self.db()
+            .execute("INSERT OR REPLACE INTO round_checks VALUES (?, ?, ?, ?, ?)", params![series, start, due, newest, i64::from(tries)])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// 这一轮核对完了(或者不再核对了)。
+    pub fn drop_round_check(&self, series: &str, start: i64) -> Res<()> {
+        self.db().execute("DELETE FROM round_checks WHERE series = ? AND start = ?", params![series, start]).map_err(db_error)?;
         Ok(())
     }
 

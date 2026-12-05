@@ -175,6 +175,16 @@ impl Syncer {
 
     pub fn new(engine: Arc<Engine>, api: SharedApi, settings: Settings, log: Log) -> Syncer {
         let cache = engine.cache.clone();
+        // 上次运行时还没来得及核对的轮次(刚收盘就拉下来的): 接着核对, 不然重启前没等到的晚到成交就一直漏着
+        let mut checks = HashMap::new();
+        match cache.round_checks(&engine.series) {
+            Ok(saved) => {
+                for (start, due, newest, tries) in saved {
+                    checks.insert(start, Check { due, newest, tries });
+                }
+            }
+            Err(err) => log(&format!("[注意] 读不出上次还没核对的轮次(刚收盘就拉下来的那几轮可能漏了晚到的成交): {err}")),
+        }
         Syncer {
             engine,
             api,
@@ -182,7 +192,7 @@ impl Syncer {
             log,
             queue: Mutex::default(),
             retry: Mutex::default(),
-            checks: Mutex::default(),
+            checks: Mutex::new(checks),
             halt: AtomicBool::new(false),
             signal: Signal::new(),
             space: Box::new(move || cache.space()),
@@ -494,6 +504,21 @@ impl Syncer {
         Ok((ready, peeked))
     }
 
+    /// 记下一轮要(再)核对: 也存进缓存, 看板重启了接着核对。
+    fn keep_check(&self, start: i64, check: Check) {
+        if let Err(err) = self.engine.cache.save_round_check(&self.engine.series, start, check.due, check.newest.as_deref(), check.tries) {
+            (self.log)(&format!("[注意] 要再核对的轮次没能存下来(看板重启的话就不核对了): {err}"));
+        }
+        locked(&self.checks).insert(start, check);
+    }
+
+    /// 这一轮核对完了(或者不再核对了)。
+    fn forget_check(&self, start: i64) {
+        if let Err(err) = self.engine.cache.drop_round_check(&self.engine.series, start) {
+            (self.log)(&format!("[注意] 核对完的轮次没能从缓存里划掉(看板重启时会再核对一次): {err}"));
+        }
+    }
+
     /// 到点的核对(见 [`Check`]): 再问一次最新那笔成交, 和拉的时候问到的不一样(收盘后又冒出来成交), 就重拉这一轮。
     /// 接口出错就过一会儿再试, 最多再试 VERIFY_TRIES 次; Key 有问题时先不核对, 和拉取一样等用户处理。
     fn verify(&self) {
@@ -509,7 +534,10 @@ impl Syncer {
                 continue;
             }
             let failure = match self.verify_one(start, &check) {
-                Ok(true) => continue,
+                Ok(true) => {
+                    self.forget_check(start);
+                    continue;
+                }
                 Ok(false) => "重拉的时候接口出错".to_string(),
                 Err(Error::Cancelled(_)) => {
                     locked(&self.checks).insert(start, check);
@@ -528,7 +556,9 @@ impl Syncer {
             (self.log)(&format!("[注意] 核对 {} 这一轮时出错({next}): {failure}", self.label(start)));
             if again {
                 let due = self.engine.now() + RETRY_SOON;
-                locked(&self.checks).insert(start, Check { due, tries: check.tries + 1, ..check });
+                self.keep_check(start, Check { due, tries: check.tries + 1, ..check });
+            } else {
+                self.forget_check(start);
             }
         }
     }
@@ -589,12 +619,11 @@ impl Syncer {
                 }
             }
             {
-                // 收盘后不到 VERIFY_AFTER 秒就拉下来的, 到那时候再核对一次
-                let mut checks = locked(&self.checks);
+                // 收盘后不到 VERIFY_AFTER 秒就拉下来的, 到那时候再核对一次(也存进缓存: 看板在那之前重启了, 起来以后接着核对)
                 for (start, newest) in peeked {
                     let due = self.closed(start) + VERIFY_AFTER as f64;
                     if cached.contains(&start) && due > now {
-                        checks.insert(start, Check { due, newest, tries: 0 });
+                        self.keep_check(start, Check { due, newest, tries: 0 });
                     }
                 }
             }

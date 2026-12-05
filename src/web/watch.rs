@@ -93,16 +93,25 @@ impl Watchlist {
     /// 换成新的一份(先校验; 写盘成功了才算数)。
     ///
     /// `base`: 页面是在哪个版本上改的。和现在的对不上(另一个页面在这之间存过)就不换, 把现在的那份交回去, 让页面在它
-    /// 上面重新改 —— 不然两个页面各改各的, 后存的会把先存的改动整个盖掉。不给 `base`(旧版本的页面、自己写的脚本)就直接换。
+    /// 上面重新改 —— 不然两个页面各改各的, 后存的会把先存的改动整个盖掉。不给 `base`(旧版本的页面、自己写的脚本)的,
+    /// 只许在现在的列表上加、改, 不许把已有的地址冲掉(冲掉的话一样不换, 把现在的那份交回去): 没读出列表的页面拿着一份
+    /// 空列表来存, 就是这样。
     pub fn save(&self, items: &Value, base: Option<&str>) -> Out<Saved> {
         let cleaned = Watchlist::clean(items)?;
-        let mut current = locked(&self.items);
-        if let Some(base) = base {
-            let now = revision(&current);
-            if base != now {
-                return Ok(Saved::Stale(current.clone(), now));
-            }
+        let current = locked(&self.items);
+        let now = revision(&current);
+        let stale = match base {
+            Some(base) => base != now,
+            None => drops_any(&current, &cleaned),
+        };
+        if stale {
+            return Ok(Saved::Stale(current.clone(), now));
         }
+        self.write(cleaned, current)
+    }
+
+    /// 存下来(调用的人拿着列表的锁)。
+    fn write(&self, cleaned: Vec<Value>, mut current: std::sync::MutexGuard<'_, Vec<Value>>) -> Out<Saved> {
         if let Some(path) = &self.path {
             let document = json!({ "items": &cleaned });
             write_json(path, &document, "watchlist").map_err(|err| Fail::internal(format!("观察列表写不进 {}: {err}", path.display())))?;
@@ -115,10 +124,19 @@ impl Watchlist {
     /// 不管版本, 直接换成新的一份(测试里准备数据用)。
     #[cfg(test)]
     pub fn replace(&self, items: &Value) -> Out<Vec<Value>> {
-        match self.save(items, None)? {
+        let cleaned = Watchlist::clean(items)?;
+        let current = locked(&self.items);
+        match self.write(cleaned, current)? {
             Saved::Done(items, _) | Saved::Stale(items, _) => Ok(items),
         }
     }
+}
+
+/// 新的一份里少了现在列表里的地址(大小写不同算同一个)。
+fn drops_any(current: &[Value], cleaned: &[Value]) -> bool {
+    let address = |item: &Value| item.get("address").and_then(Value::as_str).map(str::to_lowercase);
+    let kept: std::collections::HashSet<String> = cleaned.iter().filter_map(address).collect();
+    current.iter().filter_map(address).any(|key| !kept.contains(&key))
 }
 
 /// [`Watchlist::save`] 的结果。

@@ -457,6 +457,12 @@
         leaveButton.disabled = true;
         // 退出之后刷新一下: 没登录时, 看板服务给出来的就是登录页
         PB.source.logout().then(function () { window.location.reload(); }, function (error) {
+          // 这个浏览器已经退出了, 只是作废记录没存进看板的磁盘: 说清楚, 过一会儿照样回到登录页
+          if (error && error.data && error.data.signedOut) {
+            PB.toast(error.message, 'bad', 12000);
+            setTimeout(function () { window.location.reload(); }, 6000);
+            return;
+          }
           leaveButton.disabled = false;
           PB.toast('没能退出登录: ' + error.message, 'bad');
         });

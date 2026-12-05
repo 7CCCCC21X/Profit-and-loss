@@ -392,3 +392,60 @@ fn stopping_cancels_the_rest() {
     assert_eq!(json!([info["done"], info["rows"]]), json!([0, []]));
     assert!(desk.calls().is_empty());
 }
+
+/// 这一轮后来重拉过(收盘后又冒出来成交, 排行记录变了): 以前照着旧记录拉的对手方数据作废, 重新拉;
+/// 同一个回答里的合计和对手明细对得上。旧版本存的(没带照着的记录)按成交额、份数对不对得上来认。
+#[test]
+fn a_round_fetched_again_drops_its_old_counterparties() {
+    let mut desk = Desk::new("versus-refetched");
+    let board = desk.versus();
+    let first = board.round(MIDNIGHT + 300, ME);
+    assert_eq!(heads(&first, 4), [json!([OTHER, 1, 50_000_000, 0])]);
+    let asked = desk.count("/orders/matches");
+
+    // 还是那份记录: 直接读存着的, 不再拉; 装作旧版本存的(没带记录)也一样认
+    board.round(MIDNIGHT + 300, ME);
+    desk.bench.cache.drop_pair_basis(SERIES, ME, MIDNIGHT + 300);
+    assert_eq!(heads(&board.round(MIDNIGHT + 300, ME), 4), [json!([OTHER, 1, 50_000_000, 0])]);
+    assert_eq!(desk.count("/orders/matches"), asked, "记录没变就不重拉");
+
+    // 收盘后又冒出来一笔: ME 又吃了 OTHER 40 份 Up @0.50; 排行榜那边重拉了这一轮
+    let late = taker_buy_from(make_market(1001, MIDNIGHT + 300, Some("Down")), ME, UP, "40", "0.5", OTHER, &iso(MIDNIGHT + 305));
+    let mut events = desk.events[&(MIDNIGHT + 300)].clone();
+    events.push(late);
+    desk.add_round(MIDNIGHT + 300, events);
+    let again = board.round(MIDNIGHT + 300, ME);
+    assert_eq!(heads(&again, 4), [json!([OTHER, 2, 70_000_000, 0])], "按新的记录重新拉了");
+    assert_eq!(json!([again["done"], again["pending"], again["mismatch"]]), json!([1, 0, 0]));
+    assert_eq!(again["covered"]["volume"], json!(70_000_000), "合计和对手明细是同一份");
+    assert!(desk.count("/orders/matches") > asked);
+    // 看一整天的时候也是新的那份
+    let whole = board.day(ME);
+    let other = rows(&whole).iter().find(|line| line[0] == OTHER).unwrap();
+    assert_eq!(other[1], json!(2), "OTHER: 在两轮里遇到");
+
+    // 旧版本存的、和现在的记录对不上的: 也作废重拉
+    desk.bench.cache.drop_pair_basis(SERIES, ME, MIDNIGHT + 300);
+    let mut more = desk.events[&(MIDNIGHT + 300)].clone();
+    more.push(taker_buy_from(make_market(1001, MIDNIGHT + 300, Some("Down")), ME, UP, "10", "0.5", OTHER, &iso(MIDNIGHT + 306)));
+    desk.add_round(MIDNIGHT + 300, more);
+    assert_eq!(heads(&board.round(MIDNIGHT + 300, ME), 4), [json!([OTHER, 3, 75_000_000, 0])]);
+}
+
+/// 旧版本存的对手方数据怎么认: 各个对手的成交额、份数加起来和排行记录一样(允许四舍五入差几个百万分之一)。
+#[test]
+fn legacy_counterparty_rows_are_checked_by_volume_and_shares() {
+    use crate::rounds::{f, FIELDS};
+    let mut record = vec![0i64; FIELDS.len()];
+    record[f::BUY_A] = 50_000_000;
+    record[f::BUY_SHARES_A] = 100_000_000;
+    let mut pairs = crate::rounds::Stats::new();
+    pairs.insert(OTHER.to_string(), vec![1, 30_000_001, 0, 30_000_001, 60_000_000, 0, 1, 1]);
+    pairs.insert(OTHER2.to_string(), vec![1, 19_999_999, 0, 19_999_999, 40_000_000, 0, 1, 1]);
+    assert!(crate::web::versus::legacy_matches(&pairs, &record));
+    record[f::BUY_A] += 20_000_000; // 后来又成交了 20
+    assert!(!crate::web::versus::legacy_matches(&pairs, &record));
+    record[f::BUY_A] -= 20_000_000;
+    record[f::BUY_SHARES_A] += 40_000_000;
+    assert!(!crate::web::versus::legacy_matches(&pairs, &record));
+}

@@ -141,6 +141,80 @@ fn watchlist_changes_show_at_once_and_are_saved_one_at_a_time() {
     assert_eq!((&found["offline"], &found["offlineSaved"]), (&Value::Null, &json!(true)));
 }
 
+/// 看板回答的观察列表坏了(HTTP 200, 但不是 JSON、是空对象、没有版本号): 不当成"列表是空的", 写保护照样开着, 不会拿空列表去存;
+/// 保存时回答坏了: 不知道存上没有, 保存状态放开、改动留着、先不让再改, 重新读到列表以后在它上面接着存。
+#[test]
+fn broken_watchlist_replies_keep_the_list_protected() {
+    let body = r#"
+        const { a: A, b: B } = input;
+        const toasts = [];
+        PB.toast = (message, kind) => toasts.push([message, kind || '']);
+        let reply = null, saved = null;
+        const posts = [];
+        global.document = { getElementById: () => null };
+        global.fetch = (path, options) => {
+          options = options || {};
+          if (path === '/api/watchlist' && options.method === 'POST') {
+            posts.push(JSON.parse(options.body));
+            return Promise.resolve({ status: 200, ok: true, json: () => saved === 'broken' ? Promise.reject(new Error('坏了')) : Promise.resolve(saved) });
+          }
+          const replies = {
+            '/api/meta': { fields: ['address'], recordFields: [], roundFields: [] },
+            '/api/status': { now: 1, today: '2026-12-03', days: [], sync: { enabled: false, jobs: [] } },
+            '/api/names': { names: {} }, '/api/flags': { state: 'off' }, '/api/remarks': { names: {} }
+          };
+          if (path === '/api/watchlist') {
+            return Promise.resolve({ status: 200, ok: true, json: () => reply === 'broken' ? Promise.reject(new Error('坏了')) : Promise.resolve(reply) });
+          }
+          return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve(replies[path]) });
+        };
+        const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((done) => setImmediate(done)); };
+        (async () => {
+          const seen = {};
+          for (const broken of ['broken', {}, { items: [] }, { items: [{ label: 'x' }], revision: 'v1' }, null]) {
+            reply = broken;
+            await PB.data.init();
+            seen[JSON.stringify(broken)] = [!!PB.watch.failed, await PB.watch.add(A), posts.length];
+          }
+          /* 读到了正常的列表: 能改能存 */
+          reply = { items: [{ address: B, label: '', note: '', addedAt: 1 }], revision: 'v1' };
+          await PB.data.init();
+          saved = { items: [{ address: B, label: '', note: '', addedAt: 1 }, { address: A, label: '', note: '', addedAt: 2 }], revision: 'v2' };
+          seen.normal = [await PB.watch.add(A), posts.length, posts[0].base, PB.watch.revision];
+          /* 保存时回答坏了: 改动留着(还在显示), 先不让再改, 去重新读 */
+          saved = 'broken';
+          reply = 'broken';
+          const pending = PB.watch.update(A, { label: '甲' });
+          let settled = 'pending';
+          pending.then((value) => { settled = value; });
+          await settle();
+          seen.lost = [settled, PB.watch.saving, !!PB.watch.failed, PB.watch.get(A).label, posts.length, toasts.length > 0];
+          seen.blocked = await PB.watch.add('0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3');
+          /* 重新读到了: 在新读到的列表上接着存这个改动 */
+          reply = { items: [{ address: B, label: '', note: '', addedAt: 1 }, { address: A, label: '', note: '', addedAt: 2 }], revision: 'v2' };
+          saved = { items: [{ address: B, label: '', note: '', addedAt: 1 }, { address: A, label: '甲', note: '', addedAt: 2 }], revision: 'v3' };
+          await PB.watch.reload();
+          await settle();
+          seen.recovered = [settled, !!PB.watch.failed, PB.watch.get(A).label, posts.length, posts[posts.length - 1].base, PB.watch.revision];
+          output(seen);
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({"a": A, "b": B})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    // 坏的回答: 写保护开着, 改不了, 一个保存请求都没发
+    for broken in ["\"broken\"", "{}", "{\"items\":[]}", "{\"items\":[{\"label\":\"x\"}],\"revision\":\"v1\"}", "null"] {
+        assert_eq!(found[broken], json!([true, false, 0]), "{broken}");
+    }
+    assert_eq!(found["normal"], json!([true, 1, "v1", "v2"]));
+    // 保存时回答坏了: 不算失败也不算成功(还在等), 保存状态放开了, 写保护开着, 改动照样显示
+    assert_eq!(found["lost"], json!(["pending", false, true, "甲", 2, true]));
+    assert_eq!(found["blocked"], json!(false));
+    // 重新读到了: 在新列表(带新版本号)上把改动存上
+    assert_eq!(found["recovered"], json!([true, false, "甲", 3, "v2", "v3"]));
+}
+
 /// 页面向看板存观察列表: 带上版本号(有的话); 409 的时候把看板给的现在的列表交给调用的地方。
 #[test]
 fn the_page_sends_the_version_it_changed() {

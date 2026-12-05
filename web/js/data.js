@@ -256,10 +256,22 @@
       applyStatus(parts[1]);
       Object.keys(parts[2] || {}).forEach(function (key) { PB.names.set(key.toLowerCase(), parts[2][key]); });
       if (parts[3] && parts[3].failed) PB.watch.fail(parts[3].failed);
-      else PB.watch.load((parts[3] || {}).items || [], (parts[3] || {}).revision);
+      else if (!data.validWatch(parts[3])) PB.watch.fail(WATCH_BAD_REPLY);
+      else PB.watch.load(parts[3].items, parts[3].revision);
       if (parts[5] && parts[5].failed) PB.remarks.fail(parts[5].failed);
-      else PB.remarks.load((parts[5] || {}).names);
+      else if (!validRemarks(parts[5])) PB.remarks.fail('看板回答的备注名格式不对');
+      else PB.remarks.load(parts[5].names);
     });
+  };
+
+  // 看板回答的观察列表像不像样: 要有 items(每一项都有地址)和版本号。回答是 200 但内容坏了(不是 JSON、是空对象……)
+  // 不能当成"列表是空的": 那样页面就会拿着空列表去存, 把看板上的列表冲掉
+  var WATCH_BAD_REPLY = '看板回答的观察列表格式不对';
+  function validRemarks(reply) { return !!reply && typeof reply === 'object' && !!reply.names && typeof reply.names === 'object' && !Array.isArray(reply.names); }
+  data.validWatch = function (reply) {
+    // 版本号: 看板给的是一串字; 离线快照里没有版本号, 是 null
+    if (!reply || typeof reply !== 'object' || !Array.isArray(reply.items) || !(reply.revision === null || typeof reply.revision === 'string')) return false;
+    return reply.items.every(function (item) { return item && typeof item === 'object' && typeof item.address === 'string'; });
   };
 
   function applyStatus(status) {
@@ -994,8 +1006,9 @@
     reload: function () {
       var self = this;
       return PB.source.remarks().then(function (saved) {
+        if (!validRemarks(saved)) throw new Error('看板回答的备注名格式不对');
         if (!self.failed || self.saving || self.ops.length) return;
-        self.load(saved && saved.names);
+        self.load(saved.names);
         PB.emit('names');
       });
     },
@@ -1043,8 +1056,15 @@
       var sending = this.ops.slice(), changes = {};
       sending.forEach(function (op) { Object.assign(changes, op.changes); });
       PB.source.saveRemarks(changes).then(function (saved) {
+        if (!validRemarks(saved)) {
+          // 不知道存上没有: 改动留着(再存一次同样的名字也没关系), 过几秒再试; 显示的还是改好的样子
+          self.failed = '保存备注名时看板的回答格式不对';
+          PB.toast('备注名保存时看板的回答不对, 不知道存上没有: 几秒后再存一次', 'bad', 6000);
+          self.retryLater = true;
+          return;
+        }
         self.ops = self.ops.slice(sending.length);
-        self.load(saved && saved.names);
+        self.load(saved.names);
         sending.forEach(function (op) { op.done(true); });
       }, function (error) {
         var dropped = self.ops;
@@ -1055,6 +1075,11 @@
       }).then(function () {
         self.saving = false;
         PB.emit('names');
+        if (self.retryLater) {
+          self.retryLater = false;
+          setTimeout(function () { self.flush(); }, 5000);
+          return;
+        }
         self.flush();
       });
     }
@@ -1108,13 +1133,24 @@
       this.load([], null);
       this.failed = reason;
     },
+    // 存的时候看板的回答坏了: 不知道存上没有。先不让再改(写保护), 还没存上的改动留着, 重新读到列表以后在它上面接着存
+    lost: function (reason) {
+      this.failed = reason;
+      this.show();
+    },
     // 重新读一次; 读到了发 'watch'
     reload: function () {
       var self = this;
       return PB.source.watchlist().then(function (saved) {
+        if (!data.validWatch(saved)) {
+          var bad = new Error(WATCH_BAD_REPLY);
+          if (self.failed) self.failed = bad.message;
+          throw bad;
+        }
         if (self.failed) {
-          self.load((saved || {}).items || [], (saved || {}).revision);
+          self.load(saved.items, saved.revision);
           PB.emit('watch');
+          self.flush();          // 出错前还没存上的改动, 在新读到的列表上接着存
         }
       }, function (error) {
         if (self.failed) self.failed = (error && error.message) || String(error);
@@ -1148,12 +1184,19 @@
     },
     flush: function () {
       var self = this;
-      if (this.saving || !this.ops.length) return;
+      if (this.saving || !this.ops.length || this.failed) return;     // 列表没读对的时候不存: 读到了再存
       this.saving = true;
       var tries = 0;
       function attempt() {
         var sending = self.ops.slice();
         return PB.source.saveWatchlist(self.items, self.revision).then(function (saved) {
+          if (!data.validWatch(saved)) {
+            // 不知道存上没有: 改动留着(不算失败), 先不让再改, 去重新读一次; 读到了在新列表上接着存
+            self.lost('保存观察列表时看板的回答格式不对, 不知道存上没有');
+            PB.toast('观察列表保存时看板的回答不对, 不知道存上没有: 正在重新读取, 读到了接着存', 'bad', 8000);
+            self.reload().catch(function () { PB.emit('watch'); });
+            return;
+          }
           self.ops = self.ops.slice(sending.length);
           self.load(saved.items, saved.revision);
           sending.forEach(function (op) { op.done(true); });

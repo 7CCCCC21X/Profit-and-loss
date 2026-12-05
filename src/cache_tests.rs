@@ -30,22 +30,25 @@ fn pairs_of(rows: &[(&str, Vec<i64>)]) -> Stats {
 fn pairs_are_kept_per_address_and_round() {
     let cache = memory();
     let first = pairs_of(&[(OTHER, vec![2, 57_200_000, 0, 50_000_000, 110_000_000, 47_200_000, 60, 80])]);
-    cache.save_pairs(SERIES, ME, MIDNIGHT, &first, true, 4, 1000.0).unwrap();
-    cache.save_pairs(SERIES, ME, MIDNIGHT + 300, &Stats::new(), false, 0, 1000.0).unwrap(); // 对不上的也存, 只是标出来
-    cache.save_pairs(SERIES, ME2, MIDNIGHT, &pairs_of(&[(ME, vec![1; 8])]), true, 1, 1000.0).unwrap();
-    cache.save_pairs("other-series", ME, MIDNIGHT + 600, &pairs_of(&[(OTHER, vec![1; 8])]), true, 1, 1000.0).unwrap();
+    cache.save_pairs(SERIES, ME, MIDNIGHT, &first, true, 4, 1000.0, "1,2,3").unwrap();
+    cache.save_pairs(SERIES, ME, MIDNIGHT + 300, &Stats::new(), false, 0, 1000.0, "4").unwrap(); // 对不上的也存, 只是标出来
+    cache.save_pairs(SERIES, ME2, MIDNIGHT, &pairs_of(&[(ME, vec![1; 8])]), true, 1, 1000.0, "5").unwrap();
+    cache.save_pairs("other-series", ME, MIDNIGHT + 600, &pairs_of(&[(OTHER, vec![1; 8])]), true, 1, 1000.0, "6").unwrap();
     let starts = [MIDNIGHT, MIDNIGHT + 300, MIDNIGHT + 600];
     let found = cache.get_pairs(SERIES, &recased(ME), &starts).unwrap();
     assert_eq!(found.len(), 2);
-    assert_eq!(found[&MIDNIGHT], (true, first.clone()));
-    assert_eq!(found[&(MIDNIGHT + 300)], (false, Stats::new()));
+    assert_eq!(found[&MIDNIGHT], (true, first.clone(), Some("1,2,3".to_string())), "连同拉的时候照着的那份记录");
+    assert_eq!(found[&(MIDNIGHT + 300)], (false, Stats::new(), Some("4".to_string())));
     // 只要问到的那些
     let asked = cache.get_pairs(SERIES, ME, &[MIDNIGHT, MIDNIGHT + 600]).unwrap();
-    assert_eq!(asked.into_iter().collect::<Vec<_>>(), [(MIDNIGHT, (true, first))]);
+    assert_eq!(asked.into_iter().collect::<Vec<_>>(), [(MIDNIGHT, (true, first, Some("1,2,3".to_string())))]);
     assert!(cache.get_pairs(SERIES, OTHER, &starts).unwrap().is_empty());
     assert!(cache.get_pairs(SERIES, ME, &[]).unwrap().is_empty());
-    cache.save_pairs(SERIES, ME, MIDNIGHT, &Stats::new(), true, 0, 2000.0).unwrap(); // 重新拉的盖掉旧的
-    assert_eq!(cache.get_pairs(SERIES, ME, &[MIDNIGHT]).unwrap()[&MIDNIGHT], (true, Stats::new()));
+    cache.save_pairs(SERIES, ME, MIDNIGHT, &Stats::new(), true, 0, 2000.0, "7").unwrap(); // 重新拉的盖掉旧的
+    assert_eq!(cache.get_pairs(SERIES, ME, &[MIDNIGHT]).unwrap()[&MIDNIGHT], (true, Stats::new(), Some("7".to_string())));
+    // 旧版本存的(只有 pairs 那一条, 没有照着的记录): 照样读得出来, 记录那一项是空的
+    cache.execute("INSERT OR REPLACE INTO pairs SELECT series, address, start + 900, version, ok, events, fetched_at, data FROM pairs WHERE start = 1796227200 AND address = '0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1' AND series = 'btc-updown-5m'").unwrap();
+    assert_eq!(cache.get_pairs(SERIES, ME, &[MIDNIGHT + 900]).unwrap()[&(MIDNIGHT + 900)], (true, Stats::new(), None));
     cache.execute("UPDATE pairs SET version = version + 1").unwrap(); // 算法改过: 别的版本存下的不再用
     assert!(cache.get_pairs(SERIES, ME, &starts).unwrap().is_empty());
 }
@@ -365,7 +368,7 @@ fn old_rounds_can_be_pruned_a_batch_at_a_time() {
             fetched.insert(start, when);
             cache.save_round(&settled(SERIES, start, 7, "Up", 1, &[(ME, rec(1, &[]))], json!({})), when as f64).unwrap();
             for address in [ME, OTHER] {
-                cache.save_pairs(SERIES, address, start, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, when as f64).unwrap();
+                cache.save_pairs(SERIES, address, start, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, when as f64, "1").unwrap();
             }
         }
     }
@@ -411,7 +414,7 @@ fn many_counterparty_rows_take_more_than_one_batch() {
     let cache = memory();
     cache.save_round(&settled(SERIES, MIDNIGHT, 7, "Up", 1, &[(ME, rec(1, &[]))], json!({})), 1.0).unwrap();
     for index in 0..45 {
-        cache.save_pairs(SERIES, &format!("0x{index:040x}"), MIDNIGHT, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, 1.0).unwrap();
+        cache.save_pairs(SERIES, &format!("0x{index:040x}"), MIDNIGHT, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, 1.0, "1").unwrap();
     }
     let later = MIDNIGHT + 86_400;
     // 一批 2 轮: 对手方数据一批最多删 40 条。轮次一批就删完了, 对手方数据还剩 5 条: 要说"还有"

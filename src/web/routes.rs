@@ -373,11 +373,17 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
     if name == "logout" {
         // 退出登录: 这个登录凭证从此作废(别处留着的同一个凭证也不能再用), 并让这个浏览器把 Cookie 删掉
         let revoked = site.gate.revoke(exchange.request, app.engine.now() as i64);
-        if let Err(err) = app.engine.cache.save_signed_out(&revoked) {
-            // 存不下来: 这一次运行期间照样不认它, 只是看板重启以后就不记得了
-            (app.log)(&format!("[注意] 退出登录的记录没能存下来(看板重启以后, 这个登录凭证在到期之前还能用): {err}"));
-        }
         let cookie = expired_cookie(site.gate.over_https(exchange.request));
+        if let Err(err) = app.engine.cache.save_signed_out(&revoked) {
+            // 存不下来: 这一次运行期间照样不认它, 这个浏览器也照样退出; 但看板重启以后就不记得了 —— 要让页面知道,
+            // 不能说成功(细节只记在运行窗口里)
+            (app.log)(&format!("[注意] 退出登录的记录没能存下来(看板重启以后, 这个登录凭证在到期之前还能用): {err}"));
+            let body = json!({
+                "error": "这个浏览器已经退出, 但作废记录没能写进看板的磁盘: 看板重启以后, 别处留着的同一个登录凭证在到期之前可能还能用。请检查看板的磁盘, 或者改一次访问密码。",
+                "signedOut": true,
+            });
+            return Ok(Reply { extra: vec![("Set-Cookie", cookie)], ..Reply::new(500, dumps(&body, Json::COMPACT).into_bytes(), JSON_TYPE) });
+        }
         return Ok(Reply { extra: vec![("Set-Cookie", cookie)], ..json_reply(&json!({"ok": true})) });
     }
     let field = |key: &str| body.as_object().and_then(|fields| fields.get(key)).unwrap_or(&Value::Null);

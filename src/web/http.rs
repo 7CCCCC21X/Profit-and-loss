@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -348,6 +348,8 @@ pub struct Gate {
     attempts: Mutex<Attempts>,
     /// 退出登录时作废的登录凭证: 凭证的摘要 -> 它本来到什么时候(Unix 秒)过期
     revoked: Mutex<HashMap<String, i64>>,
+    /// 这个时刻(Unix 秒)以前发出的登录凭证一概不认: 启动时读不出以前退出登录的记录, 就当它们都作废了(大家重新登录一次)
+    distrust_before: AtomicI64,
 }
 
 impl Gate {
@@ -377,6 +379,7 @@ impl Gate {
             device_tries: DEVICE_TRIES,
             attempts: Mutex::default(),
             revoked: Mutex::default(),
+            distrust_before: AtomicI64::new(i64::MIN),
         }
     }
 
@@ -394,6 +397,7 @@ impl Gate {
             device_tries: DEVICE_TRIES,
             attempts: Mutex::default(),
             revoked: Mutex::default(),
+            distrust_before: AtomicI64::new(i64::MIN),
         }
     }
 
@@ -515,9 +519,16 @@ impl Gate {
         hmac::verify(key, signed.as_bytes(), &unhex(tag)?).is_ok().then_some(expires)
     }
 
-    /// 这个凭证是不是这里签发的, 还没过期, 也没有因为退出登录而作废。
+    /// 这个凭证是不是这里签发的, 还没过期, 也没有因为退出登录而作废(也不是"一概不认"的那个时刻以前发的)。
     pub fn session_valid(&self, token: &str, now: i64) -> bool {
-        self.session_expiry(token).is_some_and(|expires| expires > now) && !locked(&self.revoked).contains_key(&token_digest(token))
+        let distrust = self.distrust_before.load(Ordering::Relaxed);
+        self.session_expiry(token).is_some_and(|expires| expires > now && expires - SESSION_SECONDS >= distrust)
+            && !locked(&self.revoked).contains_key(&token_digest(token))
+    }
+
+    /// 从现在起, 以前发出的登录凭证一概不认(读不出退出登录的记录时用: 宁可大家重新登录一次, 也不放过退出过的凭证)。
+    pub fn distrust_earlier(&self, now: i64) {
+        self.distrust_before.store(now, Ordering::Relaxed);
     }
 
     /// 这个请求算不算登录了: 带着一个有效的登录凭证(Cookie)。没设访问密码时, 谁都算。
@@ -1130,7 +1141,11 @@ impl Server {
             // 以前退出登录时作废的登录凭证: 重启以后照样不认
             match app.engine.cache.signed_out(app.engine.now() as i64) {
                 Ok(entries) => gate.restore_revoked(entries),
-                Err(err) => (app.log)(&format!("[注意] 读不出以前退出登录的记录(退出过的登录凭证在到期之前可能还能用): {err}")),
+                Err(err) => {
+                    // 不知道哪些凭证退出过: 这次启动以前发的一概不认, 大家重新登录一次(不能让退出过的凭证又能用)
+                    gate.distrust_earlier(app.engine.now() as i64);
+                    (app.log)(&format!("[注意] 读不出以前退出登录的记录, 为了安全, 这次启动以前的登录都作废了(要重新输一次密码): {err}"));
+                }
             }
         }
         let site = Arc::new(Site::new(app, gate, listening.verbose));

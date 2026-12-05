@@ -74,7 +74,7 @@ fn days_older_than_the_keep_period_are_pruned() {
     let starts: Vec<i64> = (0..=5).rev().flat_map(|back| (0..3).map(move |index| MIDNIGHT - back * day_s + index * 300)).collect();
     for start in &starts {
         settle(&bench.cache, *start, &Trade::default());
-        bench.cache.save_pairs(SERIES, ME, *start, &Default::default(), true, 1, (start + 400) as f64).unwrap();
+        bench.cache.save_pairs(SERIES, ME, *start, &Default::default(), true, 1, (start + 400) as f64, "1").unwrap();
     }
     // 11 月 28 日的第二轮是刚在页面上重新拉回来的
     let refetched = MIDNIGHT - 5 * day_s + 300;
@@ -327,6 +327,40 @@ fn rounds_fetched_right_after_close_are_checked_once_more() {
     bench.clock.advance(200.0); // 下一轮收盘之前
     assert!(!syncer.step().unwrap());
     assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (3, 3), "只核对一次");
+}
+
+/// 刚收盘就拉下来、还没到点核对的时候看板重启了: 要核对的那一轮存在缓存里, 起来以后照样核对(收盘后又冒出来的成交照样补上),
+/// 核对完就从缓存里划掉。重启以后不用核对的轮次不会多问。
+#[test]
+fn a_restart_does_not_lose_a_pending_check() {
+    let bench = Bench::new("sync-verify-restart");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let first = usual(MIDNIGHT);
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, first.clone()));
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), silent());
+    assert!(syncer.step().unwrap());
+    let saved = bench.cache.round_checks(SERIES).unwrap();
+    assert_eq!(saved.iter().map(|check| (check.0, check.1, check.3)).collect::<Vec<_>>(), [(MIDNIGHT, (MIDNIGHT + 300 + VERIFY_AFTER) as f64, 0)]);
+    assert!(saved[0].2.is_some(), "存着拉的时候最新那笔成交");
+    drop(syncer); // 看板重启
+
+    let late = taker_buy_at(make_market(market_id_of(MIDNIGHT), MIDNIGHT, Some("Up")), ME2, UP, "40", "0.5", &iso(MIDNIGHT + 299));
+    api.set_round(MIDNIGHT, vec![late, first[0].clone()]);
+    let lines = Lines::default();
+    let again = Syncer::new(bench.engine(), api.clone(), settings(0), lines.log());
+    bench.clock.set((MIDNIGHT + 300 + VERIFY_AFTER) as f64);
+    assert!(!again.step().unwrap());
+    let rounds = bench.cache.load_rounds(SERIES, &[MIDNIGHT]).unwrap();
+    assert_eq!(rounds[&MIDNIGHT].events, 2, "重启以后照样核对, 重拉了这一轮");
+    assert_eq!(lines.all(), ["2026-12-03 00:00 这一轮收盘后又冒出来新的成交, 重拉了一遍"]);
+    assert!(bench.cache.round_checks(SERIES).unwrap().is_empty(), "核对完就划掉");
+
+    // 再重启: 没有要核对的了, 不多问
+    let peeked = api.peeked_rounds().len();
+    let third = Syncer::new(bench.engine(), api.clone(), settings(0), silent());
+    bench.clock.advance(30.0);
+    assert!(!third.step().unwrap());
+    assert_eq!(api.peeked_rounds().len(), peeked);
 }
 
 /// 核对时最新那笔没变: 不重拉, 也不说什么。

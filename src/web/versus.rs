@@ -16,12 +16,32 @@ use serde_json::{json, Value};
 
 use crate::api::ApiError;
 use crate::error::{Error, Res};
-use crate::rounds::{f, fetch_pairs, p, record_volume, same_trades};
+use crate::rounds::{f, fetch_pairs, p, record_volume, same_trades, Stats};
 
 use super::engine::Engine;
 use super::{guarded, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
 
 type Slot = (String, i64);
+
+/// 一份排行记录(这个地址在一轮里的, 不带开始时间)写成一行字: 对手方数据存的时候带着它, 读的时候和现在的记录比 ——
+/// 这一轮后来重拉过(收盘后又冒出来成交)、记录变了, 存着的对手方数据就是照着旧的那份拉的, 不能再用。
+pub fn record_basis(record: &[i64]) -> String {
+    record.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// 旧版本存的对手方数据没带 basis: 按它和现在的记录的成交额、份数对不对得上来认(每个对手的数各自四舍五入过,
+/// 允许差几个百万分之一)。收盘后又冒出来成交的, 成交额和份数一定对不上。
+pub fn legacy_matches(pairs: &Stats, record: &[i64]) -> bool {
+    let (mut volume, mut shares) = (0i64, 0i64);
+    for values in pairs.values() {
+        volume += values.get(p::TAKER_USD).copied().unwrap_or(0) + values.get(p::MAKER_USD).copied().unwrap_or(0);
+        shares += values.get(p::SHARES).copied().unwrap_or(0);
+    }
+    let field = |index: usize| record.get(index).copied().unwrap_or(0);
+    let record_shares = field(f::BUY_SHARES_A) + field(f::SELL_SHARES_A) + field(f::BUY_SHARES_B) + field(f::SELL_SHARES_B);
+    let slack = 2 * pairs.len() as i64 + 4;
+    (volume - record_volume(record)).abs() <= slack && (shares - record_shares).abs() <= slack
+}
 
 struct Task {
     address: String,
@@ -75,7 +95,9 @@ impl Inner {
                 return Err(ApiError::network("接口里这一轮还没有结算结果").into());
             }
             let ok = same_trades(result.record.as_deref(), Some(&task.cached));
-            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now())
+            // 带上拉的时候照着的那份记录: 这一轮在这之间被重拉了的话, 读的时候对不上, 这一份就当没有, 重新拉
+            let basis = record_basis(&task.cached);
+            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis)
         };
         // 拉的过程中代码意外中断了也算没拉成: 不然这一轮会一直算"正在拉", 这个线程也就没了
         let outcome = guarded(attempt).unwrap_or_else(|detail| Err(Error::Usage(detail)));
@@ -195,7 +217,23 @@ impl Versus {
             .map(|record| (record[0], record[1..].to_vec()))
             .collect();
         let starts: Vec<i64> = cached.keys().copied().collect();
-        let mut have = cache.get_pairs(&engine.series, &key, &starts)?;
+        // 存着的对手方数据, 只要照着的还是现在这份记录的: 这一轮重拉过(记录变了)的当作没有, 下面重新拉
+        let current = |found: crate::cache::PairRows| -> IndexMap<i64, (bool, Stats)> {
+            found
+                .into_iter()
+                .filter(|(start, (_, pairs, basis))| {
+                    let Some(record) = cached.get(start) else {
+                        return false;
+                    };
+                    match basis {
+                        Some(basis) => *basis == record_basis(record),
+                        None => legacy_matches(pairs, record),
+                    }
+                })
+                .map(|(start, (ok, pairs, _))| (start, (ok, pairs)))
+                .collect()
+        };
+        let mut have = current(cache.get_pairs(&engine.series, &key, &starts)?);
         let absent = |have: &IndexMap<i64, _>| -> Vec<i64> { starts.iter().copied().filter(|start| !have.contains_key(start)).collect() };
         let mut missing = absent(&have);
         if let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty()) {
@@ -225,7 +263,7 @@ impl Versus {
                     state = inner.landed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
                 drop(state);
-                have = cache.get_pairs(&engine.series, &key, &starts)?;
+                have = current(cache.get_pairs(&engine.series, &key, &starts)?);
                 missing = absent(&have);
             }
         }

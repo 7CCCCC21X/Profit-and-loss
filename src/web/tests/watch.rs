@@ -137,8 +137,15 @@ fn a_page_working_on_an_old_version_is_given_the_current_list_instead_of_overwri
     assert_ne!(labelled, second);
     assert!(matches!(watch.save(&json!([{"address": ME, "note": "乙"}]), Some(&second)).unwrap(), Saved::Stale(..)));
     assert_eq!((watch.current().0[0]["label"].as_str(), watch.current().0[0]["note"].as_str()), (Some("甲"), Some("")));
-    // 不给版本(旧页面、脚本): 直接换
-    let Saved::Done(_, plain) = watch.save(&json!([]), None).unwrap() else { panic!("应当存上") };
+    // 不给版本(旧页面、脚本): 只许加、改, 不许把已有的冲掉 —— 没读出列表的页面拿着一份空列表来存, 就是这样
+    let now = watch.current();
+    assert_eq!(watch.save(&json!([]), None).unwrap(), Saved::Stale(now.0.clone(), now.1.clone()), "空列表冲不掉已有的");
+    assert!(matches!(watch.save(&json!([{"address": ME2}]), None).unwrap(), Saved::Stale(..)), "少了 ME 也不行");
+    let Saved::Done(kept, _) = watch.save(&json!([{"address": ME.to_uppercase().replacen("0X", "0x", 1), "label": "丙"}, {"address": ME2}]), None).unwrap() else {
+        panic!("只加不减的应当存上")
+    };
+    assert_eq!((kept.len(), kept[0]["label"].as_str()), (2, Some("丙")));
+    let Saved::Done(_, plain) = watch.save(&json!([]), Some(&watch.current().1)).unwrap() else { panic!("带着版本清空, 应当存上") };
     assert_eq!(plain, first);
     // 列表本身不对的, 不管版本对不对都是 400
     assert!(matches!(watch.save(&json!([{"address": "0x12"}]), Some(&first)), Err(Fail::Bad(_))));

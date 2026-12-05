@@ -402,14 +402,17 @@ fn a_page_holding_an_old_version_gets_the_current_list_back() {
     let both = json!([first[0], other[0]]);
     let again = board.post("/api/watchlist", &json!({"items": both, "base": answer["revision"]})).header("Origin", &origin).expect(200);
     assert_eq!(again, listed(&both));
-    let none = board.post("/api/watchlist", &json!({"items": first, "base": null})).header("Origin", &origin).expect(200);
-    assert_eq!(none, listed(&first));
+    // 不带版本号的(旧页面、脚本): 少了已有的地址就不存, 交回现在的那份(409); 只加不减的照存
+    let none = board.post("/api/watchlist", &json!({"items": first, "base": null})).header("Origin", &origin).send();
+    assert_eq!((none.status, none.json()["items"].as_array().map(Vec::len)), (409, Some(2)));
+    let added = board.post("/api/watchlist", &json!({"items": both})).header("Origin", &origin).expect(200);
+    assert_eq!(added, listed(&both));
     for base in [json!(5), json!(["x"]), json!({"a": 1}), json!(true)] {
         let reply = board.post("/api/watchlist", &json!({"items": both, "base": base})).header("Origin", &origin).send();
         assert_eq!(reply.status, 400, "{base}");
         assert!(error_of(&reply.json()).contains("版本号"), "{base}");
     }
-    assert_eq!(board.get_json("/api/watchlist"), listed(&first));
+    assert_eq!(board.get_json("/api/watchlist"), listed(&both));
 }
 
 /// 托管平台、带 Host 转发的反向代理: 页面是 https 的, 到看板的请求是 http, Host 是对外的域名。
@@ -825,6 +828,35 @@ fn right_password_opens_the_board() {
     let later = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
     assert!(later.gate().locked() && board.bench.cache.dump("SELECT token FROM signed_out").is_empty());
     assert_eq!(later.ask("GET", "/api/meta").host("board.example").header("Cookie", &third).send().status, 401); // 过期了
+}
+
+/// 退出登录时作废记录写不进磁盘: 这个浏览器照样退出(Cookie 删掉、这次运行期间不认), 但不说成功 —— 告诉页面看板重启以后
+/// 那个凭证可能又能用。启动时读不出作废记录: 这次启动以前发的登录一概不认(大家重新登录一次), 之后登录的照常。
+#[test]
+fn a_sign_out_that_cannot_be_saved_is_not_reported_as_done() {
+    let board = Board::offline("http-logout-unsaved");
+    let secret = "long enough password";
+    let door = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
+    let cookie = door.login(secret).send().cookie().expect("登录应当成功");
+    let other = door.login(secret).send().cookie().expect("另一个浏览器登录应当成功");
+    let seen = |door: &Door, cookie: &str| door.ask("GET", "/api/meta").header("Cookie", cookie).send().status;
+    board.bench.cache.break_signed_out();
+    let leave = door.post("/api/logout", &json!({})).header("Cookie", &cookie).send();
+    assert_eq!(leave.status, 500);
+    let body = leave.json();
+    assert_eq!(body["signedOut"], json!(true));
+    assert!(body["error"].as_str().unwrap().contains("看板重启以后"), "{body}");
+    assert_eq!(leave.header_values("Set-Cookie"), ["predict_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"], "这个浏览器照样退出");
+    assert_eq!((seen(&door, &cookie), seen(&door, &other)), (401, 200), "这次运行期间照样不认它");
+    assert!(board.lines.all().iter().any(|line| line.starts_with("[注意] 退出登录的记录没能存下来")));
+
+    // 重启时读不出作废记录(表坏了): 以前发的登录一概不认, 退出过的那个更不认; 重新登录的照常
+    board.bench.clock.advance(5.0);
+    let again = board.serve(Listen { exposed: true, password: Some(secret), ..Listen::default() });
+    assert_eq!((seen(&again, &cookie), seen(&again, &other)), (401, 401));
+    assert!(board.lines.all().iter().any(|line| line.starts_with("[注意] 读不出以前退出登录的记录, 为了安全, 这次启动以前的登录都作废了")));
+    let fresh = again.login(secret).send().cookie().expect("重新登录应当成功");
+    assert_eq!(seen(&again, &fresh), 200);
 }
 
 /// 输错密码的次数分两处记: 登录成功过的浏览器各算各的, 其余的合在一起算。
