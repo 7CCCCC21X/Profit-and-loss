@@ -534,6 +534,8 @@
     PB.flagInfo.reason = summary.reason || '';
     PB.flagInfo.known = summary.known || 0;
     (summary.api || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 1); });
+    // 看板查明不是 API 用户的(旧版看板不给这一项): 排行榜"只看非 API"刷新以后也筛得出来
+    (summary.human || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 0); });
     Object.keys(summary.all || {}).forEach(function (key) { PB.flags.set(key.toLowerCase(), summary.all[key]); });
   };
   // 页面上出现过、但还不知道是不是 API 用户的地址, 最近出现的在前(给"复制待查地址"用)
@@ -1460,18 +1462,73 @@
     return out;
   };
 
+  // "最近 30 天走势"可以换着看的几项: 平台净收 net、市场成交额 market、参与地址 accounts、净费率 share(平台净收 ÷ 市场成交额)。
+  // days 是 calc.platformDays(...).days。返回每天的值(没有数的日子是 null)和概括: 金额两项给合计和日均(日均只算结算完的日子);
+  // 地址数给日均和最多的那一天(各天的地址会重复, 加起来没有意义); 净费率按金额加权(合计净收 ÷ 合计成交额), 不是每天费率的平均
+  calc.TREND_METRICS = ['net', 'market', 'accounts', 'share'];
+  calc.trendSeries = function (days, metric) {
+    var counted = days.filter(function (day) { return day.state === 'done' || day.state === 'partial'; });
+    var complete = counted.filter(function (day) { return day.state === 'done'; });
+    function total(list, key) { return list.reduce(function (sum, day) { return sum + day[key]; }, 0); }
+    var out = {
+      values: days.map(function (day) { return day.state === 'done' || day.state === 'partial' ? day[metric] : null; }),
+      total: null, average: null, peak: null
+    };
+    if (metric === 'share') {
+      var market = total(counted, 'market'), done = total(complete, 'market');
+      out.total = market > 0 ? total(counted, 'net') / market : null;
+      out.average = done > 0 ? total(complete, 'net') / done : null;
+    } else if (metric === 'accounts') {
+      out.average = complete.length ? total(complete, 'accounts') / complete.length : null;
+      counted.forEach(function (day) { if (!out.peak || day.accounts > out.peak.value) out.peak = { date: day.date, value: day.accounts }; });
+    } else {
+      out.total = counted.length ? total(counted, metric) : null;
+      out.average = complete.length ? total(complete, metric) / complete.length : null;
+    }
+    return out;
+  };
+
+  // 最大回撤: 把每一轮的盈亏按时间先后累加起来(从 0 起), 从之前的最高点往下跌得最多的那一段。rounds: [{ start, pnl }], 按时间先后。
+  // 返回 { amount: 跌了多少(正数; 没跌过是 0), peak: 高点是哪一轮结算后(null = 还没开始时的 0), trough: 跌到最低的那一轮,
+  //        peakValue / troughValue: 那两处的累计盈亏, rounds: 从高点到最低点经过几轮, recovered: 之后哪一轮涨回了高点(还没涨回是 null) }
+  calc.drawdown = function (rounds) {
+    var total = 0, high = 0, highAt = -1, best = null;
+    rounds.forEach(function (item, index) {
+      total += item.pnl;
+      if (total > high) { high = total; highAt = index; }
+      else if (high - total > (best ? best.amount : 0)) best = { amount: high - total, peakAt: highAt, troughAt: index, peakValue: high, troughValue: total };
+    });
+    if (!best) return { amount: 0, peak: null, trough: null, peakValue: high, troughValue: high, rounds: 0, recovered: null };
+    var recovered = null, sum = best.troughValue;
+    for (var i = best.troughAt + 1; i < rounds.length; i++) {
+      sum += rounds[i].pnl;
+      if (sum >= best.peakValue) { recovered = rounds[i]; break; }
+    }
+    return { amount: best.amount, peak: best.peakAt >= 0 ? rounds[best.peakAt] : null, trough: rounds[best.troughAt],
+      peakValue: best.peakValue, troughValue: best.troughValue, rounds: best.troughAt - best.peakAt, recovered: recovered };
+  };
+
+  // 盈亏分布的八档: 名字、短名(柱子窄时用)、写进网址用的 key。档的边界: 亏的一边 ≤ −1000 / ≤ −100 / ≤ −10 / < 0, 赚的一边 < 10 / < 100 / < 1000 / 再往上
+  calc.BUCKETS = [
+    { key: 'l1000', label: '亏 1000 以上', short: '亏>1k' }, { key: 'l100', label: '亏 100~1000', short: '亏100+' },
+    { key: 'l10', label: '亏 10~100', short: '亏10+' }, { key: 'l0', label: '亏 10 以内', short: '亏<10' },
+    { key: 'w0', label: '赚 10 以内', short: '赚<10' }, { key: 'w10', label: '赚 10~100', short: '赚10+' },
+    { key: 'w100', label: '赚 100~1000', short: '赚100+' }, { key: 'w1000', label: '赚 1000 以上', short: '赚>1k' }
+  ];
+  // 净盈亏(百万分之一 USDT)落在第几档; 不赚不亏的不在任何一档里(-1)
+  calc.bucketOf = function (pnl) {
+    if (!pnl) return -1;
+    var value = pnl / PB.MICRO;
+    if (value < 0) return value <= -1000 ? 0 : value <= -100 ? 1 : value <= -10 ? 2 : 3;
+    return value < 10 ? 4 : value < 100 ? 5 : value < 1000 ? 6 : 7;
+  };
   // 盈亏分布: 每个档位有多少地址、合计盈亏多少
   calc.histogram = function (rows) {
-    var edges = [-1000, -100, -10, 0, 10, 100, 1000];
-    var labels = ['亏 1000 以上', '亏 100~1000', '亏 10~100', '亏 10 以内', '赚 10 以内', '赚 10~100', '赚 100~1000', '赚 1000 以上'];
-    var short = ['亏>1k', '亏100+', '亏10+', '亏<10', '赚<10', '赚10+', '赚100+', '赚>1k'];
-    var buckets = labels.map(function (label, position) { return { label: label, short: short[position], count: 0, pnl: 0, sign: position < 4 ? -1 : 1 }; });
+    var buckets = calc.BUCKETS.map(function (bucket, position) { return { key: bucket.key, label: bucket.label, short: bucket.short, count: 0, pnl: 0, sign: position < 4 ? -1 : 1 }; });
     var flat = 0;
     for (var i = 0; i < rows.length; i++) {
-      var pnl = rows[i][PB.R.pnl], value = pnl / PB.MICRO, slot;
-      if (pnl === 0) { flat++; continue; }
-      if (value < 0) slot = value <= edges[0] ? 0 : value <= edges[1] ? 1 : value <= edges[2] ? 2 : 3;
-      else slot = value < edges[4] ? 4 : value < edges[5] ? 5 : value < edges[6] ? 6 : 7;
+      var pnl = rows[i][PB.R.pnl], slot = calc.bucketOf(pnl);
+      if (slot < 0) { flat++; continue; }
       buckets[slot].count++;
       buckets[slot].pnl += pnl;
     }
@@ -1635,6 +1692,22 @@
     if (m.early != null && m.early >= STYLE.early) tags.push('early');
     return { kind: kind, level: level, checks: checks, also: also, tags: tags };
   };
+  // 对手方按交易类型合计。items 是对手方页合并好的对手: { kind, usd, edge, self }; 自成交那一行不算。
+  // 返回各组 { kind, peers, usd, edge, won, lost }: 按 STYLE_KINDS 的先后, 只列有对手的; kind 不是这九类之一的(排行榜里找不到, 判断不了)归到 'unknown', 放最后
+  calc.peerKinds = function (items) {
+    var groups = {};
+    items.forEach(function (item) {
+      if (item.self) return;
+      var key = calc.STYLE_KINDS.indexOf(item.kind) >= 0 ? item.kind : 'unknown';
+      var group = groups[key] || (groups[key] = { kind: key, peers: 0, usd: 0, edge: 0, won: 0, lost: 0 });
+      group.peers += 1;
+      group.usd += item.usd;
+      group.edge += item.edge;
+      if (item.edge > 0) group.won += 1;
+      else if (item.edge < 0) group.lost += 1;
+    });
+    return calc.STYLE_KINDS.concat(['unknown']).map(function (key) { return groups[key]; }).filter(Boolean);
+  };
 
   // ---------- 订单簿 ----------
   // 接口按 Up 报价: bids 是想买 Up 的挂单, asks 是想卖 Up 的挂单, 每一档是 [价格, 份数], 最优的在前。
@@ -1728,19 +1801,21 @@
       .replace(/^,+|,+$/g, '').toLowerCase();
   };
   var LIST = /^\d+(\.\d+)?(,\d+(\.\d+)?){0,19}$/, MAYBE = /^(none|\d+(\.\d+)?)(,(none|\d+(\.\d+)?)){0,19}$/, ONE = /^\d+(\.\d+)?$/;
+  var COUNT = /^\d{1,6}$/, TOP = /^[1-9]\d{0,2}$/;
   // 策略页的回测表单 -> 请求参数。form: 表单里填的原文({ side: [...], from, to, ... }); end / days: 统计范围。
   // 返回 { params, problem }: problem 是第一处没填或写法不对的地方, 都对就是 null。
-  // "和多少秒前比""至少变动"只有追涨 / 抄底用得上: 没选这两个方向时不看也不发(服务那边按默认值算)
+  // "和多少秒前比""至少变动"只有追涨 / 抄底用得上: 没选这两个方向时不看也不发(服务那边按默认值算)。
+  // 批量比较的设置(entries 至少成交几次、top 显示前几组、sort 按盈亏 pnl 还是收益率 roi 排)只有真的要比较好几组时才发
   calc.backtestRequest = function (form, end, days) {
     var sides = Array.isArray(form.side) ? form.side : [];
     var params = { date: end, days: days, side: sides.join(',') }, problem = sides.length ? null : '至少选一个方向';
     function take(key, name, pattern, optional) {
       var text = calc.tidyList(form[key]);
-      if (optional && text === 'none' && pattern === ONE) text = '';
+      if (optional && text === 'none' && pattern !== MAYBE) text = '';
       if (!text) { if (!optional) problem = problem || name + '还没填'; return; }
       if (!pattern.test(text)) {
-        problem = problem || name + '的写法不对: ' + (pattern === ONE ? '应当是一个数字'
-          : pattern === MAYBE ? '应当是数字或"不设", 多个用逗号隔开' : '应当是数字, 多个用逗号隔开');
+        problem = problem || name + '的写法不对: ' + (pattern === ONE ? '应当是一个数字' : pattern === COUNT ? '应当是一个整数'
+          : pattern === TOP ? '应当是 1 ~ 999 的整数' : pattern === MAYBE ? '应当是数字或"不设", 多个用逗号隔开' : '应当是数字, 多个用逗号隔开');
         return;
       }
       params[key] = text;
@@ -1751,7 +1826,22 @@
     take('stake', '每次投入', ONE); take('latency', '下单延迟', ONE);
     take('spread', '价差上限', ONE, true);
     take('tp', '止盈', MAYBE, true); take('sl', '止损', MAYBE, true); take('exit', '到点平仓', MAYBE, true);
+    if (calc.backtestCombos(params) > 1) {
+      take('entries', '至少成交几次', COUNT, true); take('top', '显示前几组', TOP, true);
+      if (form.sort === 'roi') params.sort = 'roi';
+    }
     return { params: params, problem: problem };
+  };
+  // 批量比较结果里的一组 -> 只回测这一组的请求(看它的明细): 范围和投入、延迟、价差照批量比较的那次(base), 规则用这一组的
+  calc.strategyParams = function (base, strategy) {
+    var params = { date: base.date, days: base.days, side: strategy.side, from: String(strategy.from), to: String(strategy.to),
+      min: String(strategy.minPrice), max: String(strategy.maxPrice), stake: base.stake, latency: base.latency };
+    if (base.spread) params.spread = base.spread;
+    if (strategy.side === 'momentum' || strategy.side === 'reversal') { params.lookback = String(strategy.lookback); params.move = String(strategy.minMove); }
+    if (strategy.takeProfit != null) params.tp = String(strategy.takeProfit);
+    if (strategy.stopLoss != null) params.sl = String(strategy.stopLoss);
+    if (strategy.exitAt != null) params.exit = String(strategy.exitAt);
+    return params;
   };
   // 这组参数一共要比较多少组, 和看板那边数的一样: 能写多个值的参数, 各自值的个数乘起来;
   // 回看秒数和变动幅度只有勾了追涨或抄底才乘进去(看板那边超过上限就不算, 页面上先说)

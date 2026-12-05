@@ -113,15 +113,48 @@
     if (stamp) stamp.textContent = stampText(data);
   });
 
-  // ---------- 画 ----------
-  function buildRows(range, details) {
-    return PB.watch.items.map(function (item) {
-      var row = range.row(item.address), key = item.address.toLowerCase();
-      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: row ? range.rankOf(item.address) : null, rounds: details.get(key) };
+  // ---------- 逐轮记录 ----------
+  // 汇总(上面的指标、表格)直接用排行榜里的行先画出来; 逐轮记录(当天的迷你曲线、对比曲线)随后再取, 取到了只补那几处
+  function roundsOf(range, addresses) {
+    return Promise.all(range.days.map(function (day) { return PB.data.addressDays(addresses, day); })).then(function (perDay) {
+      var details = new Map();
+      addresses.forEach(function (address) {
+        var key = address.toLowerCase(), rounds = [], available = true;
+        perDay.forEach(function (found, position) {
+          var records = found.get(key);
+          if (records === null) { available = false; return; }
+          (records || []).forEach(function (record) { rounds.push(calc.join(record, range.days[position])); });
+        });
+        details.set(key, available ? rounds : null);
+      });
+      return details;
     });
   }
 
-  function columns(range, ctx) {
+  // ---------- 画 ----------
+  // rounds: undefined 还没取到(或没取); null 读不到(只读模式里没存过); 数组是这几天的逐轮记录。error: 上次取的时候出的错
+  function buildRows(range) {
+    return PB.watch.items.map(function (item) {
+      var row = range.row(item.address), key = item.address.toLowerCase();
+      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: row ? range.rankOf(item.address) : null, rounds: undefined, error: null };
+    });
+  }
+  // 表格里"累计盈亏 / 每日盈亏"那一格。当天的要等逐轮记录, 取到以后 fillTrends 照这个再画一遍
+  function trendCell(range, entry) {
+    var cell = h('span', { 'data-trend': entry.key });
+    if (!entry.row) cell.appendChild(h('span', { class: 'muted' }, '–'));
+    else if (range.multi) cell.appendChild(PB.charts.spark(range.daily(entry.address), { width: Math.max(40, Math.min(120, range.days.length * 10)) }));
+    else if (entry.error) cell.appendChild(h('span', { class: 'muted', title: '逐轮记录没读出来: ' + entry.error }, '–'));
+    else if (entry.rounds === undefined) cell.appendChild(h('span', { class: 'muted', title: '正在读取逐轮记录…' }, '…'));
+    else if (!entry.rounds) cell.appendChild(h('span', { class: 'muted', title: '只读模式里没有这一天的逐轮记录' }, '–'));
+    else {
+      var total = 0;
+      cell.appendChild(PB.charts.spark([0].concat(entry.rounds.map(function (item) { total += item.pnl; return total; })), { width: 96, kind: 'line' }));
+    }
+    return cell;
+  }
+
+  function columns(range, onCompare) {
     var R = PB.R;
     function metric(key, title, tip, value, cell) {
       return { key: key, title: title, tip: tip, sort: true, value: function (entry) { return entry.row ? value(entry.row) : null; },
@@ -149,7 +182,7 @@
         var box = h('input', { type: 'checkbox', 'aria-label': '对比这个地址' });
         box.checked = !!compared(entry.address);
         box.disabled = !entry.row;
-        box.addEventListener('change', function () { if (toggleCompare(entry.address)) ctx.reload(); else box.checked = false; });
+        box.addEventListener('change', function () { if (toggleCompare(entry.address)) onCompare(); else box.checked = false; });
         return box;
       } },
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) { return ui.address(entry.address); } },
@@ -163,11 +196,7 @@
       metric('volume', '成交额', '买入额 + 卖出额', calc.volume, function (r) { return fmt.usd(calc.volume(r)); }),
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', cell: function (entry) { return entry.row ? ui.leanBar(entry.row[R.buy_a], entry.row[R.buy_b]) : h('span', { class: 'muted' }, '–'); } },
       { key: 'trend', title: range.multi ? '每日盈亏' : '累计盈亏', align: 'center', cls: 'center', tip: range.multi ? '所选日期里每天的盈亏' : '当天每一轮结算后的累计盈亏', cell: function (entry) {
-        if (!entry.row) return h('span', { class: 'muted' }, '–');
-        if (range.multi) return PB.charts.spark(range.daily(entry.address), { width: Math.max(40, Math.min(120, range.days.length * 10)) });
-        if (!entry.rounds) return h('span', { class: 'muted' }, '–');
-        var total = 0;
-        return PB.charts.spark([0].concat(entry.rounds.map(function (item) { total += item.pnl; return total; })), { width: 96, kind: 'line' });
+        return trendCell(range, entry);
       } },
       metric('last', '最近活跃', '最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
@@ -186,13 +215,23 @@
     return list;
   }
 
-  function drawCompare(range, rows) {
-    var interval = PB.meta.interval, chosen = [];
+  function drawCompare(range, rows, retry) {
+    var interval = PB.meta.interval, chosen = [], loading = 0, failed = null;
     state.compare.forEach(function (entry) {
       var row = rows.filter(function (item) { return item.key === entry.key; })[0];
-      if (row && row.rounds && row.rounds.length) chosen.push({ entry: entry, row: row });
+      if (!row || !row.row) return;
+      if (row.error) { failed = row.error; return; }
+      if (row.rounds === undefined) { loading++; return; }
+      if (row.rounds && row.rounds.length) chosen.push({ entry: entry, row: row });
     });
+    var again = null;
+    if (failed) {
+      again = h('button', { class: 'btn small', type: 'button', 'data-keep': 'retry' }, '重试');
+      again.addEventListener('click', retry);
+    }
     if (!chosen.length) {
+      if (loading) return ui.card('对比', '累计盈亏曲线', h('p', { class: 'note', role: 'status' }, '正在读取要对比的 ' + loading + ' 个地址的逐轮记录…'));
+      if (failed) return ui.card('对比', '累计盈亏曲线', ui.empty('逐轮记录没读出来', failed, again));
       return ui.card('对比', '累计盈亏曲线', ui.empty('勾选要对比的地址', '在下面的表格里勾上"对比", 最多 ' + SLOTS.length + ' 个。'));
     }
     var offset = range.offsetFor(range.days.length ? range.days[range.days.length - 1].first : 0);
@@ -208,7 +247,9 @@
       head: function (x) { return fmt.dateTime(x, offset); }
     });
     return ui.card('对比', '累计盈亏(USDT), 每一轮结算后更新',
-      ui.legend(series.map(function (item) { return { cls: 'bg-' + item.cls, label: item.name, line: true }; })), chart);
+      ui.legend(series.map(function (item) { return { cls: 'bg-' + item.cls, label: item.name, line: true }; })), chart,
+      loading ? h('p', { class: 'note', role: 'status' }, '还有 ' + loading + ' 个地址的逐轮记录在读, 读到了加进来…') : null,
+      failed ? h('p', { class: 'note' }, h('span', { class: 'loss' }, '有地址的逐轮记录没读出来(' + failed + ') '), again) : null);
   }
 
   function drawUndo() {
@@ -238,21 +279,7 @@
             .sort(function (a, b) { return Math.abs(b[PB.R.pnl]) - Math.abs(a[PB.R.pnl]); }).slice(0, 3)
             .forEach(function (row, slot) { state.compare.push({ key: row[0].toLowerCase(), slot: slot }); });
         }
-        // 当天: 所有观察地址都取逐轮记录(画迷你曲线); 多天: 只取要对比的那几个
-        var need = range.multi ? addresses.filter(function (address) { return compared(address); }) : addresses;
-        return Promise.all(range.days.map(function (day) { return PB.data.addressDays(need, day); })).then(function (perDay) {
-          var details = new Map();
-          need.forEach(function (address) {
-            var key = address.toLowerCase(), rounds = [], available = true;
-            perDay.forEach(function (found, position) {
-              var records = found.get(key);
-              if (records === null) { available = false; return; }
-              (records || []).forEach(function (record) { rounds.push(calc.join(record, range.days[position])); });
-            });
-            details.set(key, available ? rounds : null);
-          });
-          return { range: range, details: details };
-        });
+        return { range: range };       // 逐轮记录等汇总画出来以后再取(见 draw 里的 fetchRounds)
       });
     },
     draw: function (root, data, ctx) {
@@ -313,7 +340,7 @@
         return;
       }
 
-      var rows = buildRows(range, data.details);
+      var rows = buildRows(range);
       var active = rows.filter(function (entry) { return entry.row; });
       var total = PB.sum(active, function (entry) { return entry.row[R.pnl]; });
       var winners = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).length;
@@ -325,9 +352,43 @@
         ui.kpi('有成交的地址', fmt.int(active.length) + ' / ' + fmt.int(rows.length), '盈利 ' + winners + ' · 亏损 ' + active.filter(function (entry) { return entry.row[R.pnl] < 0; }).length),
         ui.kpi('合计成交额', fmt.compact(PB.sum(active, function (entry) { return calc.volume(entry.row); })), '买入额 + 卖出额'),
         ui.kpi('赚得最多', best ? fmt.compact(best.row[R.pnl], true) : '–', best ? (PB.nameOf(best.address) || fmt.short(best.address)) : '', { tone: best ? ui.tone(best.row[R.pnl]) : '' })));
-      box.appendChild(drawCompare(range, rows));
+      var compareBox = h('div');
+      box.appendChild(compareBox);
+      // 对比图是逐轮记录回来以后才画的(不在整页重画里): 画完自己让图表按宽度画出来
+      function paintCompare() {
+        ui.keepFocus(compareBox, function () { PB.clear(compareBox).appendChild(drawCompare(range, rows, retryRounds)); });
+        PB.charts.flush();
+      }
+      // 取逐轮记录: 当天的每个有成交的地址都要(画表格里的迷你曲线); 多天的只要勾了对比的那几个。取过的不再取
+      function fetchRounds() {
+        var want = rows.filter(function (entry) { return entry.row && entry.rounds === undefined && !entry.error && !entry.loading && (!range.multi || compared(entry.address)); });
+        paintCompare();
+        if (!want.length) return;
+        want.forEach(function (entry) { entry.loading = true; });
+        roundsOf(range, want.map(function (entry) { return entry.address; })).then(function (details) {
+          want.forEach(function (entry) { entry.loading = false; entry.rounds = details.get(entry.key); });
+        }, function (error) {
+          want.forEach(function (entry) { entry.loading = false; entry.error = (error && error.message) || String(error); });
+        }).then(function () {
+          if (!box.isConnected) return;
+          fillTrends();
+          paintCompare();
+        });
+      }
+      function retryRounds() {
+        rows.forEach(function (entry) { entry.error = null; });
+        fetchRounds();
+        fillTrends();
+      }
+      // 只换表格里"累计盈亏"那几格, 不重画整张表(正在填的备注名、备注不受影响)
+      function fillTrends() {
+        Array.prototype.forEach.call(holder.querySelectorAll('[data-trend]'), function (cell) {
+          var entry = rows.filter(function (item) { return item.key === cell.getAttribute('data-trend'); })[0];
+          if (entry) cell.parentNode.replaceChild(trendCell(range, entry), cell);
+        });
+      }
 
-      var cols = columns(range, ctx), holder = h('div'), shown = [];
+      var cols = columns(range, fetchRounds), holder = h('div'), shown = [];
       function drawTable() {
         var column = cols.filter(function (item) { return item.key === state.sort; })[0];
         if (!column || !column.value) { state.sort = 'pnl'; column = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
@@ -370,6 +431,7 @@
           PB.meta.online ? h('span', { class: 'chip ok', title: '表格里"这一轮"一列每几秒更新一次' }, h('span', { class: 'pulse' }), h('span', { dataset: { liveStamp: '1' } }, stampText(PB.liveData))) : null,
           h('span', { class: 'spacer' }), csv),
         holder));
+      fetchRounds();
     }
   };
 })();

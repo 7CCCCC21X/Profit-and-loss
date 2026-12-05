@@ -20,13 +20,15 @@
   var RESULT_LABEL = { up: 'Up', down: 'Down', tie: '平局' };
   var DEFAULT_FORM = {
     side: ['favorite'], from: '60', to: '5', min: '0', max: '1', lookback: '30', move: '0.05',
-    stake: '100', latency: '0.5', spread: '', tp: '', sl: '', exit: ''
+    stake: '100', latency: '0.5', spread: '', tp: '', sl: '', exit: '',
+    entries: '', top: '', sort: 'pnl'          // 批量比较时: 至少成交几次、显示前几组、按盈亏还是收益率排
   };
 
   var state = { end: null, days: 1, mode: 'ret' };
   var form = Object.assign({}, DEFAULT_FORM, PB.store.get('strategy-form', {}));
   if (!Array.isArray(form.side) || !form.side.length) form.side = ['favorite'];
-  // 最近一次回测: { loading } / { error } / { data }, 都带着它是按哪个统计范围(range)算的
+  // 最近一次回测: { loading } / { error } / { data }, 都带着它是按哪个统计范围(range)算的。
+  // 批量比较的还可能带着 detail: 在对比表里点了"看明细"的那一组 { index, params, loading / error / data }
   var run = null;
   var painter = null;            // 当前页面上负责把回测结果画出来的函数
   var pager = { page: 1, size: 25 };
@@ -216,9 +218,15 @@
     form.exit = strategy.exitAt == null ? '' : String(strategy.exitAt);
   }
 
-  function gridResult(data, start) {
-    var box = h('div');
-    box.appendChild(h('p', { class: 'note card-body' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组有成交, 按盈亏从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。' + staleNote(data.staleFrames)));
+  // 批量比较的结果: 对比表一直留着; 点一组的"看明细", 只回测那一组, 明细画在表下面(表单不动, 想接着改可以把那组参数填回表单)
+  function gridResult(owner, hooks) {
+    var data = owner.data, params = owner.params || {}, box = h('div');
+    var entries = +(params.entries || 1), picked = owner.detail ? data.results[owner.detail.index] : null;
+    var csv = h('button', { class: 'btn small', type: 'button', title: '把这张对比表导出成 CSV' }, '导出 CSV');
+    csv.addEventListener('click', function () { exportGrid(owner); });
+    box.appendChild(h('div', { class: 'toolbar card-body grid-head' }, h('span', { class: 'note' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组' +
+      (entries > 1 ? '成交不少于 ' + entries + ' 次' : '有成交') + ', 按' + (params.sort === 'roi' ? '收益率' : '盈亏') + '从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。' +
+      staleNote(data.staleFrames)), h('span', { class: 'spacer' }), data.results.length ? csv : null));
     box.appendChild(ui.table({
       rows: data.results,
       columns: [
@@ -231,15 +239,51 @@
         { title: '最大回撤', align: 'num', cell: function (row) { return fmt.num(row.maxDrawdown, 2); } },
         { title: '前半段', align: 'num', tip: '按时间先后把交易对半分, 前一半的盈亏', cell: function (row) { return money(row.firstHalf); } },
         { title: '后半段', align: 'num', cell: function (row) { return money(row.secondHalf); } },
-        { title: '', align: 'left', cls: 'nowrap', cell: function (row) {
-          var button = h('button', { class: 'btn small', type: 'button' }, '看明细');
-          button.addEventListener('click', function () { adopt(row.strategy); start(true); });
+        { title: '', align: 'left', cls: 'nowrap', cell: function (row, index) {
+          var button = h('button', { class: 'btn small', type: 'button', 'aria-pressed': row === picked ? 'true' : 'false', 'data-keep': 'detail-' + index }, row === picked ? '正在看' : '看明细');
+          button.addEventListener('click', function () { if (row !== picked) hooks.detail(index); });
           return button;
         } }
-      ]
+      ],
+      rowClass: function (row) { return row === picked ? 'is-picked' : ''; }
     }));
     box.appendChild(h('p', { class: 'note card-body' }, '从很多组参数里挑出来的最好成绩, 多半有运气成分。前半段、后半段都赚, 而且次数够多的, 才值得再看。'));
+    if (owner.detail) box.appendChild(detailBox(owner, hooks));
     return box;
+  }
+  function detailBox(owner, hooks) {
+    var detail = owner.detail, row = owner.data.results[detail.index];
+    var fill = h('button', { class: 'btn small', type: 'button', title: '把这一组的参数填回上面的表单, 可以接着改了再回测' }, '把这组参数填回表单');
+    fill.addEventListener('click', function () { hooks.adopt(row.strategy); });
+    var close = h('button', { class: 'btn small', type: 'button' }, '收起明细');
+    close.addEventListener('click', function () { hooks.close(); });
+    var body = detail.loading ? timerNote(detail.startedAt)
+      : detail.error ? h('div', { class: 'card-body' }, ui.empty('没能算出来', detail.error)) : singleResult(detail.data);
+    return h('section', { class: 'grid-detail', 'aria-label': '第 ' + (detail.index + 1) + ' 组的明细' },
+      h('div', { class: 'toolbar card-body' }, h('b', null, '第 ' + (detail.index + 1) + ' 组的明细'), h('span', { class: 'note' }, shortStrategy(row.strategy)),
+        h('span', { class: 'spacer' }), fill, close), body);
+  }
+  // 对比表导出成 CSV: 每一组的规则拆成几列, 后面是成绩
+  function exportGrid(owner) {
+    var params = owner.params || {};
+    function num(value, digits) { return value == null || !isFinite(value) ? '' : (+value).toFixed(digits); }
+    PB.csv('backtest-' + params.date + (params.days > 1 ? '-' + params.days + 'd' : '') + '.csv',
+      ['名次', '方向', '进场开始(距收盘秒)', '进场结束(距收盘秒)', '卖一价下限', '卖一价上限', '回看秒数', '至少变动', '止盈', '止损', '平仓(距收盘秒)',
+        '次数', '胜率', '盈亏', '收益率', '最大回撤', '前半段', '后半段'],
+      owner.data.results.map(function (row, index) {
+        var s = row.strategy, moving = s.side === 'momentum' || s.side === 'reversal';
+        return [index + 1, SIDE_LABEL[s.side] || s.side, s.from, s.to, s.minPrice, s.maxPrice, moving ? s.lookback : '', moving ? s.minMove : '',
+          s.takeProfit == null ? '' : s.takeProfit, s.stopLoss == null ? '' : s.stopLoss, s.exitAt == null ? '' : s.exitAt,
+          row.entries, num(row.winRate, 4), num(row.pnl, 2), num(row.roi, 4), num(row.maxDrawdown, 2), num(row.firstHalf, 2), num(row.secondHalf, 2)];
+      }));
+  }
+  // "正在算…": 每秒写一下已经算了多久(批量比较、录得多的时候要算一会儿)。秒数读屏不念, 只念"正在算"
+  function timerNote(startedAt) {
+    var seconds = h('span', { 'aria-hidden': 'true' }), note = h('p', { class: 'note card-body', role: 'status' }, '正在算…', seconds);
+    function tick() { seconds.textContent = ' 已用 ' + Math.max(0, Math.floor((Date.now() - (startedAt || Date.now())) / 1000)) + ' 秒'; }
+    tick();
+    var timer = setInterval(function () { if (!note.isConnected) { clearInterval(timer); return; } tick(); }, 1000);
+    return note;
   }
   // 有帧因为"交易所标的更新时间比录到它的时间早了很多"(接口给的可能是旧盘口)没有用的时候, 提醒一句
   function staleNote(frames) {
@@ -330,6 +374,9 @@
     if (params.tp) parts.push('止盈 ' + list(params.tp));
     if (params.sl) parts.push('止损 ' + list(params.sl));
     if (params.exit) parts.push('距收盘 ' + list(params.exit) + ' 秒平仓');
+    if (+params.entries > 1) parts.push('至少成交 ' + params.entries + ' 次的');
+    if (params.sort === 'roi') parts.push('按收益率排');
+    if (params.top) parts.push('列前 ' + params.top + ' 组');
     return parts.join(' · ');
   }
   // "执行条件"收起来的时候, 标题上写着现在是什么
@@ -363,6 +410,14 @@
       field('追涨 / 抄底: 和多少秒前比', 'lookback', '30', '只有勾了追涨或抄底才用得上'),
       field('追涨 / 抄底: 至少变动', 'move', '0.05', '只有勾了追涨或抄底才用得上'));
     card.appendChild(momentum);
+    // 批量比较的设置: 要比较好几组时才出来
+    var sortSelect = ui.select([{ value: 'pnl', label: '按盈亏' }, { value: 'roi', label: '按收益率' }], form.sort === 'roi' ? 'roi' : 'pnl', function (value) { form.sort = value; }, '批量比较时按什么排');
+    sortSelect.id = 'strategy-sort';
+    var gridSettings = h('div', { class: 'form-grid grid-settings' },
+      field('批量比较: 至少成交几次', 'entries', '1', '成交次数比这少的组合不列出来(次数太少的成绩多半是运气)'),
+      field('批量比较: 显示前几组', 'top', '20', '1 ~ 999'),
+      ui.formRow('批量比较: 排序', sortSelect));
+    card.appendChild(gridSettings);
     var execSummary = h('summary', null, '执行条件');
     var exec = h('details', { class: 'help exec' }, execSummary, h('div', { class: 'form-grid' },
       field('下单延迟(秒)', 'latency', '0.5', '决定下单到订单到达交易所要多久; 成交按那之后的订单簿算'),
@@ -383,6 +438,7 @@
     function update() {
       var asked = request(), count = PB.calc.backtestCombos(asked.params), max = (PB.meta.lab && PB.meta.lab.maxGrid) || 600;
       momentum.classList.toggle('hidden', !form.side.some(function (side) { return side === 'momentum' || side === 'reversal'; }));
+      gridSettings.classList.toggle('hidden', !(count > 1));
       execSummary.textContent = '执行条件: ' + execText();
       var over = !asked.problem && count > max;
       combos.className = 'note' + (asked.problem || over ? ' loss' : '');
@@ -395,7 +451,48 @@
     }
     card.addEventListener('input', update);
     card.addEventListener('change', update);
-    function paint() {
+    // 对比表上的几个按钮: 看某一组的明细、收起明细、把那组参数填回表单
+    var hooks = {
+      detail: function (index) { openDetail(run, index); },
+      // 收起明细: 焦点回到那一组的"看明细"上(收起按钮没了, 不然焦点会掉到页面最上面)
+      close: function () {
+        var index = run && run.detail ? run.detail.index : -1;
+        if (run) run.detail = null;
+        paint();
+        var back = index >= 0 ? box.querySelector('[data-keep="detail-' + index + '"]') : null;
+        if (back) back.focus();
+      },
+      adopt: function (strategy) { adopt(strategy); PB.store.set('strategy-form', form); data.ctx.redraw(); }
+    };
+    function openDetail(owner, index) {
+      var row = owner.data.results[index];
+      var detail = owner.detail = { index: index, loading: true, startedAt: Date.now(), params: PB.calc.strategyParams(owner.params, row.strategy) };
+      pager.page = 1;
+      paint({ reveal: true });
+      lab('backtest', detail.params).then(function (reply) {
+        if (owner.detail !== detail) return;
+        detail.loading = false;
+        detail.data = reply;
+        if (run === owner && painter) painter();
+      }, function (error) {
+        if (owner.detail !== detail) return;
+        detail.loading = false;
+        detail.error = error.message;
+        if (run === owner && painter) painter();
+      });
+    }
+    // 结果那一块重画(焦点在对比表的按钮上的话, 挪到新画出来的同一个按钮上: 点了"看明细", 焦点落在变成"正在看"的那个按钮上)
+    function paint(options) {
+      ui.keepFocus(box, function () { paintBox(); });
+      PB.charts.flush();
+      // 刚点了"看明细": 明细在下面看不到的话滚过去
+      var detailNode = options && options.reveal ? box.querySelector('.grid-detail') : null;
+      if (detailNode && detailNode.getBoundingClientRect().top > window.innerHeight - 120) {
+        var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        detailNode.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+      }
+    }
+    function paintBox() {
       PB.clear(box);
       // 上一次回测(算完的、还在算的都算)是按别的统计范围算的: 先不显示, 说一句; 换回那个范围就又显示出来
       var shown = run && run.range === rangeKey() ? run : null;
@@ -408,19 +505,19 @@
       }
       if (shown.params) box.appendChild(h('p', { class: 'note card-body run-params' }, h('b', null, '这次回测: '), paramsText(shown.params)));
       box.appendChild(stale);
-      if (shown.loading) box.appendChild(h('p', { class: 'note card-body' }, '正在算…'));
+      if (shown.loading) box.appendChild(timerNote(shown.startedAt));
       else if (shown.error) box.appendChild(h('div', { class: 'card-body' }, ui.empty('没能算出来', shown.error)));
-      else box.appendChild(shown.data.results ? gridResult(shown.data, start) : singleResult(shown.data));
-      PB.charts.flush();
+      else box.appendChild(shown.data.results ? gridResult(shown, hooks) : singleResult(shown.data));
     }
     painter = paint;
-    function start(refill) {
+    function start() {
       var asked = request(), range = rangeKey();
       if (asked.problem) { run = { error: asked.problem, range: range }; paint(); return; }
       PB.store.set('strategy-form', form);
       var mine = run = { loading: true, range: range, params: asked.params };
+      mine.startedAt = Date.now();
       pager.page = 1;
-      if (refill) data.ctx.redraw(); else paint();       // 表单被改写了("看明细"): 整页重画, 让输入框跟上
+      paint();
       // 结果回来时只重画结果那一块, 不动用户可能正在改的输入框
       lab('backtest', asked.params).then(function (reply) {
         if (run === mine) { run = { data: reply, range: range, params: asked.params }; if (painter) painter(); }
@@ -428,7 +525,7 @@
         if (run === mine) { run = { error: error.message, range: range, params: asked.params }; if (painter) painter(); }
       });
     }
-    button.addEventListener('click', function () { start(false); });
+    button.addEventListener('click', function () { start(); });
     reset.addEventListener('click', function () { form = Object.assign({}, DEFAULT_FORM, { side: ['favorite'] }); run = null; execOpen = null; data.ctx.redraw(); });
     card.appendChild(h('div', { class: 'toolbar' }, button, reset, combos));
     card.appendChild(h('p', { class: 'note card-body' }, '一个格子里填多个值(逗号隔开)就是批量比较, 例如进场开始填 240,120,60; 止盈止损里想把"不设"也算一组就写 none'));

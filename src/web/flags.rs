@@ -195,12 +195,17 @@ impl ApiUsers {
         ("ok", String::new())
     }
 
+    /// 页面打开时要的: 状态、查明了多少个、其中是 API 用户的(api)和不是的(human)地址。两样都给, 页面一打开就认得,
+    /// 排行榜"只看 API 用户 / 只看非 API"刷新以后照样筛得出来; 查不到账户的不列(页面上当没查明)
     pub fn summary(&self) -> Out<Value> {
         let known = self.cache.get_flags::<&str>(None)?;
         let (state, reason) = self.state();
-        let mut api: Vec<&String> = known.iter().filter(|(_, entry)| entry.0 == FLAG_YES).map(|(address, _)| address).collect();
-        api.sort();
-        Ok(json!({"state": state, "reason": reason, "known": known.len(), "api": api}))
+        let list = |flag: i64| {
+            let mut found: Vec<&String> = known.iter().filter(|(_, entry)| entry.0 == flag).map(|(address, _)| address).collect();
+            found.sort();
+            found
+        };
+        Ok(json!({"state": state, "reason": reason, "known": known.len(), "api": list(FLAG_YES), "human": list(FLAG_NO)}))
     }
 
     pub fn start(self: &Arc<Self>) {

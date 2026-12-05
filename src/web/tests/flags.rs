@@ -149,7 +149,7 @@ fn page_lookups_are_queued_answered_and_remembered() {
     assert_eq!(answer, json!({"flags": found, "pending": 0, "state": "ok", "reason": ""}));
     assert_eq!(graph.calls().len(), 6); // 两个账户各问两步, 查不到账户的两个各一步
     assert_eq!(known(&bench).values().map(|entry| entry.1.clone()).collect::<BTreeSet<_>>(), BTreeSet::from(["auto".to_string()]));
-    assert_eq!(flags.summary().unwrap(), json!({"state": "ok", "reason": "", "known": 4, "api": [ME]}));
+    assert_eq!(flags.summary().unwrap(), json!({"state": "ok", "reason": "", "known": 4, "api": [ME], "human": [ME2]}));
 
     // 查到的结果隔很久才重新查: "不是"和"查不到"三天, "是"三十天; 重新查到之前先用旧的
     // 线程刚存完结果、地址还没放下的那一下, lookup 只把它算进 pending、不再排队; 所以等线程都闲下来再拨钟
@@ -351,7 +351,7 @@ fn switched_off_means_cache_and_imports_only() {
     assert_eq!(workers(&flags), 0);
     assert_eq!(flags.resolve_now(ME2), None);
     assert!(graph.calls().is_empty());
-    assert_eq!(flags.summary().unwrap(), json!({"state": "off", "reason": flags.state().1, "known": 1, "api": [ME]}));
+    assert_eq!(flags.summary().unwrap(), json!({"state": "off", "reason": flags.state().1, "known": 1, "api": [ME], "human": []}));
 }
 
 #[test]

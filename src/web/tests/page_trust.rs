@@ -253,7 +253,7 @@ fn page_glue_for_trust_is_in_place() {
         assert!(app.lines().any(|candidate| candidate == line), "app.js 里少了: {line}");
     }
     let board = embedded("js/board.js");
-    assert!(board.lines().any(|line| line == "      state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : ''].join('~');"));
+    assert!(board.lines().any(|line| line == "      state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');"));
     let live = embedded("js/live.js");
     assert!(live.lines().any(|line| line == "    var stamp = PB.calc.liveStamp(latest, PB.now());"));
     assert!(!live.contains("'更新于 '"), "实时页不要再自己拼\"更新于\"(会把出错的提示盖掉)");

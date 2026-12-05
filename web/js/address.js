@@ -39,6 +39,7 @@
       buckets: PRICE_BUCKETS.map(function (bucket) { return { label: bucket.label, hint: bucket.hint, top: bucket.top, buy: 0, rounds: 0, right: 0, judged: 0, pnl: 0 }; }),
       follow: { sum: 0, n: 0, wins: 0 }, fade: { sum: 0, n: 0, wins: 0 }, firsts: []
     };
+    out.drawdown = calc.drawdown(rounds);
     var run = 0, sign = 0;
     rounds.forEach(function (item, position) {
       if (!position) out.cum.push([item.start, 0]);
@@ -159,15 +160,29 @@
       kpis.push(ui.kpi('单轮最多赚', prof.best ? fmt.compact(prof.best.pnl, true) : '–', when(prof.best), { tone: prof.best ? ui.tone(prof.best.pnl) : '' }));
       kpis.push(ui.kpi('单轮最多亏', prof.worst ? fmt.compact(prof.worst.pnl, true) : '–', when(prof.worst), { tone: prof.worst ? ui.tone(prof.worst.pnl) : '' }));
       kpis.push(ui.kpi('最长连续', '赢 ' + prof.winStreak + ' · 亏 ' + prof.loseStreak, '连续盈利 / 连续亏损的轮数'));
+      kpis.push(drawdownKpi(prof.drawdown, when));
     }
-    return h('div', { class: 'kpis' }, kpis);
+    return h('div', { class: 'kpis' + (kpis.length === 8 ? ' kpis-8' : '') }, kpis);
+  }
+
+  // 最大回撤: 累计盈亏从之前的最高点往下跌得最多的那一段(图上也标出来)
+  function drawdownKpi(down, when) {
+    if (!down.amount) return ui.kpi('最大回撤', '0', '累计盈亏没有从高点回落过', { title: '累计盈亏一路没有从之前的最高点往下跌过' });
+    var from = down.peak ? when(down.peak) + '结算后' : '一开始', to = when(down.trough) + '结算后';
+    return ui.kpi('最大回撤', fmt.compact(-down.amount, true), '经过 ' + fmt.int(down.rounds) + ' 轮 · ' + (down.recovered ? '已涨回' : '还没涨回'), {
+      tone: 'loss',
+      title: '累计盈亏从之前的最高点往下跌得最多的一段: 从' + from + '的 ' + fmt.signed(down.peakValue) + ' 跌到' + to + '的 ' + fmt.signed(down.troughValue) +
+        ' USDT, 回撤 ' + fmt.usd(down.amount) + '。' + (down.recovered ? '后来在' + when(down.recovered) + '涨回了那个高点。' : '之后还没有涨回那个高点。') + '图上标着这一段的高点和最低点。'
+    });
   }
 
   function drawCurve(range, prof, rounds) {
-    var chart = h('div'), last = rounds[rounds.length - 1], offset = last ? last.offset : 0, interval = PB.meta.interval;
+    var chart = h('div'), last = rounds[rounds.length - 1], offset = last ? last.offset : 0, interval = PB.meta.interval, down = prof.drawdown;
     PB.charts.line(chart, {
       label: '累计盈亏', height: 240, zero: true, area: true, time: { offset: offset },
       series: [{ name: '累计盈亏', cls: 'accent', points: prof.cum }],
+      marks: down && down.amount ? [{ x: down.peak ? down.peak.start + interval : rounds[0].start, label: '回撤前高点', cls: 'drawdown' },
+        { x: down.trough.start + interval, label: '最低点', cls: 'drawdown exit' }] : null,
       yFormat: PB.charts.axisMoney, valueFormat: function (value) { return fmt.signed(value) + ' USDT'; },
       head: function (x) { return fmt.dateTime(x, offset) + ' 结算后'; },
       extra: function (index) {

@@ -1254,11 +1254,11 @@ fn api_user_flags_can_be_imported_and_read_back() {
     let board = Board::offline("http-flags");
     let origin = format!("http://127.0.0.1:{}", board.port);
     let before = board.get_json("/api/flags");
-    assert_eq!(pick(&before, &["state", "known", "api"]), json!(["off", 0, []]));
+    assert_eq!(pick(&before, &["state", "known", "api", "human"]), json!(["off", 0, [], []]));
     let imported = json!({"results": {ME: true, ME2: false, STRANGER: null}, "source": "import"});
     assert_eq!(board.post("/api/flags", &imported).header("Origin", &origin).expect(200), json!({"saved": 3}));
     let summary = board.get_json("/api/flags");
-    assert_eq!(pick(&summary, &["state", "known", "api"]), json!(["off", 3, [ME.to_lowercase()]]));
+    assert_eq!(pick(&summary, &["state", "known", "api", "human"]), json!(["off", 3, [ME.to_lowercase()], [ME2.to_lowercase()]])); // 查不到账户的不列
     let answer = board.post_json("/api/flags", &json!({"addresses": [ME, ME2, STRANGER, OTHER]}));
     assert_eq!(answer["flags"], json!({ME.to_lowercase(): FLAG_YES, ME2.to_lowercase(): FLAG_NO, STRANGER.to_lowercase(): FLAG_NONE}));
     assert_eq!(pick(&answer, &["pending", "state"]), json!([0, "off"])); // 没联网: 不知道的就是不知道, 不去查

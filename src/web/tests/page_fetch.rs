@@ -137,7 +137,7 @@ fn page_glue_for_fetching_is_in_place() {
             "button.disabled = true;",
             "PB.data.fetchDays(behind.dates);",
             // 按钮和进度在走势图上面那一行; 每次刷新状态都跟着变
-            "var me = { card: card, dates: dates, timer: null, fetch: h('span', { class: 'trend-fetch' }) };",
+            "var me = { card: card, dates: dates, timer: null, fetch: h('span', { class: 'trend-fetch' }), reply: null };",
             "me.drawFetch = function () { drawFetch(me.fetch, dates); };",
             "if (!trend || !trend.card.isConnected) return;\n    trend.drawFetch();",
             "me.fetch);\n      me.drawFetch();",

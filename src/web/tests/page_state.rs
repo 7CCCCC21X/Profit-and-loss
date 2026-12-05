@@ -349,7 +349,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "return ui.formRow(label, input);",
             // 交易明细翻页只重画明细那一块, 上面的数字、曲线和按日的表不动
             "trades.appendChild(ui.pager(shown.length, pager, drawTrades));",
-            "else box.appendChild(shown.data.results ? gridResult(shown.data, start) : singleResult(shown.data));",
+            "else box.appendChild(shown.data.results ? gridResult(shown, hooks) : singleResult(shown.data));",
         ],
     );
     // 实时页: 大单两边的昵称都要; 后台标签页不问订单簿; 浮层关了马上补画
@@ -365,7 +365,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "if (!holder.isConnected) return null;",
             "button.addEventListener('click', function () { openPeer(item, current, range); });",
             // 筛选只重画下面的表格: 上面的数字、排行卡和搜索框不重建
-            "state.filter, function (value) { state.filter = value; state.page = 1; drawTable(table, current, merged, range, ctx); }, '筛选对手方'),",
+            "state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');",
         ],
     );
     expect("js/address.js", &["return calc.hourOf(item.start, item.offset) === state.hour;", "ui.formRow('备注(最多 200 个字)', note)"]);

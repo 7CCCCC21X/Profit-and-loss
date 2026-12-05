@@ -317,6 +317,33 @@
     return grid;
   };
 
+  // 交易类型的小标签: 名字; 轮数太少的(仅供参考)淡一些。提示里说像到什么程度。row 是这个地址在 range 里的那一行(排行榜、对手方都用)
+  ui.kindTag = function (range, row) {
+    var judged = range.styleOf(row), verdict = judged.verdict, name = PB.calc.STYLE_NAMES[verdict.kind];
+    var level = verdict.level === 'strong' ? '很像' : verdict.level === 'fair' ? '比较像' : '只有 ' + judged.m.rounds + ' 轮, 仅供参考';
+    return h('span', { class: 'kind-tag ' + verdict.level, title: name + ' · ' + level + ' · 按成交行为推断, 点地址进去看依据' }, name);
+  };
+
+  // 重画 holder 里的一块(paint)时, 焦点在里面的某个控件上的话, 重画完挪到新画出来的"同一个"控件上:
+  // 认 data-keep(输入框连光标位置一起), 其次认翻页条的 data-pager、表头的列。认不出来的就不挪
+  ui.keepFocus = function (holder, paint) {
+    var active = document.activeElement, inside = !!(active && active !== holder && holder.contains(active));
+    var key = null, caret = null;
+    if (inside) {
+      var th = active.closest('th[data-key]');
+      key = active.getAttribute('data-keep') ? '[data-keep="' + CSS.escape(active.getAttribute('data-keep')) + '"]'
+        : active.getAttribute('data-pager') ? '[data-pager="' + CSS.escape(active.getAttribute('data-pager')) + '"]'
+          : th && th.contains(active) && active.tagName === 'BUTTON' ? 'th[data-key="' + CSS.escape(th.getAttribute('data-key')) + '"] button' : null;
+      if (key && typeof active.selectionStart === 'number') caret = [active.selectionStart, active.selectionEnd];
+    }
+    paint();
+    if (!key || active.isConnected) return;
+    var again = holder.querySelector(key);
+    if (!again) return;
+    again.focus({ preventScroll: true });
+    if (caret) try { again.setSelectionRange(caret[0], caret[1]); } catch (error) { /* 有的输入框(比如数字框)没有光标位置 */ }
+  };
+
   ui.help = function (title, items) {
     return h('details', { class: 'help' }, h('summary', null, title),
       h('dl', null, items.map(function (item) { return [h('dt', null, item[0]), h('dd', null, item[1])]; })));

@@ -67,6 +67,12 @@
   window.addEventListener('resize', PB.debounce(function () { charts.flush(); }, 150));
 
   // ---------- 坐标轴刻度 ----------
+  // 图上一行字大概多宽(11px 的字: 汉字约 11px, 数字和字母约 6.5px), 用来判断两处标记的字会不会叠在一起
+  function textWidth(text) {
+    var width = 0;
+    for (var i = 0; i < String(text).length; i++) width += String(text).charCodeAt(i) > 255 ? 11 : 6.5;
+    return width;
+  }
   function niceStep(span, count) {
     var raw = span / Math.max(count, 1), power = Math.pow(10, Math.floor(Math.log10(raw))), unit = raw / power;
     return (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 2.5 ? 2.5 : unit <= 5 ? 5 : 10) * power;
@@ -185,12 +191,17 @@
         }
       });
 
-      // 标出来的几个位置(进场、出场……): 一条竖线, 顶上写字
+      // 标出来的几个位置(进场、出场、回撤的高点和最低点……): 一条竖线, 顶上写字。
+      // 两处挨得近、字会叠在一起时, 后一处的字往下挪一行
+      var placed = [];
       (options.marks || []).forEach(function (mark) {
         if (mark.x == null || mark.x < xLow || mark.x > xHigh) return;
-        var mx = Math.round(px(mark.x)) + 0.5;
+        var mx = Math.round(px(mark.x)) + 0.5, flip = mx > left + plotW - 40, width = textWidth(mark.label);
+        var x0 = flip ? mx - 4 - width : mx + 4, x1 = x0 + width, row = 0;
+        while (placed.some(function (box) { return box.row === row && x0 < box.x1 + 6 && x1 > box.x0 - 6; })) row++;
+        placed.push({ x0: x0, x1: x1, row: row });
         svg.appendChild(s('line', { class: 'mark-line ' + (mark.cls || ''), x1: mx, x2: mx, y1: top, y2: top + plotH }));
-        svg.appendChild(s('text', { class: 'mark-text', x: mx + (mx > left + plotW - 40 ? -4 : 4), y: top + 11, 'text-anchor': mx > left + plotW - 40 ? 'end' : 'start' }, mark.label));
+        svg.appendChild(s('text', { class: 'mark-text', x: flip ? mx - 4 : mx + 4, y: top + 11 + row * 13, 'text-anchor': flip ? 'end' : 'start' }, mark.label));
       });
       // 现在选中的位置(比如回放的滑块停在哪一秒)
       if (options.cursor) {
@@ -264,7 +275,7 @@
   };
 
   // ---------- 柱状(以 0 为基线, 正的朝上负的朝下) ----------
-  // options: { items: [{ label, value, cls, head, rows, marked }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
+  // options: { items: [{ label, value, cls, head, rows, marked, keep }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
   //            labelMin: 柱位窄于这么多像素就不标数值, xLabels: 'all' | 'sparse' | 'none', labelWidth: 横轴一个标签至少占几像素(默认 64),
   //            labelEnd: true 横轴标签隔几个标一个时从最后一根数起, guide: 在这个数的高度画一条虚线(比如平均), onClick(item) }
   // marked 的柱位垫一块浅底色(比如"正在看的日子")
@@ -315,7 +326,8 @@
           svg.appendChild(s('text', { x: x + barW / 2, y: height - 6, 'text-anchor': 'middle' }, band < 72 && item.short ? item.short : item.label));
         }
         // 命中区比柱子大: 整个柱位都算
-        var hit = s('rect', { class: 'hit', x: left + band * index, y: top, width: band, height: plotH, tabindex: options.onClick ? 0 : null });
+        // keep: 重画这张图时焦点留在同一根柱子上(见 ui.keepFocus)
+        var hit = s('rect', { class: 'hit', x: left + band * index, y: top, width: band, height: plotH, tabindex: options.onClick ? 0 : null, 'data-keep': item.keep || null });
         function show(event) {
           if (bar) bar.classList.add('bar-hover');
           var cx = event.clientX, cy = event.clientY;

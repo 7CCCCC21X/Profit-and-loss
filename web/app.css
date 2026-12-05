@@ -275,6 +275,9 @@ button.tag.ask:hover { text-decoration: underline; }
 .card.flush { padding: 0; overflow: hidden; }
 .card.flush .card-head { padding: 12px 16px 0; }
 .kpis { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+/* 正好 8 个(地址页): 一行放得下就放一行, 放不下就两行各 4 个, 不留一个孤零零地在第二行 */
+.kpis.kpis-8 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (min-width: 1500px) { .kpis.kpis-8 { grid-template-columns: repeat(8, minmax(0, 1fr)); } }
 .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; min-width: 0; }
 .kpi .label { color: var(--text-2); font-size: 12px; }
 .kpi .value { font-size: 22px; font-weight: 650; line-height: 1.25; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -695,8 +698,9 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 /* ---------- 窄屏 ---------- */
 /* ---------- 策略页 ---------- */
 .card-body { margin-top: 10px; }
-.card > .toolbar { padding: 0 0 10px; }
-.card > .toolbar:last-child { padding-bottom: 0; }
+/* 有内边距的卡片里, 工具栏不再自己加左右的空; 不带内边距的(.flush, 表格卡片)照常留着, 不然字贴着卡片的边 */
+.card:not(.flush) > .toolbar { padding: 0 0 10px; }
+.card:not(.flush) > .toolbar:last-child { padding-bottom: 0; }
 .head-tools { display: inline-flex; align-items: center; gap: 8px; }
 .sub-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .heat-table th[scope="row"] { text-align: left; font-variant-numeric: tabular-nums; }
@@ -717,6 +721,10 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 details.exec { margin-bottom: 12px; }
 details.exec > .form-grid { margin: 10px 0 0; }
 .run-params b { color: var(--text); }
+/* 批量比较: 对比表一直留着, 点了"看明细"的那一组接在表下面 */
+.grid-head { padding: 0; }
+.grid-detail { border-top: 1px solid var(--border); margin-top: 12px; }
+.grid-detail > .toolbar { padding: 12px 0 0; }
 .loglines {
   margin: 8px 0 0; padding: 10px 12px; background: var(--surface-2); border-radius: 8px; color: var(--text);
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -735,7 +743,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .search input { width: 150px; }
   .shell { padding: 12px 12px 48px; }
   .cols-2 { grid-template-columns: minmax(0, 1fr); }
-  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpis, .kpis.kpis-8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .book-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi .value { font-size: 18px; }
   .hero .figure { font-size: 40px; }
