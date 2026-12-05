@@ -74,3 +74,24 @@ fn page_glue_for_exporting_every_address_is_in_place() {
     assert!(board.contains("columnMenu, everyoneButton, exportButton);"));
     assert!(!guide.contains("innerHTML") && !board.contains("innerHTML"));
 }
+
+/// 版本: 顶栏(窄屏收起)、页脚、"设置"里都写着; 开着的页面发现看板换了新版本(/api/status 里的 id 变了)就提示刷新。
+#[test]
+fn page_glue_for_the_version_is_in_place() {
+    let app = embedded("js/app.js");
+    for line in [
+        "        h('small', { class: 'build-tag', title: versionLine() }, versionTag())),",
+        "    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {",
+        "    return 'v' + PB.meta.version + (build.commit ? ' · ' + build.commit : '');",
+        "    if (build.time > 0) parts.push(fmt.dateTime(build.time, PB.meta.utcOffset || 0) + ' 构建');",
+        "    var running = PB.status.build, mine = meta.build && meta.build.id;",
+        "    if (!meta.snapshot && running && mine && running !== mine) {",
+        "      reload.addEventListener('click', function () { window.location.reload(); });",
+        "      '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · ' + versionLine()));",
+    ] {
+        assert!(app.contains(line), "app.js 里没有这一句: {line}");
+    }
+    assert!(!app.contains("innerHTML"));
+    let style = embedded("app.css");
+    assert!(style.contains(".brand .build-tag {") && style.contains("  .brand .build-tag { display: none; }") && style.contains(".app-foot {"));
+}

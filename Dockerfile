@@ -7,10 +7,14 @@
 FROM rust:1-slim-bookworm AS build
 
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+# build.rs 在编译时记下提交号和构建时间(网页上显示的版本)
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 # 页面文件会被打进程序里, 编译时要在
 COPY web ./web
+# 提交号: Railway 构建时给的(别的平台没有就空着, 网页上只显示构建时间); 也可以 docker build --build-arg PREDICT_COMMIT=…
+ARG RAILWAY_GIT_COMMIT_SHA
+ARG PREDICT_COMMIT
 RUN cargo build --release --locked
 
 

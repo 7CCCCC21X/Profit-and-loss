@@ -31,7 +31,8 @@ pub mod sync;
 pub mod versus;
 pub mod watch;
 
-pub const APP_VERSION: &str = "1.1";
+/// 版本号(Cargo.toml 里的); 提交号和构建时间见 crate::version
+pub const APP_VERSION: &str = crate::version::NUMBER;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
 /// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS)

@@ -22,6 +22,7 @@ mod rounds;
 mod space;
 mod store;
 mod util;
+mod version;
 mod web;
 
 fn main() -> std::process::ExitCode {

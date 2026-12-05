@@ -174,6 +174,8 @@ impl App {
         let today = engine.today();
         json!({
             "version": APP_VERSION,
+            // 这一版的来历: 版本号、提交号(前 7 位)、构建时间、比较用的 id(/api/status 里也带着 id, 页面发现变了就提示刷新)
+            "build": crate::version::build().json(),
             "snapshot": false,
             "series": engine.series,
             "interval": engine.interval,
@@ -214,7 +216,8 @@ impl App {
         };
         // 缓存所在的盘还剩多少(读不出来是 null): 快满了页面上会提醒
         let disk = engine.cache.space().map(|space| space.json());
-        let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk}));
+        let build = crate::version::build().id();
+        let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk, "build": build}));
         *locked(&self.status_cache) = Some((began, data.clone()));
         Ok(data)
     }

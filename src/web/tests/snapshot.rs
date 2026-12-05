@@ -56,6 +56,8 @@ fn snapshot_is_one_self_contained_page() {
     let meta = &data["meta"];
     assert_eq!(meta.get("login"), None); // 快照是一个离线文件, 没有登录这回事(页面上也就没有"退出登录")
     assert_eq!((meta["snapshot"].as_bool(), meta["online"].as_bool(), meta["generatedAt"].as_f64()), (Some(true), Some(false), Some(now)));
+    // 快照页脚写着生成它的看板是哪一版
+    assert_eq!(meta["build"], crate::version::build().json());
     assert_eq!(each(&data["status"]["days"], |info| info["date"].clone()), json!(["2026-12-02", "2026-12-03"]));
     let mut days: Vec<&str> = data["days"].as_object().unwrap().keys().map(String::as_str).collect();
     days.sort_unstable();

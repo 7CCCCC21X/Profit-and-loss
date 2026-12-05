@@ -168,7 +168,14 @@ fn data_endpoints() {
     );
     assert_eq!(pick(&meta, &["fields", "recordFields", "roundFields"]), json!([row_fields(), record_fields(), ROUND_FIELDS]));
 
+    // 这一版的来历: 版本号、提交号(前 7 位, 可能没有)、构建时间; /api/status 里带着同一个 id(页面发现变了就提示刷新)
+    let build = crate::version::build();
+    assert_eq!(meta["version"], crate::version::NUMBER);
+    assert_eq!(meta["build"], json!({"version": crate::version::NUMBER, "commit": build.short(), "time": build.time, "id": build.id()}));
+    assert!(meta["build"]["time"].as_i64().unwrap() > 1_700_000_000);
+
     let status = board.get_json("/api/status");
+    assert_eq!(status["build"], meta["build"]["id"]);
     assert_eq!(status["today"], "2026-12-03");
     assert_eq!(each(&status["days"], |info| pick(info, &["date", "settled"])), json!([["2026-12-03", 2]]));
     assert_eq!(status["sync"], json!({"enabled": false, "blocked": null, "held": false, "jobs": []}));

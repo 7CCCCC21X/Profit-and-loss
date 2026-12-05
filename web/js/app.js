@@ -166,13 +166,32 @@
     nodes.isDark = isDark;
     var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、API 用户标记、导出快照' }, '设置');
     app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
-      PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'BTC 5 分钟', h('small', null, '盈亏看板')),
+      PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'BTC 5 分钟', h('small', null, '盈亏看板'),
+        h('small', { class: 'build-tag', title: versionLine() }, versionTag())),
       nodes.nav,
       h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings)))));
     nodes.banner = h('div');
     nodes.rangebar = h('div', { class: 'rangebar' });
     nodes.view = h('main', { class: 'view', id: 'view' });
-    app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view));
+    // 页脚: 版本(手机上顶栏放不下, 在这里看)。一段一段的, 换行只在"·"那里换
+    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {
+      return h('span', null, (i ? ' · ' : '') + part);
+    }));
+    app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view, nodes.foot));
+  }
+
+  // ---------- 版本 ----------
+  // 顶栏上的短写法: v1.2.0 · 71014ff(提交号); 不知道提交号时只有版本号
+  function versionTag() {
+    var build = PB.meta.build || {};
+    return 'v' + PB.meta.version + (build.commit ? ' · ' + build.commit : '');
+  }
+  // 完整的一行: 版本 1.2.0 · 提交 71014ff · 12-05 10:30 构建(按看板的时区)
+  function versionLine() {
+    var build = PB.meta.build || {}, parts = ['版本 ' + PB.meta.version];
+    if (build.commit) parts.push('提交 ' + build.commit);
+    if (build.time > 0) parts.push(fmt.dateTime(build.time, PB.meta.utcOffset || 0) + ' 构建');
+    return parts.join(' · ');
   }
 
   function drawNav() {
@@ -211,6 +230,14 @@
     }
     var disk = meta.snapshot ? null : PB.calc.diskNote(PB.status.disk, sync.held, false);
     if (disk) nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: disk.full ? 'loss' : null }, disk.title), disk.text));
+    // 看板换了新版本(重新部署过), 这个页面还是之前打开的: 提示刷新(旧页面配新服务, 有的功能可能对不上)
+    var running = PB.status.build, mine = meta.build && meta.build.id;
+    if (!meta.snapshot && running && mine && running !== mine) {
+      var reload = h('button', { class: 'btn small primary', type: 'button' }, '刷新页面');
+      reload.addEventListener('click', function () { window.location.reload(); });
+      nodes.banner.appendChild(h('div', { class: 'banner update-note', role: 'status' }, h('strong', null, '看板更新了'),
+        '已经换成新版本' + (/^[0-9a-f]{7}$/.test(running) ? '(提交 ' + running + ')' : '') + ', 这个页面还是更新前打开的(' + versionTag() + '): 刷新一下就能用上新的。', reload));
+    }
   }
 
   // ---------- 日期范围 ----------
@@ -437,7 +464,7 @@
       panel.appendChild(h('div', { class: 'row' }, leaveButton, h('span', { class: 'note' }, '登录一次, 这个浏览器记住 30 天')));
     }
     panel.appendChild(h('p', { class: 'note', style: { margin: '10px 4px 2px' } },
-      '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · v' + PB.meta.version));
+      '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · ' + versionLine()));
   }
 
   // "是不是 API 用户"现在查得怎么样了

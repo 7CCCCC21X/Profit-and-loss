@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::bookcli::{self, BookCommand};
 use crate::error::Error;
-use crate::{api, pnl, rank, util, web};
+use crate::{api, pnl, rank, util, version, web};
 
 pub const HELP_TEMPLATE: &str = "{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}";
 const KEY_NOTE: &str = "API Key 从环境变量 PREDICT_API_KEY 读取(也可写在当前目录的 .env 里)。";
@@ -488,7 +488,9 @@ fn on_interrupt(message: impl Into<String>, grace: Duration) -> Arc<AtomicBool> 
 pub fn main() -> ExitCode {
     util::limit_memory_pools();
     util::prepare_env(std::path::Path::new(".env"));
-    let cli = Cli::parse();
+    // -V 也写上提交号和构建时间(运行时才定得下来: 编译时没拿到提交号的, 要看环境变量)
+    let version: &'static str = Box::leak(version::build().line().into_boxed_str());
+    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches()).unwrap_or_else(|err| err.exit());
     let done = match &cli.command {
         Command::Pnl(args) => run_pnl(&cli.common, args),
         Command::Rank(args) => run_rank(&cli.common, args),

@@ -362,6 +362,7 @@ pub fn run(options: &Options) -> Result<(), Halt> {
     })?;
     let url = server.url();
     log(&format!("看板已启动: {url}   (按 Ctrl+C 退出)"));
+    log(&format!("版本 {}", crate::version::build().line()));
     log(&format!("系列 {} · 按 {} 划分每一天 · 缓存 {}", app.engine.series, app.engine.zone.label, cache_path.display()));
     if app.api.is_none() {
         log("[注意] 没有 API Key 或处于离线模式: 只能看已经缓存的日期, 没有实时监控");
