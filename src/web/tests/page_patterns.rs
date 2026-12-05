@@ -213,6 +213,49 @@ fn page_and_board_agree_on_the_round_fields() {
 
 /// "多早能看出结果"的趋势按实际的数: 准的比例下降就不说更准, 价格持平就不说更贵, 只有一段不说趋势。
 /// 比的是第一段和最后一段, 准的比例差 5 个百分点、价格差 0.02 以上才算变了。
+/// 导出文件自己说清楚覆盖了什么: 开头几行 # 起头的说明(统计范围、时区、实际计入几天、哪几天没读出来、还没有数据的日子、
+/// 这份导出自己的几行、导出时间), 空一行再接表头; 有日子没读出来的文件名加 -partial。
+#[test]
+fn exports_say_what_they_cover() {
+    let body = r#"
+        PB.meta = { timezone: 'Asia/Shanghai', utcOffset: 28800 };
+        PB.now = () => 1796313600;           /* 2026-12-04 00:00 北京时间 */
+        let file = null;
+        PB.download = (name, text) => { file = { name, text }; return true; };
+        const range = { dates: ['2026-12-01', '2026-12-02', '2026-12-03'], failed: [{ date: '2026-12-02', error: '看板忙不过来' }],
+          days: [{ date: '2026-12-01', settled: 288 }, { date: '2026-12-03', settled: 0 }] };
+        const info = PB.rangeNotes(range, [['筛选条件', '只看盈利的'], null]);
+        PB.csv(PB.partialName('predict-rank-2026-12-01_2026-12-03.csv', info.partial), ['地址', '净盈亏'], [['0xabc', '1.5'], ['=1+1', '-2']], info.notes);
+        const whole = PB.rangeNotes({ dates: ['2026-12-03'], failed: [], days: [{ date: '2026-12-03', settled: 10 }] });
+        output({ info, file, whole, plain: PB.partialName('a.csv', false), names: [PB.partialName('x.y.csv', true), PB.partialName('t.txt', true)] });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(
+        found["info"]["notes"],
+        json!([
+            ["统计范围", "2026-12-01 ~ 2026-12-03(3 天)"],
+            ["时区", "Asia/Shanghai(每一天按这个时区划分)"],
+            ["实际计入", "2 / 3 天"],
+            ["没读出来的日子(不在这份数里)", "2026-12-02(看板忙不过来)"],
+            ["还没有数据的日子", "2026-12-03"],
+            ["筛选条件", "只看盈利的"],
+            ["导出时间", "2026-12-04 00:00(Asia/Shanghai)"]
+        ])
+    );
+    assert_eq!(found["info"]["partial"], json!(true));
+    assert_eq!(found["file"]["name"], json!("predict-rank-2026-12-01_2026-12-03-partial.csv"));
+    let text = found["file"]["text"].as_str().unwrap();
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').split("\r\n").collect();
+    assert_eq!(lines[0], "# 统计范围,2026-12-01 ~ 2026-12-03(3 天)");
+    assert_eq!(lines[3], "# 没读出来的日子(不在这份数里),2026-12-02(看板忙不过来)");
+    assert_eq!(&lines[7..], ["", "地址,净盈亏", "0xabc,1.5", "'=1+1,-2", ""], "说明后面空一行接表头; 像公式的格子照旧加 '");
+    assert_eq!(found["whole"]["partial"], json!(false));
+    assert_eq!(found["whole"]["notes"][2], json!(["实际计入", "1 / 1 天"]));
+    assert_eq!((&found["plain"], &found["names"]), (&json!("a.csv"), &json!(["x.y-partial.csv", "t-partial.txt"])));
+}
+
 /// 占比(fmt.part): 不是 0 的不写成 0%、不到 100% 的不写成 100%; 别的和 fmt.pct 一样。
 #[test]
 fn small_shares_are_not_rounded_away() {

@@ -275,6 +275,8 @@
     }));
   };
 
+  // 手机这么窄的屏幕(热力图一格只有十来个像素宽, 手指点不准): "逐小时明细"默认展开, 一行一个钟点, 点一行就是选那个小时
+  ui.narrowScreen = function () { return !!(window.matchMedia && window.matchMedia('(max-width: 480px)').matches); };
   ui.hourSpan = function (hour) { return PB.pad(hour) + ':00–' + PB.pad((hour + 1) % 24) + ':00'; };
 
   // 日期 × 钟点的格子图: 一行一天(按 rows 的先后从上往下), 一格一个钟点(按钮), 最右一列是这一天的合计。
@@ -515,9 +517,13 @@
   var openPopover = null;
   function closePopover() {
     if (openPopover) {
+      // 焦点在浮层里(用键盘在里面操作, 或者从里面打开了弹窗): 还给打开它的那个按钮 —— 不然浮层一拿掉焦点就掉到正文上,
+      // 从这里打开的弹窗关了也回不到原处
+      var inside = openPopover.node.contains(document.activeElement), button = openPopover.button;
       openPopover.node.remove();
-      openPopover.button.setAttribute('aria-expanded', 'false');
+      button.setAttribute('aria-expanded', 'false');
       openPopover = null;
+      if (inside && button.isConnected) button.focus({ preventScroll: true });
       PB.emit('overlay');
     }
   }

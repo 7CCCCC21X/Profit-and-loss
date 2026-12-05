@@ -903,6 +903,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .hourmap .hm-head .minor { visibility: hidden; }
   .hourmap .hm-head span { font-size: 9px; }
   .hm-cell { height: 13px; border-radius: 1px; }
+  /* 逐小时明细: 手机上默认展开, 一行就是一个点按区域(至少 44px 高), 比热力图的小格子好点得多 */
+  .hour-table .tbl tbody td { padding-top: 13px; padding-bottom: 13px; }
 }
 @media print {
   .topbar, .rangebar, .toolbar, .pager, .toasts { display: none !important; }

@@ -7,9 +7,9 @@
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -17,7 +17,7 @@ use crate::cli::Common;
 use crate::py::{dumps, Json};
 use crate::web::app::{App, Parts};
 use crate::web::assets::Assets;
-use crate::web::http::{public_origin, Gate, Listening, Patience, Server, Site};
+use crate::web::http::{public_origin, Gate, Listening, LoginClock, Patience, Server, Site};
 use crate::web::lab::Lab;
 use crate::web::remarks::Remarks;
 use crate::web::watch::Watchlist;
@@ -310,6 +310,28 @@ pub struct Listen<'a> {
     pub patience: Option<Patience>,
     /// 离线快照同时只生成一份: 后来的最多排多久的队、最多几个排队。`None` 表示不改。
     pub snapshot_line: Option<(Duration, usize)>,
+    /// 数输错次数用的钟。`None` 表示不改(真的钟)。
+    pub login_clock: Option<LoginClock>,
+}
+
+/// 能拨的钟(数输错次数用): 从建好的那一刻开始, 只有拨它才走。
+#[derive(Clone)]
+pub struct HandClock(Arc<Mutex<Instant>>);
+
+impl HandClock {
+    pub fn new() -> HandClock {
+        HandClock(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    /// 交给看板用的钟。
+    pub fn clock(&self) -> LoginClock {
+        let shared = self.0.clone();
+        Arc::new(move || *shared.lock().unwrap())
+    }
 }
 
 impl Default for Listen<'_> {
@@ -323,6 +345,7 @@ impl Default for Listen<'_> {
             device_limit: None,
             patience: None,
             snapshot_line: None,
+            login_clock: None,
         }
     }
 }
@@ -375,6 +398,9 @@ impl Door {
         }
         if let Some(tries) = listen.device_limit {
             gate.device_tries = tries;
+        }
+        if let Some(clock) = &listen.login_clock {
+            gate.clock = clock.clone();
         }
         let (site, stop) = (server.site.clone(), server.stopper());
         let (alive, done) = mpsc::channel::<()>();

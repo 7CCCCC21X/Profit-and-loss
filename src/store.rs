@@ -189,6 +189,21 @@ pub enum LockError {
 }
 
 impl RecorderLock {
+    /// 现在有没有录制程序拿着这份数据的锁: `Some(true)` 有, `Some(false)` 没有, `None` 看不出来(锁文件打不开、文件系统不支持锁)。
+    /// 只是试一下: 拿到了马上放开, 不建锁文件(从来没录过就没有它)。
+    pub fn held(db_path: &Path) -> Option<bool> {
+        let path = db_path.with_file_name(LOCK_FILE);
+        if !path.exists() {
+            return Some(false);
+        }
+        let file = std::fs::OpenOptions::new().read(true).open(&path).ok()?;
+        match file.try_lock() {
+            Ok(()) => Some(false),
+            Err(std::fs::TryLockError::WouldBlock) => Some(true),
+            Err(std::fs::TryLockError::Error(_)) => None,
+        }
+    }
+
     pub fn acquire(db_path: &Path) -> std::result::Result<RecorderLock, LockError> {
         let path = db_path.with_file_name(LOCK_FILE);
         let file = std::fs::OpenOptions::new()

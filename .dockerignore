@@ -1,4 +1,4 @@
-# 镜像里只需要源码(Cargo.*、src/)和页面文件(web/); 密钥、缓存、观察列表都不该进去。
+# 镜像里只需要源码(Cargo.*、src/)和页面文件(web/); 密钥、缓存、观察列表、备注名都不该进去。
 # Dockerfile 只复制那几样, 但构建时整个目录都会先交给 Docker: 带密钥、带数据的文件一开始就别交出去
 .git
 .env
@@ -6,7 +6,9 @@
 !.env.example
 cache/
 watchlist.json
+remarks.json
 *.csv
+*.txt
 # 放在别处的数据文件(SQLite 的库和它旁边的日志文件)、导出的离线快照
 **/*.sqlite3
 **/*.sqlite3-*

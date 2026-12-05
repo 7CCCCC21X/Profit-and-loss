@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::analyze::{self, Analysis, Replay};
 use crate::backtest::{self, Grid, Report, SideRule, Strategy};
 use crate::space::Space;
-use crate::store::{Store, StoredRound};
+use crate::store::{RecorderLock, Store, StoredRound};
 use crate::util::{format_time, human_bytes, render_table};
 use crate::cli::{Common, HELP_TEMPLATE};
 use crate::{api, record, store, util};
@@ -452,8 +452,12 @@ fn store_status(common: &Common) -> Outcome<Option<StoreStatus>> {
     let now_ms = util::now_ms();
     let totals = store.totals(&common.series, now_ms / 1000)?;
     let age_ms = totals.last_frame_ms.map(|last| now_ms - last);
-    // 录制器每隔几秒至少会写一帧; 半分钟没有新帧就当它没在跑
-    let recording = age_ms.is_some_and(|age| age < 30_000);
+    // 在不在录, 看有没有录制程序拿着这份数据的锁(录制程序一退出锁就放开了, 不会像只看新帧那样, 刚停的半分钟里还说在录);
+    // 锁看不出来(文件系统不支持)时才退回去看: 录制器每隔几秒至少写一帧, 半分钟没有新帧就当它没在跑
+    let recording = match RecorderLock::held(&common.db_path()) {
+        Some(held) => held,
+        None => age_ms.is_some_and(|age| age < 30_000),
+    };
     Ok(Some(StoreStatus { totals, age_ms, recording, space: store.space() }))
 }
 
@@ -545,9 +549,16 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
     }
     println!("订单簿: {} 帧", totals.frames);
     match (totals.last_frame_ms, age_ms) {
+        // 在跑, 但半分钟以上没写新帧: 多半是暂停了(磁盘快满了先不存帧、接口一直出错), 原因见录制的运行窗口
+        (Some(last), Some(age)) if recording && age >= 30_000 => println!(
+            "录制器: 在运行, 但 {:.0} 秒没有录到新的一帧(最新一帧 {}); 可能暂停了, 原因见录制的运行窗口",
+            age as f64 / 1000.0,
+            format_time(last, &tz, "%H:%M:%S")
+        ),
         (Some(last), Some(age)) if recording => {
             println!("录制器: 正在录(最新一帧 {}, {:.1} 秒前)", format_time(last, &tz, "%H:%M:%S"), age as f64 / 1000.0)
         }
+        (None, _) if recording => println!("录制器: 在运行, 还没有录到订单簿"),
         (Some(last), _) => println!("录制器: 没在跑(最新一帧是 {})", format_time(last, &tz, "%Y-%m-%d %H:%M:%S")),
         _ => println!("录制器: 还没有录到订单簿"),
     }

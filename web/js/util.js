@@ -266,15 +266,41 @@
   // CSV 的一格。表格软件会把 = + - @ 开头(或者制表符、回车开头)的格子当成公式算: 这样开头、又不是普通十进制数(比如 -12.5)的,
   // 前面加一个 ' 只当文字。和看板程序自己导出 CSV 的规矩一样(py.rs 的 inert_text); -Infinity 这类不算数
   var DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+  // 一段日期(PB.data.range 的结果)写进导出文件的说明: 统计范围、时区、实际计入几天、没读出来的和还没有数据的日子、导出时间;
+  // extra 是这份导出自己的几行(筛选条件、样本……), 放在导出时间前面。partial: 有日子没读出来, 文件名要标出来(PB.partialName)
+  PB.rangeNotes = function (range, extra) {
+    var dates = range.dates || [], failed = range.failed || [], days = range.days || [];
+    var empty = days.filter(function (day) { return !day.settled; }).map(function (day) { return day.date; });
+    var notes = [
+      ['统计范围', dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '') + '(' + dates.length + ' 天)'],
+      ['时区', PB.meta.timezone + '(每一天按这个时区划分)'],
+      ['实际计入', (dates.length - failed.length) + ' / ' + dates.length + ' 天']
+    ];
+    if (failed.length) notes.push(['没读出来的日子(不在这份数里)', failed.map(function (item) { return item.date + '(' + item.error + ')'; }).join('; ')]);
+    if (empty.length) notes.push(['还没有数据的日子', empty.join('、')]);
+    (extra || []).forEach(function (note) { if (note) notes.push(note); });
+    notes.push(['导出时间', PB.exportTime()]);
+    return { notes: notes, partial: failed.length > 0 };
+  };
+  // 现在(看板的时区): 2026-12-04 09:30(Asia/Shanghai), 写在导出文件里
+  PB.exportTime = function () {
+    var now = PB.now(), offset = PB.offsetAt ? PB.offsetAt(now, PB.meta.utcOffset || 0) : (PB.meta.utcOffset || 0);
+    return new Date((now + offset) * 1000).toISOString().slice(0, 16).replace('T', ' ') + '(' + PB.meta.timezone + ')';
+  };
+  // 有日子没读出来的导出: 文件名在扩展名前面加 -partial, 一眼看得出不是完整的
+  PB.partialName = function (name, partial) { return partial ? name.replace(/(\.\w+)$/, '-partial$1') : name; };
   PB.csvCell = function (value) {
     var text = value == null ? '' : String(value);
     if (/^[=+\-@\t\r]/.test(text) && !DECIMAL.test(text)) text = "'" + text;
     return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   };
-  // 表格导出成 CSV(带 BOM, Excel 打开中文不乱码)
-  PB.csv = function (filename, header, rows) {
+  // 表格导出成 CSV(带 BOM, Excel 打开中文不乱码)。notes: 写在表格前面的几行说明([名字, 内容…]): 统计范围、时区、实际计入几天、
+  // 哪几天没读出来…… 离开页面以后, 光看文件也知道这份数是怎么来的。说明每行以 # 开头(读表的程序一般能当注释跳过), 空一行再接表头
+  PB.csv = function (filename, header, rows, notes) {
     var cell = function (value) { return PB.csvCell(value); };
-    var lines = [header.map(cell).join(',')];
+    var lines = (notes || []).map(function (note) { return ['# ' + note[0]].concat(note.slice(1)).map(cell).join(','); });
+    if (lines.length) lines.push('');
+    lines.push(header.map(cell).join(','));
     for (var i = 0; i < rows.length; i++) lines.push(rows[i].map(cell).join(','));
     return PB.download(filename, '﻿' + lines.join('\r\n') + '\r\n', 'text/csv;charset=utf-8');
   };

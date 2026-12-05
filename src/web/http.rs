@@ -329,6 +329,9 @@ struct Attempts {
 }
 
 /// 谁的请求可以进来。
+/// 数输错次数用的钟(见 [`Gate::clock`])。
+pub type LoginClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
 pub struct Gate {
     /// 只在本机监听时, Host 必须是这里面的一个; `None` 表示不检查(看板对外开放了)
     pub allowed_hosts: Option<HashSet<String>>,
@@ -345,6 +348,8 @@ pub struct Gate {
     pub login_window: f64,
     /// 登录成功过的浏览器, 每一个在 `login_window` 秒之内最多可以输错几次
     pub device_tries: usize,
+    /// 数输错次数用的钟。平时就是 `Instant::now`; 测试里换成能拨的钟, 查"一阵子以后恢复"不用真等、也不受机器忙不忙影响
+    pub clock: LoginClock,
     attempts: Mutex<Attempts>,
     /// 退出登录时作废的登录凭证: 凭证的摘要 -> 它本来到什么时候(Unix 秒)过期
     revoked: Mutex<HashMap<String, i64>>,
@@ -377,6 +382,7 @@ impl Gate {
             login_tries: LOGIN_TRIES,
             login_window: LOGIN_WINDOW,
             device_tries: DEVICE_TRIES,
+            clock: Arc::new(Instant::now),
             attempts: Mutex::default(),
             revoked: Mutex::default(),
             distrust_before: AtomicI64::new(i64::MIN),
@@ -395,6 +401,7 @@ impl Gate {
             login_tries: LOGIN_TRIES,
             login_window: LOGIN_WINDOW,
             device_tries: DEVICE_TRIES,
+            clock: Arc::new(Instant::now),
             attempts: Mutex::default(),
             revoked: Mutex::default(),
             distrust_before: AtomicI64::new(i64::MIN),
@@ -427,7 +434,7 @@ impl Gate {
         let Some(expected) = &self.password_digest else {
             return Login::Wrong;
         };
-        let now = Instant::now();
+        let now = (self.clock)();
         let window = self.login_window;
         let expired = |at: &Instant| now.duration_since(*at).as_secs_f64() >= window;
         // 先占一个"输错"的名额, 密码对了再退掉: 这样同时来的一大批也超不过上限

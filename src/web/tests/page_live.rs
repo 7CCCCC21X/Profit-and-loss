@@ -68,7 +68,9 @@ fn page_glue_for_exporting_every_address_is_in_place() {
     let guide = embedded("js/guide.js");
     for line in [
         "    function allAddresses() { return current ? current.rows.map(function (row) { return row.address; }) : []; }",
-        "      if (list.length && PB.download(fileName('addresses', 'txt'), list.join('\\n') + '\\n', 'text/plain;charset=utf-8')) {",
+        "      if (list.length && PB.download(txtName('addresses'), list.join('\\n') + '\\n', 'text/plain;charset=utf-8')) {",
+        // 有日子没读出来: TXT 写不了说明, 文件名和 CSV 一样加 -partial
+        "    function txtName(kind) { return PB.partialName(fileName(kind, 'txt'), (current.reply.failed || []).length > 0); }",
         "      if (list.length) PB.copy(list.join('\\n'), '已复制 ' + fmt.int(list.length) + ' 个地址, 一行一个');",
         "      h('div', { class: 'row' }, allTxtButton, allCopyButton, h('span', { class: 'note' }, '只有地址, 一行一个, 参与轮数多的在前')),",
     ] {

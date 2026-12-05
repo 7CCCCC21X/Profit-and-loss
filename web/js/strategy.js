@@ -268,10 +268,21 @@
       h('div', { class: 'toolbar card-body' }, h('b', null, '第 ' + (detail.index + 1) + ' 组的明细'), h('span', { class: 'note' }, shortStrategy(row.strategy)),
         h('span', { class: 'spacer' }), fill, close), body);
   }
-  // 对比表导出成 CSV: 每一组的规则拆成几列, 后面是成绩
+  // 对比表导出成 CSV: 每一组的规则拆成几列, 后面是成绩。文件开头写明样本(几轮、几天、丢了几帧、哪些手续费是估的)、
+  // 怎么挑的(成交至少几次、按什么排)和每一组都一样的执行条件(每次投多少、下单延迟、价差), 离开页面也知道这些数是怎么来的
   function exportGrid(owner) {
-    var params = owner.params || {};
+    var params = owner.params || {}, data = owner.data || {};
     function num(value, digits) { return value == null || !isFinite(value) ? '' : (+value).toFixed(digits); }
+    var days = +params.days || 1, guessed = (data.results || []).filter(function (row) { return row.guessedFees > 0; }).length;
+    var notes = [
+      ['统计范围', (days > 1 ? PB.dates.add(params.date, 1 - days) + ' ~ ' : '') + params.date + '(' + days + ' 天, ' + PB.meta.timezone + ')'],
+      ['样本', fmt.int(data.rounds || 0) + ' 轮有录制的订单簿' + (data.staleFrames ? '; ' + fmt.int(data.staleFrames) + ' 帧接口给的是旧盘口, 当作没录到' : '')],
+      ['比较了几组', fmt.int(data.combinations || 0) + ' 组参数, ' + fmt.int(data.qualified || 0) + ' 组' + (+params.entries > 1 ? '成交不少于 ' + params.entries + ' 次' : '有成交') +
+        ', 按' + (params.sort === 'roi' ? '收益率' : '盈亏') + '从高到低列了前 ' + (data.results || []).length + ' 组'],
+      ['每一组都一样的', '每次 ' + params.stake + ' USDT · 下单延迟 ' + params.latency + ' 秒' + (params.spread ? ' · 价差 ≤ ' + params.spread : ' · 价差不限')],
+      guessed ? ['手续费', guessed + ' 组里有交易所在的那一轮接口没给费率, 按最近一次知道的(一次都没有就按 2%)估的'] : null,
+      ['导出时间', PB.exportTime()]
+    ].filter(Boolean);
     PB.csv('backtest-' + params.date + (params.days > 1 ? '-' + params.days + 'd' : '') + '.csv',
       ['名次', '方向', '进场开始(距收盘秒)', '进场结束(距收盘秒)', '卖一价下限', '卖一价上限', '回看秒数', '至少变动', '止盈', '止损', '平仓(距收盘秒)',
         '次数', '胜率', '盈亏', '收益率', '最大回撤', '前半段', '后半段'],
@@ -280,7 +291,7 @@
         return [index + 1, SIDE_LABEL[s.side] || s.side, s.from, s.to, s.minPrice, s.maxPrice, moving ? s.lookback : '', moving ? s.minMove : '',
           s.takeProfit == null ? '' : s.takeProfit, s.stopLoss == null ? '' : s.stopLoss, s.exitAt == null ? '' : s.exitAt,
           row.entries, num(row.winRate, 4), num(row.pnl, 2), num(row.roi, 4), num(row.maxDrawdown, 2), num(row.firstHalf, 2), num(row.secondHalf, 2)];
-      }));
+      }), notes);
   }
   // "正在算…": 每秒写一下已经算了多久(批量比较、录得多的时候要算一会儿)。秒数读屏不念, 只念"正在算"
   function timerNote(startedAt) {

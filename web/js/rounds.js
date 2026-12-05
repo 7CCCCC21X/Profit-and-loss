@@ -71,7 +71,7 @@
   ];
   function savedView() { return PB.store.get('round-view', 'trend') === 'map' ? 'map' : 'trend'; }
   var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(), view: savedView(),
-    hourDays: savedHourDays(), hour: null, wantHour: null, hourSort: 'hour', hourDir: 'asc', hourOpen: false };
+    hourDays: savedHourDays(), hour: null, wantHour: null, hourSort: 'hour', hourDir: 'asc', hourOpen: null };
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
 
   function dayStats(day) {
@@ -570,7 +570,7 @@
       return x === y ? a.hour - b.hour : (x < y ? -sign : sign);
     });
     var holder = h('div');
-    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点表头可以按成交额排)'), holder);
+    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点一行只看那个小时; 点表头可以按成交额排)'), holder);
     holder.appendChild(ui.table({
       columns: columns, rows: rows, sort: { key: column.key, dir: mapState.hourDir },
       onSort: function (key) {
@@ -585,7 +585,8 @@
       onRow: function (sum) { onPick(sum.hour, true); },
       rowClass: function (sum) { return mapState.hour === sum.hour ? 'is-picked' : ''; }
     }));
-    details.open = mapState.hourOpen;
+    // 没开合过的: 手机上默认展开(热力图的格子太小, 从这里选小时), 别的默认收着
+    details.open = mapState.hourOpen == null ? ui.narrowScreen() : mapState.hourOpen;
     details.addEventListener('toggle', function () { mapState.hourOpen = details.open; });
     return details;
   }

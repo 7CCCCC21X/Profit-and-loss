@@ -11,7 +11,7 @@
   // hourSort / hourDir / hourOpen: 逐小时明细按什么排、展开了没有; dates: 这些是哪几天的(换了日期, 只看的钟点不再要)
   function fresh(address, size) {
     return { address: address, sort: 'start', dir: 'desc', page: 1, size: size, filter: 'all', hour: null, hourDate: null, hourDay: null,
-      hourSort: 'hour', hourDir: 'asc', hourOpen: false, dates: '' };
+      hourSort: 'hour', hourDir: 'asc', hourOpen: null, dates: '' };
   }
 
   // 把一轮均分成 5 段, 每段的名字(5 分钟市场就是"第 1 分钟"…)
@@ -439,7 +439,7 @@
       return x === y ? a.hour - b.hour : (x < y ? -sign : sign);
     });
     var holder = h('div');
-    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点表头可以按盈亏排)'), holder);
+    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点一行只看那个小时; 点表头可以按盈亏排)'), holder);
     holder.appendChild(ui.table({
       columns: columns, rows: rows, sort: { key: column.key, dir: state.hourDir },
       onSort: function (key) {
@@ -454,7 +454,8 @@
       onRow: function (sum) { onPick(sum.hour, true); },
       rowClass: function (sum) { return wholeHour(sum.hour) ? 'is-picked' : ''; }
     }));
-    details.open = state.hourOpen;
+    // 没开合过的: 手机上默认展开(热力图的格子太小, 从这里选小时), 别的默认收着
+    details.open = state.hourOpen == null ? ui.narrowScreen() : state.hourOpen;
     details.addEventListener('toggle', function () { state.hourOpen = details.open; });
     return details;
   }
@@ -1004,17 +1005,31 @@
     return 'predict-address-' + address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') +
       (filtered ? '-filtered' : '') + '.csv';
   }
-  function exportRounds(address, range, rounds, filtered) {
+  var FILTER_NAMES = { win: '只看盈利的轮次', lose: '只看亏损的轮次', up: '只看净买 Up 的', down: '只看净买 Down 的' };
+  // missing: 这几天的逐轮明细没读出来(见 missingDays), 文件里写明、文件名标 -partial
+  function exportRounds(address, range, rounds, filtered, missing) {
     var usd = function (value) { return (value / PB.MICRO).toFixed(6); };
     var side = function (value) { return value === 0 ? 'Up' : value === 1 ? 'Down' : value === 2 ? '平局' : ''; };
-    PB.csv(exportName(address, range, filtered),
+    var picked = [];
+    if (filtered && state.filter !== 'all') picked.push(FILTER_NAMES[state.filter] || state.filter);
+    if (filtered && state.hour != null) {
+      picked.push('只看' + (state.hourDate ? ' ' + state.hourDate + ' 的' : state.hourDay != null ? '每个' + calc.WEEKDAYS[state.hourDay] + '的' : '每天的') + ' ' + hourSpan(state.hour));
+    }
+    missing = missing || [];
+    var info = PB.rangeNotes(range, [
+      ['地址', address],
+      missing.length ? ['逐轮明细没读出来的日子(不在这份数里)', missing.map(function (item) { return item.date + '(' + item.error + ')'; }).join('; ')] : null,
+      picked.length ? ['筛选', picked.join('; ') + '(顺序和页面上的表一样)'] : null,
+      ['轮数', rounds.length + ' 轮']
+    ]);
+    PB.csv(PB.partialName(exportName(address, range, filtered), info.partial || missing.length > 0),
       ['日期', '开始时间', '结果', '净方向', '押对', '净盈亏', '买入Up金额', '买入Up份额', '卖出Up金额', '买入Down金额', '买入Down份额', '卖出Down金额',
         '手续费', '返佣', '挂单成交额', '笔数', '首笔距开盘秒', '末笔距开盘秒'],
       rounds.map(function (i) {
         return [i.date, fmt.clock(i.start, i.offset), side(i.win), side(i.side), i.correct == null ? '' : (i.correct ? '对' : '错'), usd(i.pnl),
           usd(i.buyA), usd(i.buySharesA), usd(i.sellA), usd(i.buyB), usd(i.buySharesB), usd(i.sellB), usd(i.fees), usd(i.rebates), usd(i.makerVolume),
           i.fills, i.first, i.last];
-      }));
+      }), info.notes);
   }
 
   // 明细等多久(毫秒)还没到就先画上面那部分
@@ -1132,13 +1147,13 @@
           picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
         main.disabled = !!picked && !picked.length;
         main.addEventListener('click', function () {
-          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true);
-          else exportRounds(address, range, rounds, false);
+          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true, detail.failed);
+          else exportRounds(address, range, rounds, false, detail.failed);
         });
         exports.appendChild(main);
         if (picked) {
           var whole = h('button', { class: 'btn ghost', type: 'button', title: '不管筛选, 导出所选日期里的每一轮' }, '导出全部');
-          whole.addEventListener('click', function () { exportRounds(address, range, rounds, false); });
+          whole.addEventListener('click', function () { exportRounds(address, range, rounds, false, detail.failed); });
           exports.appendChild(whole);
         }
       }

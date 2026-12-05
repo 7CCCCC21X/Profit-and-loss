@@ -825,7 +825,8 @@
     });
   }
 
-  // 导入在别处查到的结果。认三种写法: predict.fun 页面上那段查询代码导出的 CSV(表头里有"地址"和"API用户"两列);
+  // 导入在别处查到的结果。认几种写法: predict.fun 页面上那段查询代码导出的 CSV(表头里有"地址"和"API用户"两列);
+  // 看板自己导出的全部地址 CSV(表头"地址 … API用户标记", 开头 # 起头的说明行跳过, 值是 是 / 否 / 查不到账户 / 未查);
   // 每行一个"地址 是/否"; JSON(地址 -> true/false, 或 [{address, isApiUser}])。
   // 返回 { results, skipped, unanswered }: skipped 是没看懂的行数; unanswered 是地址没问题、但那一次没查出结果的
   // (查询代码把出错、中途停下的也列在 CSV 里), 这些不算写错, 回去再查一次就行。
@@ -837,7 +838,7 @@
       var word = String(value == null ? '' : value).trim().toLowerCase();
       if (['是', 'yes', 'y', 'true', '1', 'api'].indexOf(word) >= 0) return true;
       if (['否', '不是', 'no', 'n', 'false', '0'].indexOf(word) >= 0) return false;
-      if (['未找到', '查不到', 'null', 'none'].indexOf(word) >= 0) return null;
+      if (['未找到', '查不到', '查不到账户', '平台上查不到', '没有账户', 'null', 'none'].indexOf(word) >= 0) return null;
       if (['错误', '已停止', '未知', '等待查询', '查询中', '未查', 'error', 'unknown'].indexOf(word) >= 0) return NO_ANSWER;
       return undefined;
     }
@@ -858,7 +859,11 @@
       } catch (error) { /* 不是 JSON, 按文本处理 */ }
     }
     function cells(line) {
-      if (line.indexOf('"') < 0) return line.split(/[\s,;|，；]+/).filter(Boolean);
+      if (line.indexOf('"') < 0) {
+        // 有逗号的按逗号分, 空的格子留着(不然后面的列会错位, 比如昵称是空的); 没有逗号的("地址 是")按空白、分号分
+        if (/[,，]/.test(line)) return line.split(/[,，]/).map(function (item) { return item.trim(); });
+        return line.split(/[\s;|；]+/).filter(Boolean);
+      }
       var out = [], cell = '', quoted = false;
       for (var i = 0; i < line.length; i++) {
         var ch = line[i];
@@ -870,15 +875,16 @@
       out.push(cell);
       return out.map(function (item) { return item.trim(); });
     }
-    var addressAt = -1, flagAt = -1;
-    text.split(/\r?\n/).forEach(function (line, position) {
-      if (!line.trim()) return;
+    var addressAt = -1, flagAt = -1, first = true;
+    text.split(/\r?\n/).forEach(function (line) {
+      if (!line.trim() || /^\s*#/.test(line)) return;      // 空行、导出文件开头的说明行
       var row = cells(line);
-      if (position === 0) {
+      if (first) {
+        first = false;
         row.forEach(function (name, index) {
           var label = name.replace(/\s+/g, '').toLowerCase();
           if (label === '地址' || label === 'address') addressAt = index;
-          if (label === 'api用户' || label === 'isapiuser' || label === 'api') flagAt = index;
+          if (['api用户', 'api用户标记', '是不是api用户', 'isapiuser', 'api'].indexOf(label) >= 0) flagAt = index;
         });
         if (addressAt >= 0 && flagAt >= 0) return;      // 这一行是表头
         addressAt = flagAt = -1;
@@ -911,25 +917,30 @@
     if (host === 'localhost' || /\.localhost$/.test(host) || host === '::1') return false;
     return !/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
   };
-  // 一批一批(每批 1000 个)存进看板; onProgress(存好了几个, 一共几个): 几万个地址要存一会儿, 给页面报进度。
-  // 存完再向看板要一次概况: 已知多少个、上次导入是什么时候(要不到也不要紧, 结果已经存好了)
-  data.importFlags = function (results, onProgress) {
-    var keys = Object.keys(results), chunks = [], saved = 0;
-    for (var i = 0; i < keys.length; i += 1000) chunks.push(keys.slice(i, i + 1000));
+  // 一批一批(每批 1000 个)存进看板, 一批存完再存下一批; onProgress(存好了几个, 一共几个): 几万个地址要存一会儿, 给页面报进度。
+  // saved: 存好了的(地址 -> 存的值, 一个 Map, 由调用的地方留着): 每存好一批就记进去、先在页面上用上(不等全部存完);
+  // 中途哪一批没存上就停下报错, 再调一次只存还没存好的(或者值改了的)。全部存完再向看板要一次概况(要不到也不要紧)
+  data.importFlags = function (results, onProgress, saved) {
+    saved = saved || new Map();
+    var keys = Object.keys(results), chunks = [];
+    var todo = keys.filter(function (key) { return !(saved.has(key) && saved.get(key) === results[key]); });
+    for (var i = 0; i < todo.length; i += 1000) chunks.push(todo.slice(i, i + 1000));
+    function stored() { return keys.filter(function (key) { return saved.has(key) && saved.get(key) === results[key]; }).length; }
     return chunks.reduce(function (chain, chunk) {
       return chain.then(function () {
-        var part = {};
+        var part = {}, found = {};
         chunk.forEach(function (key) { part[key] = results[key]; });
         return PB.source.saveFlags(part, 'import').then(function () {
-          saved += chunk.length;
-          if (onProgress) onProgress(saved, keys.length);
+          chunk.forEach(function (key) {
+            saved.set(key, results[key]);
+            found[key] = results[key] === true ? 1 : results[key] === false ? 0 : 2;
+          });
+          setFlags(found);
+          PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);
+          if (onProgress) onProgress(stored(), keys.length);
         });
       });
     }, Promise.resolve()).then(function () {
-      var found = {};
-      keys.forEach(function (key) { found[key] = results[key] === true ? 1 : results[key] === false ? 0 : 2; });
-      setFlags(found);
-      PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);
       return PB.source.flags().then(function (summary) {
         data.loadFlags(summary);
         PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);

@@ -282,7 +282,7 @@ fn page_glue_for_trust_is_in_place() {
     }
     let address = embedded("js/address.js");
     for line in [
-        "          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true);",
+        "          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true, detail.failed);",
         "          picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');",
     ] {
         assert!(address.lines().any(|candidate| candidate == line), "address.js 里少了: {line}");

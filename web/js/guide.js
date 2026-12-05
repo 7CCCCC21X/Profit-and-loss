@@ -223,6 +223,13 @@
     function fileName(kind, extension) {
       return 'predict-' + kind + '-' + current.reply.end + '-' + current.reply.days + 'd.' + extension;
     }
+    // TXT 里只放地址(一行一个, 拿去查询工具用), 写不了说明: 有日子没读出来、这份不全时, 和 CSV 一样在文件名上加 -partial, 提示里也说
+    function txtName(kind) { return PB.partialName(fileName(kind, 'txt'), (current.reply.failed || []).length > 0); }
+    function savedNote(count) {
+      var failed = (current.reply.failed || []).length;
+      return '已经交给浏览器保存: ' + fmt.int(count) + ' 个地址, 一行一个'
+        + (failed ? '; 有 ' + failed + ' 天的数据读不出来, 这份不全(文件名带 -partial)' : '');
+    }
     function showImported() {
       var info = PB.flagInfo.imported;
       importedNote.textContent = info && info.at
@@ -290,8 +297,8 @@
     }
     txtButton.addEventListener('click', function () {
       var list = taking();
-      if (list.length && PB.download(fileName('unchecked', 'txt'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
-        PB.toast('已经交给浏览器保存: ' + fmt.int(list.length) + ' 个地址, 一行一个');
+      if (list.length && PB.download(txtName('unchecked'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
+        PB.toast(savedNote(list.length));
       }
     });
     copyButton.addEventListener('click', function () { var list = taking(); if (list.length) PB.copy(list.join('\n')); });
@@ -304,8 +311,8 @@
     function allAddresses() { return current ? current.rows.map(function (row) { return row.address; }) : []; }
     allTxtButton.addEventListener('click', function () {
       var list = allAddresses();
-      if (list.length && PB.download(fileName('addresses', 'txt'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
-        PB.toast('已经交给浏览器保存: ' + fmt.int(list.length) + ' 个地址, 一行一个');
+      if (list.length && PB.download(txtName('addresses'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
+        PB.toast(savedNote(list.length));
       }
     });
     allCopyButton.addEventListener('click', function () {
@@ -315,10 +322,22 @@
     csvButton.addEventListener('click', function () {
       if (!current) return;
       var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
-      PB.csv(fileName('addresses', 'csv'), ['地址', '名称', 'API用户标记', '出现天数', '参与轮数', '净盈亏', '最近一天'], current.rows.map(function (row) {
-        return [row.address, PB.nameOf(row.address), row.flag == null ? '未查' : FLAG_WORDS[row.flag] || '', row.days, row.rounds, usd(row.pnl), row.last];
-      }));
+      var reply = current.reply, mine = withRemarks.checked;
+      // 文件开头写明统计范围、实际计入几天、哪几天没读出来; 有日子没读出来, 文件名加 -partial
+      var info = PB.rangeNotes({ dates: PB.dates.list(reply.end, reply.days), failed: reply.failed || [], days: [] }, [
+        ['地址数', current.rows.length + ' 个(同一个地址只算一次)'],
+        ['API用户标记', '是 = API 用户; 否 = 不是; 查不到账户 = 平台上没有这个账户; 未查 = 还没查过。这份文件可以原样导回看板'],
+        mine ? ['注意', '带着你的备注名(私人的), 发给别人之前先看一眼'] : null
+      ]);
+      // 平台昵称是公开的; 备注名是你自己起的, 勾了才带上
+      PB.csv(PB.partialName(fileName('addresses', 'csv'), info.partial), ['地址', '平台昵称'].concat(mine ? ['备注名'] : []).concat(['API用户标记', '出现天数', '参与轮数', '净盈亏', '最近一天']),
+        current.rows.map(function (row) {
+          var nick = PB.names.get(row.address.toLowerCase()) || '';
+          return [row.address, nick].concat(mine ? [PB.remarkOf(row.address)] : [])
+            .concat([row.flag == null ? '未查' : FLAG_WORDS[row.flag] || '', row.days, row.rounds, usd(row.pnl), row.last]);
+        }), info.notes);
     });
+    var withRemarks = h('input', { type: 'checkbox' });
     importButton.addEventListener('click', function () {
       ui.closeModal();
       if (options.onImport) options.onImport();
@@ -338,7 +357,8 @@
       h('div', { class: 'row' }, txtButton, copyButton, options.onGuide ? codeButton : null),
       h('h3', null, '全部地址'),
       h('div', { class: 'row' }, allTxtButton, allCopyButton, h('span', { class: 'note' }, '只有地址, 一行一个, 参与轮数多的在前')),
-      h('div', { class: 'row' }, csvButton, h('span', { class: 'note' }, '每个地址一行: 标记、出现了几天、参与轮数、净盈亏、最近一天')),
+      h('div', { class: 'row' }, csvButton, h('span', { class: 'note' }, '每个地址一行: 平台昵称、标记、出现了几天、参与轮数、净盈亏、最近一天')),
+      h('label', { class: 'note check-line', title: '备注名是你自己起的, 只存在这个看板里; 不勾的话 CSV 里只有平台上公开的昵称' }, withRemarks, ' CSV 里带上我的备注名(私人的, 发给别人时别勾)'),
       h('h3', null, '定期更新 API 标记'),
       h('ol', { class: 'export-steps' },
         h('li', null, '点"下载还没查的(TXT)"(或者"复制还没查的")。'),

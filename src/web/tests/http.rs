@@ -865,8 +865,16 @@ fn a_sign_out_that_cannot_be_saved_is_not_reported_as_done() {
 fn a_browser_that_logged_in_before_is_counted_on_its_own() {
     let board = Board::offline("http-login-device");
     let secret = "long enough password";
-    const WINDOW: Duration = Duration::from_secs(3);
-    let listen = || Listen { password: Some(secret), login_limit: Some((3, WINDOW.as_secs_f64())), device_limit: Some(2), ..Listen::default() };
+    // 数输错次数用能拨的钟: 名额恢复之前的那一段不会因为机器忙被拖过界, 恢复也不用真等
+    const WINDOW: Duration = Duration::from_secs(60);
+    let hand = HandClock::new();
+    let listen = || Listen {
+        password: Some(secret),
+        login_limit: Some((3, WINDOW.as_secs_f64())),
+        device_limit: Some(2),
+        login_clock: Some(hand.clock()),
+        ..Listen::default()
+    };
     let door = board.serve(listen());
     assert_eq!((DEVICE_TRIES, board.serve(Listen { password: Some(secret), ..Listen::default() }).gate().device_tries), (10, 10));
     // (被送到哪儿, 发了哪些 Cookie)
@@ -894,7 +902,6 @@ fn a_browser_that_logged_in_before_is_counted_on_its_own() {
     }
 
     // 外面有人把"合在一起算"的名额用光了
-    let began = Instant::now();
     for _ in 0..3 {
         assert_eq!(outcome("not the password", "").0, "/?login=wrong");
     }
@@ -934,12 +941,13 @@ fn a_browser_that_logged_in_before_is_counted_on_its_own() {
     assert_eq!(outcome(secret, &mine), ("/?login=busy".to_string(), Vec::new()));
     assert_eq!(outcome(secret, &yours).0, "/");
     assert_eq!(noted(board.lines.all()), 1);
-    assert!(began.elapsed() < WINDOW, "这一段得在名额恢复之前做完, 不然上面查的就不是被挡着的情形了");
 
-    // 过了这一阵, 两边都自己恢复
-    std::thread::sleep(WINDOW.saturating_sub(began.elapsed()));
-    assert!(wait_up_to(5.0, || outcome(secret, "").0 == "/"), "过了这一阵, 不认得的浏览器应当又能登录了");
-    assert!(wait_up_to(5.0, || outcome(secret, &mine).0 == "/"), "过了这一阵, 认得的浏览器应当又能登录了");
+    // 差一点到一阵子: 还挡着; 过了这一阵, 两边都自己恢复
+    hand.advance(WINDOW - Duration::from_secs(1));
+    assert_eq!(outcome(secret, "").0, "/?login=busy");
+    hand.advance(Duration::from_secs(1));
+    assert_eq!(outcome(secret, "").0, "/", "过了这一阵, 不认得的浏览器应当又能登录了");
+    assert_eq!(outcome(secret, &mine).0, "/", "过了这一阵, 认得的浏览器应当又能登录了");
 
     // 看板重启(同一个密码): 照样认得; 换了密码: 不认得了
     let again = board.serve(listen());
@@ -1172,9 +1180,10 @@ fn login_form_rules() {
 fn too_many_wrong_passwords_pause_the_login() {
     let board = Board::offline("http-login-limit");
     let secret = "long enough password";
-    // 这一阵有多长: 要比下面连着发的那几个请求花的时间长得多(不然还没发完就恢复了), 又不能让测试等太久
+    // 这一阵有多长: 数输错次数用能拨的钟, 机器再忙这一段也不会被拖过界, 恢复也不用真等
     const WINDOW: Duration = Duration::from_secs(2);
-    let door = board.serve(Listen { password: Some(secret), login_limit: Some((3, WINDOW.as_secs_f64())), ..Listen::default() });
+    let hand = HandClock::new();
+    let door = board.serve(Listen { password: Some(secret), login_limit: Some((3, WINDOW.as_secs_f64())), login_clock: Some(hand.clock()), ..Listen::default() });
     let outcome = |guess: &str| {
         let reply = door.login(guess).send();
         (reply.header("Location").unwrap_or_default().to_string(), reply.cookie())
@@ -1192,7 +1201,6 @@ fn too_many_wrong_passwords_pause_the_login() {
         let reply = door.login("not the password").header("Sec-Fetch-Site", "cross-site").send();
         assert_eq!(reply.status, 403);
     }
-    let began = Instant::now();
     for _ in 0..3 {
         assert_eq!(outcome("not the password"), ("/?login=wrong".to_string(), None));
     }
@@ -1208,9 +1216,11 @@ fn too_many_wrong_passwords_pause_the_login() {
     // 已经登录的照常用; 登录页照常打开, 上面说明了原因
     assert_eq!(door.ask("GET", "/api/meta").header("Cookie", &cookie).send().status, 200);
     assert!(door.ask("GET", "/?login=busy").send().text().contains("次数太多"));
-    // 过了这一阵, 自己恢复
-    std::thread::sleep(WINDOW.saturating_sub(began.elapsed()));
-    assert!(wait_up_to(5.0, || outcome(secret).1.is_some()), "过了这一阵应当又能登录了");
+    // 差一点到这一阵: 还挡着; 过了这一阵, 自己恢复
+    hand.advance(WINDOW - Duration::from_millis(100));
+    assert_eq!(outcome(secret).0, "/?login=busy");
+    hand.advance(Duration::from_millis(100));
+    assert!(outcome(secret).1.is_some(), "过了这一阵应当又能登录了");
     assert_eq!(outcome("not the password").0, "/?login=wrong");
 }
 

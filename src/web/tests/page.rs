@@ -154,6 +154,76 @@ fn api_user_results_can_be_imported_in_several_shapes() {
     assert_eq!(users.store(&found["csv"]["results"], "import").map_err(|_| "没收下").unwrap(), 4);
 }
 
+/// 看板自己导出的全部地址 CSV 原样导得回来: 开头 # 起头的说明行跳过, 表头"API用户标记", 值是 是 / 否 / 查不到账户 / 未查
+/// (未查的那次没查出结果, 不算没看懂); 地址大小写不同的是同一个。导出时带不带备注名(多一列)都一样认。
+#[test]
+fn the_boards_own_address_csv_imports_back() {
+    let notes = "# 统计范围,2026-12-01 ~ 2026-12-03(3 天)\r\n# 时区,Asia/Shanghai(每一天按这个时区划分)\r\n# 实际计入,2 / 3 天\r\n# 没读出来的日子(不在这份数里),2026-12-02(读不出来)\r\n\r\n";
+    let body = format!(
+        r#"
+        const rows = (header, extra) => [header].concat([
+          ['{ME}', '阿猫'].concat(extra).concat(['是', 3, 12, '1.000000', '2026-12-03']),
+          ['{ME2}', ''].concat(extra).concat(['否', 1, 2, '-3.000000', '2026-12-01']),
+          ['{OTHER}', ''].concat(extra).concat(['查不到账户', 1, 1, '0.000000', '2026-12-02']),
+          ['{OTHER2}', ''].concat(extra).concat(['未查', 2, 5, '2.000000', '2026-12-03'])
+        ]).map((row) => row.map(PB.csvCell).join(',')).join('\r\n');
+        const plain = '\uFEFF' + input.notes + rows(['地址', '平台昵称', 'API用户标记', '出现天数', '参与轮数', '净盈亏', '最近一天'], []);
+        const mine = '\uFEFF' + input.notes + rows(['地址', '平台昵称', '备注名', 'API用户标记', '出现天数', '参与轮数', '净盈亏', '最近一天'], ['我起的, 带逗号']);
+        output([PB.data.parseFlags(plain), PB.data.parseFlags(mine), PB.data.parseFlags(plain.replace(/0x([0-9a-f]{{40}})/g, (all, hex) => '0x' + hex.toUpperCase()))]);
+    "#
+    );
+    let Some(found) = run_node(&page(&body), &json!({"notes": notes})) else {
+        return;
+    };
+    let expected = json!({"results": {ME: true, ME2: false, OTHER: null}, "skipped": 0, "unanswered": 1});
+    assert_eq!(found[0], expected, "不带备注名的");
+    assert_eq!(found[1], expected, "带备注名的");
+    // 地址写成大写的: 照样认(存的时候看板按小写存)
+    assert_eq!(found[2]["results"].as_object().map(|map| map.len()), Some(3));
+}
+
+/// 导入分批存: 第二批没存上就停下, 已经存好的那批先用上; 再导一次只存剩下的(和值改了的), 不把存好的再发一遍。
+#[test]
+fn an_import_picks_up_where_it_stopped() {
+    let body = r#"
+        const sent = [];
+        let failAt = 2;
+        PB.source = {
+          saveFlags: (part) => {
+            sent.push(Object.keys(part).length);
+            if (sent.length === failAt) return Promise.reject(new Error('看板忙不过来(503)'));
+            return Promise.resolve({ saved: Object.keys(part).length });
+          },
+          flags: () => Promise.resolve({ state: 'off', known: 0, api: [], all: {} })
+        };
+        const results = {};
+        for (let i = 0; i < 1002; i++) results['0x' + i.toString(16).padStart(40, '0')] = i % 2 === 0;
+        (async () => {
+          const saved = new Map(), progress = [];
+          const first = await PB.data.importFlags(results, (done, total) => progress.push([done, total]), saved).then(() => 'ok', (error) => error.message);
+          const afterFirst = [saved.size, PB.flags.size, sent.slice()];
+          failAt = 0;
+          const second = await PB.data.importFlags(results, (done, total) => progress.push([done, total]), saved);
+          /* 值改了的: 再导一次只存它 */
+          results['0x' + '0'.repeat(40)] = false;
+          const third = await PB.data.importFlags(results, null, saved);
+          output({ first, afterFirst, second, sent, progress, third });
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    assert_eq!(found["first"], json!("看板忙不过来(503)"));
+    // 第一批 1000 个存好了、页面上已经用上; 第二批(2 个)没存上
+    assert_eq!(found["afterFirst"], json!([1000, 1000, [1000, 2]]));
+    // 再导一次只发剩下的 2 个; 值改了的那 1 个再发一次
+    assert_eq!(found["sent"], json!([1000, 2, 2, 1]));
+    assert_eq!(found["second"], json!(1002));
+    assert_eq!(found["third"], json!(1002));
+    assert_eq!(found["progress"], json!([[1000, 1002], [1002, 1002]]));
+}
+
 /// 页面的每个脚本(连同引导里那段查询代码)至少得是写法没错的 JavaScript: 有的脚本只画界面, 别的测试执行不到它。
 #[test]
 fn every_page_script_parses() {

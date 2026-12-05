@@ -150,7 +150,9 @@
     var app = PB.clear(document.getElementById('app'));
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
     var narrow = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);      // 手机上框窄, 提示写短些
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址 / 备注名' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
+    // 组合框(读屏软件按标准的"输入框 + 候选列表"念): 候选列表开着时 aria-expanded, 方向键选到的那一个用 aria-activedescendant 指着
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址 / 备注名' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址',
+      title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
     function isDark() {
@@ -316,7 +318,23 @@
   // ---------- 顶栏搜索 ----------
   function wireSearch() {
     var list = null, picks = [], active = 0, pickedFor = null;      // pickedFor: picks 是按框里哪段字找出来的
-    function close() { if (list) { list.remove(); list = null; } }
+    var LIST_ID = 'search-results';
+    function close() {
+      if (list) { list.remove(); list = null; }
+      nodes.search.setAttribute('aria-expanded', 'false');
+      nodes.search.removeAttribute('aria-controls');
+      nodes.search.removeAttribute('aria-activedescendant');
+    }
+    // 方向键选到的那一个: 标出来(样式 + aria-selected), 输入框的 aria-activedescendant 指着它; 焦点一直留在输入框里
+    function mark() {
+      if (!list) return;
+      Array.prototype.forEach.call(list.querySelectorAll('[role="option"]'), function (row, index) {
+        row.classList.toggle('active', index === active);
+        row.setAttribute('aria-selected', index === active ? 'true' : 'false');
+      });
+      if (picks.length) nodes.search.setAttribute('aria-activedescendant', LIST_ID + '-' + active);
+      else nodes.search.removeAttribute('aria-activedescendant');
+    }
     function choose(item) { close(); picks = []; pickedFor = null; nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }
     function suggest() {
       var text = nodes.search.value.trim(), lower = text.toLowerCase();
@@ -352,15 +370,21 @@
           }
         }
       }
-      list = h('div', { class: 'search-results', role: 'listbox' });
-      if (!picks.length) list.appendChild(h('div', { class: 'empty' }, '没找到。可以直接粘贴完整的 0x 地址。'));
+      list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': '找到的地址' });
+      if (!picks.length) list.appendChild(h('div', { class: 'empty', role: 'status' }, '没找到。可以直接粘贴完整的 0x 地址。'));
       active = 0;
       picks.forEach(function (item, index) {
-        var row = h('button', { type: 'button', class: index === 0 ? 'active' : '', role: 'option' }, ui.address(item.address, { star: false, link: false, card: false }), h('span', { class: 'muted' }, item.why));
-        row.addEventListener('mousedown', function (event) { event.preventDefault(); choose(item); });
+        // 选中用 click(鼠标、触屏、读屏软件的"点一下"、按钮上的空格都会触发); mousedown 只是不让输入框先失去焦点、把列表收起来
+        var row = h('button', { type: 'button', role: 'option', id: LIST_ID + '-' + index, tabindex: -1 },
+          ui.address(item.address, { star: false, link: false, card: false }), h('span', { class: 'muted' }, item.why));
+        row.addEventListener('mousedown', function (event) { event.preventDefault(); });
+        row.addEventListener('click', function () { choose(item); });
         list.appendChild(row);
       });
       nodes.searchBox.appendChild(list);
+      nodes.search.setAttribute('aria-expanded', 'true');
+      nodes.search.setAttribute('aria-controls', LIST_ID);
+      mark();
     }
     nodes.search.addEventListener('input', PB.debounce(suggest, 120));
     nodes.search.addEventListener('focus', suggest);
@@ -375,8 +399,13 @@
       } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && list && picks.length) {
         event.preventDefault();
         active = (active + (event.key === 'ArrowDown' ? 1 : picks.length - 1)) % picks.length;
-        Array.prototype.forEach.call(list.children, function (row, index) { row.classList.toggle('active', index === active); });
-      } else if (event.key === 'Escape') { close(); nodes.search.blur(); }
+        mark();
+      } else if (event.key === 'Escape') {
+        // 先收起候选; 已经收起了再按一次才清空框里的字。焦点一直留在框里(不掉到正文上去)
+        event.preventDefault();
+        if (list) close();
+        else if (nodes.search.value) { nodes.search.value = ''; pickedFor = null; }
+      }
     });
   }
 
@@ -427,15 +456,28 @@
       panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton, allButton));
       panel.appendChild(h('h3', null, '导出'));
       var current = PB.span(), snapDays = Math.min(current.days, 14);
+      // 默认是能发给别人的那一版: 不带观察列表、备注名和备注(都是私人的)。勾上才带, 并且先写明会带上哪些
       var keepWatch = h('input', { type: 'checkbox' });
-      keepWatch.checked = true;
+      keepWatch.checked = false;
+      var privateNote = h('p', { class: 'note' });
+      function showPrivate() {
+        var remarks = 0, notes = 0;
+        PB.remarks.each(function () { remarks++; });
+        PB.watch.items.forEach(function (item) { if (item.note) notes++; });
+        privateNote.textContent = keepWatch.checked
+          ? '会带上你的: 观察列表 ' + fmt.int(PB.watch.items.length) + ' 个地址、备注名 ' + fmt.int(remarks) + ' 个、备注 ' + fmt.int(notes) + ' 条。这一版留着自己看, 别发给别人。'
+          : '不带观察列表、备注名和备注: 可以直接发给别人(里面只有排行榜、轮次这些公开的数据和平台昵称)。';
+        privateNote.classList.toggle('loss', keepWatch.checked);
+      }
+      keepWatch.addEventListener('change', showPrivate);
+      showPrivate();
       var exportButton = h('button', { class: 'btn', type: 'button' }, '导出离线快照');
       // 生成要几秒到几十秒: 这期间按钮按不了(连着点几下, 看板服务就得把同一份数据展开好几遍), 做不成的话说明原因
       exportButton.addEventListener('click', function () {
         exportButton.disabled = true;
         exportButton.textContent = '正在生成…';
         PB.source.snapshot(current.end, snapDays, keepWatch.checked).then(function (file) {
-          if (PB.download('predict-board-' + current.end + '.html', file, 'text/html;charset=utf-8')) {
+          if (PB.download('predict-board-' + current.end + (keepWatch.checked ? '-private' : '') + '.html', file, 'text/html;charset=utf-8')) {
             close();
             PB.toast('离线快照已经交给浏览器保存');
           }
@@ -448,7 +490,8 @@
       });
       panel.appendChild(h('div', { class: 'row' }, exportButton,
         h('span', { class: 'note' }, (current.days > 14 ? '最多 14 天: 导出到 ' + current.end + ' 为止的 14 天' : snapDays > 1 ? '当前这 ' + snapDays + ' 天' : current.end + ' 这一天') + ', 单个网页文件')));
-      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、备注名和备注。要把文件发给别人的话, 先去掉这个勾' }, keepWatch, '带上我的观察列表、备注名和备注'));
+      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、备注名和备注(文件名后面带 -private)。默认不带, 可以直接发给别人' }, keepWatch, '带上我的观察列表、备注名和备注(私人的)'));
+      panel.appendChild(privateNote);
     }
     if (PB.meta.login) {      // 设了访问密码才有
       panel.appendChild(h('h3', null, '登录'));
@@ -502,7 +545,12 @@
     var save = h('button', { class: 'btn primary', type: 'button', disabled: true }, '导入');
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     var parsed = { results: {}, skipped: 0 };
+    // busy: 正在存(这时改不了文本、点不了导入, 免得两次导入同时在存、后存完的把先存的盖掉);
+    // saved: 这个窗口里已经存好了的(地址 -> 值): 中途哪一批没存上, 再点只存剩下的
+    var busy = false, saved = new Map();
+    function left() { return Object.keys(parsed.results).filter(function (key) { return !(saved.has(key) && saved.get(key) === parsed.results[key]); }).length; }
     function review() {
+      if (busy) return;
       parsed = PB.data.parseFlags(area.value);
       var keys = Object.keys(parsed.results), yes = 0, no = 0, none = 0;
       keys.forEach(function (key) { if (parsed.results[key] === true) yes++; else if (parsed.results[key] === false) no++; else none++; });
@@ -512,7 +560,9 @@
         ? '认出 ' + keys.length + ' 个地址: 是 API 用户 ' + yes + ' 个, 不是 ' + no + ' 个' + (none ? ', 平台上查不到 ' + none + ' 个' : '') + extra
         : parsed.unanswered ? '这里面的 ' + parsed.unanswered + ' 个地址都没有查出结果(出错或中途停下的)。回到查询窗口再点一次"开始查询"。'
           : '没有认出任何结果。每行要有一个完整的地址, 后面跟"是"或"否"。';
-      save.disabled = !keys.length;
+      var rest = left();
+      save.disabled = !keys.length || !rest;
+      save.textContent = keys.length && rest < keys.length ? (rest ? '接着导入剩下的 ' + fmt.int(rest) + ' 个' : '都导入好了') : '导入';
     }
     area.addEventListener('input', PB.debounce(review, 150));
     file.addEventListener('change', function () {
@@ -526,19 +576,27 @@
     });
     cancel.addEventListener('click', ui.closeModal);
     save.addEventListener('click', function () {
+      if (busy) return;
+      busy = true;
       save.disabled = true;
       cancel.disabled = true;
+      area.disabled = true;
+      file.disabled = true;
       // 几万个地址要分几十批存: 按钮上写着存到哪了
       PB.data.importFlags(parsed.results, function (done, total) {
         if (total > 1000) save.textContent = '正在导入 ' + fmt.int(done) + ' / ' + fmt.int(total) + '…';
-      }).then(function (count) {
+      }, saved).then(function (count) {
+        busy = false;
         if (dialog.isConnected) ui.closeModal();      // 导入期间按 Esc 关了、开了别的弹窗: 不去关别人的
         PB.toast('已导入 ' + fmt.int(count) + ' 个地址的标记');
       }, function (error) {
-        save.disabled = false;
+        busy = false;
         cancel.disabled = false;
-        save.textContent = '导入';
-        PB.toast(((error && error.message) || '导入失败') + '(前面已经存好的不用重来, 再点一次导入就行)', 'bad');
+        area.disabled = false;
+        file.disabled = false;
+        review();
+        var total = Object.keys(parsed.results).length, done = total - left();
+        PB.toast(((error && error.message) || '导入失败') + (done ? '。已经存好 ' + fmt.int(done) + ' 个(页面上已经用上了), 再点一次只存剩下的 ' + fmt.int(total - done) + ' 个' : '。再点一次导入重试'), 'bad', 10000);
       });
     });
     var guideLink = h('button', { class: 'link', type: 'button' }, '还没查? 看分步引导');

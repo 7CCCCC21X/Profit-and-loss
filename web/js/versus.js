@@ -381,12 +381,22 @@
     var total = merged.sums.usd;
     function money(micro) { return (micro / PB.MICRO).toFixed(2); }
     function flag(address) { var value = PB.flagOf(address); return value === 1 ? '是' : value === 0 ? '否' : value === 2 ? '未找到' : '未知'; }
-    PB.csv('对手方-' + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+    // 文件里写明: 哪个地址、哪几天、对手方哪几天没拉下来、有几轮暂时没拉下来(这些都不在这份数里)
+    var failedDays = Object.keys(current.failed).sort(), lostRounds = (merged.total && merged.total.failed) || 0;
+    var info = PB.rangeNotes(range, [
+      ['地址', current.address],
+      failedDays.length ? ['对手方没拉下来的日子(不在这份数里)', failedDays.map(function (date) { return date + '(' + current.failed[date] + ')'; }).join('; ')] : null,
+      lostRounds ? ['暂时没拉下来的轮次', lostRounds + ' 轮(不在这份数里)'] : null,
+      ['对手数', rows.length + ' 个'],
+      ['昵称或备注名一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称']
+    ]);
+    PB.csv(PB.partialName('对手方-' + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+      info.partial || failedDays.length > 0 || lostRounds > 0),
       ['对手方地址', '昵称或备注名', 'API用户', '类型', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
       rows.map(function (item) {
         return [item.address, PB.nameOf(item.address) || '', flag(item.address), item.kind === UNKNOWN ? '' : calc.STYLE_NAMES[item.kind], money(item.usd), total ? (item.usd / total * 100).toFixed(2) + '%' : '',
           item.fills, item.rounds, money(item.taker), money(item.maker), money(item.buy), money(item.sell), money(item.shares), money(item.edge), item.last];
-      }));
+      }), info.notes);
   }
   function drawTable(holder, current, merged, range, ctx) {
     var rows = listRows(merged), from = (Math.min(state.page, Math.max(1, Math.ceil(rows.length / state.size))) - 1) * state.size;

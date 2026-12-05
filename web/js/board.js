@@ -170,6 +170,11 @@
     return rows;
   }
 
+  // 导出文件里写的"哪张榜、按什么排"
+  function listName(range) {
+    var preset = presetOf(state.preset), column = columns(range).filter(function (item) { return item.key === state.sort; })[0];
+    return (preset ? preset.label : '自定义') + ' · 按' + (column ? column.title : state.sort) + (state.dir === 'asc' ? '从小到大' : '从大到小') + '排';
+  }
   function exportCsv(range, rows) {
     var R = PB.R, usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
@@ -182,7 +187,14 @@
         usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];
     });
-    PB.csv('predict-rank-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', header, body);
+    var filters = activeFilters().map(function (item) { return item.text; });
+    var info = PB.rangeNotes(range, [
+      ['榜单', listName(range)],
+      filters.length ? ['筛选条件', filters.join('; ')] : null,
+      ['地址数', rows.length + ' 个' + (rows.length < range.rows.length ? '(全部 ' + range.rows.length + ' 个里符合条件的)' : '')],
+      ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
+    ]);
+    PB.csv(PB.partialName('predict-rank-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial), header, body, info.notes);
   }
 
   // ---------- 上半部分: 一行指标卡; 盈亏分布、谁在赚钱、平台每天的手续费收在"市场概况"里(可以收起) ----------

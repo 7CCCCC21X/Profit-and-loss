@@ -236,6 +236,23 @@ fn a_partly_filled_sell_is_reported_as_such() {
 
 /// 仓库里存着的那份样本和现在写出来的是一回事: 读得出来(存盘格式没有悄悄变), 内容也一样。
 /// 改了 [`write_sample`] 之后, 用 `cargo test -- --ignored rewrite_the_sample_file` 重新写一遍那个文件。
+/// 在不在录看录制程序的锁: 拿着锁就是在录(帧再旧也是: 可能暂停了); 一放开马上就不算在录(以前看最近半分钟有没有新帧,
+/// 刚停的半分钟里还说在录)。从来没录过(没有锁文件)的不算, 也不会因为查状态凭空建一个锁文件。
+#[test]
+fn recording_follows_the_recorder_lock() {
+    let (_dir, common) = sample("book-status-lock");
+    let lock_file = common.db_path().with_file_name(store::LOCK_FILE);
+    assert_eq!(value(&common, "status", &[]).unwrap()["recording"], json!(false));
+    assert!(!lock_file.exists(), "查状态不建锁文件");
+    let held = RecorderLock::acquire(&common.db_path()).unwrap();
+    assert_eq!(RecorderLock::held(&common.db_path()), Some(true));
+    // 样本里的帧都是很久以前的: 照样算在录(拿着锁)
+    assert_eq!(value(&common, "status", &[]).unwrap()["recording"], json!(true));
+    drop(held);
+    assert_eq!(RecorderLock::held(&common.db_path()), Some(false));
+    assert_eq!(value(&common, "status", &[]).unwrap()["recording"], json!(false));
+}
+
 #[test]
 fn the_status_mentions_rounds_without_a_result_and_the_disk() {
     let (_dir, common) = sample("book-status-extra");

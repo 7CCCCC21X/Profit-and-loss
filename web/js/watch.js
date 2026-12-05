@@ -488,13 +488,17 @@
       var csv = h('button', { class: 'btn', type: 'button' }, '导出表格 CSV');
       csv.addEventListener('click', function () {
         var usd = function (value) { return (value / PB.MICRO).toFixed(6); }, ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
-        PB.csv('predict-watch-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+        var info = PB.rangeNotes(range, [
+          ['地址数', shown.length + ' 个' + (state.query.trim() ? '(按"' + state.query.trim() + '"搜出来的)' : '') + '; 所选日期里没成交的那几列空着'],
+          ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
+        ]);
+        PB.csv(PB.partialName('predict-watch-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial),
           ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比'],
           shown.map(function (entry) {
             var r = entry.row;
             return [entry.address, PB.remarkOf(entry.item.address), entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
               usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r))] : ['', '', '', '', '', '', '', '']);
-          }));
+          }), info.notes);
       });
       drawTable();
       box.appendChild(h('section', { class: 'card flush' },
