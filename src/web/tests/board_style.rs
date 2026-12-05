@@ -11,13 +11,14 @@ use super::support::*;
 use crate::clock::{resolve_zone, Zone};
 use crate::rounds::{RoundResult, State, FIELDS};
 use crate::web::engine::{add_style, Engine};
-use crate::web::{st, PAIR_LOW, STYLE_FIELDS};
+use crate::web::{st, PAIR_LOW, STYLE_FIELDS, TAKER_SLACK};
 
 /// 一个地址逐轮的记录照原来页面上的算法(calc.styleMetrics 以前就是这么数的)数出 STYLE_FIELDS:
-/// 两边都有成交、卖出过、两边都买了、其中两边均价(小数)加起来不到 0.97、有成交的钟点有几个。
+/// 两边都有成交、卖出过、两边都买了、其中两边均价(小数)加起来不到 0.97、有成交的钟点有几个、有主动吃单的轮数
+/// (成交额比挂单成交额多出 3 个百万分之一以上)。
 fn counted(records: &[Vec<i64>], zone: &Zone) -> Vec<i64> {
     let get = |values: &Vec<i64>, name: &str| values[record(name)];
-    let (mut both, mut sold, mut pairs, mut low, mut hours) = (0, 0, 0, 0, BTreeSet::new());
+    let (mut both, mut sold, mut pairs, mut low, mut hours, mut taker) = (0, 0, 0, 0, BTreeSet::new(), 0);
     for values in records {
         let (buy_a, sell_a, buy_b, sell_b) = (get(values, "buy_a"), get(values, "sell_a"), get(values, "buy_b"), get(values, "sell_b"));
         let (shares_a, shares_b) = (get(values, "buy_shares_a"), get(values, "buy_shares_b"));
@@ -34,8 +35,11 @@ fn counted(records: &[Vec<i64>], zone: &Zone) -> Vec<i64> {
             }
         }
         hours.insert(zone.hour_of(get(values, "start") * 1_000_000));
+        if buy_a + sell_a + buy_b + sell_b - get(values, "maker_volume") > 3 {
+            taker += 1;
+        }
     }
-    vec![both, sold, pairs, low, hours.len() as i64]
+    vec![both, sold, pairs, low, hours.len() as i64, taker]
 }
 
 /// 榜单(/api/day 的 rows)里每个地址的 STYLE_FIELDS: 小写地址 -> 那几格。
@@ -102,10 +106,12 @@ fn style_counts_on_the_board_match_the_rounds() {
         assert_eq!(cells, &counted(&records[address], &shanghai()), "{address} 的那几格");
     }
     let mine = &board.iter().find(|(address, _)| address == ME).unwrap().1;
-    // 两边都做: 0 点两轮 + 12 点那一轮; 卖出过: 5 点、12 点; 两边都买: 0 点两轮, 其中一轮偏低; 有成交的钟点: 0、5、12、23 点
-    assert_eq!(mine, &vec![3, 2, 2, 1, 4]);
+    // 两边都做: 0 点两轮 + 12 点那一轮; 卖出过: 5 点、12 点; 两边都买: 0 点两轮, 其中一轮偏低; 有成交的钟点: 0、5、12、23 点;
+    // 有主动吃单的: 5 轮都有(12 点那一轮还有挂着的卖单被吃, 也照样算)
+    assert_eq!(mine, &vec![3, 2, 2, 1, 4, 5]);
     let other2 = &board.iter().find(|(address, _)| address == OTHER2).unwrap().1;
     assert_eq!(other2[st::SOLD_ROUNDS], 2, "OTHER2 在 0 点两轮挂单卖了 Down: {other2:?}");
+    assert_eq!(other2[st::TAKER_ROUNDS], 0, "OTHER2 全是挂单成交: {other2:?}");
     let fields = data["fields"].as_array().unwrap();
     assert_eq!(fields[fields.len() - STYLE_FIELDS.len()..], json!(STYLE_FIELDS).as_array().unwrap()[..], "这几格接在 last 后面");
     assert_eq!(fields[fields.len() - STYLE_FIELDS.len() - 1], json!("last"));
@@ -133,12 +139,38 @@ fn the_pair_edge_is_exact() {
     let below = values(&[("buy_a", 46_999_999), ("buy_shares_a", 100_000_000), ("buy_b", 50_000_000), ("buy_shares_b", 100_000_000)]);
     let one_side = values(&[("buy_a", 30_000_000), ("buy_shares_a", 100_000_000), ("sell_b", 1_000_000)]);
     let big = values(&[("buy_a", 4_000_000_000_000), ("buy_shares_a", 9_000_000_000_000), ("buy_b", 4_000_000_000_000), ("buy_shares_b", 9_000_000_000_000)]);
-    assert_eq!(run(std::slice::from_ref(&edge), &[3]), vec![1, 0, 1, 0, 1 << 3], "正好 0.97 不算偏低");
-    assert_eq!(run(&[below], &[3]), vec![1, 0, 1, 1, 1 << 3], "差一点点就算");
-    assert_eq!(run(std::slice::from_ref(&one_side), &[-5]), vec![1, 1, 0, 0, 1], "Up 买、Down 卖: 两边都有成交、卖出过, 不算两边都买; 钟点小于 0 的当 0 点");
-    assert_eq!(run(&[big], &[30]), vec![1, 0, 1, 1, 1 << 23], "几百万 USDT 的也不溢出(0.89); 钟点超过 23 的当 23 点");
-    assert_eq!(run(&[edge, one_side], &[7, 7]), vec![2, 1, 1, 0, 1 << 7], "同一个钟点两轮: 钟点只算一个");
+    // 这几轮都没有挂单成交: 都算有主动吃单(最后一格)
+    assert_eq!(run(std::slice::from_ref(&edge), &[3]), vec![1, 0, 1, 0, 1 << 3, 1], "正好 0.97 不算偏低");
+    assert_eq!(run(&[below], &[3]), vec![1, 0, 1, 1, 1 << 3, 1], "差一点点就算");
+    assert_eq!(run(std::slice::from_ref(&one_side), &[-5]), vec![1, 1, 0, 0, 1, 1], "Up 买、Down 卖: 两边都有成交、卖出过, 不算两边都买; 钟点小于 0 的当 0 点");
+    assert_eq!(run(&[big], &[30]), vec![1, 0, 1, 1, 1 << 23, 1], "几百万 USDT 的也不溢出(0.89); 钟点超过 23 的当 23 点");
+    assert_eq!(run(&[edge, one_side], &[7, 7]), vec![2, 1, 1, 0, 1 << 7, 2], "同一个钟点两轮: 钟点只算一个");
     assert_eq!(PAIR_LOW, (97, 100));
+}
+
+/// 有主动吃单的轮数一轮一轮地数: 成交额比挂单成交额多出 3 个百万分之一以内的(各项四舍五入差出来的)算没有,
+/// 多出 4 个就算有。轮数再多也不会把小的吃单放过去(以前按"轮数 × 3"放宽, 三轮里有一轮吃了 5 个就看不出来)。
+#[test]
+fn taker_rounds_are_counted_round_by_round() {
+    let values = |volume: i64, maker: i64| {
+        let mut all = vec![0; FIELDS.len()];
+        all[FIELDS.iter().position(|field| *field == "buy_a").unwrap()] = volume;
+        all[FIELDS.iter().position(|field| *field == "maker_volume").unwrap()] = maker;
+        all
+    };
+    let taker_rounds = |records: &[Vec<i64>]| {
+        let mut style = vec![0; STYLE_FIELDS.len()];
+        for record in records {
+            add_style(&mut style, record, 9);
+        }
+        style[st::TAKER_ROUNDS]
+    };
+    let maker_only = values(50_000_003, 50_000_000);
+    assert_eq!(taker_rounds(&[maker_only.clone(), maker_only.clone(), values(50_000_000, 50_000_001)]), 0, "只差四舍五入");
+    assert_eq!(taker_rounds(&[maker_only.clone(), maker_only.clone(), values(50_000_005, 50_000_000)]), 1, "一轮吃了 5 个百万分之一");
+    assert_eq!(taker_rounds(&[values(20_000_000, 0), values(30_000_000, 10_000_000), maker_only]), 2);
+    assert_eq!(STYLE_FIELDS[st::TAKER_ROUNDS], "taker_rounds");
+    assert_eq!(TAKER_SLACK, 3);
 }
 
 /// 夏令时结束那天(纽约 11 月 1 日有 25 个小时): 两次 1:30 都算 1 点, 有成交的钟点是 1 点和 3 点两个(开盘后 4 个小时是冬令时 3 点)。

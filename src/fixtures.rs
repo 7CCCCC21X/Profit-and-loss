@@ -311,6 +311,7 @@ impl FakeApi {
         }
         let bound = |key: &str| query.get(key).map(|value| value.parse::<i64>().expect("时间边界应该是毫秒"));
         let (after, before) = (bound("executedAfter"), bound("executedBefore"));
+        assert!(after.is_none_or(|after| after >= 0) && before.is_none_or(|before| before >= 0), "时间边界不该是负数: {after:?} {before:?}");
         let mut times: Vec<i64> = self.trades.get(&signer).cloned().unwrap_or_default();
         times.retain(|at| after.is_none_or(|after| *at > after) && before.is_none_or(|before| *at < before));
         times.sort_unstable_by(|a, b| b.cmp(a));

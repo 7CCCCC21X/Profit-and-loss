@@ -775,6 +775,7 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 .export-kpis .kpi { padding: 10px 12px; }
 .export-kpis .kpi .value { font-size: 20px; }
 .export-kpis .kpi .note { white-space: normal; } /* "全查完大约 3 小时 38 分钟"在手机上也要看全 */
+.kpi.account-tile .note { white-space: normal; } /* 首次交易: "不是注册日期"、没查到的原因和"再查一次"都要看得见、点得到 */
 .export-steps { margin: 4px 0 6px; padding-left: 20px; color: var(--text-2); font-size: 13px; }
 /* 手机上: 去重后的总数占一整行, 下面四个两两一排(不剩一个孤零零的) */
 @media (max-width: 560px) {

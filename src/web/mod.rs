@@ -35,8 +35,8 @@ pub mod watch;
 pub const APP_VERSION: &str = crate::version::NUMBER;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
-/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS)
-pub const DAY_VERSION: i64 = 2;
+/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS; 3: 加了 taker_rounds)
+pub const DAY_VERSION: i64 = 3;
 /// 一轮收盘后过这么多秒就去问结果(比命令行积极得多)。
 ///
 /// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到。收盘不到 [`RECENT_FOR`] 秒的轮次
@@ -113,7 +113,9 @@ pub const TOTALS_WAIT: f64 = 2.5;
 pub const ACCOUNT_FLOOR_MS: i64 = 1_704_067_200_000;
 /// 二分到第一笔成交落在这么长(毫秒)的一段里就停, 再把这一段里的成交要来定准
 pub const ACCOUNT_STEP_MS: i64 = 3_600_000;
-/// 最后那一段一次最多要多少笔: 不到这么多就是要全了, 最旧的那一笔就是第一笔
+/// 那一段一页装不下时, 接着二分到多细再要(毫秒): 一小时、一分钟、一秒、一毫秒
+pub const ACCOUNT_STEPS: [i64; 4] = [ACCOUNT_STEP_MS, 60_000, 1_000, 1];
+/// 那一段一次最多要多少笔: 不到这么多就是要全了, 最旧的那一笔就是第一笔
 pub const ACCOUNT_LAST_PAGE: usize = 50;
 /// 查过、一笔成交都没有的地址, 过多久(秒)可以再查
 pub const ACCOUNT_NONE_TTL: i64 = 86400;
@@ -134,9 +136,10 @@ pub const ROUND_FIELDS: [&str; 18] = [
 pub const HOUR_FIELDS: [&str; 7] = ["rounds", "volume", "fees", "accounts", "events", "up", "down"];
 
 /// 判断交易类型(页面的 PB.calc.style)要用的几项, 一个地址在一天里: 两边(Up、Down)都有成交的轮数、中途卖出过的轮数、
-/// 两边都买了的轮数、其中两边均价加起来不到 [`PAIR_LOW`] 的轮数(在锁利润)、有成交的钟点数(按看板的时区, 0 ~ 24)。
-/// 都只算已结算的轮次, 多天的可以直接相加(不同日子的钟点不会重复)。
-pub const STYLE_FIELDS: [&str; 5] = ["both_rounds", "sold_rounds", "pair_rounds", "pair_low", "active_hours"];
+/// 两边都买了的轮数、其中两边均价加起来不到 [`PAIR_LOW`] 的轮数(在锁利润)、有成交的钟点数(按看板的时区, 0 ~ 24)、
+/// 有主动吃单的轮数(这一轮的成交额比挂单成交额多出 [`TAKER_SLACK`] 以上)。
+/// 都只算已结算的轮次, 多天的可以直接相加(不同日子的钟点不会重复)。新加的放在最后, 页面按名字取。
+pub const STYLE_FIELDS: [&str; 6] = ["both_rounds", "sold_rounds", "pair_rounds", "pair_low", "active_hours", "taker_rounds"];
 
 /// [`STYLE_FIELDS`] 里各项的位置。
 pub mod st {
@@ -145,7 +148,12 @@ pub mod st {
     pub const PAIR_ROUNDS: usize = 2;
     pub const PAIR_LOW: usize = 3;
     pub const ACTIVE_HOURS: usize = 4;
+    pub const TAKER_ROUNDS: usize = 5;
 }
+
+/// 一轮里成交额比挂单成交额多出不超过这么多(百万分之一 USDT)的, 算没有主动吃单: 这一轮的几项各自四舍五入到
+/// 百万分之一, 差出来的最多几个; 一笔真的吃单少说也有几千个百万分之一。按轮算, 不会因为轮数多就把小的吃单放过去。
+pub const TAKER_SLACK: i64 = 3;
 
 /// 两边都买的一轮, 两边均价加起来不到 分子 / 分母(0.97)算"偏低": 不管开出哪边都稳赚一点, 是在锁利润(套利)。
 /// 页面上写的门槛(PB.calc.STYLE.pair)要和它一样(有测试盯着)。

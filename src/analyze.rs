@@ -260,6 +260,8 @@ pub struct Analysis {
     pub last_start: Option<i64>,
     /// 这些轮次里, 因为来源时间太旧没有用的帧数(见 `Replay::with_max_lag`)
     pub stale_frames: u64,
+    /// 已结算的轮次里, 接口没给吃单费率、回报按估的费率算的轮数
+    pub guessed_fees: u64,
     /// cells[检查点][价格档]
     pub cells: Vec<Vec<Cell>>,
     liquidity: Vec<LiquiditySamples>,
@@ -296,6 +298,7 @@ impl Analysis {
             first_start: None,
             last_start: None,
             stale_frames: 0,
+            guessed_fees: 0,
             cells,
             liquidity,
         }
@@ -320,6 +323,9 @@ impl Analysis {
         }
         if replay.round.result.is_some() {
             self.resolved += 1;
+            if !replay.round.fee_known {
+                self.guessed_fees += 1;
+            }
         }
         let scale = replay.scale();
         let length_s = replay.round.end - replay.round.start;
@@ -466,6 +472,7 @@ impl Analysis {
             "buckets": buckets,
             "maxStaleMs": self.spec.max_stale_ms,
             "staleFrames": self.stale_frames,
+            "guessedFees": self.guessed_fees,
             "calibration": calibration,
             "liquidity": liquidity,
         })
@@ -522,6 +529,7 @@ pub mod tests {
             title: String::new(),
             precision: 2,
             fee_bps: 200,
+            fee_known: true,
             status: "RESOLVED".into(),
             start_price: Some(56000.0),
             end_price: Some(56010.0),
@@ -774,6 +782,20 @@ pub mod tests {
         assert_eq!((row.samples, row.no_ask), (2, 0.5));
         assert_eq!(analysis.cells[0][0].n, 1, "只有 Down 一侧(卖一价 0.02)能买");
         assert_eq!(analysis.cells[0][9].n, 0);
+    }
+
+    #[test]
+    fn resolved_rounds_with_a_guessed_fee_are_counted() {
+        let mut analysis = Analysis::new(Spec::default());
+        let mut guessed = replay(START, Some(RoundResult::Up), 10, |_| (60, 62));
+        guessed.round.fee_known = false;
+        let mut open = replay(START + 300, None, 10, |_| (60, 62));
+        open.round.fee_known = false;
+        analysis.add(&guessed);
+        analysis.add(&open);
+        analysis.add(&replay(START + 600, Some(RoundResult::Down), 10, |_| (60, 62)));
+        assert_eq!((analysis.resolved, analysis.guessed_fees), (2, 1));
+        assert_eq!(analysis.to_json()["guessedFees"], 1);
     }
 
     #[test]

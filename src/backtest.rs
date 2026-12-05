@@ -476,6 +476,8 @@ pub struct Report {
     pub unfilled: u64,
     /// 因为还没结算而没法算的轮数
     pub unresolved: u64,
+    /// 有多少笔交易所在的那一轮接口没给费率、手续费是按估的费率算的
+    pub guessed_fees: u64,
     /// 每一笔交易。只要汇总的报告(`Report::summary_only`)不留, 这里是空的
     pub trades: Vec<Trade>,
     tally: Tally,
@@ -588,7 +590,7 @@ pub fn metrics_of(trades: &[Trade]) -> Metrics {
 
 impl Report {
     pub fn new(strategy: Strategy) -> Report {
-        Report { strategy, rounds: 0, no_signal: 0, unfilled: 0, unresolved: 0, trades: Vec::new(), tally: Tally::default(), keep_trades: true }
+        Report { strategy, rounds: 0, no_signal: 0, unfilled: 0, unresolved: 0, guessed_fees: 0, trades: Vec::new(), tally: Tally::default(), keep_trades: true }
     }
 
     /// 只要汇总数字、不留每一笔交易的报告(批量比较时用)。
@@ -608,6 +610,9 @@ impl Report {
             RoundRun::Unfilled => self.unfilled += 1,
             RoundRun::Unresolved => self.unresolved += 1,
             RoundRun::Trade(trade) => {
+                if !replay.round.fee_known {
+                    self.guessed_fees += 1;
+                }
                 self.tally.add(&trade);
                 if self.keep_trades {
                     self.trades.push(trade);
@@ -628,6 +633,7 @@ impl Report {
             "noSignal": self.no_signal,
             "unfilled": self.unfilled,
             "unresolved": self.unresolved,
+            "guessedFees": self.guessed_fees,
             "entries": metrics.entries,
             "wins": metrics.wins,
             "winRate": metrics.win_rate(),
@@ -1174,6 +1180,22 @@ mod tests {
         let lowest: f64 = full.trades[..4].iter().map(|trade| trade.pnl).sum();
         assert!(lowest < -100.0 && (metrics.max_drawdown + lowest).abs() < 1e-9);
         assert!((metrics.best - full.trades[1].pnl).abs() < 1e-12 && (metrics.worst + 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trades_priced_with_a_guessed_fee_are_counted() {
+        let mut report = Report::new(Strategy::default());
+        let known = replay(START, Some(RoundResult::Up), 1000, |_| (70, 72));
+        let mut guessed = replay(START + 300, Some(RoundResult::Up), 1000, |_| (70, 72));
+        guessed.round.fee_known = false;
+        // 没结算的一轮没有交易, 费率是不是估的都不影响结果
+        let mut open = replay(START + 600, None, 1000, |_| (70, 72));
+        open.round.fee_known = false;
+        for round in [&known, &guessed, &open] {
+            report.add(round, STALE);
+        }
+        assert_eq!((report.entries(), report.unresolved, report.guessed_fees), (2, 1, 1));
+        assert_eq!(report.summary_json()["guessedFees"], 1);
     }
 
     #[test]

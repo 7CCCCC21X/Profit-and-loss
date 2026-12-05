@@ -165,7 +165,8 @@
     card.appendChild(h('div', { class: 'card-body' },
       ui.legend([{ cls: 'bg-gain', label: '买了划算(颜色越深越明显)' }, { cls: 'bg-loss', label: '买了吃亏' }]),
       h('p', { class: 'note' }, '次数少于 5 的格子数字是灰的: 样本太少, 别当真。' +
-        (analysis.resolved < 200 ? '目前一共只有 ' + analysis.resolved + ' 轮已结算的数据, 整张表的波动都还很大, 多录几天再下结论。' : '') + staleNote(analysis.staleFrames))));
+        (analysis.resolved < 200 ? '目前一共只有 ' + analysis.resolved + ' 轮已结算的数据, 整张表的波动都还很大, 多录几天再下结论。' : '') + staleNote(analysis.staleFrames) +
+        (analysis.guessedFees > 0 ? '有 ' + fmt.int(analysis.guessedFees) + ' 轮接口没给吃单费率, "每 1 USDT 赚多少"里这些轮的手续费按最近一次知道的费率(一次都没有就按 2%)估的。' : ''))));
     return card;
   }
 
@@ -229,7 +230,8 @@
     csv.addEventListener('click', function () { exportGrid(owner); });
     box.appendChild(h('div', { class: 'toolbar card-body grid-head' }, h('span', { class: 'note' }, '比较了 ' + data.combinations + ' 组参数, ' + data.qualified + ' 组' +
       (entries > 1 ? '成交不少于 ' + entries + ' 次' : '有成交') + ', 按' + (params.sort === 'roi' ? '收益率' : '盈亏') + '从高到低显示前 ' + data.results.length + ' 组(共 ' + data.rounds + ' 轮数据)。' +
-      staleNote(data.staleFrames)), h('span', { class: 'spacer' }), data.results.length ? csv : null));
+      staleNote(data.staleFrames) + (data.results.some(function (row) { return row.guessedFees > 0; }) ?
+        '有的组合里有交易所在的那一轮接口没给吃单费率, 手续费按最近一次知道的费率(一次都没有就按 2%)估的。' : '')), h('span', { class: 'spacer' }), data.results.length ? csv : null));
     box.appendChild(ui.table({
       rows: data.results,
       columns: [
@@ -292,6 +294,10 @@
   function staleNote(frames) {
     return frames > 0 ? '有 ' + fmt.int(frames) + ' 帧订单簿在交易所那边的更新时间比录到它的时间早了 10 秒以上(接口给的可能是旧盘口), 已经当作没录到。' : '';
   }
+  // 有的交易所在的那一轮接口没给吃单费率: 手续费按这个系列最近一次知道的费率(一次都没有就按 2%)算的, 说一声
+  function guessedFeeNote(count) {
+    return count > 0 ? '有 ' + fmt.int(count) + ' 笔交易所在的那一轮接口没给吃单费率, 手续费按最近一次知道的费率(一次都没有就按 2%)估的。' : '';
+  }
   function singleResult(data) {
     var box = h('div');
     box.appendChild(h('p', { class: 'note card-body' }, data.strategy.text));
@@ -309,7 +315,7 @@
       ui.kpi('前半段盈亏', signed(data.firstHalf), '后半段 ' + signed(data.secondHalf),
         { tone: ui.tone(data.firstHalf), title: '把交易按时间先后对半分, 两段各自的盈亏。只有一段赚钱的策略, 多半靠的是运气' }))));
     box.appendChild(h('p', { class: 'note card-body' }, data.rounds + ' 轮有录制: ' + data.noSignal + ' 轮没出现信号, ' + data.unfilled + ' 轮有信号但没成交, ' + data.unresolved + ' 轮还没结算。' +
-      (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '') + staleNote(data.staleFrames)));
+      (data.entries < 30 ? '只有 ' + data.entries + ' 笔交易, 结果很可能只是运气, 多录几天再看。' : '') + staleNote(data.staleFrames) + guessedFeeNote(data.guessedFees)));
 
     var total = 0, points = data.trades.map(function (trade, index) { total += trade.pnl; return [index + 1, total]; });
     box.appendChild(h('div', { class: 'card-body' }, h('h3', { class: 'sub-title' }, '累计盈亏(USDT)'), PB.charts.line(h('div'), {
@@ -763,14 +769,26 @@
     var items = [], total = stats.rounds, decided = stats.up + stats.down;
     function item(label, text) { items.push(h('li', null, h('b', null, label), text)); }
     var upRate = decided ? stats.up / decided : null;
+    // 涨跌各几成只说方向: 一半对一半不等于押一边一定不赚 —— 赚不赚还要看买的价格和手续费(见下面"常见打法")
     item('涨跌', 'Up 赢了 ' + fmt.pct(stats.up / total, 1) + '、Down 赢了 ' + fmt.pct(stats.down / total, 1) + (stats.ties ? '(平局 ' + stats.ties + ' 轮)' : '') + '。' +
-      (offHalf(upRate, decided) ? '偏 ' + (upRate > 0.5 ? 'Up' : 'Down') + ', 按这么多轮算不太像运气。' : '和一半差不多: 光押一边没有优势。'));
-    var points = [0, 2, 6, 9, 10].filter(function (bucket) { return stats.lead[bucket] && stats.lead[bucket].n >= 20; });
-    if (points.length) {
-      item('多早能看出结果', '那一段领先的一边最后赢的比例: ' + points.map(function (bucket) {
+      (offHalf(upRate, decided) ? '偏 ' + (upRate > 0.5 ? 'Up' : 'Down') + ', 按这么多轮算不太像运气。'
+        : '和一半差不多: 单看结果哪边都不占便宜; 押一边赚不赚, 还要看买的价格和手续费(见下面的打法)。'));
+    // 多早能看出结果: 只拿样本够(20 轮以上)的段; 每段写上准的比例、轮数和领先一边的均价。两段以上才说趋势, 按第一段和最后一段的实际数说
+    var buckets = [0, 2, 6, 9, 10].filter(function (bucket) { return stats.lead[bucket] && stats.lead[bucket].n >= 20; });
+    if (buckets.length) {
+      var points = buckets.map(function (bucket) { return stats.lead[bucket]; }), trend = calc.leadTrend(points);
+      var text = '那一段领先的一边最后赢的比例: ' + buckets.map(function (bucket) {
         var slot = stats.lead[bucket];
-        return bucketName(bucket, interval) + ' ' + fmt.pct(slot.wins / slot.n, 0);
-      }).join(' → ') + '。越往后越准, 但价格也越贵。');
+        return bucketName(bucket, interval) + ' ' + fmt.pct(slot.wins / slot.n, 0) + '(' + fmt.int(slot.n) + ' 轮, 均价 ' + fmt.price(slot.price / slot.n, 2) + ')';
+      }).join(' → ') + '。';
+      if (trend.rate == null) text += '只有这一段的样本够(20 轮以上), 看不出越往后会怎样。';
+      else {
+        text += '从' + bucketName(buckets[0], interval) + '到' + bucketName(buckets[buckets.length - 1], interval) + ': 准的比例' +
+          { up: '越来越高', down: '反而越来越低', flat: '差不多' }[trend.rate] + ', 领先一边的价格' + { up: '越来越贵', down: '反而越来越便宜', flat: '差不多' }[trend.price] + '。';
+      }
+      var thin = buckets.filter(function (bucket) { return stats.lead[bucket].n < decided; }).length;
+      if (thin) text += '(分出胜负的有 ' + fmt.int(decided) + ' 轮, 有的段只有一部分轮次有成交, 括号里是各段实际的轮数)';
+      item('多早能看出结果', text);
     }
     var three = stats.streaks[2], odd = stats.streaks.filter(function (cell) { return cell.n >= 30 && offHalf(cell.same / cell.n, cell.n); });
     if (three && three.n) {
@@ -820,7 +838,8 @@
     return ui.card('常见打法的成绩', '每轮最多进一次, 吃单买、扣手续费、拿到结算', table,
       h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 盘中、收盘前的先看上一段(' + spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
         ' 不拿还没发生的价格挑边(赢的时候多半比真去买的价格贵一点, 所以偏保守)。吃单手续费按 ' + fmt.pct(calc.TAKER_FEE, 0) + ' × min(价格, 1 − 价格) 扣。' +
-        '只是按成交均价粗算; 想按当时真实的盘口回测, 用下面"订单簿"里的回测。'));
+        '这里只是按成交均价粗算: 样本是所选日期里有结果、那一段有成交的轮次, 不管当时盘口有没有那么多量; 下面"订单簿"里的回测按录到的' +
+        '真实盘口逐档吃单、按每轮记的费率, 只算录过盘口的轮次 —— 两边的样本、成交价、费用都不一样, 总收益不能直接拿来比。'));
   }
 
   // 多早能看出结果: 每一段领先的一边最后赢了多少

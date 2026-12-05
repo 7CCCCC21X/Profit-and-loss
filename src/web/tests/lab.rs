@@ -102,7 +102,7 @@ fn write_book(common: &Common, rounds: &[(i64, RoundResult, u16, u16)]) {
             market_id: market,
             title: "测试轮".into(),
             precision: 2,
-            fee_bps: 200,
+            fee_bps: Some(200),
             status: "RESOLVED".into(),
             trading_status: "CLOSED".into(),
             start_price: Some(56000.0),

@@ -107,6 +107,12 @@ const SCHEMA: &str = "
         first_trade INTEGER,
         fetched_at INTEGER NOT NULL
     );
+    -- accounts 里哪些第一笔成交是一直找到底(最早那一段一页装不下就接着往前找)查到的, 记着当时查到的时间。
+    -- 单独一张表: 旧版本往 accounts 里写的时候不写列名, 加不了列
+    CREATE TABLE IF NOT EXISTS first_trade_exact (
+        address TEXT PRIMARY KEY,
+        first_trade INTEGER NOT NULL
+    );
 ";
 
 fn db_error(err: rusqlite::Error) -> Error {
@@ -284,6 +290,17 @@ pub type PairRows = IndexMap<i64, (bool, Stats, Option<String>)>;
 
 /// 一轮要再核对: (开始时间, 什么时候核对, 拉的时候最新那笔成交, 出错后又试了几次)。
 pub type RoundCheck = (i64, f64, Option<String>, u32);
+
+/// 缓存里一个地址的第一笔成交。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FirstTrade {
+    /// 第一笔成交的时间(Unix 毫秒); 查过但一笔成交都没有的是 None
+    pub first: Option<i64>,
+    /// 什么时候查的(Unix 秒)
+    pub checked: i64,
+    /// 是一直找到底查到的。以前的版本在最早那一小时里成交很多(一页装不下)时, 报的可能比真正的第一笔晚(不到一小时)
+    pub exact: bool,
+}
 
 /// 清理一批过期缓存的结果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -859,22 +876,44 @@ impl Cache {
     }
 
     // -- 账号: 在 Predict 上的第一笔成交(网页看板用) --------------------------- //
-    /// 某个地址查到的第一笔成交: (第一笔成交的时间(Unix 毫秒; 查过但一笔成交都没有的是 None), 查的时间(Unix 秒)); 没查过返回 None。
-    pub fn get_first_trade(&self, address: &str) -> Res<Option<(Option<i64>, i64)>> {
+    /// 某个地址查到的第一笔成交; 没查过返回 None。
+    pub fn get_first_trade(&self, address: &str) -> Res<Option<FirstTrade>> {
         self.db()
-            .query_row("SELECT first_trade, fetched_at FROM accounts WHERE address = ?", [address.to_lowercase()], |row| {
-                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?))
-            })
+            .query_row(
+                "SELECT a.first_trade, a.fetched_at, e.first_trade FROM accounts a
+                 LEFT JOIN first_trade_exact e ON e.address = a.address WHERE a.address = ?",
+                [address.to_lowercase()],
+                |row| {
+                    let first: Option<i64> = row.get(0)?;
+                    let exact: Option<i64> = row.get(2)?;
+                    Ok(FirstTrade { first, checked: row.get(1)?, exact: first.is_some() && first == exact })
+                },
+            )
             .optional()
             .map_err(db_error)
     }
 
-    /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。
+    /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。存的都是一直找到底查到的。
     pub fn save_first_trade(&self, address: &str, first: Option<i64>, now: f64) -> Res<()> {
-        self.db()
-            .execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![address.to_lowercase(), first, now as i64])
-            .map_err(db_error)?;
-        Ok(())
+        let key = address.to_lowercase();
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        batch.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).map_err(db_error)?;
+        match first {
+            Some(first) => batch.execute("INSERT OR REPLACE INTO first_trade_exact VALUES (?, ?)", params![key, first]),
+            None => batch.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]),
+        }
+        .map_err(db_error)?;
+        batch.commit().map_err(db_error)
+    }
+
+    /// 装作是以前的版本存的第一笔成交(没有"找到底"的记号), 测试用。
+    #[cfg(test)]
+    pub fn save_old_first_trade(&self, address: &str, first: i64, now: f64) {
+        let key = address.to_lowercase();
+        let db = self.db();
+        db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).unwrap();
+        db.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]).unwrap();
     }
 
     // -- 退出登录时作废的登录凭证(网页看板用) --------------------------------- //

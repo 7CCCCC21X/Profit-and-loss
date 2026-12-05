@@ -423,6 +423,7 @@ fn round_json(round: &StoredRound, tz: &TimeZone) -> serde_json::Value {
         "title": round.title,
         "precision": round.precision,
         "feeBps": round.fee_bps,
+        "feeKnown": round.fee_known,
         "status": round.status,
         "startPrice": round.start_price,
         "endPrice": round.end_price,

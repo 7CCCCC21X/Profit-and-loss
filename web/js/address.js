@@ -151,7 +151,7 @@
   function makerKpi(row) {
     var R = PB.R, volume = calc.volume(row), taker = calc.takerVolume(row), maker = volume - taker;
     var share = volume ? maker / volume : null;
-    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.pct(share, 0) + ' / ' + fmt.pct(1 - share, 0),
+    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.part(share, 0) + ' / ' + fmt.part(1 - share, 0),
       (taker ? '主动吃单 ' + fmt.compact(taker) : '一笔主动吃单都没有') + ' · 手续费 ' + fmt.compact(row[R.fees]) + ' · 返佣 ' + fmt.compact(row[R.rebates]),
       { title: '挂单: 挂着的单被别人吃到的成交(拿返佣); 主动吃单: 主动去吃别人挂的单(主动买、主动卖, 付手续费)。挂单 ' + fmt.usd(maker) + ' USDT · 主动吃单 ' + fmt.usd(taker) + ' USDT' });
   }
@@ -492,47 +492,74 @@
   // 首次交易: Predict 的接口不给注册日期, 用它在 Predict 上(所有市场)的第一笔成交当"注册了多久"的近似;
   // 看板服务没查过的当场去查(十几个很小的请求, 一般几秒), 查到的存着。正在查、同时查的太多时, 过一两秒再问
   var ACCOUNT_AGAIN = { pending: 2000, busy: 4000 };
+  // 正在查 / 太忙时最多再问几次(一分多钟): 还没好就不转圈了, 说明一下, 让人自己点"再查一次"
+  var ACCOUNT_TRIES = 30;
   var ACCOUNT_NOTES = {
     none: 'Predict 上查不到它的成交',
     offline: '离线运行(只读缓存), 查不了',
     snapshot: '离线快照里查不了, 请在看板里看'
   };
+  // 手机上没有鼠标停留的提示: 这句直接写在格子里
+  var ACCOUNT_BASIS = '按第一笔成交算, 不是注册日期';
   function accountTile(address) {
     var value = h('div', { class: 'value' }, '…'), note = h('div', { class: 'note' }, '正在查它在 Predict 上的第一笔成交…');
-    var tile = h('div', { class: 'kpi', title: 'Predict 的接口不给注册日期, 这里是它在 Predict 上(所有市场)的第一笔成交' },
+    var tile = h('div', { class: 'kpi account-tile', title: 'Predict 的接口不给注册日期, 这里是它在 Predict 上(所有市场)的第一笔成交' },
       h('div', { class: 'label' }, '首次交易'), value, note);
-    var tries = 0;
+    var tries = 0, ticking = null;
+    function stopTicking() { if (ticking) { window.clearInterval(ticking); ticking = null; } }
+    // "再查一次": 看板服务说了还要等几秒的, 倒数完了才能点
+    function againButton(wait) {
+      var again = h('button', { type: 'button', class: 'link account-again' }, '再查一次');
+      again.addEventListener('click', function () { tries = 0; show({ state: 'pending' }); ask(); });
+      var left = Math.ceil(+wait || 0);
+      function tick() {
+        if (!again.isConnected && ticking) { stopTicking(); return; }
+        again.disabled = left > 0;
+        again.textContent = left > 0 ? left + ' 秒后可以再查' : '再查一次';
+        if (left <= 0) stopTicking();
+        left--;
+      }
+      if (left > 0) { tick(); ticking = window.setInterval(tick, 1000); }
+      return again;
+    }
     function show(answer) {
       var kind = (answer && answer.state) || 'failed';
+      stopTicking();
       PB.clear(value);
       PB.clear(note);
+      note.removeAttribute('title');
       if (kind === 'done') {
         var date = calc.localDate(answer.firstTrade), age = calc.daysBetween(date, PB.today());
         value.appendChild(document.createTextNode(date));
-        note.appendChild(document.createTextNode(age > 0 ? '距今 ' + fmt.int(age) + ' 天' + (age >= 60 ? '(约 ' + fmt.num(age / 30.44, 1) + ' 个月)' : '') : '今天刚开始交易'));
+        note.appendChild(document.createTextNode((age > 0 ? '距今 ' + fmt.int(age) + ' 天' + (age >= 60 ? '(约 ' + fmt.num(age / 30.44, 1) + ' 个月)' : '') : '今天刚开始交易') +
+          ' · ' + ACCOUNT_BASIS + (answer.rough ? ' · 以前查的, 可能晚了不到 1 小时, 下次打开会核实' : '')));
         tile.title = '它在 Predict 上(所有市场)的第一笔成交: ' + date + ' ' + fmt.clock(answer.firstTrade, PB.meta.utcOffset) + '(' + PB.meta.timezone +
           ')。Predict 的接口不给注册日期, 拿第一笔成交当"注册了多久"的近似';
+      } else if (kind === 'slow') {
+        value.appendChild(document.createTextNode('没查完'));
+        note.appendChild(againButton(0));
+        note.appendChild(document.createTextNode(' · 等了一分多钟还没查完(看板服务那边可能同时在查很多地址, 或者接口慢)'));
       } else if (ACCOUNT_AGAIN[kind]) {
         value.appendChild(document.createTextNode('…'));
         note.appendChild(document.createTextNode(kind === 'busy' ? '同时在查的地址多, 稍等…' : '正在查它在 Predict 上的第一笔成交…'));
       } else if (ACCOUNT_NOTES[kind]) {
         value.appendChild(document.createTextNode('–'));
-        note.appendChild(document.createTextNode(ACCOUNT_NOTES[kind]));
+        note.appendChild(document.createTextNode(ACCOUNT_NOTES[kind] + (kind === 'none' ? '(一天以后会再查)' : '')));
       } else {
-        var again = h('button', { type: 'button', class: 'link' }, '再查一次');
-        again.addEventListener('click', function () { tries = 0; show({ state: 'pending' }); ask(); });
+        var reason = (answer && answer.error) || '查询失败';
         value.appendChild(document.createTextNode('没查到'));
-        note.appendChild(again);
-        note.appendChild(document.createTextNode(' · ' + ((answer && answer.error) || '查询失败')));
-        note.title = (answer && answer.error) || '';
+        note.appendChild(againButton(answer && answer.retry));
+        note.appendChild(document.createTextNode(' · ' + reason));
+        note.title = reason;
       }
     }
     function ask() {
       PB.data.account(address).then(function (answer) {
         if (!tile.isConnected) return;     // 已经换到别的页面了
-        show(answer);
         var wait = answer && ACCOUNT_AGAIN[answer.state];
-        if (wait && ++tries <= 30) window.setTimeout(ask, wait);
+        if (wait && ++tries > ACCOUNT_TRIES) { show({ state: 'slow' }); return; }
+        show(answer);
+        if (wait) window.setTimeout(ask, wait);
       }, function (error) {
         if (tile.isConnected) show({ state: 'failed', error: error.message || String(error) });
       });
@@ -702,7 +729,9 @@
   // 离门槛很近的那条检查, 说成"挂单占比 57%, 门槛 60%"
   var EDGES = {
     pre: function (m, S) { return '开盘前的买入 ' + fmt.pct(m.early) + ', 门槛 ' + pct0(S.pre); },
-    pure: function (m) { return '主动吃单 ' + fmt.usd(m.taker) + ' USDT(' + fmt.pct(m.takerShare) + '), 盘前预挂要一笔都没有'; },
+    pure: function (m) {
+      return '主动吃单 ' + fmt.usd(m.taker) + ' USDT(' + fmt.part(m.takerShare) + (m.takerRounds != null ? ', ' + fmt.int(m.takerRounds) + ' 轮里有' : '') + '), 盘前预挂要一笔都没有';
+    },
     maker: function (m, S) { return '挂单占比 ' + fmt.pct(m.maker) + ', 门槛 ' + pct0(S.maker); },
     both: function (m, S) { return '两边都有成交的轮次 ' + fmt.pct(m.both) + ', 门槛 ' + pct0(S.both); },
     late: function (m, S) { return '最后两段的买入 ' + fmt.pct(m.late) + ', 门槛 ' + pct0(S.late); },
@@ -721,7 +750,7 @@
     return [
       { keys: ['pre', 'pure'], all: true, label: '开盘前的买入 · 主动吃单', value: fmt.pct(m.early) + ' · ' + (m.taker ? fmt.usd(m.taker) + ' USDT' : '没有'),
         rule: '开盘前 ≥ ' + pct0(S.pre) + ', 而且一笔主动吃单都没有, 算盘前预挂(只挂单、只接开盘前的单)' },
-      { keys: ['maker'], label: '挂单 · 主动吃单', value: fmt.pct(m.maker) + ' · ' + fmt.pct(m.takerShare), rule: '挂单 ≥ ' + pct0(S.maker) + ' 算挂单为主' },
+      { keys: ['maker'], label: '挂单 · 主动吃单', value: fmt.part(m.maker) + ' · ' + fmt.part(m.takerShare), rule: '挂单 ≥ ' + pct0(S.maker) + ' 算挂单为主' },
       { keys: ['both'], label: '两边都有成交的轮次', value: fmt.pct(m.both), rule: '≥ ' + pct0(S.both) + ' 算两边都做' },
       { keys: ['late', 'high'], all: true, label: '最后两段的买入 · 均买价', value: fmt.pct(m.late) + ' · ' + fmt.price(m.avg),
         rule: '≥ ' + pct0(S.late) + ', 而且均价 ≥ ' + fmt.price(S.high, 2) + ', 算尾盘扫货' },

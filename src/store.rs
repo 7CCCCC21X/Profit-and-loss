@@ -49,6 +49,8 @@ pub struct StoredRound {
     pub title: String,
     pub precision: u8,
     pub fee_bps: u32,
+    /// 费率是接口给的(true), 还是接口没给、按这个系列最近一次知道的费率(没有就按 200)估的(false)
+    pub fee_known: bool,
     pub status: String,
     pub start_price: Option<f64>,
     pub end_price: Option<f64>,
@@ -121,7 +123,10 @@ pub struct Store {
 }
 
 const ROUND_COLUMNS: &str = "series, start, end, market_id, title, precision, fee_bps, status, \
-                             start_price, end_price, result, frames, first_ms, last_ms, gap_ms";
+                             start_price, end_price, result, frames, first_ms, last_ms, gap_ms, fee_known";
+
+/// 接口没给费率、这个系列以前也一次都不知道时, 按这个估(平台现在的吃单费率)
+pub const FALLBACK_FEE_BPS: u32 = 200;
 
 fn round_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRound> {
     Ok(StoredRound {
@@ -140,6 +145,8 @@ fn round_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRound> {
         first_ms: row.get(12)?,
         last_ms: row.get(13)?,
         gap_ms: row.get(14)?,
+        // 以前的版本没有这一列(NULL): 那时存的都当作接口给的
+        fee_known: row.get::<_, Option<i64>>(15)?.is_none_or(|known| known != 0),
     })
 }
 
@@ -249,24 +256,47 @@ impl Store {
             }
             Some(_) => {}
         }
+        store.add_fee_known()?;
         Ok(store)
+    }
+
+    /// 费率是不是接口给的: 后来加的一列。可以是空的, 旧版本照样读写这张表(它们都写明了列名), 所以不用改格式版本号。
+    /// 录制和看板可能同时打开同一个文件: 另一个刚加上了, 这边加的时候报"已经有这一列", 再看一眼有了就行。
+    fn add_fee_known(&self) -> Result<()> {
+        let has = |db: &Connection| -> rusqlite::Result<bool> {
+            db.prepare("SELECT 1 FROM pragma_table_info('rounds') WHERE name = 'fee_known'")?.exists([])
+        };
+        if has(&self.db)? {
+            return Ok(());
+        }
+        match self.db.execute_batch("ALTER TABLE rounds ADD COLUMN fee_known INTEGER") {
+            Ok(()) => Ok(()),
+            Err(_) if has(&self.db)? => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 记下(或更新)一轮的信息。已经有的结算结果、价格不会被空值盖掉。
+    /// 记下(或更新)一轮的信息。已经有的结算结果、价格不会被空值盖掉; 接口这次没给费率的, 也不盖掉以前知道的费率
+    /// (新的一轮先按这个系列最近一次知道的费率记着, 标上"估的", 以后接口给了再换)。
     pub fn save_round(&self, series: &str, info: &RoundInfo) -> Result<()> {
+        let (fee, known) = match info.fee_bps {
+            Some(fee) => (fee.min(10_000), true),
+            None => (self.last_known_fee(series)?.unwrap_or(FALLBACK_FEE_BPS), false),
+        };
         self.db.execute(
-            "INSERT INTO rounds (series, start, end, market_id, title, precision, fee_bps, status, start_price, end_price, result)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO rounds (series, start, end, market_id, title, precision, fee_bps, status, start_price, end_price, result, fee_known)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (series, start) DO UPDATE SET
                  end = excluded.end,
                  market_id = excluded.market_id,
                  title = excluded.title,
                  precision = excluded.precision,
-                 fee_bps = excluded.fee_bps,
+                 fee_bps = CASE WHEN excluded.fee_known = 1 THEN excluded.fee_bps ELSE fee_bps END,
+                 fee_known = CASE WHEN excluded.fee_known = 1 THEN 1 ELSE fee_known END,
                  status = excluded.status,
                  start_price = COALESCE(excluded.start_price, start_price),
                  end_price = COALESCE(excluded.end_price, end_price),
@@ -278,14 +308,28 @@ impl Store {
                 info.market_id,
                 info.title,
                 info.precision as i64,
-                info.fee_bps as i64,
+                fee as i64,
                 info.status,
                 info.start_price,
                 info.end_price,
                 info.result.map(RoundResult::code),
+                i64::from(known),
             ],
         )?;
         Ok(())
+    }
+
+    /// 这个系列最近一轮接口给过的费率。
+    fn last_known_fee(&self, series: &str) -> Result<Option<u32>> {
+        let fee: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT fee_bps FROM rounds WHERE series = ?1 AND (fee_known IS NULL OR fee_known != 0) ORDER BY start DESC LIMIT 1",
+                [series],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(fee.map(|fee| fee.clamp(0, 10_000) as u32))
     }
 
     /// 存一帧。同一个市场的 recv_ms 必须递增。返回 false 表示没有存: 空间不够, 正停着(见 [`Store::hold_frames`])。
@@ -582,7 +626,7 @@ pub mod tests {
             market_id,
             title: "测试轮".into(),
             precision: 2,
-            fee_bps: 200,
+            fee_bps: Some(200),
             status: "REGISTERED".into(),
             trading_status: "OPEN".into(),
             start_price: None,
@@ -630,6 +674,74 @@ pub mod tests {
         let pending = store.unresolved("btc-updown-5m", 0, 1_796_287_500).unwrap();
         assert_eq!(pending.iter().map(|round| round.market_id).collect::<Vec<_>>(), vec![12]);
         assert!(store.unresolved("btc-updown-5m", 0, 1_796_287_499).unwrap().is_empty(), "还没收盘的不算");
+    }
+
+    #[test]
+    fn a_missing_fee_does_not_wipe_out_the_known_one() {
+        let dir = TempDir::new("fees");
+        let store = Store::open(&dir.db()).unwrap();
+        let series = "btc-updown-5m";
+        let fee = |series: &str, start: i64| {
+            let round = store.round(series, start).unwrap().unwrap();
+            (round.fee_bps, round.fee_known)
+        };
+        let unknown = |start: i64, market_id: i64| RoundInfo { fee_bps: None, ..info(start, market_id) };
+        // 这个系列一次都不知道: 按 2% 估, 标着估的
+        store.save_round(series, &unknown(1_796_286_000, 10)).unwrap();
+        assert_eq!(fee(series, 1_796_286_000), (FALLBACK_FEE_BPS, false));
+        // 接口给了就换成给的; 后来哪次又没给, 不盖掉
+        store.save_round(series, &RoundInfo { fee_bps: Some(150), ..info(1_796_286_000, 10) }).unwrap();
+        assert_eq!(fee(series, 1_796_286_000), (150, true));
+        store.save_round(series, &unknown(1_796_286_000, 10)).unwrap();
+        assert_eq!(fee(series, 1_796_286_000), (150, true));
+        // 新的一轮没给: 按这个系列最近一次知道的估
+        store.save_round(series, &unknown(1_796_286_300, 11)).unwrap();
+        assert_eq!(fee(series, 1_796_286_300), (150, false));
+        // 估的不算"知道的": 就算它更新、数也不一样, 下一轮还是按 150 估
+        store.db.execute("UPDATE rounds SET fee_bps = 999 WHERE start = 1796286300", []).unwrap();
+        store.save_round(series, &unknown(1_796_286_600, 12)).unwrap();
+        assert_eq!(fee(series, 1_796_286_600), (150, false));
+        // 明确给了 0 就是 0, 以后估的也按 0
+        store.save_round(series, &RoundInfo { fee_bps: Some(0), ..info(1_796_286_900, 13) }).unwrap();
+        assert_eq!(fee(series, 1_796_286_900), (0, true));
+        store.save_round(series, &unknown(1_796_287_200, 14)).unwrap();
+        assert_eq!(fee(series, 1_796_287_200), (0, false));
+        // 别的系列各算各的
+        store.save_round("eth-updown-5m", &unknown(1_796_287_200, 15)).unwrap();
+        assert_eq!(fee("eth-updown-5m", 1_796_287_200), (FALLBACK_FEE_BPS, false));
+        // 旧版本写的行这一列是空的: 当作接口给的
+        store.db.execute("UPDATE rounds SET fee_known = NULL WHERE start = 1796286900", []).unwrap();
+        assert_eq!(fee(series, 1_796_286_900), (0, true));
+    }
+
+    #[test]
+    fn a_file_from_before_the_fee_column_opens_and_keeps_its_rounds() {
+        let dir = TempDir::new("old-rounds");
+        std::fs::create_dir_all(dir.db().parent().unwrap()).unwrap();
+        {
+            // 以前版本建的表: 没有 fee_known 这一列
+            let db = Connection::open(dir.db()).unwrap();
+            db.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE rounds (series TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, market_id INTEGER NOT NULL,
+                     title TEXT, precision INTEGER NOT NULL, fee_bps INTEGER NOT NULL, status TEXT, start_price REAL, end_price REAL,
+                     result TEXT, frames INTEGER, first_ms INTEGER, last_ms INTEGER, gap_ms INTEGER, PRIMARY KEY (series, start));
+                 INSERT INTO rounds (series, start, end, market_id, precision, fee_bps) VALUES ('btc-updown-5m', 1796286900, 1796287200, 11, 2, 180);",
+            )
+            .unwrap();
+            db.execute("INSERT INTO meta (key, value) VALUES ('schema', ?1)", [SCHEMA_VERSION.to_string()]).unwrap();
+        }
+        let store = Store::open(&dir.db()).unwrap();
+        let old = store.round("btc-updown-5m", 1_796_286_900).unwrap().unwrap();
+        assert_eq!((old.fee_bps, old.fee_known), (180, true));
+        assert_eq!(store.meta("schema").unwrap(), Some(SCHEMA_VERSION.to_string()), "格式版本号不变, 旧版本还能打开");
+        store.save_round("btc-updown-5m", &RoundInfo { fee_bps: None, ..info(1_796_287_200, 12) }).unwrap();
+        assert_eq!(store.round("btc-updown-5m", 1_796_287_200).unwrap().map(|round| (round.fee_bps, round.fee_known)), Some((180, false)));
+        drop(store);
+        // 再打开(列已经有了)、别的连接已经加上了这一列, 都照常
+        let again = Store::open(&dir.db()).unwrap();
+        assert!(again.round("btc-updown-5m", 1_796_286_900).unwrap().is_some());
+        again.add_fee_known().unwrap();
     }
 
     #[test]

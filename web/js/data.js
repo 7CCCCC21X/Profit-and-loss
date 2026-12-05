@@ -575,14 +575,16 @@
 
   data.round = function (start) { return PB.source.round(start); };
 
-  // 一个地址在 Predict 上的第一笔成交: { state: done(firstTrade: Unix 秒) / none(查不到成交) / offline / snapshot /
-  // pending(正在查) / busy(同时查的太多) / failed(error, retry 秒后能再查) }。查到了的(done、none)记着, 同一个地址不再问
+  // 一个地址在 Predict 上的第一笔成交: { state: done(firstTrade: Unix 秒; rough: 以前的版本查的、还没核实) /
+  // none(查不到成交) / offline / snapshot / pending(正在查) / busy(同时查的太多) / failed(error, retry 秒后能再查) }。
+  // 查准了的(done 且不是 rough)不会再变, 记着, 同一个地址不再问; "查不到成交"的会过期(它可能后来开始交易了),
+  // 每次都问看板服务(它在一天以内直接答缓存里的, 不去接口)
   var accountsKnown = new Map();
   data.account = function (address) {
     var key = address.toLowerCase(), known = accountsKnown.get(key);
     if (known) return Promise.resolve(known);
     return PB.source.account(key).then(function (answer) {
-      if (answer && (answer.state === 'done' || answer.state === 'none')) accountsKnown.set(key, answer);
+      if (answer && answer.state === 'done' && !answer.rough) accountsKnown.set(key, answer);
       return answer;
     });
   };
@@ -1285,12 +1287,28 @@
       return shares > 0 ? calc.buy(row) / shares : null;
     },
     margin: function (row) { var volume = calc.volume(row); return volume ? row[PB.R.pnl] / volume : null; },
-    makerShare: function (row) { var volume = calc.volume(row); return volume ? row[PB.R.maker_volume] / volume : null; },
-    // 主动吃单的成交额(百万分之一 USDT): 成交额 − 挂单成交额。每一轮的几项各自四舍五入到百万分之一, 差出来的那几个
-    // 百万分之一(每轮最多三个)不算, 当 0: 一笔真的吃单少说也有几千个百万分之一
+    // 挂单占比 = 1 − 主动吃单占比(和 takerVolume 一个口径: 一笔主动吃单都没有的正好是 100%)
+    makerShare: function (row) { var volume = calc.volume(row); return volume ? (volume - calc.takerVolume(row)) / volume : null; },
+    // 有主动吃单的轮数: 看板一轮一轮数的(服务端 STYLE_FIELDS 的 taker_rounds, 四舍五入差出来的几个百万分之一不算);
+    // 以前导出的快照里没有这一列: null
+    takerRounds: function (row) {
+      var at = PB.R.taker_rounds;
+      return at == null || row[at] == null ? null : row[at];
+    },
+    // 主动吃单的成交额(百万分之一 USDT): 成交额 − 挂单成交额。一轮主动吃单都没有的是 0(各轮四舍五入差出来的几个
+    // 百万分之一不算); 有的话至少算 1, 再少也不会被当成没有。没有逐轮数的(旧快照): 差出来的不超过"轮数 × 3"当 0
     takerVolume: function (row) {
-      var taker = calc.volume(row) - (row[PB.R.maker_volume] || 0);
+      var taker = calc.volume(row) - (row[PB.R.maker_volume] || 0), rounds = calc.takerRounds(row);
+      if (rounds != null) return rounds > 0 ? Math.max(taker, 1) : 0;
       return taker <= Math.max(1, row[PB.R.rounds] || 0) * 3 ? 0 : taker;
+    },
+    // 成交方式: pure 只挂单(一笔主动吃单都没有) / maker 挂单为主(挂单占比高于 80%, 但也主动吃过单) /
+    // mixed 两种都有(20% ~ 80%) / taker 吃单为主(低于 20%); 没成交的 null。排行榜的筛选和"谁在赚钱"的分组都按它
+    roleOf: function (row) {
+      var share = calc.makerShare(row);
+      if (share == null) return null;
+      if (calc.takerVolume(row) === 0) return 'pure';
+      return share < 0.2 ? 'taker' : share > 0.8 ? 'maker' : 'mixed';
     },
     // 买入金额里 Up 占多少
     upShare: function (row) { var buy = calc.buy(row); return buy ? row[PB.R.buy_a] / buy : null; },
@@ -1887,6 +1905,7 @@
       maker: calc.makerShare(row),
       taker: calc.takerVolume(row),                                  // 主动吃单的成交额(百万分之一 USDT; 只差四舍五入的算 0)
       takerShare: calc.volume(row) ? calc.takerVolume(row) / calc.volume(row) : null,
+      takerRounds: calc.takerRounds(row),                            // 有主动吃单的轮数(旧快照里没有: null)
       both: n ? row[R.both_rounds] / n : null,
       late: calc.lateShare(row),
       avg: calc.avgBuy(row),
@@ -2090,6 +2109,21 @@
     byDay.forEach(function (value) { if (value > 0) out.upDays++; });
     return out;
   }
+  // "多早能看出结果": 样本够的几段(按时间先后, 每段 { n, wins, price }, price 是领先一边的均价之和)从第一段到最后一段,
+  // 准的比例和领先一边的价格各是变高('up')、变低('down')还是差不多('flat')。准的比例差 5 个百分点以上、价格差 0.02 以上才算变了;
+  // 不到两段就没有趋势(null)
+  calc.LEAD_RATE_STEP = 0.05;
+  calc.LEAD_PRICE_STEP = 0.02;
+  calc.leadTrend = function (points) {
+    if (!points || points.length < 2) return { rate: null, price: null };
+    var first = points[0], last = points[points.length - 1];
+    function way(change, step) { return change >= step - 1e-9 ? 'up' : change <= -step + 1e-9 ? 'down' : 'flat'; }
+    return {
+      rate: way(last.wins / last.n - first.wins / first.n, calc.LEAD_RATE_STEP),
+      price: way(last.price / last.n - first.price / first.n, calc.LEAD_PRICE_STEP)
+    };
+  };
+
   // 从各轮里找规律。rounds: calc.patternRounds 的结果; options.fee 吃单费率, options.stake 每次投多少(算合计用)。返回:
   // - up / down / ties: 各赢了几轮(rounds 是一共几轮)
   // - lead[格]: { n, wins, price } 这一格里领先(Up 均价不是正好 0.5)的一边最后赢了几轮(平局不算), 领先一边的平均价格之和

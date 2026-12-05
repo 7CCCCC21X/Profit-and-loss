@@ -155,7 +155,7 @@ fn page_glue_for_activity_is_in_place() {
         &[
             "      account: function (address) { return request('/api/account?address=' + address); },",
             "      account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },",
-            "      if (answer && (answer.state === 'done' || answer.state === 'none')) accountsKnown.set(key, answer);",
+            "      if (answer && answer.state === 'done' && !answer.rough) accountsKnown.set(key, answer);",
         ],
     );
     expect(
@@ -166,6 +166,9 @@ fn page_glue_for_activity_is_in_place() {
             "    var view = calc.activity(address.toLowerCase(), range.days, rounds);",
             "    if (state.hourDay != null && calc.weekdayIndex(item.date) !== state.hourDay) return false;",
             "        if (!tile.isConnected) return;     // 已经换到别的页面了",
+            "        if (wait && ++tries > ACCOUNT_TRIES) { show({ state: 'slow' }); return; }",
+            "        again.textContent = left > 0 ? left + ' 秒后可以再查' : '再查一次';",
+            "  var ACCOUNT_BASIS = '按第一笔成交算, 不是注册日期';",
             "      function pickSlot(day, hour) { pickHour(hour, false, null, day); }",
         ],
     );

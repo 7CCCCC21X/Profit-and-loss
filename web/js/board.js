@@ -29,7 +29,7 @@
   var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];
   var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000];
   var QUICK_NAMES = { watch: '只看观察列表', win: '只看盈利的', lose: '只看亏损的' };
-  var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主', pure: '只挂单(一笔主动吃单都没有)' };
+  var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
   function bandOf(key) { for (var i = 0; i < calc.BUCKETS.length; i++) if (calc.BUCKETS[i].key === key) return i; return -1; }
 
@@ -95,7 +95,7 @@
       { key: 'avgBuy', title: '均买价', tip: '买入金额 ÷ 买入份额。接近 0.5 多是开盘就进, 接近 1 多是临收盘追确定性', value: calc.avgBuy, cell: function (r) { return fmt.price(calc.avgBuy(r)); } },
       { key: 'margin', title: '利润率', tip: '净盈亏 ÷ 成交额', value: calc.margin, cell: function (r) { return fmt.pct(calc.margin(r)); } },
       { key: 'maker', title: '挂单占比', tip: '挂单(maker)成交额 ÷ 成交额; 剩下的是主动吃单(主动买、主动卖)。100% 是一笔主动吃单都没有; 高的多是做市地址',
-        value: calc.makerShare, cell: function (r) { return calc.takerVolume(r) === 0 ? h('span', { title: '全是挂单成交, 一笔主动吃单都没有' }, fmt.pct(1)) : fmt.pct(calc.makerShare(r)); } },
+        value: calc.makerShare, cell: function (r) { return calc.takerVolume(r) === 0 ? h('span', { title: '全是挂单成交, 一笔主动吃单都没有' }, fmt.pct(1)) : fmt.part(calc.makerShare(r)); } },
       { key: 'fees', title: '手续费', tip: '付出的手续费', value: function (r) { return r[R.fees]; }, cell: function (r) { return fmt.usd(r[R.fees]); } },
       { key: 'rebates', title: '返佣', tip: '挂单拿到的返佣', value: function (r) { return r[R.rebates]; }, cell: function (r) { return fmt.usd(r[R.rebates]); } },
       { key: 'stake', title: '每轮买入', tip: '买入额 ÷ 轮数', value: calc.stake, cell: function (r) { return fmt.usd(calc.stake(r)); } },
@@ -143,14 +143,7 @@
         if (state.api === 'api' && PB.flagOf(row[0]) !== 1) return false;          // 只认已经查明的标记
         if (state.api === 'human' && PB.flagOf(row[0]) !== 0) return false;
         if (minVolume && calc.volume(row) < minVolume) return false;
-        if (state.role !== 'all') {
-          var share = calc.makerShare(row);
-          if (share == null) return false;
-          if (state.role === 'taker' && share >= 0.2) return false;
-          if (state.role === 'maker' && share <= 0.8) return false;
-          if (state.role === 'mixed' && (share < 0.2 || share > 0.8)) return false;
-          if (state.role === 'pure' && calc.takerVolume(row) > 0) return false;
-        }
+        if (state.role !== 'all' && calc.roleOf(row) !== state.role) return false;     // 和"谁在赚钱"按成交方式分的组一样
         if (query) {
           var lower = row[0].toLowerCase();
           if (lower.indexOf(query) < 0 && PB.nameText(row[0]).indexOf(query) < 0) return false;
@@ -315,15 +308,14 @@
         } });
       } else {
         groups = [
-          { label: '吃单为主', hint: '挂单占比低于 20%(八成以上是主动吃单)', count: 0, pnl: 0, winners: 0 },
-          { label: '两种都有', hint: '挂单占比 20% ~ 80%', count: 0, pnl: 0, winners: 0 },
-          { label: '挂单为主', hint: '挂单占比高于 80%, 但也主动吃过单', count: 0, pnl: 0, winners: 0 },
-          { label: '只挂单', hint: '全是挂单成交, 一笔主动吃单都没有', count: 0, pnl: 0, winners: 0 }
+          { role: 'taker', label: '吃单为主', hint: '挂单占比低于 20%(八成以上是主动吃单)', count: 0, pnl: 0, winners: 0 },
+          { role: 'mixed', label: '两种都有', hint: '挂单占比 20% ~ 80%', count: 0, pnl: 0, winners: 0 },
+          { role: 'maker', label: '挂单为主', hint: '挂单占比高于 80%, 但也主动吃过单', count: 0, pnl: 0, winners: 0 },
+          { role: 'pure', label: '只挂单', hint: '全是挂单成交, 一笔主动吃单都没有', count: 0, pnl: 0, winners: 0 }
         ];
         tally(groups, function (row) {
-          var share = calc.makerShare(row);
-          if (share == null) return null;
-          return groups[calc.takerVolume(row) === 0 ? 3 : share < 0.2 ? 0 : share > 0.8 ? 2 : 1];
+          var role = calc.roleOf(row);
+          return groups.filter(function (g) { return g.role === role; })[0] || null;
         });
         columns.unshift({ key: 'label', title: '成交方式', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } });
       }
@@ -712,7 +704,7 @@
           state.minVolume, function (value) { change({ minVolume: +value, preset: '' }); }, '最低成交额'),
         kind: ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.map(function (kind) { return { value: kind, label: calc.STYLE_NAMES[kind] }; })),
           state.kind, function (value) { change({ kind: value }); }, '交易类型'),
-        role: ui.select([{ value: 'all', label: '成交方式不限' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主' },
+        role: ui.select([{ value: 'all', label: '成交方式不限' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主(也吃过)' },
           { value: 'pure', label: '只挂单(没主动吃过)' }],
           state.role, function (value) { change({ role: value }); }, '成交方式'),
         // 只认已经查明的标记: 不会为了筛选去批量查

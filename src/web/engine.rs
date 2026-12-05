@@ -19,7 +19,7 @@ use crate::rounds::{add_record, f, s, win_of, State, CACHE_VERSION, FIELDS, SUM_
 
 use super::{
     gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, PAIR_LOW, ROUND_FIELDS, SMART_COUNT,
-    STYLE_FIELDS,
+    STYLE_FIELDS, TAKER_SLACK,
 };
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
@@ -183,6 +183,9 @@ pub(crate) fn add_style(style: &mut [i64], values: &[i64], hour: i64) {
         }
     }
     style[st::ACTIVE_HOURS] |= 1 << hour.clamp(0, 23);
+    if buy_a + sell_a + buy_b + sell_b - values[f::MAKER_VOLUME] > TAKER_SLACK {
+        style[st::TAKER_ROUNDS] += 1;
+    }
 }
 
 /// 合计写到排行榜那一行里的样子: 有成交的钟点从位图换成个数, 别的照抄。

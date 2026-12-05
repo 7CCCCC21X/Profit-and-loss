@@ -34,13 +34,14 @@ const TRADER: &str = r#"
         });
       });
       const get = (record, name) => record[PB.F[name]];
-      const style = { both_rounds: 0, sold_rounds: 0, pair_rounds: 0, pair_low: 0 }, hours = new Set();
+      const style = { both_rounds: 0, sold_rounds: 0, pair_rounds: 0, pair_low: 0, taker_rounds: 0 }, hours = new Set();
       records.forEach((record) => {
         const a = get(record, 'buy_a'), b = get(record, 'buy_b'), sa = get(record, 'sell_a'), sb = get(record, 'sell_b');
         const xa = get(record, 'buy_shares_a'), xb = get(record, 'buy_shares_b');
         if (a + sa > 0 && b + sb > 0) style.both_rounds++;
         if (sa + sb > 0) style.sold_rounds++;
         if (a > 0 && b > 0 && xa > 0 && xb > 0) { style.pair_rounds++; if (a / xa + b / xb < 0.97) style.pair_low++; }
+        if (a + sa + b + sb - get(record, 'maker_volume') > 3) style.taker_rounds++;
         hours.add(Math.floor(get(record, 'start') / 3600));
       });
       style.active_hours = hours.size;
@@ -356,7 +357,8 @@ fn page_glue_for_trader_kinds_is_in_place() {
     }
 }
 
-/// 看几天时: 排行榜那一行的合计里, 判断类型用的几列(两边都做的轮数、卖出过的轮数、两边都买的轮数、其中偏低的、有成交的钟点)也是按天相加,
+/// 看几天时: 排行榜那一行的合计里, 判断类型用的几列(两边都做的轮数、卖出过的轮数、两边都买的轮数、其中偏低的、有成交的钟点、
+/// 有主动吃单的轮数)也是按天相加,
 /// 最近一次成交取最晚的那天; 判断时的参与率、全天候只看这个地址来过的那几天(没来的那天的轮次、钟点不算进去), 算过的记着。
 #[test]
 fn several_days_add_up_the_kind_counts() {
@@ -371,7 +373,7 @@ fn several_days_add_up_the_kind_counts() {
         // 一个地址一天的那一行: 每个合计列是 列号 × scale(盈亏可以另给), last 和判断类型的几列照给的
         const rowOf = (address, scale, last, style, pnl) => fields.map((name, i) =>
           name === 'address' ? address : name === 'last' ? last : name in style ? style[name] : name === 'pnl' && pnl != null ? pnl : i * scale);
-        const style = (both, sold, pairs, low, hours) => ({ both_rounds: both, sold_rounds: sold, pair_rounds: pairs, pair_low: low, active_hours: hours });
+        const style = (both, sold, pairs, low, hours, taker) => ({ both_rounds: both, sold_rounds: sold, pair_rounds: pairs, pair_low: low, active_hours: hours, taker_rounds: taker });
         // 第 n 天: 有结算的轮次在这些钟点(同一个钟点可以有几轮)
         const dayOf = (n, hours, rows) => {
           const first = FIRST + (n - 1) * 86400;
@@ -379,9 +381,9 @@ fn several_days_add_up_the_kind_counts() {
           return { date: '2026-12-0' + n, signature: 'v' + n, first, slots: 288, interval: 300, missing: [], settled: rounds.length, utcOffset: 0, rows, rounds };
         };
         const days = {
-          '2026-12-01': dayOf(1, [0, 1, 2, 3, 4, 5, 5], [rowOf(A, 1, 100, style(2, 1, 3, 1, 4)), rowOf(C, 10, 500, style(1, 0, 1, 0, 2))]),
-          '2026-12-02': dayOf(2, [0, 1, 2], [rowOf(B, 2, 200, style(0, 2, 0, 0, 1)), rowOf(C, 20, 400, style(2, 2, 2, 2, 2), -500)]),
-          '2026-12-03': dayOf(3, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [rowOf(A, 3, 50, style(5, 0, 4, 3, 7)), rowOf(C, 30, 600, style(0, 1, 0, 0, 3))])
+          '2026-12-01': dayOf(1, [0, 1, 2, 3, 4, 5, 5], [rowOf(A, 1, 100, style(2, 1, 3, 1, 4, 1)), rowOf(C, 10, 500, style(1, 0, 1, 0, 2, 0))]),
+          '2026-12-02': dayOf(2, [0, 1, 2], [rowOf(B, 2, 200, style(0, 2, 0, 0, 1, 0)), rowOf(C, 20, 400, style(2, 2, 2, 2, 2, 1), -500)]),
+          '2026-12-03': dayOf(3, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [rowOf(A, 3, 50, style(5, 0, 4, 3, 7, 2)), rowOf(C, 30, 600, style(0, 1, 0, 0, 3, 0))])
         };
         PB.source = { day: (date) => Promise.resolve(JSON.parse(JSON.stringify(days[date]))) };
         const metrics = (range, address) => {
@@ -407,7 +409,7 @@ fn several_days_add_up_the_kind_counts() {
     let at = |name: &str| fields.iter().position(|field| *field == name).unwrap();
     let (last, style_at) = (at("last"), at("both_rounds"));
     // 合计列是 列号 × (各天的 scale 加起来); 判断类型的几列是各天的相加; 最后两格是有成交的天数、盈利的天数
-    let merged = |address: &str, scales: i64, pnl: i64, last_trade: i64, style: [i64; 5], active: i64, won: i64| {
+    let merged = |address: &str, scales: i64, pnl: i64, last_trade: i64, style: [i64; 6], active: i64, won: i64| {
         let mut row = vec![json!(address)];
         row.extend((1..last).map(|i| json!(if i == at("pnl") { pnl } else { i as i64 * scales })));
         row.push(json!(last_trade));
@@ -417,9 +419,9 @@ fn several_days_add_up_the_kind_counts() {
     };
     let (a, b, c) = ("0x".to_string() + &"a1".repeat(20), "0x".to_string() + &"b2".repeat(20), "0x".to_string() + &"c3".repeat(20));
     assert_eq!(style_at, last + 1, "判断类型的几列接在 last 后面");
-    assert_eq!(found["rows"][0], json!(merged(&a, 4, at("pnl") as i64 * 4, 100, [7, 1, 7, 4, 11], 2, 2)), "A: 第 1、3 天");
-    assert_eq!(found["rows"][1], json!(merged(&b, 2, at("pnl") as i64 * 2, 200, [0, 2, 0, 0, 1], 1, 1)), "B: 只有第 2 天");
-    assert_eq!(found["rows"][2], json!(merged(&c, 60, at("pnl") as i64 * 40 - 500, 600, [3, 3, 3, 2, 7], 3, 2)), "C: 三天, 第 2 天亏");
+    assert_eq!(found["rows"][0], json!(merged(&a, 4, at("pnl") as i64 * 4, 100, [7, 1, 7, 4, 11, 3], 2, 2)), "A: 第 1、3 天");
+    assert_eq!(found["rows"][1], json!(merged(&b, 2, at("pnl") as i64 * 2, 200, [0, 2, 0, 0, 1, 0], 1, 1)), "B: 只有第 2 天");
+    assert_eq!(found["rows"][2], json!(merged(&c, 60, at("pnl") as i64 * 40 - 500, 600, [3, 3, 3, 2, 7, 1], 3, 2)), "C: 三天, 第 2 天亏");
     let rounds = at("rounds") as i64;
     // 来过的天数、那几天结算的轮数、那几天有结算的钟点数(第 1 天 5 点两轮算一个钟点)、有成交的钟点、轮数、两边都买的轮数、其中偏低的
     assert_eq!(found["metrics"][0], json!([2, 7 + 10, 6 + 10, 11, rounds * 4, 7, 4]));
@@ -430,7 +432,7 @@ fn several_days_add_up_the_kind_counts() {
     // 只看一天: 就是当天那一行(不加天数那两格), 只算那一天
     let mut day3 = vec![json!(a)];
     day3.extend((1..last).map(|i| json!(i as i64 * 3)));
-    day3.extend([json!(50), json!(5), json!(0), json!(4), json!(3), json!(7)]);
+    day3.extend([json!(50), json!(5), json!(0), json!(4), json!(3), json!(7), json!(2)]);
     assert_eq!(found["single"], json!([day3, [1, 10, 10, 7, rounds * 3, 4, 3]]));
 }
 
@@ -445,6 +447,8 @@ fn pre_open_makers_never_take() {
         // 全是开盘前挂单买一边; drift: 每轮挂单额比成交额少几个百万分之一(四舍五入差出来的)
         const pre = (drift) => trader([day], slots, (slot, v) => {{ buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = 10 * M - drift(slot); }});
         const pure = pre(() => 0), rounding = pre(() => 3), edge = pre((slot) => slot === slots[0] ? 4 : 3);
+        // 只有一轮吃了 50 个百万分之一: 按轮数一轮一轮地看算吃过单; 以前按"轮数 × 3"放宽(40 轮就是 120)看不出来
+        const tiny = pre((slot) => slot === slots[0] ? 50 : 0);
         // 每 5 轮里有一轮是开盘前主动去吃的单
         const taker = trader([day], slots, (slot, v) => {{ buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = slot % 5 ? 10 * M : 0; }});
         // 只有一轮多吃了 1 USDT
@@ -452,11 +456,16 @@ fn pre_open_makers_never_take() {
           buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = 10 * M;
           if (slot === slots[0]) buy(v, 'a', 1, 0.49, 0);
         }});
-        output({{
-          kinds: [pure, rounding, edge, taker, once].map(brief),
-          taker: [pure, rounding, edge, taker, once].map((who) => {{ const m = judge(who).m; return [m.taker, m.takerShare == null ? null : Math.round(m.takerShare * 1e4) / 1e4]; }}),
-          volume: PB.calc.takerVolume(taker.row)
-        }});
+        const everyone = [pure, rounding, edge, taker, once, tiny];
+        const kinds = everyone.map(brief), shares = everyone.map((who) => {{ const m = judge(who).m; return [m.taker, m.takerShare == null ? null : Math.round(m.takerShare * 1e4) / 1e4, m.takerRounds]; }});
+        const roles = everyone.map((who) => PB.calc.roleOf(who.row)), split = everyone.map((who) => PB.fmt.part(PB.calc.makerShare(who.row), 0) + ' / ' + PB.fmt.part(1 - PB.calc.makerShare(who.row), 0));
+        // 以前导出的快照: 行里没有 taker_rounds 这一列, 照旧按"轮数 × 3"放宽
+        const full = PB.R;
+        PB.R = Object.assign({{}}, full);
+        delete PB.R.taker_rounds;
+        const legacy = [PB.calc.takerVolume(tiny.row), PB.calc.takerVolume(edge.row), PB.calc.takerRounds(tiny.row)];
+        PB.R = full;
+        output({{ kinds, taker: shares, volume: PB.calc.takerVolume(taker.row), roles, split, legacy }});
     "#
     );
     let Some(found) = run_node(&page(&body), &inputs()) else {
@@ -469,12 +478,17 @@ fn pre_open_makers_never_take() {
             ["pre", "strong", [], []],
             ["limit", "fair", ["pre:pure"], ["early"]],
             ["limit", "strong", [], ["early"]],
+            ["limit", "fair", ["pre:pure"], ["early"]],
             ["limit", "fair", ["pre:pure"], ["early"]]
         ]),
-        "全是挂单的、只差四舍五入的(每轮 3 个百万分之一以内)算盘前预挂; 多出一个百万分之一就算吃过单(接近); 常主动吃单的是挂单押方向, 标开盘前下单"
+        "全是挂单的、只差四舍五入的(每轮 3 个百万分之一以内)算盘前预挂; 有一轮多出一个百万分之一就算吃过单(接近); 常主动吃单的是挂单押方向, 标开盘前下单"
     );
-    assert_eq!(found["taker"], json!([[0, 0], [0, 0], [121, 0], [80_000_000, 0.2], [1_000_000, 0.0025]]));
+    assert_eq!(found["taker"], json!([[0, 0, 0], [0, 0, 0], [121, 0, 1], [80_000_000, 0.2, 8], [1_000_000, 0.0025, 1], [50, 0, 1]]));
     assert_eq!(found["volume"], json!(80_000_000));
+    // 成交方式: 一笔没吃的是"只挂单", 吃得很少的是"挂单为主"; 挂单 / 主动吃单不会把一点点写成 100% / 0%
+    assert_eq!(found["roles"], json!(["pure", "pure", "maker", "mixed", "maker", "maker"]), "正好 80% 算两种都有(和以前的分组一样)");
+    assert_eq!(found["split"], json!(["100% / 0%", "100% / 0%", ">99% / <1%", "80% / 20%", ">99% / <1%", ">99% / <1%"]));
+    assert_eq!(found["legacy"], json!([0, 121, null]), "旧快照: 50 个百万分之一没超过 40 × 3, 当作没吃");
 }
 
 /// 挂单 / 主动吃单写得更直白: 地址页那一格写着两边各占多少(一笔没吃的说"一笔主动吃单都没有"); 排行榜"成交方式"能只看
@@ -483,7 +497,7 @@ fn pre_open_makers_never_take() {
 fn page_glue_for_maker_and_taker_shares_is_in_place() {
     let address = embedded("js/address.js");
     for line in [
-        "    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.pct(share, 0) + ' / ' + fmt.pct(1 - share, 0),",
+        "    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.part(share, 0) + ' / ' + fmt.part(1 - share, 0),",
         "      (taker ? '主动吃单 ' + fmt.compact(taker) : '一笔主动吃单都没有') + ' · 手续费 ' + fmt.compact(row[R.fees]) + ' · 返佣 ' + fmt.compact(row[R.rebates]),",
         "      makerKpi(row)",
         "  var DECIDING = { pre: ['pre', 'pure'], maker: ['maker', 'both'],",
@@ -493,8 +507,8 @@ fn page_glue_for_maker_and_taker_shares_is_in_place() {
     let board = embedded("js/board.js");
     for line in [
         "  var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];",
-        "          if (state.role === 'pure' && calc.takerVolume(row) > 0) return false;",
-        "          return groups[calc.takerVolume(row) === 0 ? 3 : share < 0.2 ? 0 : share > 0.8 ? 2 : 1];",
+        "        if (state.role !== 'all' && calc.roleOf(row) !== state.role) return false;     // 和\"谁在赚钱\"按成交方式分的组一样",
+        "          var role = calc.roleOf(row);",
         "          { value: 'pure', label: '只挂单(没主动吃过)' }],",
     ] {
         assert!(board.contains(line), "board.js 里没有这一句: {line}");

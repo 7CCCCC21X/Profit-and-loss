@@ -221,8 +221,8 @@ pub struct RoundInfo {
     pub title: String,
     /// 价格的小数位数
     pub precision: u8,
-    /// 吃单手续费(万分比)
-    pub fee_bps: u32,
+    /// 吃单手续费(万分比); 接口没给(或者给的不是数)是 `None` —— 和明确给了 0 不一样
+    pub fee_bps: Option<u32>,
     pub status: String,
     pub trading_status: String,
     /// 标的在开始、结束时的价格
@@ -283,7 +283,7 @@ impl RoundInfo {
             market_id,
             title: market["title"].as_str().or_else(|| market["question"].as_str()).unwrap_or("").to_string(),
             precision: market["decimalPrecision"].as_u64().filter(|digits| (1..=4).contains(digits)).unwrap_or(2) as u8,
-            fee_bps: market["feeRateBps"].as_u64().unwrap_or(0).min(10_000) as u32,
+            fee_bps: fee_rate(&market["feeRateBps"]),
             status: market["status"].as_str().unwrap_or("").to_string(),
             trading_status: market["tradingStatus"].as_str().unwrap_or("").to_string(),
             start_price: price("startPrice"),
@@ -291,6 +291,17 @@ impl RoundInfo {
             result: market_result(market),
         })
     }
+}
+
+/// 市场的吃单费率(万分比): 数(200、200.0)和写成数的字("200")都认, 超过 10000 的按 10000; 没给、null、负数、
+/// 认不出来的是 `None`(不知道), 不当成 0 —— 当成 0 的话回测就把手续费算没了。
+pub fn fee_rate(value: &Value) -> Option<u32> {
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (number.is_finite() && number >= 0.0).then(|| number.round().min(10_000.0) as u32)
 }
 
 /// 订单簿接口的一次回答。
@@ -411,11 +422,29 @@ mod tests {
         let info = RoundInfo::from_category(&category("REGISTERED", [None, None]), 300).unwrap();
         assert_eq!(info.slug, "btc-updown-5m-1796286900");
         assert_eq!((info.start, info.end), (1796286900, 1796287200));
-        assert_eq!((info.market_id, info.precision, info.fee_bps), (4982180, 2, 200));
+        assert_eq!((info.market_id, info.precision, info.fee_bps), (4982180, 2, Some(200)));
         assert_eq!(info.start_price, Some(56029.205));
         assert_eq!(info.end_price, None);
         assert_eq!(info.result, None);
         assert_eq!(info.status, "REGISTERED");
+    }
+
+    #[test]
+    fn a_missing_fee_is_unknown_not_zero() {
+        // 数和写成数的字都认; 明确给了 0 就是 0
+        for (raw, expected) in [(json!(200), Some(200)), (json!(200.0), Some(200)), (json!("200"), Some(200)), (json!(" 150 "), Some(150)), (json!(0), Some(0))] {
+            assert_eq!(fee_rate(&raw), expected, "{raw}");
+        }
+        assert_eq!(fee_rate(&json!(20_000)), Some(10_000), "超过 100% 的按 100%");
+        // 没给、null、负数、认不出来的: 不知道
+        for raw in [Value::Null, json!(-1), json!("x"), json!(""), json!([200]), json!({"bps": 200}), json!(true)] {
+            assert_eq!(fee_rate(&raw), None, "{raw}");
+        }
+        let mut raw = category("REGISTERED", [None, None]);
+        raw["markets"][0].as_object_mut().unwrap().remove("feeRateBps");
+        assert_eq!(RoundInfo::from_category(&raw, 300).unwrap().fee_bps, None);
+        raw["markets"][0]["feeRateBps"] = json!("200");
+        assert_eq!(RoundInfo::from_category(&raw, 300).unwrap().fee_bps, Some(200));
     }
 
     #[test]

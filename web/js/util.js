@@ -105,6 +105,14 @@
       if (ratio == null || !isFinite(ratio)) return '–';
       return (ratio * 100).toFixed(digits == null ? 1 : digits) + '%';
     },
+    // 占比: 和 pct 一样, 只是不是 0 的不写成 0%、不到 100% 的不写成 100%(主动吃单只占一点点: <1%, 挂单: >99%)
+    part: function (ratio, digits) {
+      if (ratio == null || !isFinite(ratio)) return '–';
+      var d = digits == null ? 1 : digits, text = (ratio * 100).toFixed(d), unit = Math.pow(10, -d);
+      if (ratio > 0 && Number(text) === 0) return '<' + unit.toFixed(d) + '%';
+      if (ratio < 1 && Number(text) === 100) return '>' + (100 - unit).toFixed(d) + '%';
+      return text + '%';
+    },
     signedPct: function (ratio, digits) {
       if (ratio == null || !isFinite(ratio)) return '–';
       return (ratio > 0 ? '+' : '') + (ratio * 100).toFixed(digits == null ? 1 : digits) + '%';

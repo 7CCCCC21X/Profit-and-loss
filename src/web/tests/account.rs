@@ -1,5 +1,6 @@
-//! 账号的测试: 二分着找一个地址在 Predict 上的第一笔成交, 查到的存进缓存以后只读缓存; 一笔成交都没有的过一天再查;
-//! 离线只读缓存; 没查成的过一会儿再查; 同时查的地址有上限; 查到一半出了毛病也不会一直显示"在查"。
+//! 账号的测试: 二分着找一个地址在 Predict 上的第一笔成交(刚开始就成交得很密也找到真正的第一笔), 查到的存进缓存
+//! 以后只读缓存; 以前的版本存的(可能晚了不到一小时)核实一次; 一笔成交都没有的过一天再查; 离线只读缓存;
+//! 没查成的过一会儿再查(从失败的时候算起); 同时查的地址有上限; 查到一半出了毛病也不会一直显示"在查"。
 //! 地址和成交时间都是虚构的。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,9 +11,10 @@ use serde_json::{json, Value};
 use super::site::*;
 use super::support::*;
 use crate::api::ApiError;
+use crate::cache::FirstTrade;
 use crate::client::{Api, Query};
-use crate::web::account::{first_trade, Accounts};
-use crate::web::{SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY, ACCOUNT_STEP_MS};
+use crate::web::account::{first_trade, recheck_first_trade, Accounts};
+use crate::web::{SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY};
 
 /// 应答里的那句说明(没有就是空的)。
 fn error_of(answer: &Value) -> &str {
@@ -79,17 +81,45 @@ fn trades_from_before_2024_are_still_found() {
     // 正好在假定的那一刻成交的也算
     let edge = FakeApi::new().trades(ME, &[ACCOUNT_FLOOR_MS, ACCOUNT_FLOOR_MS + DAY_MS]);
     assert_eq!(first_trade(&edge, ME, now_ms()).unwrap(), Some(ACCOUNT_FLOOR_MS));
+    // 从 1970 年找起的时候, 最后要一段成交时不带下限(不传负数; 假接口收到负数会直接报错)
+    let ancient = FakeApi::new().trades(ME, &[0, 5, 3_600_000, ACCOUNT_FLOOR_MS + DAY_MS]);
+    assert_eq!(first_trade(&ancient, ME, now_ms()).unwrap(), Some(0));
+}
+
+/// 成交密的地址: 头一段时间里每 `gap` 毫秒一笔(一共 `count` 笔), 以后每天一笔。
+fn busy_start(gap: i64, count: i64) -> Vec<i64> {
+    let mut times: Vec<i64> = (0..count).map(|n| OPENED + n * gap).collect();
+    times.extend(every(OPENED + DAY_MS, DAY_MS, now_ms()));
+    times
 }
 
 #[test]
-fn a_busy_first_hour_is_still_pinned_within_the_hour() {
-    // 头一个小时里每秒一笔(最后那一段一次要不全), 以后每天一笔
-    let mut times = every(OPENED, 1000, OPENED + 3_600_000);
-    times.extend(every(OPENED + DAY_MS, DAY_MS, now_ms()));
+fn a_busy_start_still_gives_the_very_first_trade() {
+    // 头一个小时每秒一笔、头一分钟每 0.1 秒一笔、头一秒每 10 毫秒一笔、同一毫秒里 80 笔: 最早那一段一页都装不下,
+    // 接着往前细分, 报的还是真正的第一笔
+    for (gap, count) in [(1000, 3600), (100, 600), (10, 100), (0, 80)] {
+        let api = FakeApi::new().trades(ME, &busy_start(gap, count));
+        assert_eq!(first_trade(&api, ME, now_ms()).unwrap(), Some(OPENED), "每 {gap} 毫秒一笔");
+        assert!(asked(&api) <= 50, "每 {gap} 毫秒一笔: 问了 {} 次", asked(&api));
+    }
+    // 不密的地址: 跟以前一样, 最后只要一页
+    let calm = FakeApi::new().trades(ME, &busy_start(60_000, 30));
+    assert_eq!(first_trade(&calm, ME, now_ms()).unwrap(), Some(OPENED));
+    let pages = calm.calls().iter().filter(|(_, params)| params.iter().any(|(name, value)| name == "first" && *value != "1")).count();
+    assert_eq!(pages, 1);
+}
+
+#[test]
+fn an_old_rough_answer_is_checked_again() {
+    // 以前的版本: 最后那一小时一页装不下就停了, 报的是这一页里最旧的(比真正的第一笔晚, 差不到一小时)
+    let times = busy_start(1000, 3600);
+    let rough = OPENED + 3_000_000;
     let api = FakeApi::new().trades(ME, &times);
-    let found = first_trade(&api, ME, now_ms()).unwrap().unwrap();
-    assert!(found >= OPENED && found - OPENED < ACCOUNT_STEP_MS, "差了 {} 毫秒", found - OPENED);
-    assert!(times.contains(&found)); // 报的是真有的一笔成交
+    assert_eq!(recheck_first_trade(&api, ME, rough).unwrap(), OPENED);
+    // 本来就是准的: 一页就核实完
+    let calm = FakeApi::new().trades(ME, &busy_start(60_000, 30));
+    assert_eq!(recheck_first_trade(&calm, ME, OPENED).unwrap(), OPENED);
+    assert_eq!(asked(&calm), 1);
 }
 
 #[test]
@@ -130,7 +160,7 @@ fn a_found_first_trade_is_kept_and_read_back_from_the_cache() {
     assert_eq!(first, json!({"address": ME, "state": "done", "firstTrade": OPENED / 1000, "checked": checked}));
     let asked = desk.asked();
     assert!(asked > 3);
-    assert_eq!(desk.bench.cache.get_first_trade(ME).unwrap(), Some((Some(OPENED), checked)));
+    assert_eq!(desk.bench.cache.get_first_trade(ME).unwrap(), Some(FirstTrade { first: Some(OPENED), checked, exact: true }));
     // 再问只读缓存, 过多久都一样(第一笔成交不会再变)
     desk.bench.clock.advance(400.0 * 86400.0);
     assert_eq!(desk.lookup(ME), first);
@@ -139,6 +169,39 @@ fn a_found_first_trade_is_kept_and_read_back_from_the_cache() {
     let offline = Accounts::new(desk.bench.engine(), None);
     assert_eq!(offline.lookup(ME).unwrap(), first);
     assert_eq!(offline.lookup(OTHER).unwrap(), json!({"address": OTHER, "state": "offline"}));
+}
+
+#[test]
+fn a_first_trade_saved_by_an_older_version_is_checked_once() {
+    let times = busy_start(1000, 3600);
+    let desk = Desk::new("account-rough", FakeApi::new().trades(ME, &times).trades(OTHER, &[OPENED, OPENED + DAY_MS]));
+    let saved = desk.bench.clock.get() - 30.0 * 86400.0;
+    desk.bench.cache.save_old_first_trade(ME, OPENED + 3_000_000, saved);
+    desk.bench.cache.save_old_first_trade(OTHER, OPENED, saved);
+    let rough = json!({"address": ME, "state": "done", "firstTrade": (OPENED + 3_000_000) / 1000, "checked": saved as i64, "rough": true});
+    // 离线: 只能先答旧的, 标着还没核实
+    let offline = Accounts::new(desk.bench.engine(), None);
+    assert_eq!(offline.lookup(ME).unwrap(), rough);
+    // 接口出错: 也先答旧的; 一分钟以内再问不去接口
+    desk.api.0.write().unwrap().fail.insert(ME.to_lowercase(), 503);
+    assert_eq!(desk.lookup(ME), rough);
+    let asked = desk.asked();
+    desk.bench.clock.advance(10.0);
+    assert_eq!(desk.lookup(ME), rough);
+    assert_eq!(desk.asked(), asked);
+    // 接口好了、过了一分钟: 核实, 改成真正的第一笔, 以后只读缓存
+    desk.api.0.write().unwrap().fail.clear();
+    desk.bench.clock.advance(ACCOUNT_RETRY);
+    let now = desk.bench.clock.get() as i64;
+    let fixed = json!({"address": ME, "state": "done", "firstTrade": OPENED / 1000, "checked": now});
+    assert_eq!(desk.lookup(ME), fixed);
+    assert_eq!(desk.bench.cache.get_first_trade(ME).unwrap(), Some(FirstTrade { first: Some(OPENED), checked: now, exact: true }));
+    let asked = desk.asked();
+    assert_eq!(desk.lookup(ME), fixed);
+    assert_eq!(desk.asked(), asked);
+    // 本来就是准的旧结果: 一个请求核实完, 日期不变
+    assert_eq!(desk.lookup(OTHER), json!({"address": OTHER, "state": "done", "firstTrade": OPENED / 1000, "checked": now}));
+    assert_eq!(desk.asked(), asked + 1);
 }
 
 #[test]
@@ -178,6 +241,32 @@ fn a_failed_lookup_waits_a_minute_before_asking_again() {
     desk.bench.clock.advance(ACCOUNT_RETRY);
     desk.api.0.write().unwrap().fail.clear();
     assert_eq!(desk.lookup(ME)["state"], "done");
+}
+
+/// 每个请求都要花 `seconds` 秒(拨看板的假钟), 然后照假接口回答。
+struct Slow {
+    api: FakeApi,
+    clock: FakeClock,
+    seconds: f64,
+}
+
+impl Api for Slow {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        self.clock.advance(self.seconds);
+        self.api.get(path, query)
+    }
+}
+
+#[test]
+fn the_minute_to_wait_starts_when_the_lookup_failed() {
+    let bench = Bench::new("account-slow");
+    let slow = Slow { api: FakeApi::new().trades(ME, &[OPENED]).failing(ME.to_lowercase(), 504), clock: bench.clock.clone(), seconds: 25.0 };
+    let accounts = Accounts::new(bench.engine(), Some(Arc::new(slow) as SharedApi));
+    assert_eq!(pick(&accounts.lookup(ME).unwrap(), &["state", "retry"]), json!(["failed", ACCOUNT_RETRY]));
+    // 查了 25 秒才失败: 失败以后还要等满一分钟, 不是只剩 35 秒
+    assert_eq!(pick(&accounts.lookup(ME).unwrap(), &["state", "retry"]), json!(["failed", ACCOUNT_RETRY]));
+    bench.clock.advance(ACCOUNT_RETRY - 1.0);
+    assert_eq!(pick(&accounts.lookup(ME).unwrap(), &["state", "retry"]), json!(["failed", 1.0]));
 }
 
 #[test]

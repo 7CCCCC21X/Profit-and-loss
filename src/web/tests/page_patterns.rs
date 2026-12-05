@@ -210,3 +210,52 @@ fn page_and_board_agree_on_the_round_fields() {
     let listed = format!("calc.PATTERN_FIELDS = {};", serde_json::to_string(&PATTERN_FIELDS).unwrap().replace('"', "'").replace(',', ", "));
     assert!(text.contains(&listed), "data.js 里应当有: {listed}");
 }
+
+/// "多早能看出结果"的趋势按实际的数: 准的比例下降就不说更准, 价格持平就不说更贵, 只有一段不说趋势。
+/// 比的是第一段和最后一段, 准的比例差 5 个百分点、价格差 0.02 以上才算变了。
+/// 占比(fmt.part): 不是 0 的不写成 0%、不到 100% 的不写成 100%; 别的和 fmt.pct 一样。
+#[test]
+fn small_shares_are_not_rounded_away() {
+    let body = r#"
+        const part = PB.fmt.part;
+        output([part(0, 0), part(0.004, 0), part(0.005, 0), part(0.996, 0), part(1, 0), part(0.8, 0),
+          part(0.0004), part(0.9996), part(0.25), part(null), part(NaN)]);
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found, json!(["0%", "<1%", "1%", ">99%", "100%", "80%", "<0.1%", ">99.9%", "25.0%", "–", "–"]));
+}
+
+#[test]
+fn the_lead_trend_follows_the_numbers() {
+    let body = r#"
+        const slot = (n, wins, price) => ({ n, wins, price: price * n });
+        output([
+          PB.calc.leadTrend([slot(20, 15, 0.60), slot(20, 8, 0.68)]),                 // 命中率 75% -> 40%, 价格涨
+          PB.calc.leadTrend([slot(20, 10, 0.64), slot(20, 16, 0.64)]),                // 命中率 50% -> 80%, 价格不变
+          PB.calc.leadTrend([slot(20, 13, 0.63)]),                                     // 只有一段
+          PB.calc.leadTrend([]),
+          PB.calc.leadTrend([slot(40, 36, 0.60), slot(40, 30, 0.75), slot(40, 20, 0.90)]), // 中间段不算, 只比首尾
+          PB.calc.leadTrend([slot(100, 50, 0.60), slot(100, 55, 0.62)]),              // 正好 5 个百分点、0.02: 算变了
+          PB.calc.leadTrend([slot(100, 50, 0.60), slot(100, 54, 0.619)]),             // 差一点: 不算
+          PB.calc.leadTrend([slot(40, 32, 0.65), slot(40, 30, 0.55)])                  // 准的比例降 5 个点、价格便宜 0.10
+        ]);
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(
+        found,
+        json!([
+            {"rate": "down", "price": "up"},
+            {"rate": "up", "price": "flat"},
+            {"rate": null, "price": null},
+            {"rate": null, "price": null},
+            {"rate": "down", "price": "up"},
+            {"rate": "up", "price": "up"},
+            {"rate": "flat", "price": "flat"},
+            {"rate": "down", "price": "down"}
+        ])
+    );
+}
