@@ -445,6 +445,8 @@
       onSort: function (key) {
         if (state.hourSort === key) state.hourDir = state.hourDir === 'desc' ? 'asc' : 'desc';
         else { state.hourSort = key; state.hourDir = key === 'hour' ? 'asc' : 'desc'; }
+        // 开合的 toggle 事件要稍后才到: 刚点开马上排序, 新换上的表也照现在这样开着(不然会按"没开合过"收起来)
+        state.hourOpen = details.open;
         var again = hourTable(view, multi, onPick), at = columns.map(function (item) { return item.key; }).indexOf(key);
         var focused = details.contains(document.activeElement);
         details.replaceWith(again);

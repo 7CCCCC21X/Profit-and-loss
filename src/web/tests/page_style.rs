@@ -357,6 +357,75 @@ fn page_glue_for_trader_kinds_is_in_place() {
     }
 }
 
+/// "谁在赚钱"那张表: 点表头按地址数、盈利占比、合计盈亏、平均每个排(先从大到小, 再点倒过来), 第一列回到本来的顺序
+/// (再点倒过来); 一样大的照本来的顺序; 一个地址都没有的组按数排时总在最后; 没选过、认不得的照本来的顺序; 不改原来的数组。
+#[test]
+fn the_who_table_sorts_by_any_column() {
+    let body = r#"
+        const calc = PB.calc;
+        const g = (name, count, winners, pnl) => ({ name, count, winners, pnl });
+        // C 一个地址都没有(按成交方式分时会有); A 和 E 合计盈亏一样
+        const groups = [g('A', 52, 31, 2911), g('B', 118, 47, -7007), g('C', 0, 0, 0), g('D', 420, 273, -6582), g('E', 44, 28, 2911)];
+        const names = (sort) => calc.sortGroups(groups, sort).map((x) => x.name).join('');
+        let sort = null;
+        const clicks = [];
+        ['pnl', 'pnl', 'pnl', 'count', 'order', 'order', 'each'].forEach((key) => { sort = calc.nextGroupSort(sort, key); clicks.push(sort.key + ':' + sort.dir); });
+        output({
+          plain: [names(null), names({ key: 'nope', dir: 'desc' }), names({})],
+          order: [names({ key: 'order', dir: 'asc' }), names({ key: 'order', dir: 'desc' })],
+          count: [names({ key: 'count', dir: 'desc' }), names({ key: 'count', dir: 'asc' })],
+          win: [names({ key: 'win', dir: 'desc' }), names({ key: 'win', dir: 'asc' })],
+          pnl: [names({ key: 'pnl', dir: 'desc' }), names({ key: 'pnl', dir: 'asc' })],
+          each: [names({ key: 'each', dir: 'desc' }), names({ key: 'each', dir: 'asc' })],
+          untouched: groups.map((x) => x.name).join(''),
+          sorts: calc.GROUP_SORTS,
+          clicks
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["plain"], json!(["ABCDE", "ABCDE", "ABCDE"]), "没选过、认不得的: 本来的顺序");
+    assert_eq!(found["order"], json!(["ABCDE", "EDCBA"]), "第一列: 本来的顺序, 倒过来");
+    assert_eq!(found["count"], json!(["DBAEC", "EABDC"]), "地址数: 没有地址的 C 两个方向都在最后");
+    assert_eq!(found["win"], json!(["DEABC", "BAEDC"]));
+    assert_eq!(found["pnl"], json!(["AEDBC", "BDAEC"]), "一样大的(A、E)照本来的顺序");
+    assert_eq!(found["each"], json!(["EADBC", "BDAEC"]));
+    assert_eq!(found["untouched"], json!("ABCDE"));
+    assert_eq!(found["sorts"], json!(["order", "count", "win", "pnl", "each"]));
+    assert_eq!(
+        found["clicks"],
+        json!(["pnl:desc", "pnl:asc", "pnl:desc", "count:desc", "order:asc", "order:desc", "each:desc"]),
+        "换一列: 数先从大到小、第一列先本来的顺序; 点同一列倒过来"
+    );
+}
+
+/// "谁在赚钱"那张表的写法: 每一列表头能点, 按 calc.sortGroups 排; 排法记在本机(和榜单每页几行、走势看哪一项放在一起),
+/// 读回来时认不得的不用; 点一行只看这一类照旧。界面另用无头浏览器实际走过(造的数据)。
+#[test]
+fn page_glue_for_sorting_who_earns_is_in_place() {
+    let board = embedded("js/board.js");
+    for line in [
+        "  var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')",
+        "  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen, trend: trendMetric, whoSort: whoSort }); }",
+        "        { key: 'count', title: '地址数', sort: true, cell: function (g) { return fmt.int(g.count); } },",
+        "        { key: 'pnl', title: '合计盈亏', sort: true, cell: function (g) { return ui.pnl(g.pnl); } },",
+        "        columns.unshift({ key: 'order', title: '类型', sort: true, tip: '点一下回到本来的顺序, 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) {",
+        "        columns: columns, rows: calc.sortGroups(groups, whoSort), sort: whoSort,",
+        "        onSort: function (key) { whoSort = calc.nextGroupSort(whoSort, key); persist(); show(); },",
+        "        onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,",
+        "      table.classList.add('who-table');",
+    ] {
+        assert!(board.contains(line), "board.js 里没有这一句: {line}");
+    }
+    assert!(!board.contains("innerHTML"));
+    // 手机上 5 列加上排序的箭头也放得下: 没在排的列不给箭头留位置, 格子左右窄一点
+    let style = embedded("app.css");
+    for line in [".who-table th .arrow:empty { display: none; }", "  .who-table th, .who-table td { padding-left: 6px; padding-right: 6px; }"] {
+        assert!(style.contains(line), "app.css 里没有这一句: {line}");
+    }
+}
+
 /// 看几天时: 排行榜那一行的合计里, 判断类型用的几列(两边都做的轮数、卖出过的轮数、两边都买的轮数、其中偏低的、有成交的钟点、
 /// 有主动吃单的轮数)也是按天相加,
 /// 最近一次成交取最晚的那天; 判断时的参与率、全天候只看这个地址来过的那几天(没来的那天的轮次、钟点不算进去), 算过的记着。

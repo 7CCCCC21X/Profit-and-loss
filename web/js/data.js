@@ -2091,6 +2091,35 @@
     return sort && sort.key === key ? { key: key, dir: sort.dir === 'desc' ? 'asc' : 'desc' } : { key: key, dir: 'desc' };
   };
 
+  // 排行榜"谁在赚钱"那张表按哪一列排: order 本来的先后(交易类型、成交方式本来的顺序)、count 地址数、win 盈利占比、
+  // pnl 合计盈亏、each 平均每个。groups 里每一组是 { count, winners, pnl }, 传进来的先后就是本来的顺序; sort 是 { key, dir }
+  // (dir: 'asc' 从小到大 / 'desc' 从大到小), 没有或认不得的照本来的顺序。一样大的照本来的顺序; 按数排时, 一个地址都没有的组
+  // (按成交方式分时会有)没有可比的数, 不管从大到小还是从小到大都放在最后。不改原来的数组
+  var GROUP_SORT = {
+    count: function (g) { return g.count || null; },
+    win: function (g) { return g.count ? g.winners / g.count : null; },
+    pnl: function (g) { return g.count ? g.pnl : null; },
+    each: function (g) { return g.count ? g.pnl / g.count : null; }
+  };
+  calc.GROUP_SORTS = ['order'].concat(Object.keys(GROUP_SORT));
+  calc.sortGroups = function (groups, sort) {
+    var key = sort && sort.key, sign = sort && sort.dir === 'desc' ? -1 : 1, pick = GROUP_SORT[key];
+    if (!pick && key !== 'order') return groups.slice();
+    return groups.map(function (group, index) {
+      var value = pick ? pick(group) : index;
+      return { group: group, index: index, value: typeof value === 'number' && isFinite(value) ? value : null };
+    }).sort(function (a, b) {
+      if ((a.value === null) !== (b.value === null)) return a.value === null ? 1 : -1;
+      if (a.value !== b.value) return a.value < b.value ? -sign : sign;
+      return a.index - b.index;
+    }).map(function (item) { return item.group; });
+  };
+  // 点表头: 点的是正在排的那一列就倒过来; 换了一列, 数先从大到小, "类型"(本来的顺序)先从头往下
+  calc.nextGroupSort = function (sort, key) {
+    if (sort && sort.key === key) return { key: key, dir: sort.dir === 'desc' ? 'asc' : 'desc' };
+    return { key: key, dir: key === 'order' ? 'asc' : 'desc' };
+  };
+
   // ---------- 策略: 从各轮的概况里找规律 ----------
   // 一轮的价格走势(path)是开盘前 + 把一轮十等分, 每一格里 Up 的成交均价(那一格没有成交是 null); 买 Down 的价格按 1 − Up 算。
   calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];

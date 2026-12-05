@@ -12,7 +12,10 @@
   };
   var overviewOpen = saved.overview !== false;        // "市场概况"展开着没有(默认展开, 记在本机)
   var trendMetric = calc.TREND_METRICS.indexOf(saved.trend) >= 0 ? saved.trend : 'net';     // 30 天走势看哪一项(记在本机)
-  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen, trend: trendMetric }); }
+  // "谁在赚钱"那张表按哪一列排(点表头选的, 记在本机; 没选过就是本来的顺序)
+  var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')
+    ? { key: saved.whoSort.key, dir: saved.whoSort.dir } : null;
+  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen, trend: trendMetric, whoSort: whoSort }); }
 
   var PRESETS = [
     { key: 'profit', label: '盈利榜', sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按净盈亏从高到低' },
@@ -304,18 +307,19 @@
       return groups;
     }
     function show() {
+      // 每一列都能点表头排序(再点一下倒过来): 数先从大到小; 第一列回到本来的顺序
       var groups, columns = [
-        { key: 'count', title: '地址数', cell: function (g) { return fmt.int(g.count); } },
-        { key: 'win', title: '盈利占比', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null); } },
-        { key: 'pnl', title: '合计盈亏', cell: function (g) { return ui.pnl(g.pnl); } },
-        { key: 'each', title: '平均每个', tip: '合计盈亏 ÷ 地址数', cell: function (g) { return g.count ? ui.pnl(g.pnl / g.count) : '–'; } }
+        { key: 'count', title: '地址数', sort: true, cell: function (g) { return fmt.int(g.count); } },
+        { key: 'win', title: '盈利占比', sort: true, tip: '这一组里净盈亏大于 0 的地址占多少', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null); } },
+        { key: 'pnl', title: '合计盈亏', sort: true, cell: function (g) { return ui.pnl(g.pnl); } },
+        { key: 'each', title: '平均每个', sort: true, tip: '合计盈亏 ÷ 地址数', cell: function (g) { return g.count ? ui.pnl(g.pnl / g.count) : '–'; } }
       ];
       if (state.who === 'kind') {
         var byKind = {};
         groups = calc.STYLE_KINDS.map(function (kind) { return (byKind[kind] = { kind: kind, label: calc.STYLE_NAMES[kind], count: 0, pnl: 0, winners: 0 }); });
         tally(groups, function (row) { return byKind[kindOf(range, row)]; });
         groups = groups.filter(function (g) { return g.count; });
-        columns.unshift({ key: 'label', title: '类型', align: 'left', cls: 'left', cell: function (g) {
+        columns.unshift({ key: 'order', title: '类型', sort: true, tip: '点一下回到本来的顺序, 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) {
           return h('span', { title: state.kind === g.kind ? '下面的榜单正在只看' + g.label + ', 再点一次看全部' : '点一下, 下面的榜单只看' + g.label }, g.label);
         } });
       } else {
@@ -329,14 +333,18 @@
           var role = calc.roleOf(row);
           return groups.filter(function (g) { return g.role === role; })[0] || null;
         });
-        columns.unshift({ key: 'label', title: '成交方式', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } });
+        columns.unshift({ key: 'order', title: '成交方式', sort: true, tip: '点一下回到本来的顺序(挂单从少到多), 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } });
       }
-      sub.textContent = state.who === 'kind' ? '按成交行为推断的类型 · 点一行, 下面的榜单只看这一类(再点一次看全部)' : '按挂单占比分四组: 挂单是挂着等别人来吃, 其余是主动吃单(主动买、主动卖)';
-      PB.clear(body).appendChild(ui.table({
-        columns: columns, rows: groups,
+      sub.textContent = (state.who === 'kind' ? '按成交行为推断的类型 · 点一行, 下面的榜单只看这一类(再点一次看全部)' : '按挂单占比分四组: 挂单是挂着等别人来吃, 其余是主动吃单(主动买、主动卖)')
+        + ' · 点表头排序';
+      var table = ui.table({
+        columns: columns, rows: calc.sortGroups(groups, whoSort), sort: whoSort,
+        onSort: function (key) { whoSort = calc.nextGroupSort(whoSort, key); persist(); show(); },
         onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,
         rowClass: function (g) { return state.who === 'kind' && state.kind === g.kind ? 'is-picked' : ''; }
-      }));
+      });
+      table.classList.add('who-table');
+      PB.clear(body).appendChild(table);
     }
     show();
     card.refresh = show;         // 下面的榜单换了只看哪一类: 只重画这张表上标出来的那一行

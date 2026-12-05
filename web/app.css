@@ -328,6 +328,8 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .tbl th button:hover { color: var(--text); }
 .tbl th[aria-sort] button { color: var(--text); font-weight: 650; }
 .tbl th .arrow { font-size: 10px; width: 8px; }
+/* "谁在赚钱"那张表: 没在排的列不给箭头留位置(手机上 5 列照样放得下, 不用左右滑) */
+.who-table th .arrow:empty { display: none; }
 .tbl tbody tr:hover td { background: var(--surface-2); }
 .tbl tbody tr.clickable { cursor: pointer; }
 .tbl tbody tr.is-watch td:first-child { box-shadow: inset 2px 0 0 var(--series-4); }
@@ -905,6 +907,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .hm-cell { height: 13px; border-radius: 1px; }
   /* 逐小时明细: 手机上默认展开, 一行就是一个点按区域(至少 44px 高), 比热力图的小格子好点得多 */
   .hour-table .tbl tbody td { padding-top: 13px; padding-bottom: 13px; }
+  /* "谁在赚钱": 格子左右各留 6px, 5 列加上排序的箭头也放得下(比没有排序时还窄一点) */
+  .who-table th, .who-table td { padding-left: 6px; padding-right: 6px; }
 }
 @media print {
   .topbar, .rangebar, .toolbar, .pager, .toasts { display: none !important; }
