@@ -188,6 +188,8 @@
   };
 
   // ---------- 杂项 ----------
+  // 屏幕窄(手机竖着拿): 有些表格把要紧的列挪到前面、图画矮一点。和 app.css 里 560px 那一档对得上
+  PB.narrow = function () { return !!(window.matchMedia && window.matchMedia('(max-width: 560px)').matches); };
   PB.isAddress = function (text) { return /^0x[0-9a-fA-F]{40}$/.test(text || ''); };
   PB.debounce = function (fn, wait) {
     var timer = null;

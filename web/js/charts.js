@@ -6,9 +6,12 @@
 
   // ---------- 提示框 ----------
   var tipNode = null;
+  // 用键盘走到的那个元素和它的提示: 走到屏幕外的元素时浏览器会把页面滚过去, 滚完了提示跟着它, 不收起来
+  var focused = null;
   var tip = PB.tip = {
     // rows: [{ label, value, cls }], cls 是色块的类名(可省)
     show: function (x, y, head, rows) {
+      focused = null;
       if (!tipNode) { tipNode = h('div', { class: 'tip', role: 'tooltip' }); document.body.appendChild(tipNode); }
       PB.clear(tipNode);
       if (head) tipNode.appendChild(h('div', { class: 'tip-head' }, head));
@@ -24,7 +27,13 @@
       tipNode.style.left = Math.max(8, left) + 'px';
       tipNode.style.top = Math.max(8, top) + 'px';
     },
-    hide: function () { if (tipNode) tipNode.classList.add('hidden'); }
+    hide: function () { focused = null; if (tipNode) tipNode.classList.add('hidden'); },
+    // 焦点停在 node 上时出的提示: 摆在它下面; 页面滚动时跟着它挪
+    showAt: function (node, head, rows) {
+      var box = node.getBoundingClientRect();
+      tip.show(box.left + box.width / 2, box.bottom, head, rows);
+      focused = { node: node, head: head, rows: rows };
+    }
   };
   // 给任意元素挂一个提示: make() 返回 { head, rows }
   PB.hint = function (node, make) {
@@ -32,7 +41,7 @@
       var info = make();
       if (!info) return;
       var x = event.clientX, y = event.clientY;
-      if (x == null || (x === 0 && y === 0)) { var box = node.getBoundingClientRect(); x = box.left + box.width / 2; y = box.bottom; }
+      if (event.type === 'focus' || x == null || (x === 0 && y === 0)) { tip.showAt(node, info.head, info.rows); return; }
       tip.show(x, y, info.head, info.rows);
     }
     node.addEventListener('pointerenter', show);
@@ -42,7 +51,10 @@
     node.addEventListener('blur', tip.hide);
     return node;
   };
-  window.addEventListener('scroll', function () { tip.hide(); }, true);
+  window.addEventListener('scroll', function () {
+    if (focused && document.activeElement === focused.node) tip.showAt(focused.node, focused.head, focused.rows);
+    else tip.hide();
+  }, true);
 
   // ---------- 挂载: 图表要知道容器宽度, 所以等进了页面再画; 窗口变宽变窄时重画 ----------
   var mounted = [];
@@ -341,9 +353,9 @@
         var hit = s('rect', { class: 'hit', x: left + band * index, y: top, width: band, height: plotH, tabindex: options.onClick ? 0 : null, 'data-keep': item.keep || null });
         function show(event) {
           if (bar) bar.classList.add('bar-hover');
-          var cx = event.clientX, cy = event.clientY;
-          if (cx == null) { var box = hit.getBoundingClientRect(); cx = box.left; cy = box.top; }
-          tip.show(cx, cy, item.head || item.label, item.rows || [{ label: options.name || '数值', value: (options.valueFormat || yFormat)(item.value) }]);
+          var rows = item.rows || [{ label: options.name || '数值', value: (options.valueFormat || yFormat)(item.value) }];
+          if (event.type === 'focus' || event.clientX == null) { tip.showAt(hit, item.head || item.label, rows); return; }
+          tip.show(event.clientX, event.clientY, item.head || item.label, rows);
         }
         function hide() { if (bar) bar.classList.remove('bar-hover'); tip.hide(); }
         hit.addEventListener('pointermove', show);

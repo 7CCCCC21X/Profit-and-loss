@@ -112,6 +112,8 @@
         return PB.charts.spark(range.daily(r[0]), { width: Math.max(40, Math.min(120, range.days.length * 10)) });
       } });
     }
+    // 手机上横着放不下几列: 先看净盈亏和轮数, "类型"挪到它们后面
+    if (PB.narrow()) list.splice(2, 0, list.shift());
     return list;
   }
 
@@ -207,15 +209,19 @@
   }
   var whoCard = null;          // "市场概况"展开着时的那张"谁在赚钱"
   var distCard = null;         // 和"盈亏分布"
+  // 市场概况的两张卡片并排(屏幕宽于 1100px, 见 app.css 的 .cols-main)
+  function wideOverview() { return !!(window.matchMedia && window.matchMedia('(min-width: 1101px)').matches); }
   // 盈亏分布: 点一根柱子, 下面的榜单只看这一档(再点一次看全部); 正在看的那一档垫一块底色
   function drawDistribution(range) {
-    var hist = calc.histogram(range.rows), chart = h('div');
+    // 宽屏上和"谁在赚钱"并排: 画高一点, 卡片里不留一大块空白。图是进了页面才画的: 先把高度占住, 画出来时下面的内容不跳
+    var tall = wideOverview() ? 320 : 190;
+    var hist = calc.histogram(range.rows), chart = h('div', { style: { 'min-height': tall + 'px' } });
     var card = ui.card('盈亏分布', '按净盈亏(USDT)分档的地址数' + (hist.flat ? ' · 另有 ' + fmt.int(hist.flat) + ' 个不赚不亏' : '') + ' · 点柱子, 榜单只看这一档', chart);
     function show() {
       ui.keepFocus(chart, function () {
         PB.clear(chart);
         PB.charts.bars(chart, {
-          height: 190, labels: true, xLabels: 'all', left: 0, label: '盈亏分布',
+          height: tall, labels: true, xLabels: 'all', left: 0, label: '盈亏分布',
           items: hist.buckets.map(function (bucket, index) {
             return {
               label: bucket.label.replace(/ /g, ''), short: bucket.short, keep: 'band-' + bucket.key, band: index, marked: state.band === index,
@@ -656,7 +662,7 @@
       root.appendChild(h('div', { class: 'stack' }, [drawKpis(range, sum)].concat(overviewBox(range, sum))));
 
       var holder = h('div');
-      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址', style: { width: '220px' } });
+      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址' });
       search.addEventListener('input', PB.debounce(function () {
         if (!live() || state.query === search.value) return;
         state.query = search.value;

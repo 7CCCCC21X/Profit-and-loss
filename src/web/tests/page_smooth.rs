@@ -192,7 +192,11 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "try { if ('scrollRestoration' in window.history) window.history.scrollRestoration = 'manual'; } catch (error) { /* 不支持就让浏览器自己管 */ }",
                 "window.addEventListener('scroll', function () { if (entryKey) scrolls[entryKey] = window.scrollY; }, { passive: true });",
                 "render({ top: true, scroll: scrolls[entryKey] });",
-                "if (options.top) window.scrollTo(0, options.scroll || 0);",
+                "if (options.top) restoreScroll(options.scroll, token);",
+                // 滚回原处以后紧跟着画出来的块(比如排行榜上的走势图)不把位置挪走: 这两帧里不让浏览器挪, 每帧画之前再对一次
+                "document.body.style.overflowAnchor = 'none';",
+                "function again() { if (token === renderToken && Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); }",
+                "if (--anchorsOff === 0) document.body.style.overflowAnchor = '';",
                 // "返回排行榜": 是从那里点进来的就像后退一样回去
                 "if (from && from.view === view) { window.history.back(); return; }",
                 // 记着自己参数的页面(排行榜)从导航进去时接着用上次的

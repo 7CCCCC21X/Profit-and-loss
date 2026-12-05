@@ -1095,7 +1095,7 @@
         }) : ui.empty('观察列表里的地址这一轮都没有参与'))));
 
       var holder = h('div');
-      var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址', style: { width: '220px' } });
+      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址' });
       search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries); }, 180));
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' },

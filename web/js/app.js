@@ -156,7 +156,7 @@
     function isDark() {
       return settings.theme === 'dark' || (settings.theme === 'auto' && !!window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     }
-    var themeButton = h('button', { class: 'btn ghost', type: 'button', title: '切换浅色 / 深色' }, isDark() ? '浅色' : '深色');
+    var themeButton = h('button', { class: 'btn ghost theme-toggle', type: 'button', title: '切换浅色 / 深色(也在"设置"里)' }, isDark() ? '浅色' : '深色');
     themeButton.addEventListener('click', function () {
       settings.theme = isDark() ? 'light' : 'dark';
       saveSettings();
@@ -185,6 +185,12 @@
       nodes.nav.appendChild(PB.link('/' + item.view + (query.length ? '?' + query.join('&') : ''), { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
         item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));
     });
+    // 手机上一排放不下时导航可以横着滑: 让正在看的那一项露在框里(只挪导航自己, 不滚页面)
+    var current = nodes.nav.querySelector('a.active');
+    if (current && nodes.nav.scrollWidth > nodes.nav.clientWidth) {
+      var left = current.offsetLeft - nodes.nav.offsetLeft, right = left + current.offsetWidth;
+      if (left < nodes.nav.scrollLeft || right > nodes.nav.scrollLeft + nodes.nav.clientWidth) nodes.nav.scrollLeft = Math.max(0, left - 24);
+    }
   }
 
   function drawBanner() {
@@ -551,6 +557,24 @@
     nodes.view.classList.remove('is-loading');
     if (window.console) console.error(error);
   }
+  // 滚回记着的位置(后退、前进回到看过的记录)。有的块是紧跟着才画出来的(比如用现成数据的走势图), 那一下上面变高,
+  // 浏览器为了"眼前的内容不动"会把滚动位置跟着往下挪, 回到的地方就差了一截; 画的途中页面短了一下, 位置也会被截掉一截。
+  // 所以这两帧里先不让浏览器挪, 每帧画到屏幕上之前再对一次, 然后照常
+  var anchorsOff = 0;
+  function restoreScroll(y, token) {
+    if (!y || !window.requestAnimationFrame) { window.scrollTo(0, y || 0); return; }
+    anchorsOff++;
+    document.body.style.overflowAnchor = 'none';
+    window.scrollTo(0, y);
+    function again() { if (token === renderToken && Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); }
+    window.requestAnimationFrame(function () {
+      again();
+      window.requestAnimationFrame(function () {
+        again();
+        if (--anchorsOff === 0) document.body.style.overflowAnchor = '';
+      });
+    });
+  }
   function render(options) {
     var view = PB.views[route.view] || PB.views.board, token = ++renderToken, ctx = context();
     PB.tip.hide();
@@ -568,7 +592,7 @@
       current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg };
       place(view, data, ctx);
       drawRangebar();
-      if (options.top) window.scrollTo(0, options.scroll || 0);
+      if (options.top) restoreScroll(options.scroll, token);
       schedulePoll();
     }).catch(function (error) { showError(error, token); });
   }

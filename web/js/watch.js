@@ -204,6 +204,8 @@
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       })
     ];
+    // 手机上先看净盈亏和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
+    if (PB.narrow()) list.splice(4, 0, list.splice(2, 1)[0]);
     if (PB.meta.online) {
       list.push({ key: 'live', title: '这一轮', align: 'left', cls: 'left', tip: '正在进行的这一轮里的净持仓, 每几秒更新一次', cell: function (entry) {
         var cell = h('span', { dataset: { live: entry.key } });
@@ -413,7 +415,7 @@
           onRow: function (entry) { PB.go('/address/' + entry.address); }
         }) : ui.empty('列表里没有符合的地址'));
       }
-      var search = h('input', { class: 'input', type: 'search', placeholder: '在列表里找: 地址、名字、备注', value: state.query, 'aria-label': '在观察列表里搜索', style: { width: '260px' } });
+      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '在列表里找: 地址、名字、备注', value: state.query, 'aria-label': '在观察列表里搜索' });
       search.addEventListener('input', PB.debounce(function () { state.query = search.value; drawTable(); }, 180));
       var csv = h('button', { class: 'btn', type: 'button' }, '导出表格 CSV');
       csv.addEventListener('click', function () {

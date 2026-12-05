@@ -444,7 +444,7 @@
     var kpis = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
     function redrawTable() { if (self.merged && table.isConnected) drawTable(table, current, self.merged, range, ctx); }
     var later = PB.debounce(redrawTable, 180);
-    var search = h('input', { class: 'input', type: 'search', placeholder: '筛选地址、昵称或备注名', value: state.query, 'aria-label': '筛选对手方', 'data-keep': 'search', style: { width: '210px' } });
+    var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '筛选地址、昵称或备注名', value: state.query, 'aria-label': '筛选对手方', 'data-keep': 'search' });
     search.addEventListener('input', function () { state.query = search.value; state.page = 1; later(); });
     var kindSelect = ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.concat([UNKNOWN]).map(function (kind) { return { value: kind, label: kindName(kind) }; })),
       state.kind, function (value) { pickKind(value); }, '按对手的交易类型筛选');
