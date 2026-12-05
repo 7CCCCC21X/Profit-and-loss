@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::api::ApiError;
-use crate::client::{Api, Query};
+use crate::client::{Api, Query, PAGE_SIZE};
 use crate::clock::{self, Zone};
 use crate::dec::{Dec, Rounding};
 use crate::rounds::{micro, FIELDS};
@@ -220,7 +220,8 @@ pub struct FakeApi {
     pub fail: HashMap<String, u16>,
     /// 成交列表每页最多给几条(设小一点可以测翻页)
     pub page: usize,
-    /// 每一次请求: (路径, 参数)。成交列表翻页时只记第一页, 也不记每页条数。
+    /// 每一次请求: (路径, 参数)。成交列表翻页时只记第一页, 也不记每页条数;
+    /// 只问最新几笔的(看板刚收盘时先问一下结算了没有)记着条数, 和拉全的分得开。
     pub calls: Mutex<Vec<Call>>,
 }
 
@@ -274,11 +275,21 @@ impl FakeApi {
         self.calls.lock().unwrap().iter().filter(|(path, _)| path.starts_with(prefix)).count()
     }
 
-    /// 拉过成交的轮次(slug), 按请求的先后。
+    /// 拉过成交的轮次(slug), 按请求的先后。只问最新几笔的不算(见 [`FakeApi::peeked_rounds`])。
     pub fn asked_rounds(&self) -> Vec<String> {
+        self.rounds_asked(false)
+    }
+
+    /// 只问过最新几笔成交的轮次(slug), 按请求的先后。
+    pub fn peeked_rounds(&self) -> Vec<String> {
+        self.rounds_asked(true)
+    }
+
+    fn rounds_asked(&self, peeks: bool) -> Vec<String> {
         let calls = self.calls.lock().unwrap();
-        let slugs = calls.iter().filter(|(path, _)| path == "/orders/matches");
-        slugs.map(|(_, params)| params.iter().find(|(key, _)| key == "categoryId").map(|(_, slug)| slug.clone()).unwrap_or_default()).collect()
+        let param = |params: &[(String, String)], name: &str| params.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+        let slugs = calls.iter().filter(|(path, params)| path == "/orders/matches" && param(params, "first").is_some() == peeks);
+        slugs.map(|(_, params)| param(params, "categoryId").unwrap_or_default()).collect()
     }
 
     fn matches(&self, query: &Query) -> Result<Value, ApiError> {
@@ -307,7 +318,8 @@ fn failure(status: u16, message: &str) -> ApiError {
 impl Api for FakeApi {
     fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
         if path != "/orders/matches" || query.get("after").is_none() {
-            let params = query.pairs().iter().filter(|(key, _)| key != "first" || path != "/orders/matches").cloned().collect();
+            let paged = path == "/orders/matches" && query.get("first") == Some(PAGE_SIZE.to_string().as_str());
+            let params = query.pairs().iter().filter(|(key, _)| key != "first" || !paged).cloned().collect();
             self.calls.lock().unwrap().push((path.to_string(), params));
         }
         if path == "/orders/matches" {

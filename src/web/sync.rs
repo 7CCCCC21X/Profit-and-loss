@@ -1,8 +1,10 @@
 //! 后台同步: 自动补拉今天(和昨天)新结束的轮次, 以及页面上点"拉取这一天"的任务。
 //! 任务一段一段地拉, 每段之前先补今天(和昨天)刚结束的轮次: 补拉很多天的时候, 今天的排行榜照常更新。
+//! 刚收盘的轮次先只问最新几笔成交, 平台结算了马上拉全(收盘后十几秒), 没结算的几秒后再问;
+//! 收盘后一分半再核对一次, 有晚到的成交就重拉这一轮。
 //! 顺带: 设了保留天数的话, 每小时清理一次过期的缓存; 磁盘快满时先不拉新的轮次。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,11 +17,14 @@ use crate::clock::shift_date;
 use crate::dec::Dec;
 use crate::error::{Error, Res};
 use crate::rank::{self, sync_rounds};
+use crate::rounds::peek_round;
 use crate::space::{self, Space};
 use crate::util::human_bytes;
 
 use super::engine::Engine;
-use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal, RETRY_LATER, RETRY_SOON, WEB_MARGIN};
+use super::{
+    guarded, locked, Fail, Log, Out, SharedApi, Signal, FRESH_FOR, RECENT_FOR, RETRY_FRESH, RETRY_LATER, RETRY_SOON, VERIFY_AFTER, WEB_MARGIN,
+};
 
 /// 页面上要拉的任务, 同时最多有多少个在排队或进行中(页面上一次最多选 30 天; 再多的请求直接拒绝, 不会把排着的挤掉)
 pub const MAX_PENDING: usize = 62;
@@ -39,6 +44,8 @@ const TIDY_EVERY: f64 = 3600.0;
 /// 清理时一批删多少轮(一批是一个事务; 一轮几十 KB)。删完一批歇一下, 把库让给别的线程
 const TIDY_BATCH: usize = 50;
 const TIDY_BREATHER: Duration = Duration::from_millis(20);
+/// 核对的时候接口出错, 最多再试几次(每次隔 RETRY_SOON 秒)
+const VERIFY_TRIES: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
@@ -80,6 +87,18 @@ struct Queue {
     /// API Key 有问题等无法继续的原因
     blocked: Option<String>,
     counter: i64,
+}
+
+/// 问过的轮次 -> 问的时候最新那笔成交(见 [`Syncer::screen`])
+type Newest = HashMap<i64, Option<String>>;
+
+/// 一轮刚收盘就拉下来了: 到 `due` 再问一次最新那笔成交, 已经不是 `newest` 了(收盘后又冒出来成交)就重拉这一轮。
+#[derive(Clone, Debug)]
+struct Check {
+    due: f64,
+    newest: Option<String>,
+    /// 核对的时候接口出错, 已经又试了几次
+    tries: u32,
 }
 
 impl Queue {
@@ -137,6 +156,8 @@ pub struct Syncer {
     queue: Mutex<Queue>,
     /// 轮次开始时间 -> 什么时候之后再试
     retry: Mutex<HashMap<i64, f64>>,
+    /// 轮次开始时间 -> 什么时候再核对一次(刚收盘就拉下来的轮次)
+    checks: Mutex<HashMap<i64, Check>>,
     halt: AtomicBool,
     signal: Signal,
     space: SpaceProbe,
@@ -161,6 +182,7 @@ impl Syncer {
             log,
             queue: Mutex::default(),
             retry: Mutex::default(),
+            checks: Mutex::default(),
             halt: AtomicBool::new(false),
             signal: Signal::new(),
             space: Box::new(move || cache.space()),
@@ -179,6 +201,35 @@ impl Syncer {
     /// 是不是因为磁盘快满了, 暂时不拉新的轮次。
     pub fn held(&self) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+
+    /// API Key 有问题之类的原因让同步停下了(等用户处理)。
+    fn blocked(&self) -> bool {
+        locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty())
+    }
+
+    /// 这一轮收盘的时刻。
+    fn closed(&self, start: i64) -> f64 {
+        (start + self.engine.interval) as f64
+    }
+
+    /// 这一轮在运行窗口里怎么称呼: 当地的开盘时间。
+    fn label(&self, start: i64) -> String {
+        self.engine.zone.format(start.saturating_mul(1_000_000), "%Y-%m-%d %H:%M")
+    }
+
+    /// 拉取要用到的东西(现在的时刻每次现取)。
+    fn work(&self) -> rank::Sync<'_> {
+        let engine = &self.engine;
+        rank::Sync {
+            cache: &engine.cache,
+            api: self.api.as_ref(),
+            series: &engine.series,
+            interval: engine.interval,
+            rebate_rate: &self.settings.rebate_rate,
+            now_ts: engine.now(),
+            workers: self.settings.workers,
+        }
     }
 
     fn advice(&self) -> String {
@@ -334,9 +385,10 @@ impl Syncer {
         if self.held() {
             return Ok(false);
         }
+        self.verify();
         let mut job = locked(&self.queue).jobs.iter().find(|job| job.state == "queued").cloned();
         if job.is_none() {
-            if locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty()) || self.settings.auto_days < 0 {
+            if self.blocked() || self.settings.auto_days < 0 {
                 return Ok(false);
             }
             let today = self.engine.today();
@@ -366,10 +418,12 @@ impl Syncer {
     /// 在拉一个任务的每一段之前做(见 [`Syncer::fetch_in_parts`]); 这里排的自动任务不占排队的名额, 排上就做。
     /// 和自动补拉一样: 不自动拉(--backfill -1)时不做(下面一天都不看), API Key 有问题时不做。
     /// (磁盘快满时任务根本不会开始, 见 [`Syncer::step`])
+    /// 到点的核对也在这时候做(见 [`Syncer::verify`]), 不用等排着的拉完。
     fn catch_up(&self, than: Date) -> Out<()> {
+        self.verify();
         let today = self.engine.today();
         for back in 0..=self.settings.auto_days.min(1) {
-            if self.halt.load(Ordering::Relaxed) || locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty()) {
+            if self.halt.load(Ordering::Relaxed) || self.blocked() {
                 return Ok(());
             }
             let Some(day) = shift_date(today, -back).filter(|day| *day > than) else {
@@ -405,20 +459,91 @@ impl Syncer {
             }
             let before = index * CHUNK;
             let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = before + done);
-            let work = rank::Sync {
-                cache: &engine.cache,
-                api: self.api.as_ref(),
-                series: &engine.series,
-                interval: engine.interval,
-                rebate_rate: &self.settings.rebate_rate,
-                now_ts: engine.now(),
-                workers: self.settings.workers,
-            };
-            let report = sync_rounds(&work, part, None, Some(&mut progress), Some(&self.halt))?;
+            let report = sync_rounds(&self.work(), part, None, Some(&mut progress), Some(&self.halt))?;
             fetched += report.fetched;
             failed += report.failed;
         }
         Ok((fetched, failed))
+    }
+
+    /// 刚收盘(不到 RECENT_FOR 秒)的轮次先只问最新的几笔成交([`peek_round`], 一次几 KB): 平台还没结算、
+    /// 或者最新的成交挂单明细还没写全的, 这次先不拉(结算前算不出盈亏, 拉了也是白下载几千笔成交), 留给下一次。
+    /// 返回 (这次要拉全的轮次, 问过的轮次 -> 问的时候最新那笔成交)。
+    /// 问的时候接口出错(Key 有问题除外)就照常拉全: 和以前一样, 拉的时候还出错就算这一轮失败。
+    fn screen(&self, starts: &[i64]) -> Res<(Vec<i64>, Newest)> {
+        let engine = &self.engine;
+        let (mut ready, mut peeked) = (Vec::with_capacity(starts.len()), Newest::new());
+        for &start in starts {
+            if self.closed(start) + RECENT_FOR as f64 <= engine.now() {
+                ready.push(start);
+                continue;
+            }
+            if self.halt.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled(engine.series.to_string()));
+            }
+            match peek_round(self.api.as_ref(), &engine.series, start) {
+                Ok(peek) if peek.ready() => {
+                    peeked.insert(start, peek.newest);
+                    ready.push(start);
+                }
+                Ok(_) => {}
+                Err(Error::Api(err)) if matches!(err.status, 401 | 403) => return Err(Error::Api(err)),
+                Err(_) => ready.push(start),
+            }
+        }
+        Ok((ready, peeked))
+    }
+
+    /// 到点的核对(见 [`Check`]): 再问一次最新那笔成交, 和拉的时候问到的不一样(收盘后又冒出来成交), 就重拉这一轮。
+    /// 接口出错就过一会儿再试, 最多再试 VERIFY_TRIES 次; Key 有问题时先不核对, 和拉取一样等用户处理。
+    fn verify(&self) {
+        let now = self.engine.now();
+        let due: Vec<(i64, Check)> = {
+            let mut checks = locked(&self.checks);
+            let starts: Vec<i64> = checks.iter().filter(|(_, check)| check.due <= now).map(|(start, _)| *start).collect();
+            starts.into_iter().filter_map(|start| Some((start, checks.remove(&start)?))).collect()
+        };
+        for (start, check) in due {
+            if self.halt.load(Ordering::Relaxed) || self.blocked() {
+                locked(&self.checks).insert(start, check); // 留着, 以后再核对
+                continue;
+            }
+            let failure = match self.verify_one(start, &check) {
+                Ok(true) => continue,
+                Ok(false) => "重拉的时候接口出错".to_string(),
+                Err(Error::Cancelled(_)) => {
+                    locked(&self.checks).insert(start, check);
+                    continue;
+                }
+                Err(Error::Api(err)) => {
+                    if matches!(err.status, 401 | 403) {
+                        locked(&self.queue).blocked = Some(err.to_string());
+                    }
+                    err.to_string()
+                }
+                Err(err) => err.to_string(),
+            };
+            let again = check.tries < VERIFY_TRIES;
+            let next = if again { "过一会儿再试" } else { "不再核对了" };
+            (self.log)(&format!("[注意] 核对 {} 这一轮时出错({next}): {failure}", self.label(start)));
+            if again {
+                let due = self.engine.now() + RETRY_SOON;
+                locked(&self.checks).insert(start, Check { due, tries: check.tries + 1, ..check });
+            }
+        }
+    }
+
+    /// 核对一轮: 最新那笔成交没变, 就核对完了(返回 true); 变了就重拉这一轮(覆盖缓存里的), 重拉时接口出错返回 false。
+    fn verify_one(&self, start: i64, check: &Check) -> Res<bool> {
+        let peek = peek_round(self.api.as_ref(), &self.engine.series, start)?;
+        if peek.newest == check.newest {
+            return Ok(true);
+        }
+        let report = sync_rounds(&self.work(), &[start], None, None, Some(&self.halt))?;
+        if report.fetched > 0 {
+            (self.log)(&format!("{} 这一轮收盘后又冒出来新的成交, 重拉了一遍", self.label(start)));
+        }
+        Ok(report.failed == 0)
     }
 
     fn run_job(&self, job: &Job) -> Out<()> {
@@ -435,14 +560,42 @@ impl Syncer {
                 self.update(id, |job| job.state = "done");
                 return Ok(());
             }
-            let (fetched, failed) = self.fetch_in_parts(id, date, &starts)?;
+            // 刚收盘的先问一下结算了没有: 还没结算的这次不拉, 几秒后再问
+            let (ready, peeked) = self.screen(&starts)?;
+            if ready.len() != total {
+                self.update(id, |job| job.total = ready.len());
+            }
+            let (fetched, failed) = self.fetch_in_parts(id, date, &ready)?;
             let now = engine.now();
             let cached = engine.cache.cached_starts(&engine.series, &starts)?;
+            let fetching: HashSet<i64> = ready.iter().copied().collect();
             {
                 let mut retry = locked(&self.retry);
-                for start in starts.iter().filter(|start| !cached.contains(start)) {
-                    let recent = (start + engine.interval + 600) as f64 > now;
-                    retry.insert(*start, now + if recent { RETRY_SOON } else { RETRY_LATER });
+                for start in &starts {
+                    if cached.contains(start) {
+                        retry.remove(start);
+                        continue;
+                    }
+                    let closed = self.closed(*start);
+                    // 刚收盘、平台还没结算的, 几秒后再问(问一次只要几 KB); 拉全了还是没拿到的(出错了、查不到)隔久一点
+                    let wait = if !fetching.contains(start) && closed + FRESH_FOR as f64 > now {
+                        RETRY_FRESH
+                    } else if closed + RECENT_FOR as f64 > now {
+                        RETRY_SOON
+                    } else {
+                        RETRY_LATER
+                    };
+                    retry.insert(*start, now + wait);
+                }
+            }
+            {
+                // 收盘后不到 VERIFY_AFTER 秒就拉下来的, 到那时候再核对一次
+                let mut checks = locked(&self.checks);
+                for (start, newest) in peeked {
+                    let due = self.closed(start) + VERIFY_AFTER as f64;
+                    if cached.contains(&start) && due > now {
+                        checks.insert(start, Check { due, newest, tries: 0 });
+                    }
                 }
             }
             self.update(id, |job| {
@@ -527,10 +680,24 @@ impl Syncer {
                 }
             };
             if !busy {
-                self.signal.wait(self.settings.pause);
+                self.signal.wait(self.idle_wait());
                 self.signal.clear();
             }
         }
+    }
+
+    /// 闲着的时候睡多久(秒): 睡到下一件该做的事 —— 下一轮收盘后 margin 秒、某一轮该再问了、某一轮该核对了 ——
+    /// 最多 pause 秒(页面上点了"拉取"会马上叫醒)。这样一轮收盘后到点就去问, 不用多等一个 pause。
+    pub fn idle_wait(&self) -> f64 {
+        let engine = &self.engine;
+        let now = engine.now();
+        let margin = self.settings.margin as f64;
+        let next = (engine.round_start(now - margin) + engine.interval) as f64 + margin;
+        let soonest = |at: f64, best: f64| if at > now { best.min(at) } else { best };
+        let retry = locked(&self.retry).values().fold(next, |best, at| soonest(*at, best));
+        let due = locked(&self.checks).values().fold(retry, |best, check| soonest(check.due, best));
+        // 多睡一点点, 醒来时一定已经到点了
+        (due - now + 0.02).min(self.settings.pause).max(0.01)
     }
 
     pub fn stop(&self) {

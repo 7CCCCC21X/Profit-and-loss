@@ -172,6 +172,8 @@ impl App {
             "snapshot": false,
             "series": engine.series,
             "interval": engine.interval,
+            // 轮次的开始时间对齐到哪: 开始时间 = interval 的整数倍 + roundOffset(页面算每一轮什么时候收盘)
+            "roundOffset": engine.offset,
             "timezone": engine.zone.label,
             "today": today.to_string(),
             "now": engine.now(),

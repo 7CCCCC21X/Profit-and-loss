@@ -35,12 +35,22 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
 /// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS)
 pub const DAY_VERSION: i64 = 2;
-/// 一轮结束后过这么多秒就去拉(比命令行更积极; 还没结算的过一会儿再试)
-pub const WEB_MARGIN: i64 = 60;
+/// 一轮收盘后过这么多秒就去问结果(比命令行积极得多)。
+///
+/// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到。收盘不到 [`RECENT_FOR`] 秒的轮次
+/// 先只问最新的几笔成交([`crate::rounds::peek_round`]), 结算了才拉全; 还没结算的过 [`RETRY_FRESH`] 秒再问。
+pub const WEB_MARGIN: i64 = 15;
+/// 收盘不到这么多秒的轮次先问一下再拉全(见上); 更早的直接拉全
+pub const RECENT_FOR: i64 = 600;
+/// 收盘不到这么多秒、平台还没结算的轮次, 过几秒就再问(问一次只要几 KB)
+pub const FRESH_FOR: i64 = 120;
+pub const RETRY_FRESH: f64 = 5.0;
 /// 没拿到结果的轮次过多久再试
 pub const RETRY_SOON: f64 = 30.0;
 /// 结束很久还拿不到结果的轮次过多久再试
 pub const RETRY_LATER: f64 = 300.0;
+/// 收盘后不到这么多秒就拉下来的轮次, 到这时候再核对一次: 最新那笔成交变了(收盘后又冒出来成交)就重拉这一轮
+pub const VERIFY_AFTER: i64 = 90;
 /// 实时监控每隔几秒拉一次正在进行的这一轮
 pub const LIVE_POLL: f64 = 4.0;
 /// 有成交还没被接口写全时, 隔多久再问一次(秒)

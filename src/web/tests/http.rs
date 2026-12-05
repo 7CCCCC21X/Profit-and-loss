@@ -163,8 +163,8 @@ fn data_endpoints() {
     let board = Board::offline("http-data");
     let meta = board.get_json("/api/meta");
     assert_eq!(
-        pick(&meta, &["series", "interval", "today", "utcOffset", "online", "snapshot"]),
-        json!([SERIES, 300, "2026-12-03", 28800, false, false])
+        pick(&meta, &["series", "interval", "roundOffset", "today", "utcOffset", "online", "snapshot"]),
+        json!([SERIES, 300, 0, "2026-12-03", 28800, false, false])
     );
     assert_eq!(pick(&meta, &["fields", "recordFields", "roundFields"]), json!([row_fields(), record_fields(), ROUND_FIELDS]));
 

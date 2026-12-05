@@ -664,14 +664,16 @@
 
   // ---------- 定时: 数据状态、实时数据 ----------
   var statusTimer = null, liveTimer = null, liveBusy = false, seenFills = { start: 0, seq: -1 };
+  // 平时 12 秒问一次; 有拉取任务时 4 秒; 每一轮收盘后结果快到的那一分多钟里 3 秒(见 calc.statusWait)
   function pollStatus() {
     clearTimeout(statusTimer);
     if (PB.meta.snapshot) return;
     var busy = ((PB.status.sync && PB.status.sync.jobs) || []).some(function (job) { return job.state === 'queued' || job.state === 'running'; });
+    var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));
     statusTimer = setTimeout(function () {
       if (document.hidden) { pollStatus(); return; }
       PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);
-    }, busy ? 4000 : 12000);
+    }, wait);
   }
   function liveWanted() {
     var view = PB.views[route.view];

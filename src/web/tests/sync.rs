@@ -16,7 +16,7 @@ use crate::rounds::{RoundResult, State};
 use crate::space::Space;
 use crate::web::engine::Engine;
 use crate::web::sync::{Settings, Syncer, CHUNK, KEEP_FINISHED, MAX_DAYS_BACK, MAX_PENDING};
-use crate::web::{silent, spawn, Clock, Fail, SharedApi, RETRY_SOON, WEB_MARGIN};
+use crate::web::{silent, spawn, Clock, Fail, SharedApi, FRESH_FOR, RECENT_FOR, RETRY_FRESH, RETRY_LATER, RETRY_SOON, VERIFY_AFTER, WEB_MARGIN};
 
 /// 两路并行; auto_days 是自动补拉今天往前几天(-1 表示不自动拉), 其余照默认。
 fn settings(auto_days: i64) -> Settings {
@@ -211,9 +211,13 @@ fn yesterday_is_backfilled_only_when_asked() {
     assert!(api.calls().is_empty());
     assert!(!syncer(&bench, api.clone(), -1).step().unwrap());
     assert!(syncer(&bench, api.clone(), 1).step().unwrap()); // 昨天的都查不到(还没到认定不存在的时限)
-    assert_eq!(api.count("/orders/matches"), 288);
+    assert_eq!(api.asked_rounds().len(), 288);
+    // 刚收盘(十分钟以内)的最后两轮先问了一下(一笔成交都没有: 照常去拉全, 看分类)
+    let last = starts_of(&bench, shift_date(day(), -1).unwrap()).split_off(286);
+    assert_eq!(api.peeked_rounds(), last.iter().map(|start| slug_of(*start)).collect::<Vec<_>>());
 }
 
+/// 刚收盘、平台还没结算: 只问最新几笔成交(几 KB), 不白拉几千笔; 几秒后再问; 结算了马上拉全。
 #[test]
 fn unsettled_round_is_retried_after_a_pause() {
     let bench = Bench::new("sync-unsettled");
@@ -223,14 +227,191 @@ fn unsettled_round_is_retried_after_a_pause() {
     let syncer = syncer(&bench, api.clone(), 0);
     assert!(syncer.step().unwrap());
     assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::new());
-    assert!(!syncer.step().unwrap()); // 刚试过, 先等等
-    assert_eq!(api.count("/orders/matches"), 1);
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (1, 0), "只问了一下, 没去拉全");
+    let status = syncer.status();
+    assert_eq!(json!([last_job(&status)["state"], last_job(&status)["total"], last_job(&status)["fetched"]]), json!(["done", 0, 0]));
+    assert!(!syncer.step().unwrap()); // 刚问过, 先等等
     assert_eq!(syncer.pending(day(), false).unwrap(), [MIDNIGHT]);
 
-    api.set_round(MIDNIGHT, usual(MIDNIGHT)); // 平台结算了
-    bench.clock.advance(RETRY_SOON + 1.0);
+    bench.clock.advance(RETRY_FRESH - 1.0);
+    assert!(!syncer.step().unwrap());
+    bench.clock.advance(1.5); // 几秒后再问: 还是没结算
     assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 0));
+
+    api.set_round(MIDNIGHT, usual(MIDNIGHT)); // 平台结算了
+    bench.clock.advance(RETRY_FRESH + 0.5);
+    assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (3, 1));
     assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::from([MIDNIGHT]));
+}
+
+/// 收盘两分钟以后还没结算的: 不再几秒一问, 隔半分钟问一次; 收盘十分钟以后的不先问, 直接拉全, 没拿到就隔五分钟。
+#[test]
+fn a_round_unsettled_for_long_is_asked_less_often() {
+    let bench = Bench::new("sync-unsettled-long");
+    bench.clock.set((MIDNIGHT + 300 + FRESH_FOR + 1) as f64);
+    for start in [MIDNIGHT + 300, MIDNIGHT + 600, MIDNIGHT + 900] {
+        bench.cache.save_round(&RoundResult::new(SERIES, start, State::Missing), 0.0).unwrap(); // 后面几轮不掺和
+    }
+    let market = make_market(7, MIDNIGHT, None);
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, vec![taker_buy(market, ME, UP, "100", "0.5")]));
+    let syncer = syncer(&bench, api.clone(), 0);
+    assert!(syncer.step().unwrap());
+    bench.clock.advance(RETRY_FRESH + 0.5);
+    assert!(!syncer.step().unwrap(), "两分钟以后不再几秒一问");
+    bench.clock.advance(RETRY_SOON);
+    assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 0));
+
+    bench.clock.set((MIDNIGHT + 300 + RECENT_FOR) as f64);
+    assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 1), "十分钟以后直接拉全");
+    bench.clock.advance(RETRY_SOON + 1.0);
+    assert!(!syncer.step().unwrap());
+    bench.clock.advance(RETRY_LATER);
+    assert!(syncer.step().unwrap());
+    assert_eq!(api.asked_rounds().len(), 2);
+}
+
+/// 最新那笔成交的挂单明细还没写全(接口里刚出现的那一两秒会这样): 这次先不拉, 几秒后再问, 写全了再拉。
+#[test]
+fn a_round_whose_newest_fill_is_not_written_out_yet_waits_a_moment() {
+    let bench = Bench::new("sync-incomplete");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let mut partial = usual(MIDNIGHT);
+    partial[0]["makers"][0]["amount"] = json!(wei(&d("60"))); // 吃单 100 份, 挂单这边只写了 60 份
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, partial));
+    let syncer = syncer(&bench, api.clone(), 0);
+    assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (1, 0));
+
+    api.set_round(MIDNIGHT, usual(MIDNIGHT)); // 写全了
+    bench.clock.advance(RETRY_FRESH + 0.5);
+    assert!(syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 1));
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::from([MIDNIGHT]));
+}
+
+/// 收盘后十几秒就拉下来的轮次, 收盘后一分半再问一次最新那笔成交: 没变就算了(只多问了一下);
+/// 变了(收盘后又冒出来成交)就重拉这一轮, 缓存里的换成新的, 运行窗口里说一声。各只核对一次。
+#[test]
+fn rounds_fetched_right_after_close_are_checked_once_more() {
+    let bench = Bench::new("sync-verify");
+    bench.clock.set((MIDNIGHT + 600 + WEB_MARGIN) as f64); // 两轮刚收盘不久
+    let (first, second) = (usual(MIDNIGHT), usual(MIDNIGHT + 300));
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, first.clone()).round(MIDNIGHT + 300, second.clone()));
+    let lines = Lines::default();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), lines.log());
+    assert!(syncer.step().unwrap());
+    assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT, MIDNIGHT + 300]).unwrap().len(), 2);
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 2));
+    // 第一轮收盘已经 5 分钟多了, 拉的时候就不算刚收盘(收盘后过了一分半): 不再核对; 第二轮到收盘后一分半核对
+    bench.clock.set((MIDNIGHT + 600 + VERIFY_AFTER) as f64 - 0.5);
+    assert!(!syncer.step().unwrap());
+    assert_eq!(api.peeked_rounds().len(), 2, "还没到点");
+
+    // 第二轮收盘后又冒出来一笔(比原来那笔新, 排在最前面)
+    let late = taker_buy_at(make_market(market_id_of(MIDNIGHT + 300), MIDNIGHT + 300, Some("Up")), ME2, UP, "40", "0.5", &iso(MIDNIGHT + 599));
+    api.set_round(MIDNIGHT + 300, vec![late, second[0].clone()]);
+    bench.clock.advance(1.0);
+    assert!(!syncer.step().unwrap(), "核对不算新的任务");
+    assert_eq!(api.peeked_rounds(), [slug_of(MIDNIGHT), slug_of(MIDNIGHT + 300), slug_of(MIDNIGHT + 300)]);
+    let asked = api.asked_rounds();
+    assert_eq!((asked.len(), &asked[2]), (3, &slug_of(MIDNIGHT + 300)), "重拉了第二轮");
+    let rounds = bench.cache.load_rounds(SERIES, &[MIDNIGHT + 300]).unwrap();
+    assert_eq!(rounds[&(MIDNIGHT + 300)].events, 2);
+    assert!(rounds[&(MIDNIGHT + 300)].stats.keys().any(|address| address.eq_ignore_ascii_case(ME2)));
+    assert_eq!(lines.all(), ["2026-12-03: 新增 2 轮", "2026-12-03 00:05 这一轮收盘后又冒出来新的成交, 重拉了一遍"]);
+
+    bench.clock.advance(200.0); // 下一轮收盘之前
+    assert!(!syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (3, 3), "只核对一次");
+}
+
+/// 核对时最新那笔没变: 不重拉, 也不说什么。
+#[test]
+fn a_check_that_finds_nothing_new_changes_nothing() {
+    let bench = Bench::new("sync-verify-same");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)));
+    let lines = Lines::default();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), lines.log());
+    assert!(syncer.step().unwrap());
+    let before = bench.cache.round_stamps(SERIES, MIDNIGHT, MIDNIGHT).unwrap();
+    bench.clock.set((MIDNIGHT + 300 + VERIFY_AFTER) as f64);
+    assert!(!syncer.step().unwrap());
+    assert_eq!((api.peeked_rounds().len(), api.asked_rounds().len()), (2, 1));
+    assert_eq!(bench.cache.round_stamps(SERIES, MIDNIGHT, MIDNIGHT).unwrap(), before, "缓存里的没动");
+    assert_eq!(lines.all(), ["2026-12-03: 新增 1 轮"]);
+}
+
+/// 核对的时候接口出错: 过半分钟再试, 最多再试 3 次, 每次都说; Key 不被接受: 同步停下(和拉取一样), 换好 Key 以后接着核对。
+#[test]
+fn a_check_that_fails_is_tried_again_a_few_times() {
+    let bench = Bench::new("sync-verify-error");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let api = Arc::new(Remote(RwLock::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)))));
+    let lines = Lines::default();
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), lines.log());
+    assert!(syncer.step().unwrap());
+    api.0.write().unwrap().fail.insert(slug_of(MIDNIGHT), 500);
+    bench.clock.set((MIDNIGHT + 300 + VERIFY_AFTER) as f64);
+    for _ in 0..4 {
+        assert!(!syncer.step().unwrap());
+        bench.clock.advance(RETRY_SOON + 0.5);
+    }
+    assert!(!syncer.step().unwrap());
+    let said: Vec<String> = lines.all().into_iter().filter(|line| line.contains("核对")).collect();
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said[..3].iter().all(|line| line.starts_with("[注意] 核对 2026-12-03 00:00 这一轮时出错(过一会儿再试): ")), "{said:?}");
+    assert!(said[3].starts_with("[注意] 核对 2026-12-03 00:00 这一轮时出错(不再核对了): "), "{said:?}");
+    assert_eq!(api.0.read().unwrap().peeked_rounds().len(), 1 + 4);
+
+    // 另一轮: 核对时报 401 -> 同步停下; 换好 Key(页面上点"拉取") -> 接着核对
+    let bench = Bench::new("sync-verify-key");
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    let api = Arc::new(Remote(RwLock::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)))));
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings(0), silent());
+    assert!(syncer.step().unwrap());
+    api.0.write().unwrap().fail.insert(slug_of(MIDNIGHT), 401);
+    bench.clock.set((MIDNIGHT + 300 + VERIFY_AFTER) as f64);
+    assert!(!syncer.step().unwrap());
+    assert_eq!(syncer.status()["blocked"], "boom");
+    bench.clock.advance(RETRY_SOON + 0.5);
+    assert!(!syncer.step().unwrap());
+    assert_eq!(api.0.read().unwrap().peeked_rounds().len(), 2, "停着的时候不核对");
+    api.0.write().unwrap().fail.clear();
+    syncer.request(day()).unwrap();
+    assert!(syncer.step().unwrap());
+    assert_eq!(syncer.status()["blocked"], Value::Null);
+    assert_eq!(api.0.read().unwrap().peeked_rounds().len(), 3, "接着核对");
+}
+
+/// 闲着的时候睡到下一件该做的事: 下一轮收盘后 15 秒、某一轮该再问了、某一轮该核对了; 最多睡 pause 秒。
+#[test]
+fn the_thread_sleeps_until_the_next_thing_to_do() {
+    let bench = Bench::new("sync-wake");
+    let api = Arc::new(FakeApi::new().round(MIDNIGHT, round_events(MIDNIGHT, &Trade { winner: None, ..Trade::default() })));
+    let pause = |seconds: f64| Syncer::new(bench.engine(), api.clone(), Settings { pause: seconds, ..settings(0) }, silent());
+    let near = |found: f64, expected: f64| assert!((found - expected).abs() < 0.05, "{found} vs {expected}");
+    bench.clock.set((MIDNIGHT + 290) as f64); // 这一轮还有 10 秒收盘
+    near(pause(60.0).idle_wait(), 10.0 + WEB_MARGIN as f64);
+    near(pause(8.0).idle_wait(), 8.0);
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64 + 1.0); // 刚过收盘后 15 秒: 下一个是下一轮
+    near(pause(600.0).idle_wait(), 299.0);
+    // 刚问过、还没结算: 几秒后再问
+    let syncer = pause(600.0);
+    bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
+    assert!(syncer.step().unwrap());
+    near(syncer.idle_wait(), RETRY_FRESH);
+    // 结算了、拉下来了: 下一件是核对(收盘后一分半)
+    api.set_round(MIDNIGHT, usual(MIDNIGHT));
+    bench.clock.advance(RETRY_FRESH);
+    assert!(syncer.step().unwrap());
+    near(syncer.idle_wait(), (VERIFY_AFTER - WEB_MARGIN) as f64 - RETRY_FRESH);
+    // 很短的 pause 也不会出错
+    near(pause(0.001).idle_wait(), 0.01);
 }
 
 #[test]
@@ -348,7 +529,7 @@ fn queued_days_are_all_fetched() {
 fn thread_can_be_stopped() {
     let bench = Bench::new("sync-stop");
     // 线程刚起来就叫停的话, 它多半一圈都还没转, 等于没验。
-    // 所以用 auto_days=0(这样它每圈都要看钟), 看钟时说一声: 说了就是已经在循环里, 没事可干正要去歇 30 秒, 这时候再叫停
+    // 所以用 auto_days=0(这样它每圈都要看钟), 看钟时说一声: 说了就是已经在循环里, 没事可干正要去歇一会儿(到下一轮收盘后), 这时候再叫停
     let (inside, entered) = mpsc::channel();
     let clock: Clock = Arc::new(move || {
         let _ = inside.send(());
@@ -369,7 +550,7 @@ fn thread_can_be_stopped() {
     entered.recv_timeout(Duration::from_secs(5)).expect("后台线程应当已经在干活了");
     syncer.stop();
     // join 不能限时, 所以最多等 5 秒它跑完时发来的信号
-    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok(), "要求停下以后线程应当马上结束, 不等歇完那 30 秒");
+    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok(), "要求停下以后线程应当马上结束, 不等歇完");
     worker.join().unwrap();
 }
 
@@ -464,7 +645,7 @@ fn todays_new_rounds_go_ahead_of_a_long_backfill() {
 #[test]
 fn the_last_two_days_go_ahead_but_older_days_wait() {
     let bench = Bench::new("sync-ahead-midnight");
-    bench.clock.set((MIDNIGHT + 30) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
+    bench.clock.set((MIDNIGHT + WEB_MARGIN - 5) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
     let mut yesterday = starts_of(&bench, shift_date(day(), -1).unwrap());
     let last = yesterday.pop().unwrap();
     for start in yesterday {
@@ -502,9 +683,11 @@ fn catching_up_stops_when_the_api_key_is_refused() {
     assert!(syncer.step().unwrap());
     assert_eq!(syncer.status()["blocked"], "boom");
     let asked = api.asked_rounds();
-    assert_eq!(asked.iter().filter(|slug| **slug == slug_of(MIDNIGHT)).count(), 1, "报了 401 就不再先补");
+    // 今天这一轮刚收盘: 先问了一下, 问的时候就报了 401, 没去拉全; 以后也不再先补
+    assert_eq!(api.peeked_rounds(), [slug_of(MIDNIGHT)], "报了 401 就不再先补");
+    assert!(!asked.contains(&slug_of(MIDNIGHT)));
     assert!(!asked.iter().any(|slug| yesterday.iter().any(|start| *slug == slug_of(*start))), "昨天的也不先补了");
-    assert_eq!(asked.len(), 1 + 288, "排着的那天照拉");
+    assert_eq!(asked.len(), 288, "排着的那天照拉");
     let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[0], job[1], job[2]])).collect();
     assert_eq!(states, [json!([past.to_string(), "manual", "done"]), json!(["2026-12-03", "auto", "error"])]);
 }
@@ -603,7 +786,7 @@ fn stopping_takes_effect_before_the_next_part() {
             if slug == tenth {
                 clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
             }
-            // 第一段拉完、先补今天这一轮的时候叫停
+            // 第一段拉完、先补今天这一轮的时候(先问一下结算了没有那一下)叫停
             if slug == slug_of(MIDNIGHT) {
                 later.get().and_then(Weak::upgrade).expect("还在").stop();
             }
@@ -613,7 +796,8 @@ fn stopping_takes_effect_before_the_next_part() {
     assert!(later.set(Arc::downgrade(&syncer)).is_ok());
     syncer.request(past).unwrap();
     assert!(syncer.step().unwrap());
-    assert_eq!(api.api.asked_rounds().len(), CHUNK + 1, "叫停以后没再开始下一段");
+    assert_eq!(api.api.asked_rounds().len(), CHUNK, "叫停以后没再开始下一段, 今天那一轮也没去拉全");
+    assert_eq!(api.api.peeked_rounds(), [slug_of(MIDNIGHT)]);
     let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[1], job[2]])).collect();
     assert_eq!(states, [json!(["manual", "cancelled"]), json!(["auto", "cancelled"])]);
 }
@@ -622,7 +806,7 @@ fn stopping_takes_effect_before_the_next_part() {
 #[test]
 fn stopping_while_catching_up_stops_it_too() {
     let bench = Bench::new("sync-ahead-stop");
-    bench.clock.set((MIDNIGHT + 30) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
+    bench.clock.set((MIDNIGHT + WEB_MARGIN - 5) as f64); // 零点刚过: 昨天最后一轮刚结束, 还没过等待时间
     let mut yesterday = starts_of(&bench, shift_date(day(), -1).unwrap());
     let last = yesterday.pop().unwrap();
     for start in yesterday {
@@ -646,8 +830,8 @@ fn stopping_while_catching_up_stops_it_too() {
     syncer.request(past).unwrap();
     assert!(syncer.step().unwrap());
     let asked = api.api.asked_rounds();
-    assert_eq!(asked.len(), CHUNK + 1, "{asked:?}");
-    assert!(!asked.contains(&slug_of(last)), "昨天那一轮没再去拉");
+    assert_eq!(asked.len(), CHUNK, "{asked:?}");
+    assert_eq!(api.api.peeked_rounds(), [slug_of(MIDNIGHT)], "昨天那一轮没再去问、去拉");
     let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[0], job[1], job[2]])).collect();
     assert_eq!(states, [json!([past.to_string(), "manual", "cancelled"]), json!(["2026-12-03", "auto", "cancelled"])]);
 }

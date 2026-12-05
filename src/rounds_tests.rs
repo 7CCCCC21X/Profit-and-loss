@@ -284,6 +284,41 @@ fn round_without_trades() {
     assert_eq!(fetch_from(&FakeApi::new().category(MIDNIGHT, Vec::new())).state, State::Missing);
 }
 
+/// 刚收盘时先只问最新几笔: 结算了没有看最新那笔的快照; 这几笔的挂单明细都写全了才算能拉; 记下最新那笔是哪一笔。
+#[test]
+fn peeking_at_the_newest_fills_of_a_round() {
+    // 一笔成交都没有: 还不知道结算了没有(拉全的时候看分类), 可以去拉
+    let empty = FakeApi::new();
+    let nothing = peek_round(&empty, SERIES, MIDNIGHT).unwrap();
+    assert_eq!(nothing, Peek { settled: None, complete: true, newest: None });
+    assert!(nothing.ready());
+    // 只问 PEEK_SIZE 笔, 一次请求
+    assert_eq!(empty.calls(), [("/orders/matches".to_string(), vec![("categoryId".into(), slug_of(MIDNIGHT)), ("first".into(), PEEK_SIZE.to_string())])]);
+    assert_eq!((empty.peeked_rounds(), empty.asked_rounds()), (vec![slug_of(MIDNIGHT)], vec![]));
+
+    // 最新那笔的快照还没结算(旧的快照结算了也不算)
+    let open = [taker_buy(make_market(7, MIDNIGHT, None), ME, UP, "10", "0.5"), taker_buy(up_won(), ME, UP, "10", "0.5")];
+    let peek = peek_round(&FakeApi::new().round(MIDNIGHT, open.to_vec()), SERIES, MIDNIGHT).unwrap();
+    assert_eq!(peek, Peek { settled: Some(false), complete: true, newest: Some(RoundBook::key(&open[0])) });
+    assert!(!peek.ready());
+
+    // 结算了, 最新的几笔都写全了: 能拉。问不到的更早的那笔没写全也不管(接口按先后出现, 没写全的只会是最新的)
+    let mut events: Vec<Value> = (0..PEEK_SIZE + 1).map(|_| taker_buy(up_won(), ME, UP, "10", "0.5")).collect();
+    events[PEEK_SIZE]["makers"][0]["amount"] = json!(wei(&d("4")));
+    let peek = peek_round(&FakeApi::new().round(MIDNIGHT, events.clone()), SERIES, MIDNIGHT).unwrap();
+    assert_eq!(peek, Peek { settled: Some(true), complete: true, newest: Some(RoundBook::key(&events[0])) });
+    assert!(peek.ready());
+
+    // 最新那几笔里有一笔挂单明细还没写全: 先不拉
+    events[1]["makers"][0]["amount"] = json!(wei(&d("4")));
+    let peek = peek_round(&FakeApi::new().round(MIDNIGHT, events), SERIES, MIDNIGHT).unwrap();
+    assert_eq!((peek.settled, peek.complete, peek.ready()), (Some(true), false, false));
+
+    // 接口出错原样报
+    let failed = peek_round(&FakeApi::new().failing(slug_of(MIDNIGHT), 503), SERIES, MIDNIGHT).unwrap_err();
+    assert_eq!(failed, Error::Api(ApiError { status: 503, message: "boom".into(), reset: None }));
+}
+
 #[test]
 fn errors_and_cancellation() {
     let api = FakeApi::new().failing(slug_of(MIDNIGHT), 500);

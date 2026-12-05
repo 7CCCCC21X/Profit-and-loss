@@ -68,6 +68,39 @@ fn progress_of_days_being_fetched() {
     assert_eq!(found["nothing"], json!(null));
 }
 
+/// 多久再问一次数据状态: 平时 12 秒、有任务 4 秒; 每轮收盘后第 18 ~ 90 秒、还有结果没到的轮次时 3 秒;
+/// 快到那段时间了就等到那时候(至少 1 秒)。轮次对齐有偏移的也照算; 每轮秒数不对就照平时。
+#[test]
+fn status_is_asked_often_while_a_round_result_is_due() {
+    let body = r#"
+        const open = 1796227200;   /* 某一轮开盘(上一轮收盘)的时刻, 每轮 300 秒 */
+        const wait = (since, busy, awaiting, offset) => PB.calc.statusWait(open + (offset || 0) + since, 300, offset || 0, !!busy, awaiting !== false);
+        output({
+          idle: [wait(-60), wait(0), wait(10), wait(17.5), wait(18), wait(50), wait(89), wait(90), wait(200), wait(295)],
+          busy: [wait(10, true), wait(16, true), wait(30, true), wait(120, true)],
+          arrived: [wait(30, false, false), wait(30, true, false), wait(10, false, false)],
+          shifted: [wait(30, false, true, 7), wait(-3, false, true, 7)],
+          unknown: [PB.calc.statusWait(open, 0, 0, false, true), PB.calc.statusWait(open, undefined, undefined, true, true), PB.calc.statusWait(NaN, 300, 0, false, true)],
+          awaiting: [
+            PB.calc.awaiting([{ ended: 288, settled: 288, missing: 0 }, { ended: 3, settled: 2, missing: 0 }]),
+            PB.calc.awaiting([{ ended: 288, settled: 287, missing: 0 }, { ended: 0, settled: 0, missing: 0 }]),
+            PB.calc.awaiting([{ ended: 288, settled: 280, missing: 0 }, { ended: 288, settled: 285, missing: 3 }, { ended: 3, settled: 3, missing: 0 }]),
+            PB.calc.awaiting([]), PB.calc.awaiting(undefined)
+          ]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    // 收盘前一分钟: 平时那样 12 秒; 收盘后第 0 / 10 / 17.5 秒: 等到第 18 秒; 18 ~ 90 秒: 3 秒; 过了 90 秒: 12 秒; 快到下一轮的第 18 秒: 等到那时
+    assert_eq!(found["idle"], json!([12000, 12000, 8000, 1000, 3000, 3000, 3000, 12000, 12000, 12000]));
+    assert_eq!(found["busy"], json!([4000, 2000, 3000, 4000]));
+    assert_eq!(found["arrived"], json!([12000, 4000, 8000]), "结果都到了就照平时(还没到第 18 秒的照样等到那时)");
+    assert_eq!(found["shifted"], json!([3000, 12000]));
+    assert_eq!(found["unknown"], json!([12000, 4000, 12000]));
+    assert_eq!(found["awaiting"], json!([true, true, false, false, false]), "只看最后两天; 没开出来的轮次不算没到");
+}
+
 /// 一天一天地排进看板的队列(一个排上了才排下一个, 按给的先后); 有一天没排上就不往下排, 说明原因;
 /// 不管怎样都马上刷新一次状态(刷新不了也不算出错)。
 #[test]
@@ -151,6 +184,9 @@ fn page_glue_for_fetching_is_in_place() {
             "if (behind.dates.length && PB.meta.online && !running) {",
             "if (behind.lag > 3) {",
             "PB.data.fetchDays(behind.dates);",
+            // 多久再问一次数据状态: 一轮收盘后结果快到的时候问得勤(看板能拉数据时)
+            "var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));",
+            "PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);\n    }, wait);",
         ],
     );
     expect("app.css", &[".trend-fetch { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-left: auto; }", ".trend-fetch:empty { display: none; }"]);

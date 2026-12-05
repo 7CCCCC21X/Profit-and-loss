@@ -1464,6 +1464,24 @@
     return out;
   };
 
+  // 最近一两天(今天; 刚过零点时还有昨天)里有没有已经收盘、结果还没到的轮次。days 是看板给的每天的状态, 从早到晚
+  calc.awaiting = function (days) {
+    return (days || []).slice(-2).some(function (day) { return day.ended > day.settled + day.missing; });
+  };
+
+  // 过多久再问一次看板的数据状态(毫秒)。平时 12 秒, 有拉取任务在排队或进行中 4 秒。
+  // 看板在一轮收盘后十几秒去拿结果: 收盘后第 18 ~ 90 秒之间, 还有收盘了、结果没到的轮次(awaiting), 每 3 秒问一次,
+  // 结果一到页面马上换上; 快到这段时间了就等到那时候(至少 1 秒)。interval 是每轮秒数, offset 是轮次开始时间的对齐偏移
+  var SOON_FROM = 18, SOON_UNTIL = 90;
+  calc.statusWait = function (now, interval, offset, busy, awaiting) {
+    var normal = busy ? 4000 : 12000;
+    if (!(interval > 0) || !isFinite(now)) return normal;
+    var since = (((now - (offset || 0)) % interval) + interval) % interval;   // 这一轮开盘(上一轮收盘)过去了几秒
+    if (awaiting && since >= SOON_FROM && since < SOON_UNTIL) return Math.min(normal, 3000);
+    var until = (since < SOON_FROM ? SOON_FROM - since : interval - since + SOON_FROM) * 1000;
+    return Math.max(1000, Math.min(normal, Math.ceil(until)));
+  };
+
   // 这几天里页面上点了要拉、还没拉完的任务(看板自己补今天新轮次的那种不算): 正在拉的那个(没有就是排在最前面的), 一共几天
   calc.fetchProgress = function (dates, jobs) {
     var mine = (jobs || []).filter(function (job) {

@@ -14,7 +14,7 @@ use crate::clock;
 use crate::dec::{Dec, Rounding};
 use crate::error::{Error, Res};
 use crate::ledger::{
-    event_key, fee_token, from_wei, maker_rebates, outcome_payouts, taker_fill_price, taker_notional, Market, Role, RoundPnl,
+    event_key, fee_token, from_wei, maker_rebates, makers_complete, outcome_payouts, taker_fill_price, taker_notional, Market, Role, RoundPnl,
 };
 use crate::py::{equal, float_of, int_of, repr, repr_str, round_int, round_places, text_of, text_or_empty, truthy};
 
@@ -658,6 +658,50 @@ pub fn fetch_round(
         events: book.count(),
         stats,
         meta,
+    })
+}
+
+/// [`peek_round`] 问几笔成交。几笔就够: 成交按先后出现在接口里, 挂单明细还没写全的只会是最新出现的那几笔。
+pub const PEEK_SIZE: usize = 5;
+
+/// 一轮最新几笔成交的样子(见 [`peek_round`])。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peek {
+    /// 平台结算了没有(看最新那笔成交带的市场快照); 一笔成交都没有时还不知道(要看分类, 留给 [`fetch_round`])
+    pub settled: Option<bool>,
+    /// 这几笔成交的挂单明细都写全了
+    pub complete: bool,
+    /// 最新那笔成交的标识(见 [`RoundBook::key`]); 没有成交是 None
+    pub newest: Option<String>,
+}
+
+impl Peek {
+    /// 可以拉全了: 结算了(或者还不知道), 最新的成交也都写全了。
+    pub fn ready(&self) -> bool {
+        self.settled != Some(false) && self.complete
+    }
+}
+
+/// 只问一轮最新的几笔成交(一次请求, 几 KB): 平台结算了没有、最新的成交写全了没有、最新那笔是哪一笔。
+///
+/// 看板在一轮刚收盘时用它: 还没结算就先不拉全(结算前算不出盈亏, 拉了也是白下载几千笔成交), 过几秒再问;
+/// 拉全以后过一会儿再问一次, 最新那笔变了(收盘后又冒出来成交)就重拉。
+pub fn peek_round(api: &dyn Api, series: &str, start: i64) -> Res<Peek> {
+    let query = Query::new().with("categoryId", format!("{series}-{start}")).with("first", PEEK_SIZE);
+    let payload = api.get("/orders/matches", &query)?;
+    let events = payload["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(newest) = events.first() else {
+        return Ok(Peek { settled: None, complete: true, newest: None });
+    };
+    // 数量读不出来的当作写全了: 拉全的时候记账那一步会照样报错
+    let complete = events.iter().all(|event| {
+        let makers = event["makers"].as_array().map(Vec::as_slice).unwrap_or_default();
+        makers_complete(&event["taker"], makers).unwrap_or(true)
+    });
+    Ok(Peek {
+        settled: Some(outcome_payouts(&Market::slim(&newest["market"])).is_some()),
+        complete,
+        newest: Some(RoundBook::key(newest)),
     })
 }
 
