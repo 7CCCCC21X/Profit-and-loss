@@ -56,3 +56,21 @@ fn page_glue_for_round_counterparties_is_in_place() {
     assert!(data.contains("      versusRound: function (start, address) { return request('/api/versus?address=' + address + '&start=' + start); },"));
     assert!(data.contains("      versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },"));
 }
+
+/// 导出玩过的全部地址(去重): 导出窗口"全部地址"里可以下载 TXT、复制(一行一个); 排行榜工具栏有入口(离线快照里不给)。
+#[test]
+fn page_glue_for_exporting_every_address_is_in_place() {
+    let guide = embedded("js/guide.js");
+    for line in [
+        "    function allAddresses() { return current ? current.rows.map(function (row) { return row.address; }) : []; }",
+        "      if (list.length && PB.download(fileName('addresses', 'txt'), list.join('\\n') + '\\n', 'text/plain;charset=utf-8')) {",
+        "      if (list.length) PB.copy(list.join('\\n'), '已复制 ' + fmt.int(list.length) + ' 个地址, 一行一个');",
+        "      h('div', { class: 'row' }, allTxtButton, allCopyButton, h('span', { class: 'note' }, '只有地址, 一行一个, 参与轮数多的在前')),",
+    ] {
+        assert!(guide.contains(line), "guide.js 里没有这一句: {line}");
+    }
+    let board = embedded("js/board.js");
+    assert!(board.contains("      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport(); });"));
+    assert!(board.contains("columnMenu, everyoneButton, exportButton);"));
+    assert!(!guide.contains("innerHTML") && !board.contains("innerHTML"));
+}

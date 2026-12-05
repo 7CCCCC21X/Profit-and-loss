@@ -690,6 +690,9 @@
       });
       var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部地址导出成 CSV' }, '导出 CSV');
       exportButton.addEventListener('click', function () { exportCsv(range, listRows(range, all)); });
+      // 玩过的全部地址(去重): 看板这些天缓存里出现过的, 不用先把每一天都拉进页面(离线快照里没有这一项)
+      var everyoneButton = PB.meta.snapshot ? null : h('button', { class: 'btn', type: 'button', title: '这些天玩过的全部地址, 同一个地址只算一次: 下载、复制, 或者拿去查 API 用户' }, '全部地址(去重)…');
+      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport(); });
 
       var controls = {
         search: search,
@@ -712,7 +715,7 @@
           state.api, function (value) { change({ api: value }); }, '是不是 API 用户(只认已经查明的)')
       };
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
-      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, h('span', { class: 'spacer' }), columnMenu, exportButton);
+      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, h('span', { class: 'spacer' }), columnMenu, everyoneButton, exportButton);
       var filters = h('div', { class: 'toolbar filters', role: 'group', 'aria-label': '筛选条件' },
         controls.quick, controls.rounds, controls.volume, controls.kind, controls.role, controls.api);
       var chips = h('div', { class: 'filter-chips hidden' });

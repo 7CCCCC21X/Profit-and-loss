@@ -208,9 +208,12 @@
     var copyButton = h('button', { class: 'btn', type: 'button', disabled: true }, '复制还没查的');
     var codeButton = h('button', { class: 'btn', type: 'button', disabled: true, title: '打开"API 用户怎么查"的引导: 复制的查询代码里直接带着这些地址(一次最多 1000 个)' }, '生成查询代码…');
     var csvButton = h('button', { class: 'btn', type: 'button', disabled: true, title: '每个地址一行: API 用户标记、出现了几天、参与轮数、净盈亏、最近一天' }, '下载全部(CSV)');
+    // 全部地址只要地址本身: 一行一个, 参与轮数多的在前(粘到查询窗口、观察列表的批量添加里都认)
+    var allTxtButton = h('button', { class: 'btn primary', type: 'button', disabled: true, title: '这些天玩过的全部地址, 同一个地址只算一次, 一行一个(参与轮数多的在前)' }, '下载全部地址(TXT)');
+    var allCopyButton = h('button', { class: 'btn', type: 'button', disabled: true, title: '这些天玩过的全部地址, 同一个地址只算一次, 一行一个' }, '复制全部地址');
     var importButton = h('button', { class: 'btn', type: 'button' }, '导入查询结果…');
     var importedNote = h('p', { class: 'note' });
-    var buttons = [txtButton, copyButton, codeButton, csvButton];
+    var buttons = [txtButton, copyButton, codeButton, csvButton, allTxtButton, allCopyButton];
 
     // 这次要拿去查的: 还没查过的里参与轮数最多的前 exportState.batch 个(0 是全部)
     function taking() {
@@ -261,13 +264,16 @@
       kpis.appendChild(ui.kpi('不是 API 用户', fmt.int(counts[0]), share(counts[0])));
       kpis.appendChild(ui.kpi('平台上查不到', fmt.int(counts[2]), '没有 Predict 账户'));
       kpis.appendChild(ui.kpi('还没查', fmt.int(waiting), waiting ? '全查完' + howLong(waiting) : '都查过了'));
-      csvButton.disabled = !rows.length;
+      csvButton.disabled = allTxtButton.disabled = allCopyButton.disabled = !rows.length;
+      allTxtButton.textContent = rows.length ? '下载全部 ' + fmt.int(rows.length) + ' 个地址(TXT)' : '下载全部地址(TXT)';
       showBatch();
     }
     function load() {
       var mine = ++asked;
       current = null;
       buttons.forEach(function (button) { button.disabled = true; });
+      txtButton.textContent = '下载还没查的(TXT)';           // 按钮上不留上一次数出来的个数
+      allTxtButton.textContent = '下载全部地址(TXT)';
       PB.clear(kpis);
       PB.clear(batchBox);
       takeNote.textContent = '';
@@ -295,6 +301,17 @@
       ui.closeModal();
       options.onGuide(list);
     });
+    function allAddresses() { return current ? current.rows.map(function (row) { return row.address; }) : []; }
+    allTxtButton.addEventListener('click', function () {
+      var list = allAddresses();
+      if (list.length && PB.download(fileName('addresses', 'txt'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
+        PB.toast('已经交给浏览器保存: ' + fmt.int(list.length) + ' 个地址, 一行一个');
+      }
+    });
+    allCopyButton.addEventListener('click', function () {
+      var list = allAddresses();
+      if (list.length) PB.copy(list.join('\n'), '已复制 ' + fmt.int(list.length) + ' 个地址, 一行一个');
+    });
     csvButton.addEventListener('click', function () {
       if (!current) return;
       var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
@@ -320,6 +337,7 @@
       takeNote,
       h('div', { class: 'row' }, txtButton, copyButton, options.onGuide ? codeButton : null),
       h('h3', null, '全部地址'),
+      h('div', { class: 'row' }, allTxtButton, allCopyButton, h('span', { class: 'note' }, '只有地址, 一行一个, 参与轮数多的在前')),
       h('div', { class: 'row' }, csvButton, h('span', { class: 'note' }, '每个地址一行: 标记、出现了几天、参与轮数、净盈亏、最近一天')),
       h('h3', null, '定期更新 API 标记'),
       h('ol', { class: 'export-steps' },
