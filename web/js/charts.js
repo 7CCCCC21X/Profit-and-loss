@@ -65,6 +65,17 @@
     });
   };
   window.addEventListener('resize', PB.debounce(function () { charts.flush(); }, 150));
+  // 图的选项改了(比如换了选中的那一根): 照原来的宽度马上重画。还没画过的不用管, 进了页面画的时候自然按新的选项
+  charts.redraw = function (node) {
+    for (var i = 0; i < mounted.length; i++) {
+      var item = mounted[i];
+      if (item.node !== node) continue;
+      if (!item.done || !node.isConnected) return;
+      PB.clear(node);
+      try { item.draw(node, item.width); } catch (error) { node.appendChild(h('p', { class: 'note' }, '这张图画不出来: ' + error.message)); }
+      return;
+    }
+  };
 
   // ---------- 坐标轴刻度 ----------
   // 图上一行字大概多宽(11px 的字: 汉字约 11px, 数字和字母约 6.5px), 用来判断两处标记的字会不会叠在一起
@@ -356,6 +367,147 @@
         var guide = Math.round(py(options.guide)) + 0.5;
         svg.appendChild(s('line', { class: 'guide', x1: left, x2: width - right, y1: guide, y2: guide }));
       }
+    });
+  };
+
+  // ---------- 一天的走势: 每一轮一根, 从开盘价到收盘价 ----------
+  // options: { slots, first, interval, offset, items: [null | { open, close, cls }](按第几轮排, 没有价格的是 null),
+  //            bands: [{ from, to, cls, label }] 标出来的几段(底色, 上面写字), shade: { from, to } 只看的那个钟点(浅底色),
+  //            selected: 选中的第几轮, now: 现在走到第几轮(小数; 今天才有), height: 价格那一块多高,
+  //            lane: { label, values: [盈亏 | null] } 下面再加一条(标记的地址每一轮的盈亏, 赚的朝上、亏的朝下),
+  //            label, hint(index) -> { head, rows } 提示框, onPick(index) 点一根, onOpen(index) 双击一根 }
+  // 画好以后 node.slotPoint(index) 是那一根在屏幕上的位置(键盘换一轮时提示框跟过去), node.selectSlot(index) 换选中的一轮,
+  // node.moveNow(now) 挪"现在"那条线; 别的选项(底色、只看的钟点)改了用 charts.redraw(node) 重画
+  charts.candles = function (node, options) {
+    return charts.mount(node, function (root, width) {
+      var slots = options.slots, lane = options.lane, priceH = options.height || 240;
+      var left = 60, right = 12, top = 30, bottom = 24, laneGap = lane ? 14 : 0, laneH = lane ? 60 : 0;
+      var height = top + priceH + laneGap + laneH + bottom, plotW = width - left - right;
+      var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '走势图' });
+      root.appendChild(svg);
+      var prices = [];
+      options.items.forEach(function (item) { if (item) prices.push(item.open, item.close); });
+      if (!prices.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有价格数据')); return; }
+      var domain = padRange(Math.min.apply(null, prices), Math.max.apply(null, prices), false);
+      var yTicks = ticks(domain[0], domain[1], Math.max(2, Math.round(priceH / 50)));
+      domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
+      var step = yTicks.length > 1 ? yTicks[1] - yTicks[0] : 1, digits = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+      var slotW = plotW / slots, bodyW = Math.max(1, Math.min(9, slotW * 0.72));
+      function at(index) { return left + index * slotW; }
+      function mid(index) { return left + (index + 0.5) * slotW; }
+      function py(value) { return top + (1 - (value - domain[0]) / (domain[1] - domain[0])) * priceH; }
+      var bottomY = top + priceH + laneGap + laneH;
+
+      // 只看的钟点、标出来的几段: 底色垫在最下面
+      if (options.shade) {
+        svg.appendChild(s('rect', { class: 'hour-band', x: at(options.shade.from), y: top, width: (options.shade.to - options.shade.from + 1) * slotW, height: bottomY - top }));
+      }
+      var bands = options.bands || [], inBand = new Set();
+      bands.forEach(function (band) {
+        svg.appendChild(s('rect', { class: 'run-band ' + band.cls, x: at(band.from), y: top, width: (band.to - band.from + 1) * slotW, height: priceH }));
+        for (var i = band.from; i <= band.to; i++) inBand.add(i);
+      });
+      yTicks.forEach(function (value) {
+        var y = Math.round(py(value)) + 0.5;
+        svg.appendChild(s('line', { class: 'gridline', x1: left, x2: width - right, y1: y, y2: y }));
+        svg.appendChild(s('text', { x: left - 8, y: y + 4, 'text-anchor': 'end' }, PB.fmt.num(value, digits)));
+      });
+      var span = timeTicks(options.first, options.first + slots * options.interval, options.offset || 0, Math.max(2, Math.floor(plotW / 56)));
+      span.values.forEach(function (value) {
+        var x = left + (value - options.first) / options.interval * slotW, text = PB.fmt.clock(value, options.offset || 0), half = textWidth(text) / 2;
+        if (x - half < 0 || x + half > width) return;      // 最右边那一刻(第二天的 00:00)写不下就不写
+        svg.appendChild(s('text', { x: x, y: height - 6, 'text-anchor': 'middle' }, text));
+      });
+      // 每一轮一根: 开盘价到收盘价(一样的话画成 1 像素高的一道); 标出了几段时, 别的轮次淡下去
+      var candleAt = {};
+      options.items.forEach(function (item, index) {
+        if (!item) return;
+        var y1 = py(item.open), y2 = py(item.close), y = Math.min(y1, y2), tall = Math.max(1, Math.abs(y2 - y1));
+        var cls = 'candle ' + item.cls + (bands.length && !inBand.has(index) ? ' dim' : '');
+        candleAt[index] = svg.appendChild(s('rect', { class: cls, x: (mid(index) - bodyW / 2).toFixed(2), y: y.toFixed(2), width: bodyW.toFixed(2), height: tall.toFixed(2) }));
+      });
+      // 下面一条: 标记的地址每一轮的盈亏
+      if (lane) {
+        var laneTop = top + priceH + laneGap, zero = laneTop + laneH / 2, biggest = 0;
+        lane.values.forEach(function (value) { if (value) biggest = Math.max(biggest, Math.abs(value)); });
+        svg.appendChild(s('line', { class: 'axisline', x1: left, x2: width - right, y1: Math.round(zero) + 0.5, y2: Math.round(zero) + 0.5 }));
+        svg.appendChild(s('text', { x: left - 8, y: zero + 4, 'text-anchor': 'end' }, lane.label));
+        lane.values.forEach(function (value, index) {
+          if (!value || !biggest) return;
+          var tall = Math.max(1, Math.abs(value) / biggest * (laneH / 2 - 3));
+          svg.appendChild(s('rect', { class: value > 0 ? 'fill-gain' : 'fill-loss', x: (mid(index) - bodyW / 2).toFixed(2), y: (value > 0 ? zero - tall : zero).toFixed(2),
+            width: bodyW.toFixed(2), height: tall.toFixed(2) }));
+        });
+      }
+      // 选中的那一轮: 那一根描边、一条竖线。换一轮只改这两样(root.selectSlot), 不用整张重画(鼠标底下的东西不换, 双击照样认)
+      var cursor = s('line', { class: 'cursor-line hidden', y1: top, y2: bottomY });
+      svg.appendChild(cursor);
+      root.selectSlot = function (index) {
+        var old = candleAt[options.selected];
+        if (old) old.classList.remove('sel');
+        options.selected = index;
+        var shown = index != null, chosen = shown ? candleAt[index] : null, sx = shown ? Math.round(mid(index)) + 0.5 : 0;
+        if (chosen) chosen.classList.add('sel');
+        cursor.classList.toggle('hidden', !shown);
+        cursor.setAttribute('x1', sx);
+        cursor.setAttribute('x2', sx);
+      };
+      root.selectSlot(options.selected);
+      // "现在"那条线: 一直放着, 不在这一天里就藏起来; 时间走了只挪它(root.moveNow), 不用整张重画
+      var nowLine = s('line', { class: 'now-line', y1: top, y2: bottomY }), nowText = s('text', { class: 'now-text', y: bottomY - 4 }, '现在');
+      svg.appendChild(nowLine);
+      svg.appendChild(nowText);
+      root.moveNow = function (now) {
+        options.now = now;
+        var shown = now != null && now >= 0 && now <= slots, nx = shown ? Math.round(at(now)) + 0.5 : 0;
+        nowLine.classList.toggle('hidden', !shown);
+        nowText.classList.toggle('hidden', !shown);
+        nowLine.setAttribute('x1', nx);
+        nowLine.setAttribute('x2', nx);
+        nowText.setAttribute('x', nx + 4);
+      };
+      root.moveNow(options.now);
+      // 标出来的几段上面写字(比如"涨 6"); 挨得近、字会叠在一起时往上挪一行, 两行都放不下就不写(提示框里照样有)
+      var placed = [];
+      bands.forEach(function (band) {
+        if (!band.label) return;
+        var center = (at(band.from) + at(band.to + 1)) / 2, half = textWidth(band.label) / 2;
+        for (var row = 0; row < 2; row++) {
+          if (placed.some(function (box) { return box.row === row && center - half < box.x1 + 4 && center + half > box.x0 - 4; })) continue;
+          placed.push({ x0: center - half, x1: center + half, row: row });
+          svg.appendChild(s('text', { class: 'run-label ' + band.cls, x: center, y: top - 6 - row * 13, 'text-anchor': 'middle' }, band.label));
+          break;
+        }
+      });
+      // 鼠标: 对准哪个时间就是哪一轮(不用对准那一根)
+      var cross = s('line', { class: 'crosshair hidden', y1: top, y2: bottomY });
+      svg.appendChild(cross);
+      function slotOf(event) {
+        var box = svg.getBoundingClientRect();
+        return Math.max(0, Math.min(slots - 1, Math.floor((event.clientX - box.left - left) / slotW)));
+      }
+      function move(event) {
+        var index = slotOf(event), cx = Math.round(mid(index)) + 0.5;
+        cross.setAttribute('x1', cx);
+        cross.setAttribute('x2', cx);
+        cross.classList.remove('hidden');
+        var info = options.hint ? options.hint(index) : null;
+        if (info) tip.show(event.clientX, event.clientY, info.head, info.rows); else tip.hide();
+      }
+      var hit = s('rect', { class: 'hit', x: left, y: top, width: plotW, height: bottomY - top });
+      hit.addEventListener('pointermove', move);
+      hit.addEventListener('pointerdown', move);
+      hit.addEventListener('pointerleave', function () { cross.classList.add('hidden'); tip.hide(); });
+      if (options.onPick) {
+        hit.style.cursor = 'pointer';
+        hit.addEventListener('click', function (event) { options.onPick(slotOf(event)); });
+      }
+      if (options.onOpen) hit.addEventListener('dblclick', function (event) { options.onOpen(slotOf(event)); });
+      svg.appendChild(hit);
+      root.slotPoint = function (index) {
+        var box = svg.getBoundingClientRect(), item = options.items[index];
+        return { x: box.left + mid(index), y: box.top + (item ? py(Math.max(item.open, item.close)) : top + priceH / 2) };
+      };
     });
   };
 

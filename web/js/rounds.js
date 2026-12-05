@@ -64,7 +64,13 @@
     return HOUR_SPANS.some(function (option) { return option.value === saved; }) ? saved : 1;
   }
   // hour: 下面的轮次表只看哪个钟点(null 是全部); wantHour: 点热力图的一格换到别的日子时, 到了那一天只看哪个钟点
-  var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(),
+  // 一天的轮次看哪种: 走势图(BTC 每一轮一根) 或 地图(一行一个小时)。记在本机, 默认走势图
+  var VIEWS = [
+    { value: 'trend', label: '走势图', title: 'BTC 每一轮一根: 从开盘价到收盘价, 蓝色 Up 赢、橙色 Down 赢' },
+    { value: 'map', label: '地图', title: '一行一个小时, 一格一轮, 右边是这个小时涨跌各几轮' }
+  ];
+  function savedView() { return PB.store.get('round-view', 'trend') === 'map' ? 'map' : 'trend'; }
+  var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(), view: savedView(),
     hourDays: savedHourDays(), hour: null, wantHour: null, hourSort: 'hour', hourDir: 'asc', hourOpen: false };
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
 
@@ -89,19 +95,19 @@
     return '连' + (run.win === 0 ? '涨' : '跌') + ' ' + run.length + ' 轮的第 ' + ((start - run.from) / interval + 1) + ' 轮';
   }
 
-  // "最长连续": 数字点一下就在地图上找到那一段
+  // "最长连续": 数字点一下就在图上(走势图或地图)找到那一段
   function streakKpi(runs, onRun) {
     var clickable = false;
     function part(win) {
       var length = win === 0 ? runs.longest.up : runs.longest.down, text = (win === 0 ? '涨 ' : '跌 ') + length;
       if (length < 2) return text;
       clickable = true;
-      var button = h('button', { type: 'button', class: 'jump', title: '在地图上找到最长的连' + (win === 0 ? '涨' : '跌') + '(' + length + ' 轮)' }, text);
+      var button = h('button', { type: 'button', class: 'jump', title: '在图上找到最长的连' + (win === 0 ? '涨' : '跌') + '(' + length + ' 轮)' }, text);
       button.addEventListener('click', function () { onRun(win); });
       return button;
     }
     var value = h('span', null, part(0), ' · ', part(1));
-    return ui.kpi('最长连续', value, clickable ? '点数字在地图上找到它' : '连续同一个结果的轮数');
+    return ui.kpi('最长连续', value, clickable ? '点数字在图上找到它' : '连续同一个结果的轮数');
   }
 
   function drawDayKpis(day, stats, runs, onRun) {
@@ -231,13 +237,121 @@
     }
     // 下面的轮次表只看某个钟点时, 地图上那一行的钟点加粗
     function pickHour(hour) { labels.forEach(function (item) { item.node.classList.toggle('picked', item.hour === hour); }); }
-    // 外面选中了某一轮(比如点了"最长连涨"那一段): Tab 回到地图时停在那一格
-    function pick(start) { var node = cells.get(start); if (node && node.tagName === 'BUTTON') roam(node); }
-    return { node: map, cells: cells, states: states, mark: mark, pickHour: pickHour, pick: pick, tick: function () { waits.forEach(showWait); } };
+    // 外面选中了某一轮: 那一格标出来; Tab 回到地图时停在那一格
+    var chosen = null;
+    function pick(start) {
+      if (chosen) chosen.classList.remove('sel');
+      var node = cells.get(start);
+      chosen = node || null;
+      if (!node) return;
+      node.classList.add('sel');
+      if (node.tagName === 'BUTTON') roam(node);
+    }
+    // 让那一格看得见, 键盘焦点也放过去(比如点了"最长连涨"那一段)
+    function reveal(start) {
+      var node = cells.get(start);
+      if (!node) return;
+      node.scrollIntoView({ block: 'nearest' });
+      node.focus({ preventScroll: true });
+    }
+    return { node: map, kind: 'map', cells: cells, states: states, mark: mark, pickHour: pickHour, pick: pick, reveal: reveal, tick: function () { waits.forEach(showWait); } };
+  }
+
+  // 走势图: BTC 每一轮一根(开盘价到收盘价), 按结果上色; 标出来的连续垫底色、写着几轮, 别的淡下去; 选中的一轮一条竖线;
+  // 只看某个钟点时那一个小时垫浅底色; 标记了地址的话, 下面一条是它每一轮的盈亏。没有价格的轮次(或还没结果的)空着。
+  // 整张图只占一个 Tab 位: 左右键前后一轮, 上下键前后一小时, Home / End 第一轮、最后一轮, 回车打开那一轮。
+  // 和地图一样返回 { node, kind, states, pick(start), reveal(start), mark(mode), pickHour(hour), tick() }; 一轮价格都没有时 empty 为 true
+  function drawTrend(day, mine, runs, onSelect) {
+    var D = PB.D, interval = day.interval, perHour = 3600 % interval === 0 ? 3600 / interval : 12;
+    var items = [], starts = [], priced = 0;
+    for (var index = 0; index < day.slots; index++) {
+      var start = day.first + index * interval, round = day.roundIndex.get(start);
+      starts.push(round ? start : null);
+      if (round && round[D.startPrice] != null && round[D.endPrice] != null) {
+        items.push({ open: round[D.startPrice], close: round[D.endPrice], cls: round[D.win] === 0 ? 'up' : round[D.win] === 1 ? 'down' : 'tie' });
+        priced++;
+      } else items.push(null);
+    }
+    var missing = new Set(day.missing || []);
+    function slotOf(start) { return Math.round((start - day.first) / interval); }
+    function nowAt() { var now = PB.now(); return now >= day.first && now < day.end ? (now - day.first) / interval : null; }
+    var options = {
+      slots: day.slots, first: day.first, interval: interval, offset: day.utcOffset, items: items, bands: [], shade: null, selected: null, now: nowAt(),
+      height: 260, label: day.date + ' 的 BTC 走势: 每一轮一根, 从开盘价到收盘价',
+      lane: mine ? { label: '它的盈亏', values: starts.map(function (start) { var own = start != null ? mine.get(start) : null; return own ? own.pnl : null; }) } : null,
+      hint: function (at) {
+        var start = day.first + at * interval, round = day.roundIndex.get(start);
+        if (round) return roundHint(day, round, mine ? mine.get(start) : null, runs.of.get(start) || null);
+        var now = PB.now(), state = missing.has(start) ? 'gone' : start + interval <= now ? 'late' : start <= now ? 'now' : 'later';
+        return { head: span(start, day.utcOffset, interval), rows: [{ label: WAIT_TEXT[state], value: '' }] };
+      },
+      onPick: function (at) { if (starts[at] != null) { onSelect(starts[at]); node.focus({ preventScroll: true }); } },
+      onOpen: function (at) { if (starts[at] != null) PB.go('/round/' + starts[at]); }
+    };
+    var node = h('div', { class: 'trend-chart', tabindex: '0', role: 'group', 'aria-roledescription': '走势图',
+      'aria-label': day.date + ' 的 BTC 走势, 每一轮一根。左右键换一轮, 上下键换一小时, 回车打开这一轮' });
+    var view = { node: node, kind: 'trend', states: {}, empty: !priced };
+    if (!priced) {
+      view.pick = view.reveal = view.pickHour = view.tick = function () {};
+      view.mark = function () { return []; };
+      return view;
+    }
+    PB.charts.candles(node, options);
+    function redraw() { PB.charts.redraw(node); }
+    // 键盘换到哪一轮: 提示框跟过去(写着这一轮的结果、BTC、成交额)
+    function showTip() {
+      if (options.selected == null || !node.slotPoint) return;
+      var info = options.hint(options.selected), point = node.slotPoint(options.selected);
+      PB.tip.show(point.x, point.y - 8, info.head, info.rows);
+    }
+    var filled = starts.filter(function (start) { return start != null; });
+    node.addEventListener('keydown', function (event) {
+      var current = options.selected == null ? -1 : options.selected, move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -perHour, ArrowDown: perHour }[event.key], next = null;
+      if (event.key === 'Enter' && current >= 0 && starts[current] != null) { event.preventDefault(); PB.go('/round/' + starts[current]); return; }
+      if (move == null && event.key !== 'Home' && event.key !== 'End') return;
+      event.preventDefault();      // 方向键归这张图: 不会变成"换日期"、也不滚页面
+      if (event.key === 'Home') next = filled[0];
+      else if (event.key === 'End') next = filled[filled.length - 1];
+      else {
+        for (var at = (current < 0 ? (move > 0 ? -1 : day.slots) : current) + move; at >= 0 && at < day.slots; at += move) if (starts[at] != null) { next = starts[at]; break; }   // 跳过还没结果的
+        if (next == null && Math.abs(move) > 1) {       // 往上下跳一小时出了这一天: 停在第一轮 / 最后一轮
+          next = move > 0 ? filled[filled.length - 1] : filled[0];
+        }
+      }
+      if (next == null) return;
+      onSelect(next);
+      showTip();
+    });
+    // Tab 进来时把选中那一轮的提示框打开; 用鼠标或手指点进来的不用(点的那一根马上就选中了, 提示框跟着鼠标)
+    var pointerAt = 0;
+    function pointed() { pointerAt = Date.now(); }
+    node.addEventListener('pointerdown', pointed);
+    node.addEventListener('pointerup', pointed);
+    node.addEventListener('focus', function () { if (Date.now() - pointerAt > 600) showTip(); });
+    node.addEventListener('blur', function () { PB.tip.hide(); });
+    view.pick = function (start) {
+      var at = start == null || !day.roundIndex.has(start) ? null : slotOf(start);
+      if (node.selectSlot) node.selectSlot(at); else options.selected = at;      // 还没画出来: 画的时候按这个
+    };
+    view.reveal = function () { node.scrollIntoView({ block: 'nearest' }); node.focus({ preventScroll: true }); };
+    view.mark = function (mode) {
+      var chosen = calc.markedRuns(runs, mode);
+      options.bands = chosen.map(function (run) { return { from: slotOf(run.from), to: slotOf(run.to), cls: run.win === 0 ? 'up' : 'down', label: (run.win === 0 ? '涨 ' : '跌 ') + run.length }; });
+      redraw();
+      return chosen;
+    };
+    view.pickHour = function (hour) {
+      var inHour = [];
+      if (hour != null) for (var at = 0; at < day.slots; at++) if (calc.hourOf(day.first + at * interval, day.utcOffset) === hour) inHour.push(at);
+      options.shade = inHour.length ? { from: inHour[0], to: inHour[inHour.length - 1] } : null;
+      redraw();
+    };
+    view.tick = function () { if (node.moveNow) node.moveNow(nowAt()); else options.now = nowAt(); };
+    return view;
   }
 
   // 地图下面的一行: 标出来的是哪几段(点时间选中那一段的第一轮)
-  function drawRunNote(node, day, runs, mode, chosen, onPick) {
+  function drawRunNote(node, day, runs, mode, chosen, onPick, kind) {
     PB.clear(node);
     if (mode === 'none') return;
     function text(value) { node.appendChild(document.createTextNode(value)); }
@@ -270,13 +384,13 @@
       var up = chosen.filter(function (run) { return run.win === 0; }).length;
       text('连续 ' + mode + ' 轮以上的: 涨 ' + up + ' 段 · 跌 ' + (chosen.length - up) + ' 段');
     }
-    if (chosen.length) text(' · 格子里的数字是连续几轮');
+    if (chosen.length) text(kind === 'trend' ? ' · 图上垫了底色、写着几轮' : ' · 格子里的数字是连续几轮');
   }
 
   function drawSelected(panel, day, start, mine) {
     var D = PB.D, round = day.roundIndex.get(start);
     PB.clear(panel);
-    if (!round) { panel.appendChild(ui.empty('点一格看那一轮', '蓝色是 Up, 橙色是 Down。双击直接打开那一轮的全部地址。')); return; }
+    if (!round) { panel.appendChild(ui.empty('点一轮看它的详情', '蓝色是 Up, 橙色是 Down。双击直接打开那一轮的全部地址。')); return; }
     var delta = change(round), own = mine ? mine.get(start) : null, chart = h('div');
     pathChart(chart, round[D.path], day.interval, 150);
     function who(label, address, pnl) {
@@ -284,19 +398,21 @@
     }
     panel.appendChild(h('div', { class: 'card-head' },
       h('h2', null, span(start, day.utcOffset, day.interval)), ui.side(round[D.win], sideName(round[D.win]) + ' 赢')));
-    panel.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
+    var info = h('div', { class: 'round-info' }), body = h('div', { class: 'round-body' }, info,
+      h('div', { class: 'round-path' }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + Math.round(day.interval / 10) + ' 秒一格)'), chart));
+    info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
       h('span', null, 'BTC ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
       h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round[D.volume]))),
       h('span', null, '地址 ', h('b', { class: 'num' }, fmt.int(round[D.accounts]))),
       h('span', null, '笔数 ', h('b', { class: 'num' }, fmt.int(round[D.events]))))));
-    panel.appendChild(h('div', { style: { margin: '10px 0 4px' } }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + Math.round(day.interval / 10) + ' 秒一格)'), chart));
-    panel.appendChild(h('div', { class: 'addr-row', style: { 'margin-top': '6px' } }, h('span', { class: 'muted' }, '买入'), ui.leanBar(round[D.buyA], round[D.buyB])));
-    if (own) panel.appendChild(h('div', { class: 'addr-row', style: { 'margin-top': '6px' } }, h('span', { class: 'muted' }, '标记的地址'), ui.pnl(own.pnl),
+    info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '买入'), ui.leanBar(round[D.buyA], round[D.buyB])));
+    if (own) info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '标记的地址'), ui.pnl(own.pnl),
       h('span', { class: 'muted' }, own.side == null ? '' : '净买 ' + sideName(own.side) + (own.sidePrice ? ' @' + fmt.price(own.sidePrice) : ''))));
     var best = who('最赚', round[D.best], round[D.bestPnl]), worst = who('最亏', round[D.worst], round[D.worstPnl]);
-    if (best) panel.appendChild(h('div', { style: { 'margin-top': '6px' } }, best));
-    if (worst) panel.appendChild(h('div', { style: { 'margin-top': '2px' } }, worst));
-    panel.appendChild(h('div', { style: { 'margin-top': '12px' } }, PB.link('/round/' + start, { class: 'btn primary' }, '看这一轮的全部地址 →')));
+    if (best) info.appendChild(h('div', { class: 'line' }, best));
+    if (worst) info.appendChild(h('div', { class: 'line tight' }, worst));
+    info.appendChild(h('div', { class: 'line wide-gap' }, PB.link('/round/' + start, { class: 'btn primary' }, '看这一轮的全部地址 →')));
+    panel.appendChild(body);
     PB.data.wantNames([round[D.best], round[D.worst]].filter(Boolean));
     PB.charts.flush();
   }
@@ -645,10 +761,10 @@
       var options = [{ value: '', label: '不标记地址' }];
       PB.watch.items.forEach(function (item) { options.push({ value: item.address, label: '标记: ' + (PB.nameOf(item.address) || fmt.short(item.address)) }); });
       if (data.overlay && !PB.watch.has(data.overlay)) options.push({ value: data.overlay, label: '标记: ' + (PB.nameOf(data.overlay) || fmt.short(data.overlay)) });
-      var picker = ui.select(options, data.overlay || '', function (value) { PB.go(value ? '/rounds/' + value : '/rounds'); }, '在地图上标记一个地址');
+      var picker = ui.select(options, data.overlay || '', function (value) { PB.go(value ? '/rounds/' + value : '/rounds'); }, '在图上标记一个地址');
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, day.date + ' 的轮次'),
-          h('div', { class: 'sub' }, '每一格是一轮(' + Math.round(day.interval / 60) + ' 分钟), 一行是一个小时 · ' + PB.meta.timezone)),
+          h('div', { class: 'sub' }, '一天 ' + fmt.int(day.slots) + ' 轮, 每轮 ' + Math.round(day.interval / 60) + ' 分钟 · ' + PB.meta.timezone)),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, picker,
           data.overlay ? PB.link('/address/' + data.overlay, { class: 'btn' }, '看这个地址的详情') : null)));
 
@@ -659,60 +775,88 @@
         return;
       }
       var stats = dayStats(day), runs = calc.runs(day);
-      var panel = h('section', { class: 'card' }), note = h('p', { class: 'note run-note' });
+      var panel = h('section', { class: 'card round-panel' }), note = h('p', { class: 'note run-note' }), area = h('div', { class: 'stack' });
+      var view = null;
       function select(start) {
-        var before = map.cells.get(mapState.selected);
-        if (before) before.classList.remove('sel');
         mapState.selected = start;
-        map.cells.get(start).classList.add('sel');
-        map.pick(start);
+        view.pick(start);
         drawSelected(panel, day, start, mine);
       }
-      // 选中一段连续的第一轮, 让它在地图上看得见; 键盘焦点也放过去(提示里写着是连涨/连跌几轮的第几轮)
+      // 选中一段连续的第一轮, 让它看得见; 键盘焦点也放过去(提示里写着是连涨/连跌几轮的第几轮)
       function pickRun(run) {
-        var cell = map.cells.get(run.from);
         select(run.from);
-        cell.scrollIntoView({ block: 'nearest' });
-        cell.focus({ preventScroll: true });
+        view.reveal(run.from);
       }
       function setRuns(value) {
         mapState.runs = value;
         PB.store.set('round-runs', value);
-        Array.prototype.forEach.call(picker.children, function (button, index) {
-          button.setAttribute('aria-pressed', RUN_MODES[index].value === value ? 'true' : 'false');
-        });
-        drawRunNote(note, day, runs, value, map.mark(value), pickRun);
+        ui.segSet(runsSeg, value);
+        noteRuns(value);
       }
-      var map = drawMap(day, mine, runs, select), picker = ui.seg(RUN_MODES, mapState.runs, setRuns, '在地图上标出连续');
-      // "最长连续"的数字: 一样长的有好几段时找最近的那一段; 地图上现在标的里面没有它, 就改成标"最长"
+      // 图下面那一行(标出的是几点到几点); 走势图画不出来(这一天没有价格)时不写
+      function noteRuns(mode) { drawRunNote(note, day, runs, view.empty ? 'none' : mode, view.mark(mode), pickRun, view.kind); }
+      var runsSeg = ui.seg(RUN_MODES, mapState.runs, setRuns, '标出连续');
+      var viewSeg = ui.seg(VIEWS, mapState.view, function (value) {
+        mapState.view = value;
+        PB.store.set('round-view', value);
+        buildView();
+        var again = viewSeg.querySelector('button[data-value="' + value + '"]');
+        if (again) again.focus({ preventScroll: true });
+        PB.charts.flush();
+      }, '看走势图还是地图');
+      viewSeg.classList.add('view-seg');
+      // 走势图(或地图)那一块和选中一轮的面板: 走势图占满一行、面板在下面横着放; 地图和面板左右并排
+      function buildView() {
+        PB.clear(area);
+        var trend = mapState.view !== 'map';
+        view = trend ? drawTrend(day, mine, runs, select) : drawMap(day, mine, runs, select);
+        if (trend && view.empty) {
+          var toMap = h('button', { class: 'btn', type: 'button' }, '换成地图看');
+          toMap.addEventListener('click', function () { viewSeg.querySelector('button[data-value="map"]').click(); });
+          view.node = ui.empty('这一天的轮次没有 BTC 价格', '画不出走势图。地图上照样能看每一轮的结果。', toMap);
+        }
+        var legend = [{ cls: 'bg-up', label: 'Up 赢' }, { cls: 'bg-down', label: 'Down 赢' }, { cls: 'bg-neutral', label: '平局' }];
+        if (view.states.now) legend.push({ cls: 'wait-now', label: '正在进行' });
+        if (view.states.late) legend.push({ cls: 'wait-late', label: '还没结算或还没拉到' });
+        if (view.states.gone) legend.push({ cls: 'wait-gone', label: '没开出来' });
+        var mineNote = null;
+        if (mine) {
+          mineNote = trend
+            ? h('p', { class: 'note mine-note' }, '下面一条是标记的地址每一轮的盈亏(', h('span', { class: 'gain' }, '朝上赚'), ' / ', h('span', { class: 'loss' }, '朝下亏'), '): 共 ' + mine.size + ' 轮, 净盈亏 ', ui.pnl(mineTotal))
+            : h('p', { class: 'note mine-note' }, '圆点是标记的地址参与的轮次(', h('span', { class: 'gain' }, '● 盈利'), ' / ', h('span', { class: 'loss' }, '● 亏损'), '): 共 ' + mine.size + ' 轮, 净盈亏 ', ui.pnl(mineTotal));
+        } else if (data.overlay) {
+          mineNote = h('p', { class: 'note mine-note' }, data.records === null ? '快照里没有带这个地址的逐轮明细。' : '标记的地址这一天没有成交。');
+        }
+        var card = ui.card(trend ? 'BTC 走势' : '轮次地图', trend ? '每一轮一根: 从开盘价到收盘价' : null,
+          view.node, note,
+          view.empty ? null : h('div', { class: 'map-foot' }, ui.legend(legend), h('span', { class: 'muted' }, trend ? '点一根看这一轮, 双击打开全部地址; 选中以后 ← → 换一轮' : '点一格看这一轮, 双击打开全部地址')),
+          view.empty ? null : mineNote);
+        card.classList.add(trend ? 'trend-card-rounds' : 'map-card');
+        card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, viewSeg, h('span', { class: 'tool' }, h('span', { class: 'muted' }, '标出连续'), runsSeg)));
+        panel.classList.toggle('wide', trend);
+        if (trend) { area.appendChild(card); area.appendChild(panel); }
+        else area.appendChild(h('div', { class: 'cols-2' }, card, panel));
+        view.pick(mapState.selected);
+        view.pickHour(mapState.hour);
+        noteRuns(mapState.runs);
+        drawSelected(panel, day, mapState.selected, mine);
+      }
+      // "最长连续"的数字: 一样长的有好几段时找最近的那一段; 现在标的里面没有它, 就改成标"最长"
       box.appendChild(drawDayKpis(day, stats, runs, function (win) {
         var longest = calc.markedRuns(runs, 'longest').filter(function (run) { return run.win === win; }), run = longest[longest.length - 1];
         if (!run) return;
         if (calc.markedRuns(runs, mapState.runs).indexOf(run) < 0) setRuns('longest');
         pickRun(run);
       }));
-      if (map.cells.get(mapState.selected)) { map.cells.get(mapState.selected).classList.add('sel'); map.pick(mapState.selected); }
-      drawRunNote(note, day, runs, mapState.runs, map.mark(mapState.runs), pickRun);
-      // 还在进行、还没开始的格子过一会儿会变: 每 5 秒看一次(这一页换掉了就停)
-      if (map.states.now || map.states.later) {
+      box.appendChild(area);
+      buildView();
+      // 还在进行、还没开始的轮次过一会儿会变(地图上的格子、走势图上"现在"那条线): 每 5 秒看一次(这一页换掉了就停)
+      if (PB.now() < day.end) {
         var timer = setInterval(function () {
-          if (!map.node.isConnected) { clearInterval(timer); return; }
-          map.tick();
+          if (!area.isConnected) { clearInterval(timer); return; }
+          view.tick();
         }, 5000);
       }
-      var legend = [{ cls: 'bg-up', label: 'Up 赢' }, { cls: 'bg-down', label: 'Down 赢' }, { cls: 'bg-neutral', label: '平局' }];
-      if (map.states.now) legend.push({ cls: 'wait-now', label: '正在进行' });
-      if (map.states.late) legend.push({ cls: 'wait-late', label: '还没结算或还没拉到' });
-      if (map.states.gone) legend.push({ cls: 'wait-gone', label: '没开出来' });
-      var mapCard = ui.card('轮次地图', null,
-        map.node, note,
-        h('div', { class: 'map-foot' }, ui.legend(legend), h('span', { class: 'muted' }, '点一格看这一轮, 双击打开全部地址')),
-        mine ? h('p', { class: 'note', style: { 'margin-top': '8px' } },
-          '圆点是标记的地址参与的轮次(', h('span', { class: 'gain' }, '● 盈利'), ' / ', h('span', { class: 'loss' }, '● 亏损'), '): 共 ' + mine.size + ' 轮, 净盈亏 ', ui.pnl(mineTotal)) :
-          data.overlay ? h('p', { class: 'note', style: { 'margin-top': '8px' } }, data.records === null ? '快照里没有带这个地址的逐轮明细。' : '标记的地址这一天没有成交。') : null);
-      mapCard.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, h('span', { class: 'muted' }, '标出连续'), picker));
-      box.appendChild(h('div', { class: 'cols-2' }, mapCard, panel));
-      drawSelected(panel, day, mapState.selected, mine);
 
       var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), tableCard = h('section', { class: 'card flush' }, tableHead, holder);
       // 表头一行: 只看某个钟点时写明是哪个小时、几轮, 给一个"看全部"
@@ -738,7 +882,7 @@
       function pickHour(hour, only) {
         mapState.hour = mapState.hour === hour && !only ? null : hour;
         mapState.page = 1;
-        map.pickHour(mapState.hour);
+        view.pickHour(mapState.hour);
         drawTableHead();
         drawRoundsTable(holder, day, mine);
         hours.show();
@@ -756,7 +900,7 @@
       var hours = drawHours(day, pickHour, pickCell);
       box.appendChild(hours.card);
       box.appendChild(tableCard);
-      map.pickHour(mapState.hour);
+      view.pickHour(mapState.hour);
       drawTableHead();
       drawRoundsTable(holder, day, mine);
     }
