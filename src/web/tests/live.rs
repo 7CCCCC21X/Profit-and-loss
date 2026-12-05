@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::site::pick;
 use super::support::*;
 use crate::web::live::LiveTracker;
 use crate::error::Error;
@@ -669,4 +670,85 @@ fn an_unexpected_crash_is_shown_and_the_thread_goes_on() {
     // 毛病过去以后, 线程还在, 接着干
     wire.disarm();
     assert!(eventually(|| view()["round"]["events"] == 1 && view()["error"].is_null()), "{}", view());
+}
+
+/// 实时监控的"对手方": 一个地址这一轮和每个对手的往来, 用已经拉下来的成交算(不另外请求接口)。
+#[test]
+fn counterparties_of_an_address_in_the_running_round() {
+    let desk = Desk::new("live-counterparties");
+    let events = vec![
+        // ME 一笔吃到两个人的卖单: 两个人都是它的对手, 各按各的数量
+        make_match_at(
+            open_market(),
+            leg(ME, "buy", UP, "30", "0.5", &d("0.6")),
+            vec![free(OTHER, "sell", UP, "10", "0.5"), free(OTHER2, "sell", UP, "20", "0.5")],
+            &iso(MIDNIGHT + 10),
+        ),
+        taker_buy_from(open_market(), STRANGER, DOWN, "10", "0.4", ME, &iso(MIDNIGHT + 20)), // ME 挂着卖 Down, 被路人吃了
+        make_match_at(open_market(), free(ME, "buy", UP, "5", "0.5"), vec![free(ME, "sell", UP, "5", "0.5")], &iso(MIDNIGHT + 30)), // 自成交
+        // 互补撮合: ME 买 Up @0.6, 对面 OTHER 买 Down @0.4(一起新铸 10 份)
+        make_match_at(open_market(), free(ME, "buy", UP, "10", "0.6"), vec![free(OTHER, "buy", DOWN, "10", "0.4")], &iso(MIDNIGHT + 40)),
+        // ME 挂着买 Up @0.45, OTHER2 主动卖给它
+        make_match_at(open_market(), free(OTHER2, "sell", UP, "8", "0.45"), vec![free(ME, "buy", UP, "8", "0.45")], &iso(MIDNIGHT + 50)),
+    ];
+    desk.push(events.clone());
+    let asked = desk.calls().len();
+    desk.tracker.poll().unwrap();
+    let polls = desk.calls().len() - asked;
+
+    let reply = desk.tracker.peers(&recased(ME), false).unwrap();
+    assert_eq!(desk.calls().len() - asked, polls, "查对手方不另外请求接口");
+    assert_eq!(reply["fields"], json!(crate::web::live::LIVE_PEER_FIELDS));
+    assert_eq!(json!([reply["enabled"], reply["win"], reply["address"]]), json!([true, null, ME])); // 地址照它在成交里的写法
+    assert_eq!(pick(&reply["round"], &["start", "end", "primed", "events", "outcomes"]), json!([MIDNIGHT, MIDNIGHT + 300, true, 5, ["Up", "Down"]]));
+    // 地址、笔数、它吃单 / 挂单的成交额、买入、卖出、份数、若 Up 赢 / 若 Down 赢它的输赢、第一笔 / 最后一笔; 成交额大的在前
+    assert_eq!(reply["rows"], json!([
+        [OTHER2, 2, usd("10"), usd("3.6"), usd("13.6"), 0, usd("28"), usd("14.4"), usd("-13.6"), 10, 50],
+        [OTHER, 2, usd("11"), 0, usd("11"), 0, usd("20"), usd("9"), usd("-11"), 10, 40], // 互补撮合那笔它付的是 1 - 0.4
+        [ME, 2, usd("2.5"), usd("2.5"), usd("2.5"), usd("2.5"), usd("10"), 0, 0, 30, 30], // 自成交: 自己和自己, 输赢抵消
+        [STRANGER, 1, 0, usd("4"), 0, usd("4"), usd("10"), usd("4"), usd("-6"), 20, 20],
+    ]));
+    // 它自己这一轮的持仓(和"这一轮的持仓"那张表一样)
+    let position = position(&desk.view(&[ME], &[])["round"], ME).clone();
+    assert_eq!(pick(&reply["position"], &["cash", "sharesA", "sharesB", "fills"]), pick(&position, &["cash", "sharesA", "sharesB", "fills"]));
+
+    // 和地址页"这一轮的对手方"(按地址拉成交时用的 PairBook)算得一样; 结算以后的输赢就是对应的那一列
+    let mut book = crate::rounds::PairBook::new(ME, MIDNIGHT);
+    for event in &events {
+        book.add(event).unwrap();
+    }
+    let up_wins = [(UP, crate::dec::Dec::one()), (DOWN, crate::dec::Dec::zero())];
+    let down_wins = [(UP, crate::dec::Dec::zero()), (DOWN, crate::dec::Dec::one())];
+    let (if_up, if_down) = (book.rows(Some(&up_wins)).unwrap(), book.rows(Some(&down_wins)).unwrap());
+    for row in reply["rows"].as_array().unwrap() {
+        let peer = row[0].as_str().unwrap();
+        let (up, down) = (&if_up[peer], &if_down[peer]);
+        // PAIR_FIELDS: 笔数、吃单、挂单、买入、份数、输赢、第一笔、最后一笔
+        assert_eq!([row[1].clone(), row[2].clone(), row[3].clone(), row[4].clone(), row[6].clone()], [up[0], up[1], up[2], up[3], up[4]].map(Value::from), "{peer}");
+        assert_eq!([row[7].clone(), row[8].clone(), row[9].clone(), row[10].clone()], [up[5], down[5], up[6], up[7]].map(Value::from), "{peer}");
+    }
+    // 两方之间是零和的: OTHER 那边看 ME, 输赢正好相反
+    let theirs = desk.tracker.peers(OTHER, false).unwrap();
+    let mine = &theirs["rows"].as_array().unwrap().iter().find(|row| row[0] == ME).unwrap();
+    assert_eq!(json!([mine[7], mine[8]]), json!([usd("-9"), usd("11")]));
+    // 没成交的地址: 空表, 没有持仓; 还没有上一轮
+    let nobody = desk.tracker.peers(ME2, false).unwrap();
+    assert_eq!(json!([nobody["rows"], nobody["position"]]), json!([[], null]));
+    assert_eq!(desk.tracker.peers(ME, true).unwrap()["round"], Value::Null);
+}
+
+/// 上一轮的对手方: 结算以后带着结果(市场那边没写的, 用排行榜那边结算进缓存的)。
+#[test]
+fn counterparties_of_the_previous_round_carry_its_result() {
+    let desk = Desk::new("live-counterparties-prev");
+    desk.push(vec![taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10))]);
+    desk.tracker.poll().unwrap();
+    desk.bench.clock.set((MIDNIGHT + 300 + 20) as f64);
+    desk.set_round(MIDNIGHT + 300, Vec::new());
+    desk.tracker.poll().unwrap();
+    let before = desk.tracker.peers(ME, true).unwrap();
+    assert_eq!(json!([before["round"]["start"], before["win"], before["rows"][0][0], before["rows"][0][7], before["rows"][0][8]]), json!([MIDNIGHT, null, OTHER, usd("50"), usd("-50")]));
+    assert_eq!(desk.tracker.peers(ME, false).unwrap()["rows"], json!([])); // 这一轮它还没出手
+    settle(&desk.bench.cache, MIDNIGHT, &Trade { winner: Some("Down"), ..Trade::default() });
+    assert_eq!(desk.tracker.peers(ME, true).unwrap()["win"], json!(1));
 }

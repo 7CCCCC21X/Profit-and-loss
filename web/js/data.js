@@ -64,6 +64,8 @@
       saveRemarks: function (changes) { return post('/api/remarks', { set: changes }); },
       sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
       live: function () { return request('/api/live'); },
+      // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
+      livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
       // 某个地址某一天的对手方; options.peer: 只看和这个对手逐轮的往来; options.brief: 没拉完就先不带明细
       versus: function (date, address, options) {
@@ -194,6 +196,7 @@
       },
       sync: function () { return Promise.reject(new Error('快照是离线文件, 不能拉取数据')); },
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
+      livePeers: function () { return ok({ enabled: false, round: null }); },
       book: function () { return ok({ enabled: false, book: null }); },
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },

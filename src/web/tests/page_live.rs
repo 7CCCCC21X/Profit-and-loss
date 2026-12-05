@@ -82,6 +82,7 @@ fn page_glue_for_the_version_is_in_place() {
     for line in [
         "        h('small', { class: 'build-tag', title: versionLine() }, versionTag())),",
         "    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {",
+        "      return [i ? ' · ' : null, h('span', null, part)];",
         "    return 'v' + PB.meta.version + (build.commit ? ' · ' + build.commit : '');",
         "    if (build.time > 0) parts.push(fmt.dateTime(build.time, PB.meta.utcOffset || 0) + ' 构建');",
         "    var running = PB.status.build, mine = meta.build && meta.build.id;",
@@ -94,4 +95,31 @@ fn page_glue_for_the_version_is_in_place() {
     assert!(!app.contains("innerHTML"));
     let style = embedded("app.css");
     assert!(style.contains(".brand .build-tag {") && style.contains("  .brand .build-tag { display: none; }") && style.contains(".app-foot {"));
+}
+
+/// 实时监控里的对手方: 持仓表(这一轮 / 上一轮)每行的"对手方"、成交动态里的"全部对手"、卡片右上角的"查对手方…";
+/// 弹窗问的是 /api/livepeers, 开着时每几秒更新, 看着的那一轮收盘了接着看它。界面另用无头浏览器实际走过(全是造的数据)。
+#[test]
+fn page_glue_for_live_counterparties_is_in_place() {
+    let live = embedded("js/live.js");
+    for line in [
+        "      button.addEventListener('click', function () { openPeers(p.address, which); });",
+        "    box.appendChild(ui.table({ columns: positionColumns(round.win, 'now'), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));",
+        "    box.appendChild(ui.table({ columns: positionColumns(prev.win == null ? null : prev.win, 'prev'), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));",
+        "    all.addEventListener('click', function () { openPeers(fill.address, 'now'); });",
+        "    find.addEventListener('click', function () { openPeers('', state.who === 'prev' ? 'prev' : 'now'); });",
+        "      PB.source.livePeers(view.address, view.round).then(function (reply) {",
+        "        if (view.round === 'now' && view.start != null && reply.round && reply.round.start !== view.start) {",
+        "        var again = reply.enabled !== false && !(reply.round && reply.win != null);",
+        "        row.edge = win === 0 ? row.ifA : win === 1 ? row.ifB : win === 2 ? (row.ifA + row.ifB) / 2 : null;",
+        "      holder.appendChild(ui.table({ columns: columns, rows: rows.slice(0, PEERS_SHOWN) }));",
+    ] {
+        assert!(live.contains(line), "live.js 里没有这一句: {line}");
+    }
+    assert!(!live.contains("innerHTML"));
+    let data = embedded("js/data.js");
+    assert!(data.contains("      livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },"));
+    assert!(data.contains("      livePeers: function () { return ok({ enabled: false, round: null }); },"));
+    let style = embedded("app.css");
+    assert!(style.contains(".peer-find { display: flex;") && style.contains(".live-peers-head { display: flex;") && style.contains("  .fill-row .peer { flex-wrap: wrap; row-gap: 2px; }"));
 }

@@ -289,6 +289,19 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         }
         "remarks" => json!({"names": app.remarks.get()}),
         "live" => app.live_view()?,
+        // 实时监控里一个地址这一轮(round=prev: 上一轮)的对手方
+        "livepeers" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            let prev = match given(query, "round") {
+                "" | "now" => false,
+                "prev" => true,
+                _ => return Err(Fail::bad("round 应当是 now(这一轮)或 prev(上一轮)")),
+            };
+            app.live_peers(address, prev)?
+        }
         "book" => app.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
         "versus" => {
             let address = given(query, "address");

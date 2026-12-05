@@ -173,9 +173,9 @@
     nodes.banner = h('div');
     nodes.rangebar = h('div', { class: 'rangebar' });
     nodes.view = h('main', { class: 'view', id: 'view' });
-    // 页脚: 版本(手机上顶栏放不下, 在这里看)。一段一段的, 换行只在"·"那里换
+    // 页脚: 版本(手机上顶栏放不下, 在这里看)。一段一段的, 每段不拆开; 段和段之间的"·"在段外面, 放不下就在那里换行
     nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {
-      return h('span', null, (i ? ' · ' : '') + part);
+      return [i ? ' · ' : null, h('span', null, part)];
     }));
     app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view, nodes.foot));
   }

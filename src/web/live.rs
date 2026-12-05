@@ -35,6 +35,8 @@ pub fn outcome_names(market: Option<&Market>) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fill {
     pub seq: usize,
+    /// 第几条成交事件(从 1 数): 同一条事件的几腿(吃单的一腿和被它吃到的各笔挂单)挨着记, 这个号一样
+    pub event: usize,
     /// 距开盘秒数
     pub offset: f64,
     /// 小写地址
@@ -50,6 +52,56 @@ pub struct Fill {
     pub peer: String,
     /// 对手有几个
     pub peers: usize,
+}
+
+/// 实时监控里"对手方"那张表的列: 对手、笔数、它吃单 / 挂单的成交额、它买入 / 卖出、份数、
+/// 若方向 a(Up)赢 / 若方向 b(Down)赢它和这个对手的输赢、它俩第一笔 / 最后一笔成交距开盘几秒。金额、份数是百万分之一。
+pub const LIVE_PEER_FIELDS: [&str; 11] = ["address", "fills", "taker_usd", "maker_usd", "buy_usd", "sell_usd", "shares", "if_a", "if_b", "t_first", "t_last"];
+
+/// 一个地址在一轮里和某一个对手的往来(金额、份数是百万分之一 USDT / 份)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PeerLine {
+    pub fills: i64,
+    /// 它当吃单方 / 挂单方时的成交额
+    pub taker_usd: i64,
+    pub maker_usd: i64,
+    pub buy_usd: i64,
+    pub sell_usd: i64,
+    pub shares: i64,
+    /// 方向 a(Up)赢 / 方向 b(Down)赢的话, 它和这个对手的这些成交赚多少(不含手续费和返佣); 对手的正好相反
+    pub if_a: i64,
+    pub if_b: i64,
+    pub first: f64,
+    pub last: f64,
+}
+
+impl PeerLine {
+    /// 记一笔: 它自己那一边是 `side` 方向、买还是卖、多少份、多少钱。赢的方向每份兑 1 USDT, 输的方向每份 0。
+    fn add(&mut self, side: usize, buying: bool, shares: i64, usd: i64, as_taker: bool, offset: f64) {
+        if self.fills == 0 {
+            (self.first, self.last) = (offset, offset);
+        }
+        self.fills += 1;
+        if as_taker {
+            self.taker_usd += usd;
+        } else {
+            self.maker_usd += usd;
+        }
+        if buying {
+            self.buy_usd += usd;
+        } else {
+            self.sell_usd += usd;
+        }
+        self.shares += shares;
+        let (won, lost) = if buying { (shares - usd, -usd) } else { (usd - shares, usd) };
+        if side == 0 {
+            (self.if_a, self.if_b) = (self.if_a + won, self.if_b + lost);
+        } else {
+            (self.if_a, self.if_b) = (self.if_a + lost, self.if_b + won);
+        }
+        self.first = self.first.min(offset);
+        self.last = self.last.max(offset);
+    }
 }
 
 /// 正在进行(或刚结束)的一轮: 边拉边记账。
@@ -146,6 +198,7 @@ impl LiveRound {
         if !self.book.add(event)? {
             return Ok(false);
         }
+        let event_no = self.book.count() as usize;
         let Ok((side_a, _)) = self.book.sides() else {
             return Ok(true);
         };
@@ -183,6 +236,7 @@ impl LiveRound {
             let (peer, peers) = if is_maker { (taker_key.clone(), 1) } else { taker_peer.clone() };
             self.fills.push(Fill {
                 seq: self.fills.len() + 1,
+                event: event_no,
                 offset,
                 signer,
                 side,
@@ -225,6 +279,29 @@ impl LiveRound {
     /// 最新一笔成交的时间(Unix 秒); 还没有成交时是 None。
     pub fn last_at(&self) -> Option<f64> {
         self.newest().map(|newest| round_places(self.start as f64 + newest, 1))
+    }
+
+    /// 一个地址在这一轮里和每个对手的往来, 按已经记下的成交算(和 rounds::PairBook 是同一个算法: 它吃单时,
+    /// 对手是被它吃到的每一笔挂单, 各按各的数量和价格; 它挂单时, 对手是吃单方)。成交额大的对手在前。
+    pub fn peers(&self, address: &str) -> Vec<(String, PeerLine)> {
+        let me = address.to_lowercase();
+        let mut lines: IndexMap<String, PeerLine> = IndexMap::new();
+        for legs in self.fills.chunk_by(|one, next| one.event == next.event) {
+            let taker = legs.iter().find(|leg| !leg.is_maker);
+            for maker in legs.iter().filter(|leg| leg.is_maker) {
+                if maker.signer == me && !maker.peer.is_empty() {
+                    lines.entry(maker.peer.clone()).or_default().add(maker.side, maker.buying, maker.shares, maker.usd, false, maker.offset);
+                }
+                if let Some(taker) = taker.filter(|taker| taker.signer == me) {
+                    // 它付出(收到)的钱: 和挂单同一个方向时是挂单价, 互补的方向是 1 - 挂单价
+                    let usd = if taker.side == maker.side { maker.usd } else { maker.shares - maker.usd };
+                    lines.entry(maker.signer.clone()).or_default().add(taker.side, taker.buying, maker.shares, usd, true, maker.offset);
+                }
+            }
+        }
+        let mut lines: Vec<(String, PeerLine)> = lines.into_iter().collect();
+        lines.sort_by_key(|(_, line)| std::cmp::Reverse(line.taker_usd + line.maker_usd));
+        lines
     }
 
     pub fn last_price(&self) -> Option<f64> {
@@ -417,6 +494,51 @@ impl LiveTracker {
     }
 
     // -- 给页面的数据 ------------------------------------------------------- //
+    /// 一个地址在这一轮(`prev`: 上一轮)里和每个对手的往来(实时监控的"对手方"): 用这里已经拉下来的成交算,
+    /// 不另外请求接口。各列见 LIVE_PEER_FIELDS; `position` 是它自己这一轮的持仓(和"这一轮的持仓"那张表一样算)。
+    pub fn peers(&self, address: &str, prev: bool) -> Out<Value> {
+        let (mut info, start) = {
+            let tracks = locked(&self.tracks);
+            let Some(round) = (if prev { tracks.prev.as_ref() } else { tracks.round.as_ref() }) else {
+                return Ok(json!({"enabled": true, "round": null, "now": self.engine.now()}));
+            };
+            let book = &round.book;
+            let spelled = |key: &str| book.seats.get(key).map(|seat| seat.spelling.clone()).unwrap_or_else(|| key.to_string());
+            let rows: Vec<Value> = round
+                .peers(address)
+                .into_iter()
+                .map(|(key, line)| {
+                    json!([spelled(&key), line.fills, line.taker_usd, line.maker_usd, line.buy_usd, line.sell_usd, line.shares, line.if_a, line.if_b, round_int(line.first), round_int(line.last)])
+                })
+                .collect();
+            let me = address.to_lowercase();
+            let position = match (book.seats.get(&me), book.sides()) {
+                (Some(seat), Ok((side_a, side_b))) => {
+                    let held = |side: i64| seat.book.shares.iter().find(|(index, _)| *index == side).map(|(_, shares)| shares.clone()).unwrap_or_default();
+                    json!({"cash": micro(&seat.book.cash_flow())?, "sharesA": micro(&held(side_a))?, "sharesB": micro(&held(side_b))?, "fills": seat.book.fills})
+                }
+                _ => Value::Null,
+            };
+            let market = book.market.as_deref();
+            let info = json!({
+                "enabled": true,
+                "now": self.engine.now(),
+                "round": {"start": round.start, "end": round.start + round.interval, "primed": round.primed, "events": book.count(), "outcomes": outcome_names(market)},
+                "address": book.seats.get(&me).map_or_else(|| address.to_string(), |seat| seat.spelling.clone()),
+                "win": win_of(book),
+                "position": position,
+                "fields": LIVE_PEER_FIELDS,
+                "rows": rows,
+            });
+            (info, round.start)
+        };
+        // 上一轮: 市场那边还没写结果的, 看看排行榜那边是不是已经结算了
+        if prev && info["win"].is_null() {
+            info["win"] = self.engine.round_win(start)?;
+        }
+        Ok(info)
+    }
+
     pub fn view(&self, watch: &[String], smart: &[Value]) -> Out<Value> {
         let mut groups: IndexMap<String, &'static str> = IndexMap::new();
         for item in smart {
@@ -447,6 +569,16 @@ impl LiveTracker {
             "smart": smart,
         }))
     }
+}
+
+/// 这一轮的结果: 0 = 方向 a(Up)赢, 1 = 方向 b(Down)赢, 2 = 平局; 市场那边还没写结果是 null。
+fn win_of(book: &RoundBook) -> Value {
+    let (Some(payouts), Ok((side_a, side_b))) = (book.market.as_deref().and_then(outcome_payouts), book.sides()) else {
+        return Value::Null;
+    };
+    let won = |side: i64| payouts.iter().any(|(index, payout)| *index == side && payout.is_positive());
+    let (won_a, won_b) = (won(side_a), won(side_b));
+    json!(if won_a == won_b { 2 } else if won_a { 0 } else { 1 })
 }
 
 fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: bool) -> Res<Map<String, Value>> {
@@ -482,11 +614,7 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
     let Ok((side_a, side_b)) = book.sides() else {
         return Ok(info);
     };
-    if let Some(payouts) = &payouts {
-        let won = |side: i64| payouts.iter().any(|(index, payout)| *index == side && payout.is_positive());
-        let (won_a, won_b) = (won(side_a), won(side_b));
-        info.insert("win".into(), json!(if won_a == won_b { 2 } else if won_a { 0 } else { 1 }));
-    }
+    info.insert("win".into(), win_of(book));
 
     // 买 a, 买 b, 卖 a, 卖 b(USDT)
     let pairs = [(side_a, true), (side_b, true), (side_a, false), (side_b, false)];

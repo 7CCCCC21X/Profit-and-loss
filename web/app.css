@@ -520,6 +520,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .flow-row .figure { color: var(--text-2); text-align: right; white-space: nowrap; }
 .flow-row .figure b { color: var(--text); font-weight: 600; }
 .who-sub { margin: -4px 0 10px; }
+/* 实时监控的"对手方"弹窗: 上面一行是换地址、换哪一轮, 下面是这个地址和这一轮的情况 */
+.peer-find { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.peer-find .input { flex: 1 1 320px; min-width: 0; }
+.live-peers-head { display: flex; flex-wrap: wrap; gap: 8px 12px; margin: 4px 0 8px; }
 .buy-lines { display: grid; gap: 2px; }
 /* 两栏各自往下排, 不互相撑高(左边短了就短着) */
 .live-cols { align-items: start; }
@@ -859,6 +863,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .kpi .value { font-size: 18px; }
   .hero .figure { font-size: 40px; }
   .brand small { display: none; }
+  .fill-row .peer { flex-wrap: wrap; row-gap: 2px; }      /* 窄屏上"对手 …· 全部对手"放不下就换行, 不截掉 */
   .meter { grid-template-columns: minmax(60px, 90px) minmax(40px, 1fr) auto; }
   /* 输入框的字小于 16px 时, iPhone 一点进去就把整页放大(登录页也是这样处理的) */
   .input, textarea.input, select.input, .inline-edit { font-size: 16px; }

@@ -412,6 +412,15 @@ impl App {
         live.view(&self.watchlist.addresses(), &self.smart()?)
     }
 
+    /// 实时监控的"对手方": 一个地址在这一轮(`prev`: 上一轮)里和每个对手的往来。
+    pub fn live_peers(&self, address: &str, prev: bool) -> Out<Value> {
+        let Some(live) = &self.live else {
+            return Ok(json!({"enabled": false, "now": self.engine.now(), "round": null}));
+        };
+        live.touch(); // 开着"对手方"的时候, 实时数据照样往下拉
+        live.peers(address, prev)
+    }
+
     pub fn book_view(&self, ahead: i64) -> Value {
         let Some(book) = &self.book else {
             return json!({"enabled": false, "now": self.engine.now(), "book": null, "error": null});

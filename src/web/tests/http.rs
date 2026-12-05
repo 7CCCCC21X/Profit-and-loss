@@ -1239,6 +1239,10 @@ fn order_book_and_counterparties_without_a_connection() {
     let book = board.get_json("/api/book");
     assert_eq!(pick(&book, &["enabled", "book", "error"]), json!([false, null, null]));
     assert_eq!(board.get_json("/api/book?round=next")["enabled"], false);
+    // 实时监控里的对手方: 没联网就没有实时数据
+    for round in ["", "&round=now", "&round=prev"] {
+        assert_eq!(pick(&board.get_json(&format!("/api/livepeers?address={ME}{round}")), &["enabled", "round"]), json!([false, null]));
+    }
 
     let versus = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}"));
     assert_eq!(pick(&versus, &["online", "rounds", "done", "pending", "failed", "rows"]), json!([false, 2, 0, 0, 2, []]));
@@ -1254,6 +1258,8 @@ fn order_book_and_counterparties_without_a_connection() {
         (format!("/api/versus?address={ME}&start=-300"), "start 应当是这一轮开始的 Unix 秒"),
         (format!("/api/versus?address={ME}&start={}", MIDNIGHT + 3 * 86400), "这一天还没到"),
         (format!("/api/versus?address=0x123&start={MIDNIGHT}"), "地址应当是 0x 开头"),
+        ("/api/livepeers?address=0x123".to_string(), "地址应当是 0x 开头"),
+        (format!("/api/livepeers?address={ME}&round=next"), "round 应当是 now(这一轮)或 prev(上一轮)"),
     ] {
         let answer = board.ask("GET", &path).expect(400);
         assert!(error_of(&answer).starts_with(message), "{path}: {}", error_of(&answer));
