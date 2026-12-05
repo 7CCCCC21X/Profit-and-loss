@@ -156,7 +156,11 @@
     }
     return null;
   }
-  function drawRangebar() {
+  // soft: 只是数据状态更新了(定时问的)。焦点正在日期栏里(开着日期选择、正按着前一天后一天)就先不重画, 焦点离开再画
+  var rangebarLater = false;
+  function drawRangebar(soft) {
+    if (soft && nodes.rangebar.contains(document.activeElement)) { rangebarLater = true; return; }
+    rangebarLater = false;
     var view = PB.views[route.view], bar = PB.clear(nodes.rangebar);
     if (!view || !view.usesRange) { bar.classList.add('hidden'); return; }
     bar.classList.remove('hidden');
@@ -219,12 +223,13 @@
 
   // ---------- 顶栏搜索 ----------
   function wireSearch() {
-    var list = null, picks = [], active = 0;
+    var list = null, picks = [], active = 0, pickedFor = null;      // pickedFor: picks 是按框里哪段字找出来的
     function close() { if (list) { list.remove(); list = null; } }
-    function choose(item) { close(); nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }
+    function choose(item) { close(); picks = []; pickedFor = null; nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }
     function suggest() {
       var text = nodes.search.value.trim(), lower = text.toLowerCase();
       picks = [];
+      pickedFor = text;
       close();
       if (!text) return;
       var seen = {};
@@ -271,6 +276,8 @@
     nodes.search.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') {
         var text = nodes.search.value.trim();
+        // 刚粘贴、刚敲的字还没来得及找(找是隔一小会儿才找的): 先按框里现在的字找一遍, 不要打开上一次找到的地址
+        if (pickedFor !== text) suggest();
         if (picks.length) choose(picks[active]);
         else if (PB.isAddress(text)) choose({ address: text });
       } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && list && picks.length) {
@@ -434,8 +441,23 @@
       redraw: function () { redraw(); }, reload: function () { render({}); }
     };
   }
+  // 所选的几天里有的日子没读出来: 页面最上面写明只算了几天、哪天没读出来(为什么), 给一个重试。
+  // 轮次复盘只看一天, 那一天没读出来它自己会说
+  function coverage(view, data) {
+    var range = data && data.failed ? data : data && data.range;
+    if (!view.usesRange || view.singleDay || !range || !range.failed || !range.failed.length) return null;
+    var reasons = {};
+    range.failed.forEach(function (item) { (reasons[item.error] = reasons[item.error] || []).push(PB.dates.short(item.date)); });
+    var retry = h('button', { class: 'btn small', type: 'button', title: '重新读取没读出来的日子' }, '重试');
+    retry.addEventListener('click', function () { render({}); });
+    return h('div', { class: 'banner coverage', role: 'status' },
+      h('strong', { class: 'loss' }, '已计入 ' + range.days.length + ' / ' + range.dates.length + ' 天'),
+      Object.keys(reasons).map(function (reason) { return reasons[reason].join('、') + ' 读取失败(' + reason + ')'; }).join(' · ') +
+      ' · 下面的合计、排名和导出的 CSV 只算读到的日子 ', retry);
+  }
   function place(view, data, ctx) {
-    var fresh = document.createDocumentFragment(), holder = h('div');
+    var fresh = document.createDocumentFragment(), holder = h('div'), note = coverage(view, data);
+    if (note) fresh.appendChild(note);
     view.draw(holder, data, ctx);
     while (holder.firstChild) fresh.appendChild(holder.firstChild);
     PB.clear(nodes.view).appendChild(fresh);
@@ -487,9 +509,12 @@
 
   PB.on('status', function (changed) {
     drawBanner();
-    drawRangebar();
+    drawRangebar(true);
     var view = PB.views[route.view];
-    if (!view || !view.usesRange || !changed.length) return;
+    if (!view || !view.usesRange) return;
+    // 过了零点: 看的是"今天"的话, 日期已经换成新的一天, 页面也跟着换(不然日期栏写着新的一天, 下面还是昨天的数)
+    if (current && current.route === route.view + '/' + route.arg && current.ctx.end !== endDate()) { softRefresh(); return; }
+    if (!changed.length) return;
     var dates = PB.dates.list(endDate(), view.singleDay ? 1 : span.days);
     if (changed.some(function (date) { return dates.indexOf(date) >= 0; })) softRefresh();
   });
@@ -523,6 +548,7 @@
   document.addEventListener('focusout', function () {
     if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300);
     else if (namesLater) setTimeout(function () { if (namesLater && !typing()) { namesLater = false; redraw(); } }, 300);
+    if (rangebarLater) setTimeout(function () { if (rangebarLater) drawRangebar(true); }, 0);
   });
 
   // ---------- 定时: 数据状态、实时数据 ----------
@@ -575,15 +601,11 @@
     var fresh = fills.filter(function (fill) { return fill.seq > seenFills.seq; });
     seenFills.seq = Math.max(seenFills.seq, top);
     if (!settings.alerts || !fresh.length) return;
-    fresh.slice(-3).forEach(function (fill) {
-      var name = PB.nameOf(fill.address) || fmt.short(fill.address);
-      var text = name + ' ' + (fill.buy ? '买入' : '卖出') + ' ' + (fill.side === 0 ? 'Up' : 'Down') + ' ' +
-        fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 2) + '(' + fmt.usd(fill.usd) + ' USDT)';
-      PB.toast(text, '', 8000);
-      try {
-        if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification('观察的地址下单了', { body: text });
-      } catch (error) { /* 通知发不出去就只在页面里提示 */ }
-    });
+    var alerts = PB.calc.fillAlerts(fresh);
+    alerts.toasts.forEach(function (text) { PB.toast(text, '', 8000); });
+    try {      // 切到别的窗口时: 一次只弹一条通知, 写最新那一笔和一共几笔
+      if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification('观察的地址下单了', { body: alerts.summary });
+    } catch (error) { /* 通知发不出去就只在页面里提示 */ }
   }
 
   // 快捷键: / 搜地址, ← → 换日期(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
@@ -623,10 +645,20 @@
     drawBanner();
     render({});
     pollStatus();
+    // 备注名没读出来: 过几秒再读一次; 还是不行才说(显示的是平台昵称, 改名字照常能存, 存上以后就都回来了)
+    if (PB.remarks.failed) {
+      setTimeout(function () {
+        PB.remarks.reload().catch(function () {
+          PB.toast('备注名没读出来(' + PB.remarks.failed + '), 现在显示的是平台昵称; 刷新页面会再读一次', 'bad', 10000);
+        });
+      }, 4000);
+    }
   }).catch(function (error) {
     var app = PB.clear(document.getElementById('app'));
+    var again = h('button', { class: 'btn primary', type: 'button' }, '重新打开');
+    again.addEventListener('click', function () { window.location.reload(); });
     app.appendChild(h('div', { class: 'shell' }, h('div', { class: 'card' },
-      ui.empty('看板没能启动', (error && error.message) || String(error)))));
+      ui.empty('看板没能启动', ((error && error.message) || String(error)) + ' · 看板服务刚重启的话, 过几秒再打开就好', again))));
     if (window.console) console.error(error);
   });
 })();

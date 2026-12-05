@@ -107,7 +107,20 @@
 
   // ---------- 折线 ----------
   // options: { series: [{ name, cls, points: [[x, y], ...] }], height, zero, area, yFormat, xFormat, time: { offset },
-  //            yDomain: [low, high], yTicks, head(x) -> 提示框标题, extra(index, x) -> 提示框里追加的行 }
+  //            yDomain: [low, high], yTicks, head(x) -> 提示框标题, extra(index, x) -> 提示框里追加的行,
+  //            gap: 相邻两个点横向隔得比这还远就断开不连(中间没有数据), gapText: 鼠标落在所有线都断开的地方时提示里写的话 }
+  // 把点按 gap 分成连着的几段(没给 gap 就是一整段)
+  function pieces(points, gap) {
+    if (!gap) return [points];
+    var out = [], piece = [];
+    points.forEach(function (point, index) {
+      if (index && point[0] - points[index - 1][0] > gap) { out.push(piece); piece = []; }
+      piece.push(point);
+    });
+    out.push(piece);
+    return out;
+  }
+  charts.pieces = pieces;
   charts.line = function (node, options) {
     return charts.mount(node, function (root, width) {
       var series = options.series.filter(function (item) { return item.points.length; });
@@ -150,14 +163,17 @@
       });
 
       series.forEach(function (item) {
-        var path = item.points.map(function (point, index) { return (index ? 'L' : 'M') + px(point[0]).toFixed(1) + ' ' + py(point[1]).toFixed(1); }).join('');
+        // 一段一段地画: 断开的地方不连线; 只有一个点的一段画成一个圆点(零长度的线段配圆头)
+        var parts = pieces(item.points, options.gap), path = '', fill = '';
+        var base = py(Math.max(domain[0], Math.min(domain[1], 0)));
+        parts.forEach(function (piece) {
+          var line = piece.map(function (point, index) { return (index ? 'L' : 'M') + px(point[0]).toFixed(1) + ' ' + py(point[1]).toFixed(1); }).join('');
+          path += line + (piece.length === 1 ? 'h0' : '');
+          var first = piece[0], last = piece[piece.length - 1];
+          fill += line + 'L' + px(last[0]).toFixed(1) + ' ' + base.toFixed(1) + 'L' + px(first[0]).toFixed(1) + ' ' + base.toFixed(1) + 'Z';
+        });
         if (options.area && series.length === 1) {
-          var base = py(Math.max(domain[0], Math.min(domain[1], 0)));
-          var first = item.points[0], last = item.points[item.points.length - 1];
-          svg.appendChild(s('path', {
-            class: 'fill-' + item.cls, 'fill-opacity': 0.1, stroke: 'none',
-            d: path + 'L' + px(last[0]).toFixed(1) + ' ' + base.toFixed(1) + 'L' + px(first[0]).toFixed(1) + ' ' + base.toFixed(1) + 'Z'
-          }));
+          svg.appendChild(s('path', { class: 'fill-' + item.cls, 'fill-opacity': 0.1, stroke: 'none', d: fill }));
         }
         svg.appendChild(s('path', { class: 'stroke-' + item.cls, d: path, fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
         var end = item.points[item.points.length - 1];
@@ -183,17 +199,26 @@
         var rows = [], anchor = null, anchorIndex = 0;
         series.forEach(function (item, position) {
           var index = nearest(item.points, x), point = item.points[index];
+          // 鼠标落在这条线断开的地方(离最近的点比 gap 还远): 这条线这里没有数, 不拿旁边的数冒充
+          if (options.gap && Math.abs(point[0] - x) > options.gap) {
+            dots[position].classList.add('hidden');
+            rows.push({ label: item.name, value: '–', cls: 'bg-' + item.cls });
+            return;
+          }
           if (anchor == null) { anchor = point[0]; anchorIndex = index; }
           dots[position].setAttribute('cx', px(point[0]));
           dots[position].setAttribute('cy', py(point[1]));
           dots[position].classList.remove('hidden');
           rows.push({ label: item.name, value: (options.valueFormat || yFormat)(point[1]), cls: 'bg-' + item.cls });
         });
+        var blank = anchor == null;           // 所有线在这里都断开了: 十字线停在鼠标所在的那一格
+        if (blank) { anchor = Math.round(x / options.gap) * options.gap; anchorIndex = -1; }
         var cx = Math.round(px(anchor)) + 0.5;
         cross.setAttribute('x1', cx);
         cross.setAttribute('x2', cx);
         cross.classList.remove('hidden');
-        if (options.extra) rows = rows.concat(options.extra(anchorIndex, anchor) || []);
+        if (blank && options.gapText) rows.push({ label: options.gapText, value: '' });
+        else if (options.extra) rows = rows.concat(options.extra(anchorIndex, anchor) || []);
         tip.show(event.clientX, event.clientY, options.head ? options.head(anchor, anchorIndex) : '', rows);
       }
       function leave() {

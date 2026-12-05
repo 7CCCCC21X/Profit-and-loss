@@ -67,10 +67,14 @@
   }
 
   // ---------- 筛选与排序 ----------
-  var listCache = { key: null, rows: null };
+  // 筛过、排过的结果记着, 条件没变就不再算。搜的字也对着名字搜, 所以名字变了(查到了昵称、改了备注名)要重算;
+  // 只看观察列表时, 列表变了要重算(换了一个地址, 个数不变, 光看个数看不出来)
+  var listCache = { key: null, rows: null }, namesSeen = 0, watchSeen = 0;
+  PB.on('names', function () { namesSeen++; });
+  PB.on('watch', function () { watchSeen++; });
   function listRows(range, cols) {
     var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind,
-      state.quick === 'watch' ? PB.watch.items.length : 0].join('~');
+      state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : ''].join('~');
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;

@@ -209,11 +209,14 @@
   var rangeCache = [];             // 最近算过的几个区间
   var askedNames = new Set();
 
+  // 启动时要的几样里, 只有 meta 和 status 是非要不可的; 别的取不到也照样打开, 各自记下没取到
+  function failure(error) { return { failed: (error && error.message) || String(error) }; }
   data.init = function () {
     var element = document.getElementById('snapshot-data');
     PB.source = element ? snapshotSource(JSON.parse(element.textContent)) : httpSource();
     var flags = PB.source.flags().catch(function () { return null; });     // 取不到标记不影响别的
-    return Promise.all([PB.source.meta(), PB.source.status(), PB.source.names(), PB.source.watchlist(), flags, PB.source.remarks()]).then(function (parts) {
+    var names = PB.source.names().catch(function () { return {}; });       // 昵称之后看到哪个地址会再要
+    return Promise.all([PB.source.meta(), PB.source.status(), names, PB.source.watchlist().catch(failure), flags, PB.source.remarks().catch(failure)]).then(function (parts) {
       PB.meta = parts[0];
       data.loadFlags(parts[4]);
       PB.R = indexOf(PB.meta.fields);
@@ -223,8 +226,10 @@
       PB.R.daysWon = PB.meta.fields.length + 1;
       applyStatus(parts[1]);
       Object.keys(parts[2] || {}).forEach(function (key) { PB.names.set(key.toLowerCase(), parts[2][key]); });
-      PB.watch.load((parts[3] || {}).items || [], (parts[3] || {}).revision);
-      PB.remarks.load((parts[5] || {}).names);
+      if (parts[3] && parts[3].failed) PB.watch.fail(parts[3].failed);
+      else PB.watch.load((parts[3] || {}).items || [], (parts[3] || {}).revision);
+      if (parts[5] && parts[5].failed) PB.remarks.fail(parts[5].failed);
+      else PB.remarks.load((parts[5] || {}).names);
     });
   };
 
@@ -870,9 +875,24 @@
     shown: {},          // 显示用的: confirmed 依次套上还没存上的改动
     ops: [],            // 还没存上的改动: [{ changes: {小写地址: 名字}, done }]
     saving: false,
+    failed: null,       // 启动时没读出来的原因。存的是改动不是整份, 照样能改; 存上一次就换成看板上的整份
     load: function (names) {
+      this.failed = null;
       this.confirmed = applyNames({}, names);
       this.show();
+    },
+    fail: function (reason) {
+      this.load({});
+      this.failed = reason;
+    },
+    // 重新读一次(启动时没读出来的话): 正在存的时候不读, 存完看板会交回整份
+    reload: function () {
+      var self = this;
+      return PB.source.remarks().then(function (saved) {
+        if (!self.failed || self.saving || self.ops.length) return;
+        self.load(saved && saved.names);
+        PB.emit('names');
+      });
     },
     show: function () {
       var shown = Object.assign({}, this.confirmed);
@@ -971,10 +991,35 @@
     ops: [],
     saving: false,
     removed: null,      // 最近一次移除的 { items, at }: 观察列表页给"撤销"用
+    // 启动时没读出来的原因。这时页面上的列表是空的, 不是真的: 不许改 —— 一存, 看板上存着的整份就被这份空的换掉了
+    failed: null,
     load: function (items, revision) {
+      this.failed = null;
       this.confirmed = (items || []).slice();
       this.revision = revision == null ? null : revision;
       this.show();
+    },
+    fail: function (reason) {
+      this.load([], null);
+      this.failed = reason;
+    },
+    // 重新读一次; 读到了发 'watch'
+    reload: function () {
+      var self = this;
+      return PB.source.watchlist().then(function (saved) {
+        if (self.failed) {
+          self.load((saved || {}).items || [], (saved || {}).revision);
+          PB.emit('watch');
+        }
+      }, function (error) {
+        if (self.failed) self.failed = (error && error.message) || String(error);
+        throw error;
+      });
+    },
+    blocked: function () {
+      if (!this.failed) return false;
+      PB.toast('观察列表还没读出来(' + this.failed + '), 先不能改, 免得把看板上存着的列表冲掉。到"观察列表"页点"重新读取"', 'bad', 8000);
+      return true;
     },
     show: function () {
       var items = this.confirmed;
@@ -987,6 +1032,7 @@
     get: function (address) { return this.map.get(address.toLowerCase()) || null; },
     addresses: function () { return this.items.map(function (item) { return item.address; }); },
     change: function (apply) {
+      if (this.blocked()) return Promise.resolve(false);
       var op = { apply: apply, done: null };
       var promise = new Promise(function (resolve) { op.done = resolve; });
       this.ops.push(op);
@@ -1041,6 +1087,7 @@
     },
     // 一次加好几个: 返回 { added, updated, saved }(saved 是保存的 Promise); 超过 300 个时不加, 返回 null
     merge: function (found) {
+      if (this.blocked()) return null;
       var now = Math.round(Date.now() / 1000), result = mergeWatch(this.items, found, now);
       if (result.items.length > 300) { PB.toast('观察列表最多 300 个地址', 'bad'); return null; }
       if (result.added) this.removed = null;
@@ -1645,6 +1692,35 @@
       : book ? '能写的空间只剩 ' + room + ', 录制器现在不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存。' + tip
       : '能写的空间只剩 ' + room + ': 新的轮次先不拉了(在录订单簿的话, 订单簿也先不存), 已经缓存的照常能看; 腾出空间以后自动接着来。' + tip;
     return { title: '磁盘快满了', text: text, full: full };
+  };
+  // 实时监控顶上那一句(data: /api/live 的回答, now: 现在, 秒)。后台上一次去取成交出错了(data.error): 一直写着
+  // "成交更新中断", 外加上次取成功是多久以前(round.polledAt; 一次都没成功过就不写), 出错的原因放在 title 里;
+  // 没出错: "更新于 …", 按后台上次取到这一轮成交的时候算; 这一轮还一次都没取到(刚开盘、看板刚启动)就说正在取
+  calc.liveStamp = function (data, now) {
+    var fmt = PB.fmt, round = data && data.round;
+    if (!data) return { text: '连不上看板服务, 正在重试…', title: '' };
+    if (data.error) {
+      return { text: '成交更新中断' + (round && round.polledAt ? ' · 上次成功 ' + fmt.ago(now - round.polledAt) : ''), title: String(data.error) };
+    }
+    if (round && !round.polledAt) return { text: '正在取这一轮的成交…', title: '' };
+    var at = (round && round.polledAt) || data.now;
+    return { text: at ? '更新于 ' + fmt.ago(now - at) : '正在更新', title: '' };
+  };
+  // 观察的地址这一下来了几笔新成交(fresh, 每笔带 seq, 越大越新; 看板给的是新的在前, 这里不靠顺序)该怎么提示:
+  // toasts 是页面上依次弹的几条 —— 只弹最新的 3 笔, 按成交先后(最新的在最下面), 更早的合成一条"另外还有几笔"放最前面;
+  // summary 是切到别的窗口时那一条系统通知: 最新的一笔, 外加这次一共几笔
+  calc.fillAlerts = function (fresh) {
+    var fmt = PB.fmt;
+    function text(fill) {
+      return (PB.nameOf(fill.address) || fmt.short(fill.address)) + ' ' + (fill.buy ? '买入' : '卖出') + ' ' + (fill.side === 0 ? 'Up' : 'Down') + ' ' +
+        fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 2) + '(' + fmt.usd(fill.usd) + ' USDT)';
+    }
+    var newest = fresh.slice().sort(function (a, b) { return b.seq - a.seq; });
+    var toasts = newest.length > 3 ? ['观察的地址另外还有 ' + (newest.length - 3) + ' 笔更早的成交, 到"实时监控"看全部'] : [];
+    return {
+      toasts: toasts.concat(newest.slice(0, 3).reverse().map(text)),
+      summary: newest.length ? text(newest[0]) + (newest.length > 1 ? ' · 这次一共 ' + newest.length + ' 笔' : '') : ''
+    };
   };
   // 用户填的一串数: 中文逗号、顿号、空格都认; "无 / 不设 / 不限"当作 none
   calc.tidyList = function (text) {

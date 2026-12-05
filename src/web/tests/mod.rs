@@ -18,6 +18,7 @@ mod page_runs;
 mod page_state;
 mod page_style;
 mod page_totals;
+mod page_trust;
 mod remarks;
 mod site;
 mod snapshot;

@@ -45,7 +45,9 @@
       parts.bar.style.width = '100%';
       if (Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
     }
-    if (latest.now) parts.stamp.textContent = '更新于 ' + fmt.ago(PB.now() - latest.now);
+    var stamp = PB.calc.liveStamp(latest, PB.now());
+    parts.stamp.textContent = stamp.text;
+    parts.stamp.title = stamp.title;
     if (parts.priceAge) parts.priceAge.textContent = round.priceAt ? ' · ' + fmt.ago(PB.now() - round.priceAt) + '的成交' : '';
   }
 
@@ -379,7 +381,9 @@
     var chip = parts.chip;
     if (!data) { chip.className = 'chip bad'; parts.stamp.textContent = '连不上看板服务, 正在重试…'; return; }
     chip.className = 'chip ' + (data.error ? 'bad' : 'ok');
-    parts.stamp.textContent = data.error || '正在更新';
+    var stamp = PB.calc.liveStamp(data, PB.now());
+    parts.stamp.textContent = data.round ? stamp.text : data.error || '正在更新';
+    parts.stamp.title = stamp.title;
     var round = data.round;
     if (!round || !round.primed) {
       if (!parts.hero.firstChild || !round) PB.clear(parts.hero).appendChild(ui.empty('正在连接实时数据…', data.error || '第一次要把这一轮已有的成交都拉下来, 稍等几秒。'));

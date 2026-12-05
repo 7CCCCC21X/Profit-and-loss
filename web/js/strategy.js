@@ -412,6 +412,15 @@
     return card;
   }
 
+  // 某一块没算出来: 写明原因, 给一个重试(整页重新要)
+  function failedCard(title, error, ctx) {
+    var again = h('button', { class: 'btn', type: 'button' }, '重试');
+    again.addEventListener('click', function () { ctx.reload(); });
+    var card = ui.card(title, null);
+    card.appendChild(h('div', { class: 'card-body' }, ui.empty('这一块没算出来', error, again)));
+    return card;
+  }
+
   // ---------- 单轮回放 ----------
   function ladderBox(reply) {
     var ladder = reply.ladder, depth = 12, digits = reply.round.precision || 2;
@@ -459,6 +468,7 @@
       PB.charts.line(h('div'), {
         series: [{ name: 'Up 卖一', cls: 'loss', points: line('ask') }, { name: 'Up 买一', cls: 'gain', points: line('bid') }],
         height: 280, yDomain: [0, 1], yTicks: [0, 0.25, 0.5, 0.75, 1], xDomain: [first, last], label: 'Up 的买一价和卖一价',
+        gap: 1, gapText: '这几秒没录到能用的订单簿',      // 每秒一个点: 隔了不止一秒就是中间没录到(或那一边没有挂单), 不连线
         yFormat: function (value) { return fmt.price(value, 2); },
         xFormat: function (value) { return value + ' 秒'; },
         head: function (x) { return (x < 0 ? '开盘前 ' + (-x) : '开盘后第 ' + x) + ' 秒' + (x > length ? '(已收盘)' : ''); },
@@ -469,7 +479,11 @@
             { label: '0.05 内卖盘', value: fmt.num(point.askDepth, 0) + ' 份' }, { label: '0.05 内买盘', value: fmt.num(point.bidDepth, 0) + ' 份' }] : [];
         }
       })));
-    if (data.replay.staleFrames > 0) chart.appendChild(h('p', { class: 'note card-body' }, staleNote(data.replay.staleFrames) + '图上这些时刻是断开的。'));
+    var holes = PB.charts.pieces(line('ask'), 1).length + PB.charts.pieces(line('bid'), 1).length - 2;
+    if (data.replay.staleFrames > 0 || holes > 0) {
+      chart.appendChild(h('p', { class: 'note card-body' }, staleNote(data.replay.staleFrames) +
+        '线断开的地方是那几秒没录到能用的订单簿(或者那一边没有挂单), 不是价格跳了。'));
+    }
     root.appendChild(chart);
 
     var at = PB.clamp(Math.round(length / 2), first, last), token = 0;
@@ -511,11 +525,13 @@
           });
         });
       }
+      // 统计和"已录的轮次"各要各的: 哪一样没要到(比如统计的日子太多算超时了), 只是那一块说没算出来, 别的照常显示
+      function soft(error) { return { error: (error && error.message) || String(error) }; }
       return lab('recorder').then(function (recorder) {
         var end = endDay();
         if (!recorder.store || !recorder.store.exists) return { recorder: recorder, end: end };
-        return Promise.all([lab('calibration', { date: end, days: state.days }), lab('recorded', { date: end, days: 1 })]).then(function (parts) {
-          return { recorder: recorder, end: end, analysis: parts[0], rounds: parts[1].rounds };
+        return Promise.all([lab('calibration', { date: end, days: state.days }).catch(soft), lab('recorded', { date: end, days: 1 }).catch(soft)]).then(function (parts) {
+          return { recorder: recorder, end: end, analysis: parts[0], rounds: parts[1].error ? null : parts[1].rounds, roundsError: parts[1].error || null };
         });
       });
     },
@@ -527,10 +543,13 @@
       var stack = h('div', { class: 'stack' }, recorderCard(data.recorder, ctx));
       if (data.analysis) {
         stack.appendChild(h('div', { class: 'card' }, rangeBar(ctx)));
-        stack.appendChild(calibrationCard(data.analysis, ctx));
-        stack.appendChild(liquidityCard(data.analysis));
+        if (data.analysis.error) stack.appendChild(failedCard('市场定价准不准 · 盘口有多厚', data.analysis.error, ctx));
+        else {
+          stack.appendChild(calibrationCard(data.analysis, ctx));
+          stack.appendChild(liquidityCard(data.analysis));
+        }
         stack.appendChild(backtestCard(data));
-        stack.appendChild(roundsCard(data.rounds, data.end));
+        stack.appendChild(data.roundsError ? failedCard('已录的轮次', data.roundsError, ctx) : roundsCard(data.rounds, data.end));
       }
       root.appendChild(stack);
     }

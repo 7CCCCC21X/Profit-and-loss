@@ -284,6 +284,23 @@
       var undo = drawUndo();
       if (undo) root.appendChild(undo);
 
+      // 打开页面时观察列表没读出来: 不能当它是空的(这时候加地址一存, 看板上存着的列表就被冲掉了), 给一个重新读取
+      if (PB.watch.failed) {
+        var again = h('button', { class: 'btn primary', type: 'button' }, '重新读取');
+        again.addEventListener('click', function () {
+          again.disabled = true;
+          again.textContent = '正在读…';
+          // 读到了会发 'watch', 这一页跟着重画; 没读到就说一声, 按钮恢复
+          PB.watch.reload().catch(function (error) {
+            PB.toast('还是没读出来: ' + ((error && error.message) || String(error)), 'bad');
+            if (again.isConnected) { again.disabled = false; again.textContent = '重新读取'; }
+          });
+        });
+        root.appendChild(h('div', { class: 'card' }, ui.empty('观察列表没读出来', PB.watch.failed +
+          '。看板上存着的列表没有动过; 读出来之前先不能添加或移除地址, 免得把它冲掉。', again)));
+        return;
+      }
+
       if (!PB.watch.items.length) {
         var quick = h('button', { class: 'btn', type: 'button' }, '把盈利榜前 10 名加进来');
         quick.addEventListener('click', function () {

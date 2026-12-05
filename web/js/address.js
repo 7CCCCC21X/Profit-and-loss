@@ -618,8 +618,11 @@
     if (state.hourDate && item.date !== state.hourDate) return false;
     return calc.hourOf(item.start, item.offset) === state.hour;
   }
-  function drawRounds(holder, range, rounds) {
-    var columns = roundColumns(range);
+  // 明细表上有没有筛(只看某个钟点, 或者只看盈利 / 亏损 / 净买哪边)
+  function filtering() { return state.hour != null || state.filter !== 'all'; }
+  // 明细表现在筛出来、排好序的全部轮次(不分页): 表格和"导出筛选结果"用的是同一份
+  function pickRounds(range, rounds, columns) {
+    columns = columns || roundColumns(range);
     var rows = rounds.filter(function (item) {
       if (!inHour(item)) return false;
       if (state.filter === 'win') return item.pnl > 0;
@@ -636,6 +639,10 @@
       if (y == null) return -1;
       return x === y ? b.start - a.start : (x < y ? -sign : sign);
     });
+    return rows;
+  }
+  function drawRounds(holder, range, rounds) {
+    var columns = roundColumns(range), rows = pickRounds(range, rounds, columns);
     var from = (Math.min(state.page, Math.max(1, Math.ceil(rows.length / state.size))) - 1) * state.size;
     PB.clear(holder);
     if (!rows.length) { holder.appendChild(ui.empty('没有符合条件的轮次')); return rows; }
@@ -652,10 +659,15 @@
     return rows;
   }
 
-  function exportRounds(address, range, rounds) {
+  // 文件名写上整段日期; 只是筛出来的一部分的话末尾加 -filtered
+  function exportName(address, range, filtered) {
+    return 'predict-address-' + address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') +
+      (filtered ? '-filtered' : '') + '.csv';
+  }
+  function exportRounds(address, range, rounds, filtered) {
     var usd = function (value) { return (value / PB.MICRO).toFixed(6); };
     var side = function (value) { return value === 0 ? 'Up' : value === 1 ? 'Down' : value === 2 ? '平局' : ''; };
-    PB.csv('predict-address-' + address.slice(0, 10) + '-' + range.dates[0] + '.csv',
+    PB.csv(exportName(address, range, filtered),
       ['日期', '开始时间', '结果', '净方向', '押对', '净盈亏', '买入Up金额', '买入Up份额', '卖出Up金额', '买入Down金额', '买入Down份额', '卖出Down金额',
         '手续费', '返佣', '挂单成交额', '笔数', '首笔距开盘秒', '末笔距开盘秒'],
       rounds.map(function (i) {
@@ -709,29 +721,49 @@
       box.appendChild(hourly.card);
       drawProfile(row, prof, rounds).forEach(function (node) { box.appendChild(node); });
 
-      var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), tableCard = h('section', { class: 'card flush' }, tableHead, holder);
-      var exportButton = h('button', { class: 'btn', type: 'button' }, '导出 CSV');
-      exportButton.addEventListener('click', function () { exportRounds(address, range, rounds); });
-      // 表头一行: 只看某个钟点时写明是哪个小时(哪一天的)、几轮, 给一个"看全部"
+      var holder = h('div'), title = h('h2', { style: { 'font-size': '14px' } }, '每一轮的明细');
+      // 表头一行: 标题、几轮(只看某个钟点时写明是哪个小时、哪一天的, 给一个"看全部")、筛选、导出。
+      // 换筛选只重画会变的那几块, 筛选按钮(和上面的焦点)原样留着
+      var info = h('span', { class: 'bits' }), exports = h('span', { class: 'bits' });
+      var filter = ui.seg([{ value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }, { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
+        state.filter, function (value) {
+          state.filter = value;
+          state.page = 1;
+          drawTableHead();
+          drawRounds(holder, range, rounds.slice());
+        }, '筛选轮次');
+      var tableHead = h('div', { class: 'toolbar' }, title, info, filter, h('span', { class: 'spacer' }), exports);
+      var tableCard = h('section', { class: 'card flush' }, tableHead, holder);
       function drawTableHead() {
-        PB.clear(tableHead).appendChild(h('h2', { style: { 'font-size': '14px' } }, '每一轮的明细'));
-        if (state.hour == null) tableHead.appendChild(h('span', { class: 'muted' }, '共 ' + fmt.int(rounds.length) + ' 轮'));
+        PB.clear(info);
+        if (state.hour == null) info.appendChild(h('span', { class: 'muted' }, '共 ' + fmt.int(rounds.length) + ' 轮'));
         else {
           var count = rounds.filter(inHour).length;
           var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(rounds.length) + ' 轮');
           all.addEventListener('click', function () {
             pickHour(state.hour, false, state.hourDate);
-            var title = tableHead.querySelector('h2');
             title.setAttribute('tabindex', '-1');
             title.focus({ preventScroll: true });
           });
-          tableHead.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + (state.hourDate ? PB.dates.short(state.hourDate) + ' ' : '') + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
-          tableHead.appendChild(all);
+          info.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + (state.hourDate ? PB.dates.short(state.hourDate) + ' ' : '') + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
+          info.appendChild(all);
         }
-        tableHead.appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }, { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
-          state.filter, function (value) { state.filter = value; state.page = 1; ctx.redraw(); }, '筛选轮次'));
-        tableHead.appendChild(h('span', { class: 'spacer' }));
-        tableHead.appendChild(exportButton);
+        // 导出: 没筛就是全部; 筛了的话导出的是表里现在这些(按表的排序, 不分页), 另给一个"导出全部"
+        PB.clear(exports);
+        var picked = filtering() ? pickRounds(range, rounds) : null;
+        var main = h('button', { class: 'btn', type: 'button', title: picked ? '导出表里现在筛出来的轮次(所有页), 顺序和表格一样' : '导出所选日期里的每一轮' },
+          picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
+        main.disabled = !!picked && !picked.length;
+        main.addEventListener('click', function () {
+          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true);
+          else exportRounds(address, range, rounds, false);
+        });
+        exports.appendChild(main);
+        if (picked) {
+          var whole = h('button', { class: 'btn ghost', type: 'button', title: '不管筛选, 导出所选日期里的每一轮' }, '导出全部');
+          whole.addEventListener('click', function () { exportRounds(address, range, rounds, false); });
+          exports.appendChild(whole);
+        }
       }
       // 只看某个钟点(date: 只看那一天的; 再点一次同一个是看全部, only 是一定只看它): 上面的卡片、表头、表跟着变; 表在屏幕下面看不到的话, 滚过去
       function pickHour(hour, only, date) {
