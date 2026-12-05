@@ -147,6 +147,15 @@
         range.multi ? fact('盈利天数', calc.daysWon(row) + ' / ' + calc.daysActive(row)) : null)));
   }
 
+  // 挂单 / 主动吃单: 成交额里挂单(等别人来吃)和主动吃单(主动去买、去卖)各占多少
+  function makerKpi(row) {
+    var R = PB.R, volume = calc.volume(row), taker = calc.takerVolume(row), maker = volume - taker;
+    var share = volume ? maker / volume : null;
+    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.pct(share, 0) + ' / ' + fmt.pct(1 - share, 0),
+      (taker ? '主动吃单 ' + fmt.compact(taker) : '一笔主动吃单都没有') + ' · 手续费 ' + fmt.compact(row[R.fees]) + ' · 返佣 ' + fmt.compact(row[R.rebates]),
+      { title: '挂单: 挂着的单被别人吃到的成交(拿返佣); 主动吃单: 主动去吃别人挂的单(主动买、主动卖, 付手续费)。挂单 ' + fmt.usd(maker) + ' USDT · 主动吃单 ' + fmt.usd(taker) + ' USDT' });
+  }
+
   function drawKpis(range, row, prof) {
     var R = PB.R;
     function when(item) { return item ? (range.multi ? fmt.dateTime(item.start, item.offset) : fmt.clock(item.start, item.offset)) + ' 那一轮' : ''; }
@@ -154,8 +163,7 @@
       ui.kpi('买入额', fmt.compact(calc.buy(row)), '卖出额 ' + fmt.compact(calc.sell(row)), { title: '买入 ' + fmt.usd(calc.buy(row)) + ' · 卖出 ' + fmt.usd(calc.sell(row)) }),
       ui.kpi('均买价', fmt.price(calc.avgBuy(row)), '每轮买入 ' + fmt.compact(calc.stake(row)), { title: '买入金额 ÷ 买入份额' }),
       ui.kpi('利润率', fmt.signedPct(calc.margin(row), 2), '净盈亏 ÷ 成交额', { tone: ui.tone(row[R.pnl]) }),
-      ui.kpi('挂单占比', fmt.pct(calc.makerShare(row)), '手续费 ' + fmt.compact(row[R.fees]) + ' · 返佣 ' + fmt.compact(row[R.rebates]),
-        { title: '以挂单方式成交的金额占比; 高的通常是做市地址' })
+      makerKpi(row)
     ];
     if (prof) {
       kpis.push(ui.kpi('单轮最多赚', prof.best ? fmt.compact(prof.best.pnl, true) : '–', when(prof.best), { tone: prof.best ? ui.tone(prof.best.pnl) : '' }));
@@ -650,11 +658,10 @@
   var KIND_ORDER = calc.STYLE_KINDS;
   var KINDS = {
     pre: {
-      rule: function (S) { return '买入额里开盘前成交的 ≥ ' + pct0(S.pre) + '(挂单、吃单都算)'; },
+      rule: function (S) { return '买入额里开盘前成交的 ≥ ' + pct0(S.pre) + ', 而且一笔主动吃单都没有(全是挂单成交)'; },
       text: function (m) {
-        var how = m.maker >= 0.6 ? '多是开盘前挂好的单被人吃到(挂单 ' + pct0(m.maker) + ')' : m.maker > 0.4 ? '挂单、吃单都有(挂单 ' + pct0(m.maker) + ')' : '多是开盘前主动去吃单(挂单 ' + pct0(m.maker) + ')';
-        return '买入额里 ' + pct0(m.early) + ' 是开盘前成交的, ' + how + ': 只接开盘前的单, 开盘以后基本不再买。'
-          + '开盘前还看不出这一轮会涨还是跌, 它的均买价 ' + (m.avg == null ? '–' : fmt.price(m.avg)) + ', 赚亏主要看买得够不够便宜。';
+        return '买入额里 ' + pct0(m.early) + ' 是开盘前成交的, 而且全是开盘前挂好的单被人吃到, 一笔主动吃单都没有: 只接开盘前的单, 开盘以后基本不再买。'
+          + '开盘前还看不出这一轮会涨还是跌, 它的均买价 ' + (m.avg == null ? '–' : fmt.price(m.avg)) + ', 赚亏主要看挂的价格够不够便宜。';
       } },
     maker: {
       rule: function (S) { return '挂单占比 ≥ ' + pct0(S.maker) + ', 而且两边都有成交的轮次 ≥ ' + pct0(S.both); },
@@ -690,11 +697,12 @@
       text: function () { return '上面几类都对不上: 押一边、不追尾盘、不常倒手, 看不出一直在下单, 金额也不大 —— 普通的个人玩家。'; } }
   };
   // 依据表里, 哪几行决定了它是这一类(行的第一条检查)
-  var DECIDING = { pre: ['pre'], maker: ['maker', 'both'], sniper: ['late'], limit: ['maker', 'both'], arb: ['both', 'pair'], hedge: ['both', 'pair'],
+  var DECIDING = { pre: ['pre', 'pure'], maker: ['maker', 'both'], sniper: ['late'], limit: ['maker', 'both'], arb: ['both', 'pair'], hedge: ['both', 'pair'],
     flip: ['sold'], bot: ['busy'], whale: ['big'], retail: [] };
   // 离门槛很近的那条检查, 说成"挂单占比 57%, 门槛 60%"
   var EDGES = {
     pre: function (m, S) { return '开盘前的买入 ' + fmt.pct(m.early) + ', 门槛 ' + pct0(S.pre); },
+    pure: function (m) { return '主动吃单 ' + fmt.usd(m.taker) + ' USDT(' + fmt.pct(m.takerShare) + '), 盘前预挂要一笔都没有'; },
     maker: function (m, S) { return '挂单占比 ' + fmt.pct(m.maker) + ', 门槛 ' + pct0(S.maker); },
     both: function (m, S) { return '两边都有成交的轮次 ' + fmt.pct(m.both) + ', 门槛 ' + pct0(S.both); },
     late: function (m, S) { return '最后两段的买入 ' + fmt.pct(m.late) + ', 门槛 ' + pct0(S.late); },
@@ -711,8 +719,9 @@
   function styleRows(m, S) {
     var resell = m.resell === Infinity ? '只卖没买' : fmt.pct(m.resell);
     return [
-      { keys: ['pre'], label: '开盘前的买入', value: fmt.pct(m.early), rule: '≥ ' + pct0(S.pre) + ' 算盘前预挂(只接开盘前的单)' },
-      { keys: ['maker'], label: '挂单占比', value: fmt.pct(m.maker), rule: '≥ ' + pct0(S.maker) + ' 算挂单为主' },
+      { keys: ['pre', 'pure'], all: true, label: '开盘前的买入 · 主动吃单', value: fmt.pct(m.early) + ' · ' + (m.taker ? fmt.usd(m.taker) + ' USDT' : '没有'),
+        rule: '开盘前 ≥ ' + pct0(S.pre) + ', 而且一笔主动吃单都没有, 算盘前预挂(只挂单、只接开盘前的单)' },
+      { keys: ['maker'], label: '挂单 · 主动吃单', value: fmt.pct(m.maker) + ' · ' + fmt.pct(m.takerShare), rule: '挂单 ≥ ' + pct0(S.maker) + ' 算挂单为主' },
       { keys: ['both'], label: '两边都有成交的轮次', value: fmt.pct(m.both), rule: '≥ ' + pct0(S.both) + ' 算两边都做' },
       { keys: ['late', 'high'], all: true, label: '最后两段的买入 · 均买价', value: fmt.pct(m.late) + ' · ' + fmt.price(m.avg),
         rule: '≥ ' + pct0(S.late) + ', 而且均价 ≥ ' + fmt.price(S.high, 2) + ', 算尾盘扫货' },

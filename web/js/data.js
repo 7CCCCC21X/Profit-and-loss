@@ -1243,6 +1243,12 @@
     },
     margin: function (row) { var volume = calc.volume(row); return volume ? row[PB.R.pnl] / volume : null; },
     makerShare: function (row) { var volume = calc.volume(row); return volume ? row[PB.R.maker_volume] / volume : null; },
+    // 主动吃单的成交额(百万分之一 USDT): 成交额 − 挂单成交额。每一轮的几项各自四舍五入到百万分之一, 差出来的那几个
+    // 百万分之一(每轮最多三个)不算, 当 0: 一笔真的吃单少说也有几千个百万分之一
+    takerVolume: function (row) {
+      var taker = calc.volume(row) - (row[PB.R.maker_volume] || 0);
+      return taker <= Math.max(1, row[PB.R.rounds] || 0) * 3 ? 0 : taker;
+    },
     // 买入金额里 Up 占多少
     upShare: function (row) { var buy = calc.buy(row); return buy ? row[PB.R.buy_a] / buy : null; },
     stake: function (row) { return row[PB.R.rounds] ? calc.buy(row) / row[PB.R.rounds] : null; },
@@ -1799,7 +1805,8 @@
   // 按成交行为推断, 不是平台标的身份。门槛照着真实数据里各类地址的分布定(见 README"地址的交易类型")。
   // 从上往下一条条看, 第一条对上的就是它: 盘前预挂 → 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
   var STYLE = calc.STYLE = {
-    pre: 0.9,         // 买入额里开盘前成交的 ≥ 90%: 盘前预挂(只接开盘前的单, 挂单吃单都算)
+    pre: 0.9,         // 买入额里开盘前成交的 ≥ 90%, 而且一笔主动吃单都没有(全是挂单成交): 盘前预挂
+    pureNear: 0.03,   // 主动吃单不到成交额的 3%: 离"一笔都没有"很近(换一天可能就是盘前预挂)
     maker: 0.6,       // 挂单占比 ≥ 60%: 挂单为主
     both: 0.4,        // Up、Down 两边都有成交的轮次 ≥ 40%: 两边都做
     late: 0.6,        // 买入额里最后两段的占 60% 以上 ...
@@ -1835,6 +1842,8 @@
       hours: hours, openHours: open,                                // 有成交的小时 / 那几天里有结算轮次的小时
       allDay: open ? Math.min(1, hours / open) : null,
       maker: calc.makerShare(row),
+      taker: calc.takerVolume(row),                                  // 主动吃单的成交额(百万分之一 USDT; 只差四舍五入的算 0)
+      takerShare: calc.volume(row) ? calc.takerVolume(row) / calc.volume(row) : null,
       both: n ? row[R.both_rounds] / n : null,
       late: calc.lateShare(row),
       avg: calc.avgBuy(row),
@@ -1870,6 +1879,8 @@
     var bot = m.rounds >= STYLE.botRounds, wide = m.openHours >= STYLE.wideHours, big = STYLE.big * PB.MICRO;
     return {
       pre: meets(m.early, STYLE.pre, 0.05),
+      // 一笔主动吃单都没有; 有一点(不到成交额的 3%)的算接近
+      pure: m.taker == null ? UNMET : { pass: m.taker === 0, near: m.taker > 0 && m.takerShare != null && m.takerShare < STYLE.pureNear },
       maker: meets(m.maker, STYLE.maker, 0.08),
       both: meets(m.both, STYLE.both, 0.08),
       late: meets(m.late, STYLE.late, 0.08),
@@ -1883,7 +1894,7 @@
     };
   }
   function styleKind(pass) {
-    if (pass.pre) return 'pre';
+    if (pass.pre && pass.pure) return 'pre';
     if (pass.maker && pass.both) return 'maker';
     if (pass.late && pass.high) return 'sniper';
     if (pass.maker) return 'limit';

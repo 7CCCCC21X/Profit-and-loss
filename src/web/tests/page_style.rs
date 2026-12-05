@@ -242,12 +242,16 @@ fn odd_traders_and_tags() {
 fn edges_and_order_of_the_rules() {
     let body = r#"
         PB.meta = { timezone: 'UTC' };
-        const base = { rounds: 100, days: 1, settled: 288, part: 0.1, hours: 5, openHours: 24, allDay: 0.2, maker: 0, both: 0, late: 0,
+        const base = { rounds: 100, days: 1, settled: 288, part: 0.1, hours: 5, openHours: 24, allDay: 0.2, maker: 0, taker: 0, takerShare: 0, both: 0, late: 0,
           avg: 0.5, pair: null, pairs: 0, sold: 0, resell: 0, early: 0, stake: 10e6 };
         const style = (patch) => PB.calc.style(Object.assign({}, base, patch));
         const kind = (patch) => style(patch).kind;
         output({
           pre: [kind({ early: 0.9 }), kind({ early: 0.8999 }), kind({ early: 0.95, maker: 0.9, both: 0.9, late: 0.9, avg: 0.9 }), kind({ early: null })],
+          // 主动吃过单的不算盘前预挂: 吃得不多(不到成交额的 3%)的算"接近"
+          taken: [kind({ early: 0.95, taker: 5e6, takerShare: 0.01 }), style({ early: 0.95, taker: 5e6, takerShare: 0.01 }).also,
+            style({ early: 0.95, taker: 50e6, takerShare: 0.03 }).also, kind({ early: 0.95, maker: 0.97, taker: 5e6, takerShare: 0.03 }),
+            style({ early: 0.95, taker: 5e6, takerShare: 0.01 }).tags, style({ early: 0.95, taker: null, takerShare: null }).kind],
           preNear: [style({ early: 0.86 }).also, style({ early: 0.94 }).also, style({ early: 0.85 }).also, style({ early: 0.86, maker: 0.9 }).also],
           maker: [kind({ maker: 0.6, both: 0.4 }), kind({ maker: 0.5999, both: 0.4 }), kind({ maker: 0.6, both: 0.3999 })],
           late: [kind({ late: 0.6, avg: 0.8 }), kind({ late: 0.5999, avg: 0.8 }), kind({ late: 0.6, avg: 0.7999 })],
@@ -270,6 +274,11 @@ fn edges_and_order_of_the_rules() {
         return;
     };
     assert_eq!(found["pre"], json!(["pre", "retail", "pre", "retail"]), "开盘前的买入正好 90% 算盘前预挂, 差一点不算; 同时像做市商、尾盘扫货的也先算盘前预挂; 没买过的不算");
+    assert_eq!(
+        found["taken"],
+        json!(["retail", [{"kind": "pre", "checks": ["pure"]}], [], "limit", ["early"], "retail"]),
+        "开盘前买入够了、但主动吃过单的不算盘前预挂(落到别的类, 标上开盘前下单); 吃单不到成交额 3% 的算接近, 正好 3% 不算; 不知道吃单多少的也不算"
+    );
     assert_eq!(
         found["preNear"],
         json!([[{"kind": "pre", "checks": ["pre"]}], [{"kind": "retail", "checks": ["pre"]}], [], [{"kind": "pre", "checks": ["pre"]}]]),
@@ -323,7 +332,8 @@ fn page_glue_for_trader_kinds_is_in_place() {
         "js/data.js",
         &[
             "  calc.STYLE_NAMES = { pre: '盘前预挂', maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };",
-            "    if (pass.pre) return 'pre';",
+            "    if (pass.pre && pass.pure) return 'pre';",
+            "      pure: m.taker == null ? UNMET : { pass: m.taker === 0, near: m.taker > 0 && m.takerShare != null && m.takerShare < STYLE.pureNear },",
             "      var m = PB.calc.styleMetrics(row, this.days);",
             "          for (var j = lastAt + 1; j < extra; j++) total[j] += row[j];",
         ],
@@ -422,4 +432,72 @@ fn several_days_add_up_the_kind_counts() {
     day3.extend((1..last).map(|i| json!(i as i64 * 3)));
     day3.extend([json!(50), json!(5), json!(0), json!(4), json!(3), json!(7)]);
     assert_eq!(found["single"], json!([day3, [1, 10, 10, 7, rounds * 3, 4, 3]]));
+}
+
+/// 盘前预挂要一笔主动吃单都没有: 全是挂单的算; 每轮开盘前偶尔主动吃一笔的不算(落到挂单押方向, 标上开盘前下单);
+/// 只吃了很少一点的算"接近"。主动吃单额 = 成交额 − 挂单额, 每一轮四舍五入差出来的几个百万分之一不算吃单。
+#[test]
+fn pre_open_makers_never_take() {
+    let body = format!(
+        r#"{TRADER}
+        const day = dayOf(0, ALL);
+        const slots = ALL.slice(230, 270);
+        // 全是开盘前挂单买一边; drift: 每轮挂单额比成交额少几个百万分之一(四舍五入差出来的)
+        const pre = (drift) => trader([day], slots, (slot, v) => {{ buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = 10 * M - drift(slot); }});
+        const pure = pre(() => 0), rounding = pre(() => 3), edge = pre((slot) => slot === slots[0] ? 4 : 3);
+        // 每 5 轮里有一轮是开盘前主动去吃的单
+        const taker = trader([day], slots, (slot, v) => {{ buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = slot % 5 ? 10 * M : 0; }});
+        // 只有一轮多吃了 1 USDT
+        const once = trader([day], slots, (slot, v) => {{
+          buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = 10 * M;
+          if (slot === slots[0]) buy(v, 'a', 1, 0.49, 0);
+        }});
+        output({{
+          kinds: [pure, rounding, edge, taker, once].map(brief),
+          taker: [pure, rounding, edge, taker, once].map((who) => {{ const m = judge(who).m; return [m.taker, m.takerShare == null ? null : Math.round(m.takerShare * 1e4) / 1e4]; }}),
+          volume: PB.calc.takerVolume(taker.row)
+        }});
+    "#
+    );
+    let Some(found) = run_node(&page(&body), &inputs()) else {
+        return;
+    };
+    assert_eq!(
+        found["kinds"],
+        json!([
+            ["pre", "strong", [], []],
+            ["pre", "strong", [], []],
+            ["limit", "fair", ["pre:pure"], ["early"]],
+            ["limit", "strong", [], ["early"]],
+            ["limit", "fair", ["pre:pure"], ["early"]]
+        ]),
+        "全是挂单的、只差四舍五入的(每轮 3 个百万分之一以内)算盘前预挂; 多出一个百万分之一就算吃过单(接近); 常主动吃单的是挂单押方向, 标开盘前下单"
+    );
+    assert_eq!(found["taker"], json!([[0, 0], [0, 0], [121, 0], [80_000_000, 0.2], [1_000_000, 0.0025]]));
+    assert_eq!(found["volume"], json!(80_000_000));
+}
+
+/// 挂单 / 主动吃单写得更直白: 地址页那一格写着两边各占多少(一笔没吃的说"一笔主动吃单都没有"); 排行榜"成交方式"能只看
+/// "只挂单"、"谁在赚钱"按成交方式分四组(只挂单单独一组)、挂单占比一列 100% 的就是一笔没吃。
+#[test]
+fn page_glue_for_maker_and_taker_shares_is_in_place() {
+    let address = embedded("js/address.js");
+    for line in [
+        "    return ui.kpi('挂单 / 主动吃单', share == null ? '–' : fmt.pct(share, 0) + ' / ' + fmt.pct(1 - share, 0),",
+        "      (taker ? '主动吃单 ' + fmt.compact(taker) : '一笔主动吃单都没有') + ' · 手续费 ' + fmt.compact(row[R.fees]) + ' · 返佣 ' + fmt.compact(row[R.rebates]),",
+        "      makerKpi(row)",
+        "  var DECIDING = { pre: ['pre', 'pure'], maker: ['maker', 'both'],",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    let board = embedded("js/board.js");
+    for line in [
+        "  var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];",
+        "          if (state.role === 'pure' && calc.takerVolume(row) > 0) return false;",
+        "          return groups[calc.takerVolume(row) === 0 ? 3 : share < 0.2 ? 0 : share > 0.8 ? 2 : 1];",
+        "          { value: 'pure', label: '只挂单(没主动吃过)' }],",
+    ] {
+        assert!(board.contains(line), "board.js 里没有这一句: {line}");
+    }
+    assert!(!address.contains("innerHTML") && !board.contains("innerHTML"));
 }
