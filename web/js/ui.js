@@ -324,6 +324,23 @@
     return h('span', { class: 'kind-tag ' + verdict.level, title: name + ' · ' + level + ' · 按成交行为推断, 点地址进去看依据' }, name);
   };
 
+  // 名次(range.standing 给的): 赚了的写"盈利榜第 N", 亏了的写"亏损榜第 N"(从亏得最多的数起), 和排行榜上这两张榜的名次一样;
+  // 不赚不亏的写"第 N"。光写一个"第 9,224"看不出是靠前还是靠后
+  ui.standingText = function (standing) {
+    return standing.pnl > 0 ? '盈利榜第 ' + fmt.int(standing.rank)
+      : standing.pnl < 0 ? '亏损榜第 ' + fmt.int(standing.lossRank) : '第 ' + fmt.int(standing.rank);
+  };
+  ui.standingTitle = function (standing) {
+    return '所选日期一共 ' + fmt.int(standing.total) + ' 个地址, 按净盈亏从高到低它排第 ' + fmt.int(standing.rank) +
+      (standing.pnl < 0 ? '; 从亏得最多的数起是第 ' + fmt.int(standing.lossRank) + '(排行榜的"亏损榜"上就是这个名次)' : '');
+  };
+  // 表格里的名次: 上面一行是名次, 下面小字是一共多少个地址
+  ui.standing = function (standing) {
+    if (!standing) return h('span', { class: 'muted' }, '–');
+    return h('span', { class: 'standing', title: ui.standingTitle(standing) },
+      h('b', null, ui.standingText(standing)), h('small', null, '共 ' + fmt.int(standing.total) + ' 个'));
+  };
+
   // 重画 holder 里的一块(paint)时, 焦点在里面的某个控件上的话, 重画完挪到新画出来的"同一个"控件上:
   // 认 data-keep(输入框连光标位置一起), 其次认翻页条的 data-pager、表头的列。认不出来的就不挪
   ui.keepFocus = function (holder, paint) {

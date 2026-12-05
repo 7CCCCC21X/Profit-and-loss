@@ -130,14 +130,14 @@
   }
 
   function drawHero(address, range, row) {
-    var R = PB.R, rank = range.rankOf(address), pnl = row[R.pnl];
+    var R = PB.R, standing = range.standing(address), pnl = row[R.pnl];
     function fact(label, value) { return h('span', null, label + ' ', h('b', { class: 'num' }, value)); }
     return h('section', { class: 'card' }, h('div', { class: 'hero' },
       h('div', null,
         h('div', { class: 'muted' }, range.label() + ' 净盈亏'),
         h('div', { class: 'figure num ' + ui.tone(pnl) }, fmt.signed(pnl), h('small', null, 'USDT'))),
       h('div', { class: 'facts' },
-        fact('排名', '第 ' + fmt.int(rank) + ' / ' + fmt.int(range.rows.length)),
+        standing ? h('span', { title: ui.standingTitle(standing) }, '排名 ', h('b', { class: 'num' }, ui.standingText(standing)), ' · 共 ' + fmt.int(standing.total) + ' 个') : null,
         fact('参与', fmt.int(row[R.rounds]) + ' 轮'),
         fact('胜率', fmt.pct(calc.winRate(row))),
         fact('方向胜率', fmt.pct(calc.dirRate(row))),

@@ -321,3 +321,42 @@ fn page_glue_for_analysis_is_in_place() {
     expect("js/charts.js", &["'data-keep': item.keep || null"]);
     assert!(embedded("app.css").contains(".grid-detail {"), "app.css 里没有 .grid-detail");
 }
+
+/// 观察列表和地址页上的名次: 赚了的看盈利榜上第几(从赚得最多的数起), 亏了的看亏损榜上第几(从亏得最多的数起)。
+/// 盈亏一样多的, 和排行榜一样保持原来的先后, 所以和"亏损榜"(按盈亏从低到高、稳定排序)上的名次一个不差;
+/// 地址大小写不论; 这几天没有这个地址是 null。
+#[test]
+fn standing_counts_from_both_ends() {
+    let body = r#"
+        PB.meta = { timezone: 'UTC', fields: ['address', 'pnl'], roundFields: ['start'] };
+        PB.R = { address: 0, pnl: 1 }; PB.D = { start: 0 };
+        PB.status = { days: [] };
+        const pnls = [50, 10, 10, 0, -3, -3, -3, -40];
+        const rows = ['a1', 'b2', 'c3', 'd4', 'e5', 'f6', 'a7', 'b8'].map((pair, i) => ['0x' + pair.repeat(20), pnls[i] * 1000000]);
+        PB.source = { day: (date) => Promise.resolve({ date, signature: 'v1', first: 1796083200, slots: 288, interval: 300, missing: [], settled: 0,
+          utcOffset: 0, rows: JSON.parse(JSON.stringify(rows)), rounds: [] }) };
+        (async () => {
+          const range = await PB.data.range('2026-12-03', 1);
+          const lossBoard = range.rows.slice().sort((a, b) => a[1] - b[1]).map((row) => row[0]);
+          const brief = (s) => s && [s.rank, s.lossRank, s.total, s.pnl / 1000000];
+          output({
+            standings: rows.map((row) => brief(range.standing(row[0]))),
+            sameAsLossBoard: rows.every((row) => range.standing(row[0]).lossRank === lossBoard.indexOf(row[0]) + 1),
+            upper: brief(range.standing(rows[7][0].toUpperCase())),
+            missing: range.standing('0x' + 'c9'.repeat(20))
+          });
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    // [从高到低第几, 从低到高第几(亏损榜), 一共几个, 盈亏]
+    assert_eq!(
+        found["standings"],
+        json!([[1, 8, 8, 50], [2, 6, 8, 10], [3, 7, 8, 10], [4, 5, 8, 0], [5, 2, 8, -3], [6, 3, 8, -3], [7, 4, 8, -3], [8, 1, 8, -40]])
+    );
+    assert_eq!(found["sameAsLossBoard"], json!(true));
+    assert_eq!(found["upper"], json!([8, 1, 8, -40]));
+    assert_eq!(found["missing"], Value::Null);
+}

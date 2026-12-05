@@ -356,6 +356,16 @@
     }
     return this.ranks.get(address.toLowerCase()) || null;
   };
+  // 这个地址在区间的全部地址里排在哪: rank 从赚得最多的数起(排行榜"盈利榜"上的名次), lossRank 从亏得最多的数起
+  // ("亏损榜"上的名次: 那张榜按盈亏从低到高排, 一样多的保持原来的先后, 这里也这样数), total 一共多少个地址
+  Range.prototype.standing = function (address) {
+    var rank = this.rankOf(address);
+    if (!rank) return null;
+    var rows = this.rows, pnl = PB.R.pnl, at = rank - 1, value = rows[at][pnl], first = at, last = at;
+    while (first > 0 && rows[first - 1][pnl] === value) first--;
+    while (last + 1 < rows.length && rows[last + 1][pnl] === value) last++;
+    return { rank: rank, lossRank: rows.length - last + (at - first), total: rows.length, pnl: value };
+  };
   Range.prototype.summary = function () {
     if (!this.summaryCache) this.summaryCache = PB.calc.summary(this.rows, this.rounds);
     return this.summaryCache;

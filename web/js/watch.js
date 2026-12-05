@@ -136,7 +136,8 @@
   function buildRows(range) {
     return PB.watch.items.map(function (item) {
       var row = range.row(item.address), key = item.address.toLowerCase();
-      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: row ? range.rankOf(item.address) : null, rounds: undefined, error: null };
+      var standing = row ? range.standing(item.address) : null;
+      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: undefined, error: null };
     });
   }
   // 表格里"累计盈亏 / 每日盈亏"那一格。当天的要等逐轮记录, 取到以后 fillTrends 照这个再画一遍
@@ -188,8 +189,8 @@
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) { return ui.address(entry.address); } },
       { key: 'label', title: '备注名', align: 'left', cls: 'left', tip: '显示在地址旁边的名字。和地址菜单里、地址页上改的是同一个; 从观察列表移除以后名字还留着', cell: nameEditor },
       metric('pnl', '净盈亏', '所选日期内的净盈亏', function (r) { return r[R.pnl]; }, function (r) { return ui.pnl(r[R.pnl]); }),
-      { key: 'rank', title: '排名', sort: true, tip: '在全部地址里按净盈亏排第几', value: function (entry) { return entry.rank == null ? null : -entry.rank; },
-        cell: function (entry) { return entry.rank ? fmt.int(entry.rank) : h('span', { class: 'muted' }, '–'); } },
+      { key: 'rank', title: '排名', sort: true, tip: '在所选日期的全部地址里排第几: 赚了的写盈利榜上的名次, 亏了的写亏损榜上的名次(从亏得最多的数起), 和排行榜上这两张榜一样; 下面一行是一共多少个地址',
+        value: function (entry) { return entry.rank == null ? null : -entry.rank; }, cell: function (entry) { return ui.standing(entry.standing); } },
       metric('rounds', '轮数', '参与并已结算的轮数', function (r) { return r[R.rounds]; }, function (r) { return fmt.int(r[R.rounds]); }),
       metric('winRate', '胜率', '盈利的轮数 ÷ 参与的轮数', calc.winRate, function (r) { return fmt.pct(calc.winRate(r)); }),
       metric('dirRate', '方向胜率', '净方向押对的比例', calc.dirRate, function (r) { return fmt.pct(calc.dirRate(r)); }),
