@@ -193,10 +193,11 @@ fn page_glue_for_the_platform_fee_card_and_trend_is_in_place() {
         "js/board.js",
         &[
             // 指标卡: 全体合计盈亏取负, 是正数
-            "var R = PB.R, sum = range.summary(), platform = 0 - sum.net;",
+            "var sum = range.summary();",
+            "var platform = 0 - sum.net;",
             "ui.kpi('平台净收手续费', fmt.compact(platform), sum.marketVolume > 0 ? '约占市场成交额 ' + fmt.pct(platform / sum.marketVolume, 2) : '已经扣掉返佣', {",
-            // 走势图: 排在两张卡片下面; 一般画到今天; 正在看的日子垫底色; 点柱子、点明细的一行只看那一天
-            "return [kpis, h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];",
+            // 走势图: 在"市场概况"里, 排在两张卡片下面; 一般画到今天; 正在看的日子垫底色; 点柱子、点明细的一行只看那一天
+            "return [h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];",
             "var end = PB.data.trendEnd(range.end, PB.today(), TREND_DAYS), dates = PB.dates.list(end, TREND_DAYS);",
             "var info = PB.calc.platformDays(reply, range.dates);",
             "date: day.date, label: PB.dates.short(day.date), value: counted ? day.net : 0, marked: marking && day.marked,",

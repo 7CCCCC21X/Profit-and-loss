@@ -19,6 +19,17 @@
     return node;
   };
 
+  // "返回排行榜"这类按钮: 从那个页面点进来的, 就像浏览器的后退一样回去(回到原来的那一页、原来滚到的地方)
+  PB.backLink = function (view, attrs, text) {
+    var node = h('a', Object.assign({ href: PB.backHref ? PB.backHref(view) : '#/' + view }, attrs || {}), text);
+    node.addEventListener('click', function (event) {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+      event.preventDefault();
+      PB.back(view);
+    });
+    return node;
+  };
+
   ui.pnl = function (micro, options) {
     options = options || {};
     var text = options.compact ? fmt.compact(micro, true) : fmt.signed(micro, options.digits);
@@ -217,7 +228,7 @@
   ui.seg = function (options, current, onChange, label) {
     var box = h('div', { class: 'seg', role: 'group', 'aria-label': label || null });
     options.forEach(function (option) {
-      var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null }, option.label);
+      var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null, 'data-value': String(option.value) }, option.label);
       button.addEventListener('click', function () {
         // 先自己标出选了哪个: 调用方只重画受影响的那一块的话, 这一排按钮(和它上面的焦点)原样留着
         Array.prototype.forEach.call(box.children, function (other) { other.setAttribute('aria-pressed', other === button ? 'true' : 'false'); });
@@ -226,6 +237,13 @@
       box.appendChild(button);
     });
     return box;
+  };
+
+  // 条件不是在这排按钮上改的(比如点了别处的"清空"): 照新的值标出选中的那个(都不是就一个也不标)
+  ui.segSet = function (box, value) {
+    Array.prototype.forEach.call(box.children, function (button) {
+      button.setAttribute('aria-pressed', button.getAttribute('data-value') === String(value) ? 'true' : 'false');
+    });
   };
 
   ui.select = function (options, current, onChange, label) {
@@ -351,12 +369,21 @@
   ui.table = function (config) {
     var head = h('tr');
     config.columns.forEach(function (column) {
-      var th = h('th', { class: (column.align || '') + (column.sticky ? ' sticky' : ''), title: column.tip || null, scope: 'col' });
+      var th = h('th', { class: (column.align || '') + (column.sticky ? ' sticky' : ''), title: column.tip || null, scope: 'col', 'data-key': column.key || null });
       if (column.sort && config.onSort) {
         var active = config.sort && config.sort.key === column.key;
         if (active) th.setAttribute('aria-sort', config.sort.dir === 'asc' ? 'ascending' : 'descending');
         var button = h('button', { type: 'button' }, column.title, h('span', { class: 'arrow' }, active ? (config.sort.dir === 'asc' ? '▲' : '▼') : ''));
-        button.addEventListener('click', function () { config.onSort(column.key); });
+        button.addEventListener('click', function () {
+          // 调用方排好序会在原来的地方重画一张新表: 焦点在表头上的话, 挪到新表的同一列上(用键盘排序的人不用从头找)
+          var wrap = th.closest('.table-wrap'), parent = wrap && wrap.parentNode, focused = document.activeElement === button;
+          config.onSort(column.key);
+          if (!focused || !parent || button.isConnected) return;
+          var again = Array.prototype.filter.call(parent.querySelectorAll('th[data-key] button'), function (node) {
+            return node.parentNode.getAttribute('data-key') === String(column.key);
+          })[0];
+          if (again) again.focus();
+        });
         th.appendChild(button);
       } else th.appendChild(document.createTextNode(column.title));
       head.appendChild(th);

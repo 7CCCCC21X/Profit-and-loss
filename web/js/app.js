@@ -14,7 +14,7 @@
   ];
   var SPANS = [1, 3, 7, 14, 30];
 
-  var route = { view: 'board', arg: '' };
+  var route = { view: 'board', arg: '', params: {} };
   var span = { end: null, days: 1 };        // end 为 null 表示"今天", 跨过零点会自动跟着走
   var settings = PB.settings = PB.store.get('settings', { theme: 'auto', pnl: 'green', alerts: false });
   var nodes = {};
@@ -43,32 +43,86 @@
     var mark = text.indexOf('?');
     if (mark >= 0) { query = text.slice(mark + 1); text = text.slice(0, mark); }
     var parts = text.split('/').filter(Boolean);
-    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1 };
+    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1, params: {}, query: !!query };
     query.split('&').forEach(function (pair) {
-      var bits = pair.split('=');
-      if (bits[0] === 'end' && PB.dates.valid(bits[1])) parsed.end = bits[1];
-      if (bits[0] === 'days' && SPANS.indexOf(+bits[1]) >= 0) parsed.days = +bits[1];
+      var bits = pair.split('='), key = bits[0], value = bits.slice(1).join('=');
+      if (key === 'end') { if (PB.dates.valid(value)) parsed.end = value; return; }
+      if (key === 'days') { if (SPANS.indexOf(+value) >= 0) parsed.days = +value; return; }
+      // 别的是各个页面自己的(比如排行榜的榜单和筛选): 原样交给页面, 认不认、怎么认由页面定
+      try { value = decodeURIComponent(value.replace(/\+/g, ' ')); } catch (error) { return; }
+      if (/^[a-z]{1,12}$/.test(key) && value && value.length <= 80) parsed.params[key] = value;
     });
     return parsed;
+  }
+  function paramsQuery(params) {
+    return Object.keys(params || {}).filter(function (key) { return params[key] !== '' && params[key] != null; }).map(function (key) {
+      return key + '=' + encodeURIComponent(String(params[key]));
+    });
   }
   function buildHash() {
     var text = '#/' + route.view + (route.arg ? '/' + route.arg : ''), query = [];
     if (span.end) query.push('end=' + span.end);
     if (span.days !== 1) query.push('days=' + span.days);
+    query = query.concat(paramsQuery(route.params));
     return text + (query.length ? '?' + query.join('&') : '');
   }
   function syncHash() {
     lastHash = buildHash();
-    try { if (window.location.hash !== lastHash) window.location.hash = lastHash; } catch (error) { /* 有的环境不让改, 不影响使用 */ }
+    try {
+      if (window.location.hash !== lastHash) { window.location.hash = lastHash; tagEntry(); }
+    } catch (error) { /* 有的环境不让改, 不影响使用 */ }
   }
-  // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }
+  // 记着自己参数的页面(keepsParams, 比如排行榜的榜单和筛选)上次的参数: 从导航、"返回排行榜"进去时接着用, 不会被清掉。
+  // 别的页面(比如回放某一轮)的参数只管那一次
+  var lastParams = {};
+  function keeps(view) { return !!(PB.views[view] && PB.views[view].keepsParams); }
+  function setRoute(parsed, explicit) {
+    var params = explicit ? parsed.params : (keeps(parsed.view) && lastParams[parsed.view]) || {};
+    route = { view: parsed.view, arg: parsed.arg, params: params };
+    if (keeps(parsed.view)) lastParams[parsed.view] = params;
+  }
+  // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }。
+  // path 里带了参数(比如 /strategy/123?at=5)就用它的, 没带就接着用这个页面上次的
   PB.go = function (path, patch) {
-    var parsed = parseHash('#' + path);
-    route = { view: parsed.view, arg: parsed.arg };
+    var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view };
+    setRoute(parsed, parsed.query);
     if (patch) applySpan(patch);
     syncHash();
+    if (entryKey && entryKey !== from.key) came[entryKey] = from;
     render({ top: true });
   };
+  // 页面改了自己的参数(换了榜单、筛选、翻了页): 只改地址栏里这一条记录, 不新增一条(后退不用一下一下退), 也不重画
+  PB.setParams = function (params) {
+    var clean = {};
+    Object.keys(params || {}).forEach(function (key) { if (params[key] !== '' && params[key] != null) clean[key] = String(params[key]); });
+    route.params = clean;
+    if (keeps(route.view)) lastParams[route.view] = clean;
+    lastHash = buildHash();
+    try { window.history.replaceState(window.history.state, '', lastHash); } catch (error) { /* 不让改就算了, 不影响使用 */ }
+    drawNav();
+  };
+  // "返回排行榜"这类按钮: 是从那个页面点进来的, 就像浏览器的后退一样回去(回到原来的那一页、原来滚到的地方);
+  // 不是的话(比如直接打开的地址页), 才新开那个页面
+  PB.back = function (view) {
+    var from = entryKey && came[entryKey];
+    if (from && from.view === view) { window.history.back(); return; }
+    PB.go('/' + view);
+  };
+  PB.backHref = function (view) { return '#/' + view + (paramsQuery(lastParams[view]).length ? '?' + paramsQuery(lastParams[view]).join('&') : ''); };
+
+  // ---------- 浏览记录和滚动位置 ----------
+  // 每条浏览记录起个名字(存在 history.state 里), 记着在这条记录上滚到了哪里: 后退、前进回到这条记录时滚回原处。
+  // 看完一个地址按后退, 回到的是排行榜原来那一页、原来那一行
+  var scrolls = {}, entryKey = null, entrySeq = 0, came = {};
+  function tagEntry() {
+    var state = null;
+    try { state = window.history.state; } catch (error) { state = null; }
+    if (state && typeof state === 'object' && state.pbKey) { entryKey = state.pbKey; return; }
+    entryKey = Date.now().toString(36) + '-' + (++entrySeq);
+    try { window.history.replaceState(Object.assign({}, state && typeof state === 'object' ? state : {}, { pbKey: entryKey }), ''); } catch (error) { /* 不让记就不记 */ }
+  }
+  try { if ('scrollRestoration' in window.history) window.history.scrollRestoration = 'manual'; } catch (error) { /* 不支持就让浏览器自己管 */ }
+  window.addEventListener('scroll', function () { if (entryKey) scrolls[entryKey] = window.scrollY; }, { passive: true });
   function applySpan(patch) {
     if ('end' in patch) span.end = patch.end && patch.end < PB.today() ? patch.end : null;
     if ('days' in patch) span.days = patch.days;
@@ -79,20 +133,24 @@
     render({});
   };
   PB.span = function () { return { end: endDate(), days: span.days }; };
+  PB.params = function () { return route.params || {}; };
   window.addEventListener('hashchange', function () {
     if (!started || window.location.hash === lastHash) return;
     var parsed = parseHash(window.location.hash);
-    route = { view: parsed.view, arg: parsed.arg };
+    setRoute(parsed, true);
     span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
     lastHash = window.location.hash;
-    render({ top: true });
+    tagEntry();
+    // 后退、前进回到看过的记录: 滚回当时的位置(先记下来, 加载的时候页面变矮会把记着的数挤掉)
+    render({ top: true, scroll: scrolls[entryKey] });
   });
 
   // ---------- 外壳 ----------
   function buildShell() {
     var app = PB.clear(document.getElementById('app'));
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
+    var narrow = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);      // 手机上框窄, 提示写短些
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址 / 备注名' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址', title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
     function isDark() {
@@ -123,7 +181,8 @@
       if (item.view === 'live' && !PB.meta.online) return;
       if ((item.view === 'versus' || item.view === 'strategy') && PB.meta.snapshot) return;
       var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
-      nodes.nav.appendChild(PB.link('/' + item.view, { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
+      var query = paramsQuery(lastParams[item.view]);
+      nodes.nav.appendChild(PB.link('/' + item.view + (query.length ? '?' + query.join('&') : ''), { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
         item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));
     });
   }
@@ -289,6 +348,17 @@
   }
 
   // ---------- 设置 ----------
+  // 下单提醒开还是关(设置里、实时监控页头上都能改)
+  PB.setAlerts = function (on) {
+    settings.alerts = !!on;
+    saveSettings();
+    if (settings.alerts && window.Notification && Notification.permission === 'default') {
+      try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
+    }
+    schedulePoll();
+    PB.toast(settings.alerts ? '已开启: 观察列表里的地址下单时会提示' : '已关闭下单提示');
+    PB.emit('settings');
+  };
   function buildSettings(panel, close) {
     panel.style.width = '300px';
     panel.appendChild(h('h3', null, '主题'));
@@ -301,15 +371,7 @@
       panel.appendChild(h('h3', null, '提醒'));
       var box = h('input', { type: 'checkbox' });
       box.checked = !!settings.alerts;
-      box.addEventListener('change', function () {
-        settings.alerts = box.checked;
-        saveSettings();
-        if (settings.alerts && window.Notification && Notification.permission === 'default') {
-          try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
-        }
-        schedulePoll();
-        PB.toast(settings.alerts ? '已开启: 观察列表里的地址下单时会提示' : '已关闭下单提示');
-      });
+      box.addEventListener('change', function () { PB.setAlerts(box.checked); });
       panel.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
     }
     if (!PB.meta.snapshot) {
@@ -437,7 +499,7 @@
   function context() {
     var view = PB.views[route.view];
     return {
-      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days,
+      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days, params: route.params || {},
       redraw: function () { redraw(); }, reload: function () { render({}); }
     };
   }
@@ -489,13 +551,19 @@
       current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg };
       place(view, data, ctx);
       drawRangebar();
-      if (options.top) window.scrollTo(0, 0);
+      if (options.top) window.scrollTo(0, options.scroll || 0);
       schedulePoll();
     }).catch(function (error) { showError(error, token); });
   }
   function redraw() {
     if (!current || current.route !== route.view + '/' + route.arg) return;
     try { place(current.view, current.data, current.ctx); } catch (error) { showError(error, renderToken); }
+  }
+  // 名字、标记变了: 页面能自己只重画受影响的那一块(比如排行榜只重画榜单), 就交给它; 不能的话整页原样重画
+  function repaint() {
+    if (!current || current.route !== route.view + '/' + route.arg) return;
+    if (current.view.repaint && current.view.repaint()) return;
+    redraw();
   }
   function typing() {
     var element = document.activeElement;
@@ -523,6 +591,8 @@
   PB.on('names', PB.debounce(function () {
     var view = PB.views[route.view];
     if (view && view.ownsRefresh) return;        // 这个视图自己会更新
+    // 只重画受影响那一块的页面(排行榜只重画榜单)不会碰到输入框, 正在输入也照画
+    if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint()) { namesLater = false; return; }
     if (typing()) { namesLater = true; return; }
     namesLater = false;
     redraw();
@@ -531,7 +601,7 @@
   PB.on('flags', PB.throttle(function () {
     var view = PB.views[route.view];
     if (view && view.ownsRefresh) return;
-    if (!typing() && !document.querySelector('.popover')) redraw();
+    if (!typing() && !document.querySelector('.popover')) repaint();
   }, 2000));
   // 看板服务和这个页面都查不了"是不是 API 用户"(predict.fun 拒绝了): 提醒一下可以照引导自己查, 一天最多提醒一次
   PB.on('flagstate', function () {
@@ -547,7 +617,7 @@
   });
   document.addEventListener('focusout', function () {
     if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300);
-    else if (namesLater) setTimeout(function () { if (namesLater && !typing()) { namesLater = false; redraw(); } }, 300);
+    else if (namesLater) setTimeout(function () { if (namesLater && !typing()) { namesLater = false; repaint(); } }, 300);
     if (rangebarLater) setTimeout(function () { if (rangebarLater) drawRangebar(true); }, 0);
   });
 
@@ -633,8 +703,9 @@
   PB.data.init().then(function () {
     buildShell();
     var parsed = parseHash(window.location.hash);
-    route = { view: parsed.view, arg: parsed.arg };
+    setRoute(parsed, true);
     span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
+    tagEntry();
     if (PB.meta.snapshot) {     // 快照: 默认停在快照里最后一天
       var days = (PB.status.days || []).map(function (info) { return info.date; });
       if (days.length && (!span.end || days.indexOf(span.end) < 0)) span.end = days[days.length - 1] < PB.today() ? days[days.length - 1] : null;

@@ -7,7 +7,7 @@
   var parts = null;          // 页面上各块的容器; 视图换掉以后就不再更新
   var latest = null;         // 最近一次拿到的数据
   var timer = null;
-  var state = { fills: 'all', chartKey: '', smartKey: '', nudged: 0 };
+  var state = { fills: 'all', chartKey: '', smartKey: '', nudged: 0, fillsRound: 0, fillsTop: null };
   // 订单簿: 看哪一轮、从哪个方向看、显示几档、估算吃单用多少钱; 这几项记在浏览器里
   var book = Object.assign({ next: false, side: 0, rows: 10, spend: 500 }, PB.store.get('book', {}));
   var bookData = null, bookTimer = null, bookBusy = false, bookFailed = false, bookKey = '';
@@ -147,8 +147,24 @@
     box.appendChild(ui.table({ columns: positionColumns(round.win), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));
   }
 
-  function drawFills(round) {
-    var box = PB.clear(parts.fills), big = PB.meta.bigFill * PB.MICRO;
+  // 成交动态每几秒重画一次。往下翻着看的时候不把人拽回顶部: 记住最上面露出来的是哪一笔、在哪, 重画后放回原处;
+  // 上面又来了新成交, 给一个"有 N 笔新成交 · 回到顶部"。reset: 换了筛选, 从头看
+  function drawFills(round, reset) {
+    var box = parts.fills, old = box.querySelector('.fills'), anchor = null, oldTop = old ? old.scrollTop : 0;
+    var same = !reset && state.fillsRound === round.start;
+    if (old && same && oldTop > 4) {
+      var top = old.getBoundingClientRect().top;
+      Array.prototype.some.call(old.children, function (row) {
+        var rect = row.getBoundingClientRect();
+        if (rect.bottom <= top + 1) return false;
+        anchor = { seq: row.getAttribute('data-seq'), offset: rect.top - top };
+        return true;
+      });
+    }
+    if (!same) state.fillsTop = null;
+    state.fillsRound = round.start;
+    PB.clear(box);
+    var big = PB.meta.bigFill * PB.MICRO;
     var fills = (round.fills || []).filter(function (fill) {
       if (state.fills === 'watch') return fill.group === 'watch';
       if (state.fills === 'smart') return fill.group === 'smart';
@@ -168,7 +184,7 @@
     var list = h('div', { class: 'fills' });
     fills.forEach(function (fill) {
       var name = PB.nameOf(fill.address) || fmt.short(fill.address);
-      list.appendChild(h('div', { class: 'fill-row' },
+      list.appendChild(h('div', { class: 'fill-row', 'data-seq': String(fill.seq) },
         h('span', { class: 'num muted' }, moment(fill.t)),
         h('div', { class: 'body' },
           h('div', { class: 'what' },
@@ -180,7 +196,21 @@
           peerLine(fill)),
         h('b', { class: 'num' }, fmt.usd(fill.usd))));
     });
+    var newest = fills[0].seq, pill = h('button', { class: 'fills-new hidden', type: 'button' });
+    function atTop() { state.fillsTop = newest; pill.classList.add('hidden'); }
+    pill.addEventListener('click', function () { list.scrollTop = 0; atTop(); });
+    list.addEventListener('scroll', function () { if (list.scrollTop <= 4) atTop(); }, { passive: true });
+    box.appendChild(pill);
     box.appendChild(list);
+    var again = anchor ? list.querySelector('[data-seq="' + anchor.seq + '"]') : null;
+    if (again) list.scrollTop = again.getBoundingClientRect().top - list.getBoundingClientRect().top - anchor.offset;
+    else if (same && oldTop > 4) list.scrollTop = oldTop;       // 看着的那一笔已经挤出去了: 至少停在原来的高度
+    if (list.scrollTop <= 4 || state.fillsTop == null) { atTop(); return; }
+    var count = fills.filter(function (fill) { return fill.seq > state.fillsTop; }).length;
+    if (count) {
+      pill.textContent = '上面有 ' + count + ' 笔新成交 · 回到顶部';
+      pill.classList.remove('hidden');
+    }
   }
   // 这一笔是和谁成交的
   function peerLine(fill) {
@@ -411,6 +441,15 @@
     state.smartKey = '';
     fill(latest);
   }
+  // 页头上的"下单提醒"开关: 和右上角"设置"里的是同一个, 哪边改了两边都跟着变
+  function alertToggle() {
+    var box = h('input', { type: 'checkbox' });
+    box.checked = !!PB.settings.alerts;
+    box.addEventListener('change', function () { PB.setAlerts(box.checked); });
+    parts.alerts = box;
+    return h('label', { class: 'note check', title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址下单时提示我');
+  }
+  PB.on('settings', function () { if (parts && parts.alerts && parts.alerts.isConnected) parts.alerts.checked = !!PB.settings.alerts; });
   PB.on('names', refill);
   PB.on('overlay', refill);       // 弹窗、浮层关了: 开着时攒下的最新数据马上画出来, 不用等下一次更新
   PB.on('flags', PB.throttle(refill, 1500));
@@ -443,8 +482,7 @@
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, '实时监控'),
           h('div', { class: 'sub' }, '盯着正在进行的这一轮: 成交每几秒更新一次, 订单簿每秒更新一次 · 观察列表里的地址和聪明钱会单独列出来')),
-        h('div', { class: 'addr-row' }, parts.chip,
-          h('span', { class: 'note' }, PB.settings.alerts ? '下单提醒: 已开启' : '想在观察的地址下单时收到提示, 到右上角"设置"里打开'))));
+        h('div', { class: 'addr-row' }, parts.chip, alertToggle())));
       root.appendChild(parts.box);
       parts.box.appendChild(h('div', { class: 'cols-main' },
         h('div', { class: 'stack fill-last' },
@@ -455,7 +493,7 @@
       var tabs = h('div');
       function drawTabs() {
         PB.clear(tabs).appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '观察' }, { value: 'smart', label: '聪明钱' }, { value: 'big', label: '大单' }],
-          state.fills, function (value) { state.fills = value; drawTabs(); if (latest && latest.round) drawFills(latest.round); }, '筛选成交'));
+          state.fills, function (value) { state.fills = value; drawTabs(); if (latest && latest.round) drawFills(latest.round, true); }, '筛选成交'));
       }
       drawTabs();
       parts.box.appendChild(ui.card('它们这一轮的持仓', '观察的地址和聪明钱 · "若 Up 赢 / 若 Down 赢"是按现在的持仓算的这一轮盈亏 · 点一行看这个地址', parts.positions));

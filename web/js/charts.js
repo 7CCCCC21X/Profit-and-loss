@@ -108,7 +108,9 @@
   // ---------- 折线 ----------
   // options: { series: [{ name, cls, points: [[x, y], ...] }], height, zero, area, yFormat, xFormat, time: { offset },
   //            yDomain: [low, high], yTicks, head(x) -> 提示框标题, extra(index, x) -> 提示框里追加的行,
-  //            gap: 相邻两个点横向隔得比这还远就断开不连(中间没有数据), gapText: 鼠标落在所有线都断开的地方时提示里写的话 }
+  //            gap: 相邻两个点横向隔得比这还远就断开不连(中间没有数据), gapText: 鼠标落在所有线都断开的地方时提示里写的话,
+  //            marks: [{ x, label, cls }] 在这些位置画竖线(比如进场、出场), cursor() -> 现在选中的位置(画一条竖线, 之后用
+  //            node.moveCursor(x) 挪), onPick(x): 点图上某处(x 是那里的横坐标) }
   // 把点按 gap 分成连着的几段(没给 gap 就是一整段)
   function pieces(points, gap) {
     if (!gap) return [points];
@@ -183,6 +185,26 @@
         }
       });
 
+      // 标出来的几个位置(进场、出场……): 一条竖线, 顶上写字
+      (options.marks || []).forEach(function (mark) {
+        if (mark.x == null || mark.x < xLow || mark.x > xHigh) return;
+        var mx = Math.round(px(mark.x)) + 0.5;
+        svg.appendChild(s('line', { class: 'mark-line ' + (mark.cls || ''), x1: mx, x2: mx, y1: top, y2: top + plotH }));
+        svg.appendChild(s('text', { class: 'mark-text', x: mx + (mx > left + plotW - 40 ? -4 : 4), y: top + 11, 'text-anchor': mx > left + plotW - 40 ? 'end' : 'start' }, mark.label));
+      });
+      // 现在选中的位置(比如回放的滑块停在哪一秒)
+      if (options.cursor) {
+        var cursor = s('line', { class: 'cursor-line', y1: top, y2: top + plotH });
+        root.moveCursor = function (x) {
+          if (x == null || x < xLow || x > xHigh) { cursor.classList.add('hidden'); return; }
+          var cx = Math.round(px(x)) + 0.5;
+          cursor.setAttribute('x1', cx);
+          cursor.setAttribute('x2', cx);
+          cursor.classList.remove('hidden');
+        };
+        svg.appendChild(cursor);
+        root.moveCursor(options.cursor());
+      }
       // 十字准线: 鼠标只需要对准某个时间, 不用对准线
       var cross = s('line', { class: 'crosshair hidden', y1: top, y2: top + plotH });
       var dots = series.map(function (item) { return s('circle', { class: 'fill-' + item.cls + ' dot-ring hidden', r: 4 }); });
@@ -230,6 +252,13 @@
       hit.addEventListener('pointermove', move);
       hit.addEventListener('pointerdown', move);
       hit.addEventListener('pointerleave', leave);
+      if (options.onPick) {
+        hit.style.cursor = 'pointer';
+        hit.addEventListener('click', function (event) {
+          var box = svg.getBoundingClientRect();
+          options.onPick(xLow + (PB.clamp(event.clientX - box.left, left, left + plotW) - left) / plotW * (xHigh - xLow));
+        });
+      }
       svg.appendChild(hit);
     });
   };
@@ -298,8 +327,15 @@
         hit.addEventListener('pointerleave', hide);
         if (options.onClick) {
           hit.style.cursor = 'pointer';
+          // 用键盘走到这根柱子上: 和鼠标停上去一样, 柱子变色、出提示; 按回车或空格等于点它
+          hit.setAttribute('role', 'button');
+          hit.setAttribute('aria-label', (item.head || item.label) + ' ' + (item.text || (options.valueFormat || yFormat)(item.value)));
+          hit.addEventListener('focus', show);
+          hit.addEventListener('blur', hide);
           hit.addEventListener('click', function () { options.onClick(item); });
-          hit.addEventListener('keydown', function (event) { if (event.key === 'Enter') options.onClick(item); });
+          hit.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); options.onClick(item); }
+          });
         }
         svg.appendChild(hit);
       });

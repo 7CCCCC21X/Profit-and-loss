@@ -15,6 +15,7 @@ mod page_hours;
 mod page_names;
 mod page_pnl_hours;
 mod page_runs;
+mod page_smooth;
 mod page_state;
 mod page_style;
 mod page_totals;

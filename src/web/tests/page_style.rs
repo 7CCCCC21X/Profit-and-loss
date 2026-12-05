@@ -322,7 +322,8 @@ fn page_glue_for_trader_kinds_is_in_place() {
             "    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind,",
             "        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];",
             "        tally(groups, function (row) { return byKind[kindOf(range, row)]; });",
-            "          Object.assign(state, { kind: picking ? g.kind : 'all', page: 1 });",
+            "        onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,",
+            "    change({ kind: picking ? kind : 'all' });",
         ],
     );
     let style = embedded("app.css");

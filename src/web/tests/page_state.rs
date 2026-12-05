@@ -340,11 +340,12 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
         &[
             "function request() { return PB.calc.backtestRequest(form, endDay(), state.days); }",
             "var shown = run && run.range === rangeKey() ? run : null;",
-            "var mine = run = { loading: true, range: range };",
-            "if (run === mine) { run = { data: reply, range: range }; if (painter) painter(); }",
-            "if ((data.replay.ladder && data.replay.at === at) || data.missing === at) box.appendChild(ladderBox(data.replay));",
+            "var mine = run = { loading: true, range: range, params: asked.params };",
+            "if (run === mine) { run = { data: reply, range: range, params: asked.params }; if (painter) painter(); }",
+            "if (data.replay.ladder && data.replay.at === view.at) { lastReply = data.replay; showLadder(); }",
+            "else if (data.missing === view.at) { lastReply = false; box.appendChild(ladderBox(null, view.side)); }",
             "else fetchLadder();",
-            "return { replay: reply, missing: /没有录到/.test(error.message) ? middle : null };",
+            "return { replay: reply, missing: /没有录到/.test(error.message) ? wanted : null };",
             "return ui.formRow(label, input);",
             // 交易明细翻页只重画明细那一块, 上面的数字、曲线和按日的表不动
             "trades.appendChild(ui.pager(shown.length, pager, drawTrades));",

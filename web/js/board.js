@@ -10,7 +10,8 @@
     quick: 'all', query: '', minRounds: 0, minVolume: 0, role: 'all', kind: 'all', who: 'kind',
     hidden: saved.hidden || ['fees', 'rebates', 'stake', 'perRound', 'last']
   };
-  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden }); }
+  var overviewOpen = saved.overview !== false;        // "市场概况"展开着没有(默认展开, 记在本机)
+  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen }); }
 
   var PRESETS = [
     { key: 'profit', label: '盈利榜', sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按净盈亏从高到低' },
@@ -21,6 +22,51 @@
     { key: 'volume', label: '成交额榜', sort: 'volume', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按成交额从高到低' },
     { key: 'steady', label: '稳定榜', sort: 'days', dir: 'desc', minRounds: 30, minVolume: 0, multi: true, tip: '看多天时才有: 按盈利的天数排, 找天天都赚的地址(至少 30 轮)' }
   ];
+
+  function presetOf(key) { return PRESETS.filter(function (preset) { return preset.key === key; })[0] || null; }
+  var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0 };
+  var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker'];
+  var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000];
+  var QUICK_NAMES = { watch: '只看观察列表', win: '只看盈利的', lose: '只看亏损的' };
+  var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主' };
+
+  // ---------- 榜单和筛选写进网址 ----------
+  // 刷新页面不丢, 链接发给别人打开是同一张榜; 看完一个地址后退回来还是原来的那一页。
+  // 只写和默认不一样的: list 榜单(自己点表头排过序、改过条件的写 -), sort / dir 排序和 rounds 至少几轮、vol 最低成交额
+  // (和榜单本身的不一样时才写), show 快速筛选, kind 交易类型, role 成交方式, page 第几页。搜的字只留在这个页面里, 不写进网址
+  function boardParams() {
+    var base = presetOf(state.preset) || NO_PRESET, out = {};
+    if (state.preset !== 'profit') out.list = state.preset || '-';
+    if (state.sort !== base.sort || state.dir !== base.dir) { out.sort = state.sort; out.dir = state.dir; }
+    if (state.minRounds !== base.minRounds) out.rounds = state.minRounds;
+    if (state.minVolume !== base.minVolume) out.vol = state.minVolume;
+    if (state.quick !== 'all') out.show = state.quick;
+    if (state.kind !== 'all') out.kind = state.kind;
+    if (state.role !== 'all') out.role = state.role;
+    if (state.page > 1) out.page = state.page;
+    return out;
+  }
+  function paramsKey(params) { return Object.keys(params).sort().map(function (key) { return key + '=' + params[key]; }).join('&'); }
+  // 网址里的(认不得的值不管, 当没写)
+  function readParams(params) {
+    var preset = params.list === '-' ? null : presetOf(params.list || 'profit') || presetOf('profit'), base = preset || NO_PRESET;
+    Object.assign(state, { preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, minVolume: base.minVolume,
+      quick: 'all', kind: 'all', role: 'all', page: 1 });
+    if (/^[a-zA-Z]{1,12}$/.test(params.sort || '')) { state.sort = params.sort; state.dir = params.dir === 'asc' ? 'asc' : 'desc'; }
+    if (params.rounds != null && ROUNDS.indexOf(+params.rounds) >= 0) state.minRounds = +params.rounds;
+    if (params.vol != null && VOLUMES.indexOf(+params.vol) >= 0) state.minVolume = +params.vol;
+    if (QUICKS.indexOf(params.show) >= 0) state.quick = params.show;
+    if (calc.STYLE_KINDS.indexOf(params.kind) >= 0) state.kind = params.kind;
+    if (ROLES.indexOf(params.role) >= 0) state.role = params.role;
+    if (/^[1-9]\d{0,4}$/.test(params.page || '')) state.page = +params.page;
+  }
+  var written = null;          // 网址里现在写着的(上一次写进去的, 或者从网址读进来的)
+  function writeParams() {
+    var params = boardParams(), key = paramsKey(params);
+    if (key === written) return;
+    written = key;
+    PB.setParams(params);
+  }
 
   // 交易类型的小标签: 名字; 轮数太少的(仅供参考)淡一些。提示里说像到什么程度
   function kindTag(range, row) {
@@ -134,9 +180,9 @@
     PB.csv('predict-rank-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', header, body);
   }
 
-  // ---------- 上半部分: 指标卡、盈亏分布、谁在赚钱 ----------
-  function drawSummary(range, ctx) {
-    var R = PB.R, sum = range.summary(), platform = 0 - sum.net;
+  // ---------- 上半部分: 一行指标卡; 盈亏分布、谁在赚钱、平台每天的手续费收在"市场概况"里(可以收起) ----------
+  function drawKpis(range, sum) {
+    var platform = 0 - sum.net;
     var kpis = h('div', { class: 'kpis' },
       ui.kpi('参与地址', fmt.int(sum.accounts), '盈利 ' + fmt.int(sum.winners) + ' · 亏损 ' + fmt.int(sum.losers),
         { title: '在已结算的轮次里有过成交的地址数' }),
@@ -149,7 +195,11 @@
       }),
       ui.kpi('已结算轮次', fmt.int(range.settled) + (range.total ? ' / ' + fmt.int(range.total) : ''),
         'Up ' + sum.up + ' · Down ' + sum.down + (sum.tie ? ' · 平 ' + sum.tie : '')));
-
+    return kpis;
+  }
+  var whoCard = null;          // "市场概况"展开着时的那张"谁在赚钱"
+  function drawOverview(range, sum) {
+    var R = PB.R;
     var hist = calc.histogram(range.rows);
     var chart = h('div');
     PB.charts.bars(chart, {
@@ -166,15 +216,39 @@
 
     var bottom = 0;
     for (var n = range.rows.length - 1; n >= Math.max(0, range.rows.length - 10); n--) if (range.rows[n][R.pnl] < 0) bottom += range.rows[n][R.pnl];
-    var who = drawWho(range, ctx);
+    var who = whoCard = drawWho(range);
     who.appendChild(h('p', { class: 'note', style: { 'margin-top': '10px' } },
       '盈利前 10 名合计 ', ui.pnl(sum.topGain), sum.gain ? '(占全部盈利的 ' + fmt.pct(sum.topGain / sum.gain, 0) + ')' : '',
       ' · 亏损前 10 名合计 ', ui.pnl(bottom)));
-    return [kpis, h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];
+    return [h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];
+  }
+  // 收起时里面的图都不画(也不去要 30 天的合计), 展开时才画
+  function overviewBox(range, sum) {
+    var box = h('div', { class: 'stack', id: 'board-overview' });
+    var toggle = h('button', { class: 'btn small', type: 'button', 'aria-controls': 'board-overview' });
+    var note = h('span', { class: 'sub' });
+    function show() {
+      toggle.textContent = overviewOpen ? '收起' : '展开';
+      toggle.setAttribute('aria-expanded', String(overviewOpen));
+      note.textContent = overviewOpen ? '盈亏分布 · 谁在赚钱 · 平台每天净收的手续费' : '已收起: 盈亏分布、谁在赚钱、平台每天净收的手续费';
+      PB.clear(box);
+      whoCard = null;
+      trend = null;
+      box.classList.toggle('hidden', !overviewOpen);
+      if (overviewOpen) drawOverview(range, sum).forEach(function (part) { box.appendChild(part); });
+    }
+    toggle.addEventListener('click', function () {
+      overviewOpen = !overviewOpen;
+      persist();
+      show();
+      PB.charts.flush();
+    });
+    show();
+    return [h('div', { class: 'section-head' }, h('h2', null, '市场概况'), note, h('span', { class: 'spacer' }), toggle), box];
   }
 
   // ---------- 谁在赚钱: 按交易类型(做市商、散户……)或按成交方式(挂单占比)分组 ----------
-  function drawWho(range, ctx) {
+  function drawWho(range) {
     var R = PB.R, body = h('div');
     var card = ui.card('谁在赚钱', '-', body), sub = card.querySelector('.card-head .sub');
     card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' },
@@ -222,23 +296,26 @@
       sub.textContent = state.who === 'kind' ? '按成交行为推断的类型 · 点一行, 下面的榜单只看这一类(再点一次看全部)' : '按挂单占比分三组';
       PB.clear(body).appendChild(ui.table({
         columns: columns, rows: groups,
-        onRow: state.who === 'kind' ? function (g) {
-          var picking = state.kind !== g.kind;      // 再点一次正在看的那一类: 回到全部类型
-          Object.assign(state, { kind: picking ? g.kind : 'all', page: 1 });
-          ctx.redraw();
-          // 只看一类时, 榜单在下面看不到的话, 滚过去
-          var list = document.querySelector('.board-list');
-          if (picking && list && list.getBoundingClientRect().top > window.innerHeight - 80) {
-            var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-            list.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
-          }
-        } : null,
+        onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,
         rowClass: function (g) { return state.who === 'kind' && state.kind === g.kind ? 'is-picked' : ''; }
       }));
     }
     show();
+    card.refresh = show;         // 下面的榜单换了只看哪一类: 只重画这张表上标出来的那一行
     return card;
   }
+  // 点"谁在赚钱"的一行: 下面的榜单只看这一类(再点一次看全部)。只重画榜单, 上面的图不动
+  function pickKind(kind) {
+    var picking = state.kind !== kind;
+    change({ kind: picking ? kind : 'all' });
+    // 只看一类时, 榜单在下面看不到的话, 滚过去
+    var list = document.querySelector('.board-list');
+    if (picking && list && list.getBoundingClientRect().top > window.innerHeight - 80) {
+      var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      list.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+    }
+  }
+
 
   // ---------- 平台每天净收的手续费(最近 30 天) ----------
   var TREND_DAYS = 30;
@@ -375,8 +452,12 @@
   });
 
   // ---------- 表格 ----------
-  function drawTable(holder, range, ctx) {
-    var R = PB.R, all = columns(range);
+  // 页面上现在的这张榜: { range, all, holder, chips, controls }。换榜单、筛选、排序、翻页时只重画受影响的几块:
+  // 工具栏(和上面的焦点)、指标卡、图都原样留着, 页面也不会跳
+  var page = null;
+  function live() { return !!(page && page.holder.isConnected); }
+  function drawTable() {
+    var holder = page.holder, range = page.range, all = page.all;
     var visible = all.filter(function (column) { return state.hidden.indexOf(column.key) < 0; });
     var rows = listRows(range, all);
     var pages = Math.max(1, Math.ceil(rows.length / state.size));
@@ -393,8 +474,10 @@
 
     PB.clear(holder);
     if (!rows.length) {
+      var clear = range.rows.length && activeFilters().length ? h('button', { class: 'btn', type: 'button' }, '清空筛选条件') : null;
+      if (clear) clear.addEventListener('click', clearAll);
       holder.appendChild(ui.empty(range.rows.length ? '没有符合条件的地址' : '这段时间还没有已结算的轮次',
-        range.rows.length ? '放宽筛选条件或清空搜索再试试。' : (PB.meta.online ? '可以点右上方的"拉取数据"。' : '')));
+        range.rows.length ? '放宽筛选条件或清空搜索再试试。' : (PB.meta.online ? '可以点右上方的"拉取数据"。' : ''), clear));
       return rows;
     }
     holder.appendChild(ui.table({
@@ -403,36 +486,115 @@
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc';
         else { state.sort = key; state.dir = 'desc'; }
-        state.preset = '';
-        state.page = 1;
-        ctx.redraw();
+        change({ preset: '' });
       },
       onRow: function (row) { PB.go('/address/' + row[0]); },
       rowClass: function (row) { return PB.watch.has(row[0]) ? 'is-watch' : ''; }
     }));
     holder.appendChild(ui.pager(rows.length, state, function (sizeChanged) {
       if (sizeChanged) persist();
-      drawTable(holder, range, ctx);
+      drawTable();
+      writeParams();
     }));
     return rows;
+  }
+
+  // ---------- 生效中的筛选条件: 一个个列出来, 点 × 去掉, 也可以一下全清 ----------
+  function activeFilters() {
+    var list = [], preset = presetOf(state.preset);
+    // 榜单自带的门槛(比如胜率榜至少 30 轮)去掉以后, 就不再是那张榜了
+    function lift(patch, key) { return preset && preset[key] ? Object.assign({ preset: '' }, patch) : patch; }
+    if (state.quick !== 'all') list.push({ text: QUICK_NAMES[state.quick], clear: { quick: 'all' } });
+    if (state.query.trim()) list.push({ text: '搜索 "' + state.query.trim() + '"', clear: { query: '' } });
+    if (state.kind !== 'all') list.push({ text: '类型: ' + calc.STYLE_NAMES[state.kind], clear: { kind: 'all' } });
+    if (state.role !== 'all') list.push({ text: '成交方式: ' + ROLE_NAMES[state.role], clear: { role: 'all' } });
+    if (state.minRounds) list.push({ text: '至少 ' + state.minRounds + ' 轮', clear: lift({ minRounds: 0 }, 'minRounds') });
+    if (state.minVolume) list.push({ text: '成交额 ≥ ' + fmt.int(state.minVolume), clear: lift({ minVolume: 0 }, 'minVolume') });
+    return list;
+  }
+  function clearAll() {
+    var preset = presetOf(state.preset);
+    change(Object.assign({ quick: 'all', query: '', kind: 'all', role: 'all', minRounds: 0, minVolume: 0 },
+      preset && (preset.minRounds || preset.minVolume) ? { preset: '' } : {}));
+    if (live()) page.controls.search.focus();
+  }
+  function drawChips() {
+    var box = PB.clear(page.chips), list = activeFilters();
+    box.classList.toggle('hidden', !list.length);
+    if (!list.length) return;
+    var rows = listRows(page.range, page.all);
+    box.appendChild(h('span', { class: 'filter-count', 'aria-live': 'polite' }, '符合 ', h('b', null, fmt.int(rows.length)), ' / ' + fmt.int(page.range.rows.length) + ' 个地址'));
+    list.forEach(function (item, index) {
+      var chip = h('button', { class: 'filter-chip', type: 'button', title: '去掉这个条件', 'aria-label': '去掉条件: ' + item.text },
+        item.text, h('span', { class: 'x', 'aria-hidden': 'true' }, '×'));
+      chip.addEventListener('click', function () {
+        change(item.clear);
+        // 焦点挪到同一位置上的下一个条件; 一个都不剩了就挪到搜索框
+        var left = live() ? page.chips.querySelectorAll('.filter-chip') : [];
+        var next = left[Math.min(index, left.length - 1)] || (live() ? page.controls.search : null);
+        if (next) next.focus();
+      });
+      box.appendChild(chip);
+    });
+    var all = h('button', { class: 'link', type: 'button' }, '清空全部');
+    all.addEventListener('click', clearAll);
+    box.appendChild(all);
+  }
+  // 工具栏上的控件照现在的条件摆好(条件不是在控件上改的时候用: 点了 ×、清空、点了"谁在赚钱"的一行……)
+  function syncControls() {
+    var controls = page.controls;
+    ui.segSet(controls.preset, state.preset);
+    ui.segSet(controls.quick, state.quick);
+    controls.rounds.value = String(state.minRounds);
+    controls.volume.value = String(state.minVolume);
+    controls.kind.value = state.kind;
+    controls.role.value = state.role;
+    if (document.activeElement !== controls.search) controls.search.value = state.query;
+  }
+  // 改了条件: 回到第一页, 只重画受影响的几块, 地址栏跟着改
+  function change(patch) {
+    Object.assign(state, patch, { page: 1 });
+    if (!live()) return;
+    syncControls();
+    if (whoCard && whoCard.isConnected) whoCard.refresh();
+    drawTable();
+    drawChips();
+    writeParams();
   }
 
   PB.views.board = {
     title: '排行榜',
     usesRange: true,
+    keepsParams: true,
     load: function (ctx) { return PB.data.range(ctx.end, ctx.days); },
-    draw: function (root, range, ctx) {
+    // 查到了昵称、备注名改了、查到了"API"标记: 只有榜单上的名字会变, 只重画榜单
+    repaint: function () {
+      if (!live()) return false;
+      drawTable();
+      drawChips();
+      return true;
+    },
+    draw: function (root, range) {
       PB.currentRange = range;
+      // 网址里的榜单和筛选变了(后退、前进、打开了别人发来的链接): 照网址的来
+      var params = PB.params(), key = paramsKey(params);
+      if (key !== written) { readParams(params); written = key; }
       var all = columns(range);
-      if (!all.some(function (column) { return column.key === state.sort; })) { state.sort = 'pnl'; state.dir = 'desc'; state.preset = 'profit'; state.minRounds = 0; }
-      root.appendChild(h('div', { class: 'stack' }, drawSummary(range, ctx)));
+      if (!all.some(function (column) { return column.key === state.sort && column.value && !column.fixed; })) {
+        Object.assign(state, { sort: 'pnl', dir: 'desc', preset: 'profit', minRounds: 0, minVolume: 0 });
+      }
+      var sum = range.summary();
+      root.appendChild(h('div', { class: 'stack' }, [drawKpis(range, sum)].concat(overviewBox(range, sum))));
 
       var holder = h('div');
       var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址', style: { width: '220px' } });
       search.addEventListener('input', PB.debounce(function () {
+        if (!live() || state.query === search.value) return;
         state.query = search.value;
         state.page = 1;
-        drawTable(holder, range, ctx);
+        drawTable();
+        drawChips();
+        writeParams();
       }, 180));
 
       var columnButton = h('button', { class: 'btn', type: 'button' }, '显示列');
@@ -446,7 +608,7 @@
             state.hidden = state.hidden.filter(function (key) { return key !== column.key; });
             if (!box.checked) state.hidden.push(column.key);
             persist();
-            drawTable(holder, range, ctx);
+            if (live()) drawTable();
           });
           panel.appendChild(h('label', null, box, column.title));
         });
@@ -454,28 +616,33 @@
       var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部地址导出成 CSV' }, '导出 CSV');
       exportButton.addEventListener('click', function () { exportCsv(range, listRows(range, all)); });
 
-      function set(patch) { Object.assign(state, patch, { page: 1 }); ctx.redraw(); }
-      var toolbar = h('div', { class: 'toolbar' },
-        ui.seg(PRESETS.filter(function (preset) { return !preset.multi || range.multi; }).map(function (preset) { return { value: preset.key, label: preset.label, title: preset.tip }; }), state.preset, function (key) {
-          var preset = PRESETS.filter(function (item) { return item.key === key; })[0];
-          set({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minVolume: preset.minVolume });
+      var controls = {
+        search: search,
+        preset: ui.seg(PRESETS.filter(function (preset) { return !preset.multi || range.multi; }).map(function (preset) { return { value: preset.key, label: preset.label, title: preset.tip }; }), state.preset, function (key) {
+          var preset = presetOf(key);
+          change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minVolume: preset.minVolume });
         }, '榜单'),
-        search,
-        ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
-          state.quick, function (value) { set({ quick: value }); }, '快速筛选'),
-        ui.select([0, 5, 10, 30, 50, 100, 200].map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
-          state.minRounds, function (value) { set({ minRounds: +value, preset: '' }); }, '最少轮数'),
-        ui.select([0, 100, 1000, 10000, 100000].map(function (value) { return { value: value, label: value ? '成交额 ≥ ' + fmt.int(value) : '成交额不限' }; }),
-          state.minVolume, function (value) { set({ minVolume: +value, preset: '' }); }, '最低成交额'),
-        ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.map(function (kind) { return { value: kind, label: calc.STYLE_NAMES[kind] }; })),
-          state.kind, function (value) { set({ kind: value }); }, '交易类型'),
-        ui.select([{ value: 'all', label: '成交方式不限' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主' }],
-          state.role, function (value) { set({ role: value }); }, '成交方式'),
-        h('span', { class: 'spacer' }), columnMenu, exportButton);
-
-      var table = h('section', { class: 'card flush board-list', style: { 'margin-top': '14px' } }, toolbar, holder);
-      root.appendChild(table);
-      drawTable(holder, range, ctx);
+        quick: ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
+          state.quick, function (value) { change({ quick: value }); }, '快速筛选'),
+        rounds: ui.select(ROUNDS.map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
+          state.minRounds, function (value) { change({ minRounds: +value, preset: '' }); }, '最少轮数'),
+        volume: ui.select(VOLUMES.map(function (value) { return { value: value, label: value ? '成交额 ≥ ' + fmt.int(value) : '成交额不限' }; }),
+          state.minVolume, function (value) { change({ minVolume: +value, preset: '' }); }, '最低成交额'),
+        kind: ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.map(function (kind) { return { value: kind, label: calc.STYLE_NAMES[kind] }; })),
+          state.kind, function (value) { change({ kind: value }); }, '交易类型'),
+        role: ui.select([{ value: 'all', label: '成交方式不限' }, { value: 'taker', label: '吃单为主' }, { value: 'mixed', label: '两种都有' }, { value: 'maker', label: '挂单为主' }],
+          state.role, function (value) { change({ role: value }); }, '成交方式')
+      };
+      // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
+      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, h('span', { class: 'spacer' }), columnMenu, exportButton);
+      var filters = h('div', { class: 'toolbar filters', role: 'group', 'aria-label': '筛选条件' },
+        controls.quick, controls.rounds, controls.volume, controls.kind, controls.role);
+      var chips = h('div', { class: 'filter-chips hidden' });
+      root.appendChild(h('section', { class: 'card flush board-list', style: { 'margin-top': '14px' } }, toolbar, filters, chips, holder));
+      page = { range: range, all: all, holder: holder, chips: chips, controls: controls };
+      drawTable();
+      drawChips();
+      writeParams();
 
       root.appendChild(h('div', { style: { 'margin-top': '14px' } }, ui.help('这些指标是怎么算的', [
         ['净盈亏', '每一轮: 卖出所得(扣手续费) + 返佣 − 买入花费 + 结算时手里份额的兑付。期间买了又卖的也都算进去。'],

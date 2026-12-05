@@ -125,7 +125,7 @@
       h('div', { class: 'addr-row' },
         PB.meta.snapshot ? null : PB.link('/versus/' + address, { class: 'btn', title: '看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁' }, '查看对手方'),
         PB.link('/rounds/' + address, { class: 'btn', title: '在一天的轮次地图上标出这个地址每一轮的盈亏' }, '在轮次地图上看'),
-        PB.link('/board', { class: 'btn ghost' }, '← 返回排行榜')));
+        PB.backLink('board', { class: 'btn ghost' }, '← 返回排行榜')));
   }
 
   function drawHero(address, range, row) {

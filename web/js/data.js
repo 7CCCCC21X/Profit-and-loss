@@ -1753,6 +1753,41 @@
     take('tp', '止盈', MAYBE, true); take('sl', '止损', MAYBE, true); take('exit', '到点平仓', MAYBE, true);
     return { params: params, problem: problem };
   };
+  // 这组参数一共要比较多少组, 和看板那边数的一样: 能写多个值的参数, 各自值的个数乘起来;
+  // 回看秒数和变动幅度只有勾了追涨或抄底才乘进去(看板那边超过上限就不算, 页面上先说)
+  calc.backtestCombos = function (params) {
+    var total = 1, sides = String(params.side || '').split(',');
+    function count(key) { if (params[key]) total *= String(params[key]).split(',').length; }
+    ['side', 'from', 'to', 'min', 'max', 'tp', 'sl', 'exit'].forEach(count);
+    if (sides.indexOf('momentum') >= 0 || sides.indexOf('reversal') >= 0) { count('lookback'); count('move'); }
+    return total;
+  };
+  // 回测明细里的一笔 -> 回放页的地址: 打开就停在成交的那一秒, 图上标出进场、出场。
+  // 秒数往上取整: 回放里"第 s 秒"看到的是那一刻之前最近的一帧, 往上取整才看得到成交用的那一帧
+  calc.replayPath = function (trade) {
+    var query = ['at=' + (Math.ceil(trade.entryMs / 1000) - trade.round), 'side=' + (trade.side === 'Down' ? 'down' : 'up')];
+    if (trade.entryPrice != null) query.push('px=' + (+trade.entryPrice).toFixed(3));
+    if (trade.exitMs != null) query.push('out=' + (Math.ceil(trade.exitMs / 1000) - trade.round));
+    if (trade.exit && trade.exit !== 'settle') query.push('exit=' + trade.exit);
+    if (trade.exitPrice != null) query.push('opx=' + (+trade.exitPrice).toFixed(3));
+    return '/strategy/' + trade.round + '?' + query.join('&');
+  };
+  // 回放页地址里带着的那一笔(first ~ last 是录到的秒数范围; 认不得的值当没带, 进场的秒数不对就当没有这一笔)
+  calc.replayTrade = function (params, first, last) {
+    function second(text) { return /^-?\d{1,5}$/.test(text || '') && +text >= first && +text <= last ? +text : null; }
+    function price(text) { return /^\d(\.\d{1,4})?$/.test(text || '') && +text <= 1 ? +text : null; }
+    var at = second(params.at);
+    if (at == null) return null;
+    return { at: at, side: params.side === 'down' ? 1 : 0, price: price(params.px), out: second(params.out),
+      exit: ['takeProfit', 'stopLoss', 'timed'].indexOf(params.exit) >= 0 ? params.exit : null, exitPrice: price(params.opx) };
+  };
+  // 回放里的一秒从哪一边看: Up 原样; Down 的卖一 = 1 − Up 的买一、Down 的买一 = 1 − Up 的卖一, 两边的量也对调
+  calc.replayPoint = function (point, side) {
+    if (side !== 1) return point;
+    function flip(value) { return value == null ? null : Math.round((1 - value) * 10000) / 10000; }
+    return { t: point.t, ask: flip(point.bid), bid: flip(point.ask), askSize: point.bidSize, bidSize: point.askSize,
+      askDepth: point.bidDepth, bidDepth: point.askDepth };
+  };
   // 拿 spend USDT 从最便宜的一档开始往上吃卖盘: 能买到多少份、均价多少、吃到哪个价、吃了几档; short = 卖盘不够
   calc.sweep = function (asks, spend) {
     var left = spend, shares = 0, levels = 0, worst = null;

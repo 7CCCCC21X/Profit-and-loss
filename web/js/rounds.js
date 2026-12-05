@@ -175,12 +175,12 @@
         var win = round[D.win], own = mine ? mine.get(start) : null, run = runs.of.get(start) || null;
         if (win === 0) row.up++; else if (win === 1) row.down++; else row.tie++;
         var said = runText(run, start, interval);
-        cell = h('button', { type: 'button', class: 'cell ' + (win === 0 ? 'up' : win === 1 ? 'down' : 'tie'),
+        cell = h('button', { type: 'button', tabindex: '-1', class: 'cell ' + (win === 0 ? 'up' : win === 1 ? 'down' : 'tie'),
           'aria-label': span(start, day.utcOffset, interval) + ' ' + sideName(win) + (said ? ', ' + said : '') },
           own ? h('span', { class: 'mark' + (own.pnl < 0 ? ' neg' : '') }) : null);
         (function (roundRow, ownRecord, runOf, node) {
           PB.hint(node, function () { return roundHint(day, roundRow, ownRecord, runOf); });
-          node.addEventListener('click', function () { onSelect(roundRow[D.start]); });
+          node.addEventListener('click', function () { roam(node); onSelect(roundRow[D.start]); });
           node.addEventListener('dblclick', function () { PB.go('/round/' + roundRow[D.start]); });
         })(round, own, run, cell);
       } else {
@@ -193,6 +193,30 @@
       map.appendChild(cell);
     }
     endRow();
+    // 键盘: 整张地图只占一个 Tab 位(一天两三百个格子不用一个个 Tab 过去), 方向键在格子间走:
+    // 左右是前一轮、后一轮, 上下是前一小时、后一小时, Home / End 到这一天的第一轮、最后一轮; 回车选中
+    var slots = [];
+    for (var at = 0; at < day.slots; at++) {
+      var slot = cells.get(day.first + at * interval);
+      slots.push(slot && slot.tagName === 'BUTTON' ? slot : null);
+    }
+    var buttons = slots.filter(Boolean);
+    function roam(node) { buttons.forEach(function (other) { other.setAttribute('tabindex', other === node ? '0' : '-1'); }); }
+    if (buttons.length) roam(buttons[0]);
+    map.addEventListener('keydown', function (event) {
+      var index = slots.indexOf(document.activeElement), move = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -perHour, ArrowDown: perHour }[event.key];
+      if (index < 0 || (move == null && event.key !== 'Home' && event.key !== 'End')) return;
+      event.preventDefault();      // 方向键归这张图: 不会变成"换日期"、也不滚页面
+      var next = null;
+      if (event.key === 'Home') next = buttons[0];
+      else if (event.key === 'End') next = buttons[buttons.length - 1];
+      else {
+        for (var at = index + move; at >= 0 && at < slots.length; at += move) if (slots[at]) { next = slots[at]; break; }   // 跳过还没结算的
+      }
+      if (!next) return;
+      roam(next);
+      next.focus();
+    });
     function mark(mode) {
       var chosen = calc.markedRuns(runs, mode), on = new Set();
       Array.prototype.slice.call(map.querySelectorAll('.run-len')).forEach(function (node) { node.remove(); });
@@ -207,7 +231,9 @@
     }
     // 下面的轮次表只看某个钟点时, 地图上那一行的钟点加粗
     function pickHour(hour) { labels.forEach(function (item) { item.node.classList.toggle('picked', item.hour === hour); }); }
-    return { node: map, cells: cells, states: states, mark: mark, pickHour: pickHour, tick: function () { waits.forEach(showWait); } };
+    // 外面选中了某一轮(比如点了"最长连涨"那一段): Tab 回到地图时停在那一格
+    function pick(start) { var node = cells.get(start); if (node && node.tagName === 'BUTTON') roam(node); }
+    return { node: map, cells: cells, states: states, mark: mark, pickHour: pickHour, pick: pick, tick: function () { waits.forEach(showWait); } };
   }
 
   // 地图下面的一行: 标出来的是哪几段(点时间选中那一段的第一轮)
@@ -639,6 +665,7 @@
         if (before) before.classList.remove('sel');
         mapState.selected = start;
         map.cells.get(start).classList.add('sel');
+        map.pick(start);
         drawSelected(panel, day, start, mine);
       }
       // 选中一段连续的第一轮, 让它在地图上看得见; 键盘焦点也放过去(提示里写着是连涨/连跌几轮的第几轮)
@@ -664,7 +691,7 @@
         if (calc.markedRuns(runs, mapState.runs).indexOf(run) < 0) setRuns('longest');
         pickRun(run);
       }));
-      if (map.cells.get(mapState.selected)) map.cells.get(mapState.selected).classList.add('sel');
+      if (map.cells.get(mapState.selected)) { map.cells.get(mapState.selected).classList.add('sel'); map.pick(mapState.selected); }
       drawRunNote(note, day, runs, mapState.runs, map.mark(mapState.runs), pickRun);
       // 还在进行、还没开始的格子过一会儿会变: 每 5 秒看一次(这一页换掉了就停)
       if (map.states.now || map.states.later) {
@@ -846,7 +873,10 @@
           h('div', { class: 'sub' }, round ? ['结果: ', ui.side(round[D.win], sideName(round[D.win]) + ' 赢')] : '还没有结算')),
         h('div', { class: 'addr-row' },
           PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮' }, '‹ 上一轮'),
-          PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮' }, '下一轮 ›'), back)));
+          PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮' }, '下一轮 ›'),
+          // 订单簿是录制器录的(策略页): 开着录制才有; 快照里没有
+          PB.meta.snapshot ? null : PB.link('/strategy/' + start, { class: 'btn', title: '看这一轮逐秒的买一卖一和完整订单簿(看板开着录制才有)' }, '回放订单簿'),
+          back)));
 
       var box = h('div', { class: 'stack' });
       root.appendChild(box);
@@ -929,7 +959,7 @@
           search,
           ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
             { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
-            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; ctx.redraw(); }, '筛选地址')),
+            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries); }, '筛选地址')),
         holder));
       drawEntries(holder, entries);
     }

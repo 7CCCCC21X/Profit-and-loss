@@ -290,6 +290,19 @@ button.tag.ask:hover { text-decoration: underline; }
 .toolbar { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; padding: 12px 16px; }
 .toolbar .spacer { flex: 1; }
 .toolbar .bits { display: contents; }          /* 一组会整组重画的东西: 里面的照样是工具栏上的一项项 */
+.toolbar.filters { padding-top: 0; }
+/* 生效中的筛选条件: 一个个小标签, 点 × 去掉 */
+.filter-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 0 16px 12px; font-size: 13px; color: var(--text-2); }
+.filter-chips .filter-count b { color: var(--text); font-variant-numeric: tabular-nums; }
+.filter-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px 0 10px; border: 1px solid var(--border-strong); border-radius: 13px;
+  background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
+.filter-chip:hover { border-color: var(--text-2); }
+.filter-chip .x { color: var(--text-2); font-size: 14px; line-height: 1; }
+/* 一组卡片上面的小标题(比如排行榜的"市场概况", 可以收起) */
+.section-head { display: flex; align-items: baseline; gap: 6px 10px; flex-wrap: wrap; }
+.section-head h2 { font-size: 14px; font-weight: 650; }
+.section-head .sub { color: var(--text-2); font-size: 12px; }
+.section-head .spacer { flex: 1; }
 .table-wrap { overflow-x: auto; }
 table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .tbl th, .tbl td { padding: 7px 10px; text-align: right; white-space: nowrap; border-top: 1px solid var(--border); }
@@ -351,6 +364,12 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .chart .axisline { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
 .chart .crosshair { stroke: var(--axis); stroke-width: 1; }
 .chart .hit { fill: transparent; }
+.chart .hit:focus-visible { outline: none; stroke: var(--accent); stroke-width: 2; }     /* 用键盘走到柱子上 */
+/* 图上标出来的位置(回放里的进场、出场)和现在选中的那一秒 */
+.chart .mark-line { stroke: var(--text); stroke-width: 1.5; pointer-events: none; }
+.chart .mark-line.exit { stroke-dasharray: 5 3; }
+.chart .mark-text { fill: var(--text); font-weight: 600; pointer-events: none; }
+.chart .cursor-line { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 2 2; pointer-events: none; }
 .chart .gridline, .chart .axisline, .chart .bar-mark { pointer-events: none; }   /* 横线画在柱子的感应区上面, 不能挡住鼠标 */
 .chart .label-strong { fill: var(--text); font-weight: 600; }
 .stroke-up { stroke: var(--up); } .fill-up { fill: var(--up); }
@@ -442,6 +461,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0.5); } 70% { box-shadow: 0 0 0 7px rgba(10, 172, 35, 0); } 100% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0); } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } .countdown i, .view, .progress .track i { transition: none; } }
 .fills { display: grid; gap: 0; max-height: 420px; overflow: auto; }
+/* 往下翻着看成交动态时, 上面来了新成交 */
+.fills-new { display: block; width: 100%; margin: 0 0 6px; padding: 5px 10px; border: 1px solid var(--accent); border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface)); color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; }
+label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .fill-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; align-items: center; }
 .fill-row:first-child { border-top: 0; }
 .fill-row .body { min-width: 0; }
@@ -690,6 +713,10 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 .form-grid .input { width: 100%; }
 .checks { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; font-size: 13px; }
 .checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+/* 回测的"执行条件": 收起时标题上写着现在的设置 */
+details.exec { margin-bottom: 12px; }
+details.exec > .form-grid { margin: 10px 0 0; }
+.run-params b { color: var(--text); }
 .loglines {
   margin: 8px 0 0; padding: 10px 12px; background: var(--surface-2); border-radius: 8px; color: var(--text);
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -714,6 +741,8 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
   .hero .figure { font-size: 40px; }
   .brand small { display: none; }
   .meter { grid-template-columns: minmax(60px, 90px) minmax(40px, 1fr) auto; }
+  /* 输入框的字小于 16px 时, iPhone 一点进去就把整页放大(登录页也是这样处理的) */
+  .input, textarea.input, select.input, .inline-edit { font-size: 16px; }
 }
 @media (max-width: 480px) {
   /* 手机上轮次地图的格子窄: 小时和涨跌数那两栏也收窄 */
