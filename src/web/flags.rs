@@ -196,7 +196,8 @@ impl ApiUsers {
     }
 
     /// 页面打开时要的: 状态、查明了多少个、其中是 API 用户的(api)和不是的(human)地址。两样都给, 页面一打开就认得,
-    /// 排行榜"只看 API 用户 / 只看非 API"刷新以后照样筛得出来; 查不到账户的不列(页面上当没查明)
+    /// 排行榜"只看 API 用户 / 只看非 API"刷新以后照样筛得出来; 查不到账户的不列(页面上当没查明)。
+    /// imported: 用户导入的结果, 最近一次是什么时候导入的(秒)、现在有几个地址的标记是导入来的; 没导入过是 null
     pub fn summary(&self) -> Out<Value> {
         let known = self.cache.get_flags::<&str>(None)?;
         let (state, reason) = self.state();
@@ -205,7 +206,8 @@ impl ApiUsers {
             found.sort();
             found
         };
-        Ok(json!({"state": state, "reason": reason, "known": known.len(), "api": list(FLAG_YES), "human": list(FLAG_NO)}))
+        let imported = self.cache.flag_source("import")?.map(|(at, count)| json!({"at": at, "count": count}));
+        Ok(json!({"state": state, "reason": reason, "known": known.len(), "api": list(FLAG_YES), "human": list(FLAG_NO), "imported": imported}))
     }
 
     pub fn start(self: &Arc<Self>) {

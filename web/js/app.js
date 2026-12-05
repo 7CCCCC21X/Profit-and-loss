@@ -388,8 +388,10 @@
         if (!list.length) { PB.toast('页面上出现过的地址都已经有标记了'); return; }
         PB.copy(list.join('\n'));
       });
+      var allButton = h('button', { class: 'btn small', type: 'button', title: '这些天出现过的全部地址(同一个地址只算一次): 看有多少个还没查, 下载下来拿去查' }, '导出全部地址…');
+      allButton.addEventListener('click', function () { close(); PB.openAddressExport(); });
       panel.appendChild(flagText);
-      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton));
+      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton, allButton));
       panel.appendChild(h('h3', null, '导出'));
       var current = PB.span(), snapDays = Math.min(current.days, 14);
       var keepWatch = h('input', { type: 'checkbox' });
@@ -435,7 +437,8 @@
   // "是不是 API 用户"现在查得怎么样了
   function flagStatus() {
     // 看板服务存着的总数和这个页面拿到手的, 哪个多算哪个(页面只取它显示过的地址的标记)
-    var info = PB.flagInfo, known = Math.max(info.known || 0, PB.flags.size), text = '已知 ' + fmt.int(known) + ' 个地址的标记(地址后面带"API"的就是 API 用户)。';
+    var info = PB.flagInfo, known = Math.max(info.known || 0, PB.flags.size), text = '已知 ' + fmt.int(known) + ' 个地址的标记(地址后面带"API"的就是 API 用户)。'
+      + (info.imported && info.imported.at ? '上次导入: ' + fmt.dateTime(info.imported.at, PB.meta.utcOffset || 0) + '。' : '');
     if (!PB.meta.apiCheck) return text + '自动查询没有开(只读模式, 或用了 --no-api-check): 要照引导自己查了再导入。';
     if (info.state === 'ok') return text + '页面上出现的地址会自动去 predict.fun 查, 查得比较慢, 查到的会存下来。';
     if (info.browser === 'running') return text + 'predict.fun 不让看板服务查, 正在改由这个页面直接查。';
@@ -444,9 +447,14 @@
     return text + '自动查询现在用不了' + (info.reason ? ': ' + info.reason : '') + '。过一阵会再试; 这期间可以照引导自己查了再导入。';
   }
   // "API 用户怎么查"的分步引导(设置里、"API 用户: 未知"的标记上、对手方页面都能点开)
-  PB.openFlagGuide = function () {
+  PB.openFlagGuide = function (addresses) {
     if (PB.meta.snapshot) { PB.toast('快照是离线文件, 查不了也存不了标记。请运行 predict web。'); return; }
-    PB.guide.open({ status: flagStatus(), onImport: importFlags });
+    PB.guide.open({ status: flagStatus(), onImport: importFlags, onExport: PB.openAddressExport, addresses: Array.isArray(addresses) ? addresses : null });
+  };
+  // 导出这些天出现过的全部地址(去重), 还没查过的拿去 predict.fun 查
+  PB.openAddressExport = function () {
+    if (PB.meta.snapshot) { PB.toast('快照是离线文件, 导不出全部地址。请运行 predict web。'); return; }
+    PB.guide.exportAll({ onImport: importFlags, onGuide: function (list) { PB.openFlagGuide(list); } });
   };
   function importFlags() {
     var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', spellcheck: 'false' });
@@ -471,7 +479,7 @@
     file.addEventListener('change', function () {
       var picked = file.files && file.files[0];
       if (!picked) return;
-      if (picked.size > 5 * 1024 * 1024) { PB.toast('文件太大了(超过 5 MB)', 'bad'); return; }
+      if (picked.size > 40 * 1024 * 1024) { PB.toast('文件太大了(超过 40 MB)', 'bad'); return; }
       var reader = new FileReader();
       reader.onload = function () { area.value = String(reader.result || ''); review(); };
       reader.onerror = function () { PB.toast('读不了这个文件', 'bad'); };
@@ -480,14 +488,23 @@
     cancel.addEventListener('click', ui.closeModal);
     save.addEventListener('click', function () {
       save.disabled = true;
-      PB.data.importFlags(parsed.results).then(function (count) {
-        ui.closeModal();
-        PB.toast('已导入 ' + count + ' 个地址的标记');
-      }, function (error) { save.disabled = false; PB.toast((error && error.message) || '导入失败', 'bad'); });
+      cancel.disabled = true;
+      // 几万个地址要分几十批存: 按钮上写着存到哪了
+      PB.data.importFlags(parsed.results, function (done, total) {
+        if (total > 1000) save.textContent = '正在导入 ' + fmt.int(done) + ' / ' + fmt.int(total) + '…';
+      }).then(function (count) {
+        if (dialog.isConnected) ui.closeModal();      // 导入期间按 Esc 关了、开了别的弹窗: 不去关别人的
+        PB.toast('已导入 ' + fmt.int(count) + ' 个地址的标记');
+      }, function (error) {
+        save.disabled = false;
+        cancel.disabled = false;
+        save.textContent = '导入';
+        PB.toast(((error && error.message) || '导入失败') + '(前面已经存好的不用重来, 再点一次导入就行)', 'bad');
+      });
     });
     var guideLink = h('button', { class: 'link', type: 'button' }, '还没查? 看分步引导');
     guideLink.addEventListener('click', function () { PB.openFlagGuide(); });
-    ui.modal('导入 API 用户查询结果', h('div', null,
+    var dialog = ui.modal('导入 API 用户查询结果', h('div', null,
       h('p', { class: 'note', style: { 'margin-bottom': '10px' } },
         '"是不是 API 用户"只有 predict.fun 网站自己能查。看板自动查不了的时候, 要在 predict.fun 的页面上查好, 再把结果贴到这里, 或者直接选下载的 CSV 文件。 ', guideLink),
       ui.formRow('粘贴结果: CSV(表头里有"地址"和"API用户"两列), 或每行一个"地址 是/否", 或 JSON', area),

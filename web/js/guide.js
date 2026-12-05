@@ -3,6 +3,7 @@
 // 这个标记只有 predict.fun 网站自己能查。看板会先自动去查; 查不了的时候(部署在云服务器上通常会被 predict.fun 拒绝),
 // 由用户在自己的电脑上、predict.fun 的页面里查, 再把结果导回来。这里负责: 把待查的地址填进查询代码给用户复制、
 // 讲清楚每一步怎么做, 最后接到"导入查询结果"。查询代码本身是 tools/api-check.js(用户能在第 1 步里看到全文)。
+// 还有"导出全部地址": 看板缓存里这几天出现过的地址(去重), 还没查过的下载下来拿去查, 定期查一遍、导回来。
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
@@ -29,12 +30,17 @@
   function key(label) { return h('kbd', null, label); }
   function howLong(count) {
     var minutes = Math.ceil(count * SECONDS_EACH / 60);
-    return minutes <= 1 ? '一分钟左右' : '大约 ' + minutes + ' 分钟';
+    if (minutes <= 1) return '一分钟左右';
+    if (minutes < 60) return '大约 ' + minutes + ' 分钟';
+    return '大约 ' + Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + (minutes % 60) + ' 分钟' : '');
   }
 
-  // options.status: 现在自动查询是什么情况(一句话); options.onImport: 点"导入查询结果"时做什么
+  // options.status: 现在自动查询是什么情况(一句话); options.onImport: 点"导入查询结果"时做什么;
+  // options.addresses: 这次要查的地址("导出全部地址"给的: 还没查过的, 参与轮数多的在前), 不给就用页面上出现过、还不知道标记的;
+  // options.onExport: 点"导出全部地址"时做什么
   function open(options) {
     options = options || {};
+    var given = options.addresses || null;
     var template = null;                        // 查询代码的原文; 取到之前是 null
     var sizeBox = h('span'), countNote = h('p');
     var preview = h('textarea', { class: 'input code', rows: 9, readonly: true, spellcheck: 'false', wrap: 'off', 'aria-label': '查询代码全文' });
@@ -47,22 +53,35 @@
         h('li', null, '同时最多 2 个请求, 每个请求前歇 0.3 秒; 连续 5 个地址查不成就自己停下, 不硬闯。')),
       preview);
 
-    // 页面上出现过、还不知道标记的地址, 最近出现的在前; 这次带上前面的 state.size 个
-    function chosen() { return PB.data.unknownFlags().slice(0, state.size); }
+    // 待查的地址: 导出窗口给的(还没查过的, 参与轮数多的在前; 引导开着时有了标记的去掉),
+    // 或者页面上出现过、还不知道标记的(最近出现的在前); 这次带上前面的 state.size 个
+    function waiting() {
+      if (!given) return PB.data.unknownFlags();
+      return given.filter(function (address) { return !PB.flags.has(address.toLowerCase()); });
+    }
+    function chosen() { return waiting().slice(0, state.size); }
     function refresh() {
-      var total = PB.data.unknownFlags().length, taking = Math.min(total, state.size);
+      var total = waiting().length, taking = Math.min(total, state.size), most = SIZES[SIZES.length - 1];
       PB.clear(sizeBox);
       if (total > SIZES[0]) {
         var sizes = SIZES.filter(function (size, index) { return index === 0 || total > SIZES[index - 1]; });
         sizeBox.appendChild(ui.seg(sizes.map(function (size) {
-          return { value: size, label: size >= total ? '全部 ' + fmt.int(total) + ' 个' : '最近 ' + fmt.int(size) + ' 个' };
+          return { value: size, label: size >= total ? '全部 ' + fmt.int(total) + ' 个' : (given ? '前 ' : '最近 ') + fmt.int(size) + ' 个' };
         }), sizes.indexOf(state.size) >= 0 ? state.size : sizes[sizes.length - 1], function (size) { state.size = +size; refresh(); }, '这次带上多少个地址'));
       }
-      countNote.textContent = !total
-        ? '现在没有待查的地址: 页面上出现过的地址都已经有标记了。代码照样可以复制, 打开查询窗口以后把想查的地址粘贴进去就行。'
-        : '页面上出现过、还不知道标记的地址有 ' + fmt.int(total) + ' 个(排行榜、轮次、对手方这些页面翻到哪, 那里的地址就排进来)。'
-          + '这次带上' + (taking < total ? '最近出现的 ' : '全部 ') + fmt.int(taking) + ' 个, 查完' + howLong(taking) + '。'
-          + (total > SIZES[SIZES.length - 1] ? '一次最多带 ' + fmt.int(SIZES[SIZES.length - 1]) + ' 个: 查完导入以后再来, 剩下的会接着排上。' : '');
+      if (given) {
+        countNote.textContent = !total
+          ? '导出的地址都已经有标记了。代码照样可以复制, 打开查询窗口以后把想查的地址粘贴进去, 或者点"从文件读入"。'
+          : '导出的地址里还没查过的有 ' + fmt.int(total) + ' 个(参与轮数多的在前)。'
+            + '这次带上' + (taking < total ? '前面的 ' : '全部 ') + fmt.int(taking) + ' 个, 查完' + howLong(taking) + '。'
+            + (total > most ? '代码里一次最多带 ' + fmt.int(most) + ' 个; 想一次查更多: 在"导出全部地址"里下载 TXT, 到查询窗口里点"从文件读入"。' : '');
+      } else {
+        countNote.textContent = !total
+          ? '现在没有待查的地址: 页面上出现过的地址都已经有标记了。代码照样可以复制, 打开查询窗口以后把想查的地址粘贴进去就行。'
+          : '页面上出现过、还不知道标记的地址有 ' + fmt.int(total) + ' 个(排行榜、轮次、对手方这些页面翻到哪, 那里的地址就排进来)。'
+            + '这次带上' + (taking < total ? '最近出现的 ' : '全部 ') + fmt.int(taking) + ' 个, 查完' + howLong(taking) + '。'
+            + (total > most ? '一次最多带 ' + fmt.int(most) + ' 个: 查完导入以后再来, 剩下的会接着排上。' : '');
+      }
       if (template !== null) preview.value = PB.data.flagScript(template, chosen()).code;
     }
     function load() {
@@ -101,6 +120,8 @@
       ui.closeModal();
       if (options.onImport) options.onImport();
     });
+    var exportLink = h('button', { class: 'link', type: 'button' }, '打开导出全部地址');
+    exportLink.addEventListener('click', function () { if (options.onExport) options.onExport(); });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', ui.closeModal);
     // 明文 http、又不是在本机打开的看板: 网络上经过的人能把查询代码换掉, 在最上面先说清楚。
@@ -141,7 +162,8 @@
           text('在控制台最下面的输入行里点一下, 粘贴(', key('Ctrl'), key('V'), ', Mac 是 ', key('⌘'), key('V'), '), 按回车。'),
           text('第一次粘贴多半会被浏览器拦住: 它会要你先亲手输入一句话(英文界面是 allow pasting)再回车, 然后重新粘贴一次。'
             + '这是浏览器在提醒大家, 别把来历不明的代码粘到这里 —— 这一段是你自己的看板给的, 全文在第 1 步里。'),
-          text('页面上会弹出"Predict API 用户批量查询"窗口, 地址已经填好。点"开始查询", 等进度条走完; 中途可以点"停止", 再点"开始查询"只会接着查没查到的。')),
+          text('页面上会弹出"Predict API 用户批量查询"窗口, 地址已经填好。点"开始查询", 等进度条走完; 中途可以点"停止", 再点"开始查询"只会接着查没查到的。'),
+          text('要查"导出全部地址"下载的 TXT: 在窗口里点"从文件读入", 选那个文件, 再点"开始查询"。')),
         step('把结果导回看板',
           text('查完以后点窗口里的"复制 CSV"(复制不了就点"下载 CSV"), 回到这个页面点下面的按钮, 把结果粘贴进去, 或者选刚下载的文件。'),
           h('div', { class: 'row' }, importButton),
@@ -151,7 +173,10 @@
           h('p', null, h('b', null, '粘贴以后没有弹出窗口?'), '看一下地址栏是不是 predict.fun, 粘贴的是不是完整的一段(从 /* 开头到 })(); 结尾); 控制台里如果有红字, 多半是只粘了一半。'),
           h('p', null, h('b', null, '结果里一片"错误"?'), 'predict.fun 暂时不让查, 或者在限流。代码连续查不成会自己停下; 过十几分钟再点"开始查询", 已经查到的不会重查。'),
           h('p', null, h('b', null, '"未找到"是什么意思?'), '这个地址没有在 Predict 注册账户。导入以后看板里显示为"查不到账户"。'),
-          h('p', null, h('b', null, '想查名单以外的地址?'), '查询窗口里可以直接粘贴任意地址, 一行一个; 看板这边在地址详情页也能看到每个地址的标记。'),
+          h('p', null, h('b', null, '想查名单以外的地址?'), '查询窗口里可以直接粘贴任意地址, 一行一个, 或者点"从文件读入"; 看板这边在地址详情页也能看到每个地址的标记。'),
+          h('p', null, h('b', null, '想把这些天出现过的地址都查一遍?'), '用"导出全部地址": 同一个地址只算一次, 能只下载还没查过的。'
+            + '量大要查很久(每个地址约 0.6 秒, 1 万个将近 2 小时), 可以分几次: 中途停下, 先下载 CSV 导入, 下次导出就只剩没查的。 ',
+            options.onExport ? exportLink : null),
           h('p', null, h('b', null, '为什么不能全自动?'), 'predict.fun 通常会拦掉服务器机房发来的查询, 你自己浏览器里的则照常放行。所以看板查不了的时候, 只能借你的浏览器查这一下。'))));
     ui.modal('API 用户怎么查', body, [close], true);
     live = { body: body, refresh: refresh };
@@ -159,5 +184,156 @@
     load();
   }
 
-  PB.guide = { open: open };
+  // ---------- 导出全部地址 ----------
+  // 看板缓存里这几天出现过的地址, 同一个地址只算一次, 带着 API 用户标记。还没查过的: 下载成 TXT(查询窗口里"从文件读入")、
+  // 复制, 或者直接生成带着它们的查询代码; 全部的下载成 CSV。定期来导一次, 每次只查新出现的。
+  // options.onImport: 点"导入查询结果"时做什么; options.onGuide(addresses): 用这些地址生成查询代码(打开引导)
+  var RANGES = [7, 30, 60, 120];
+  // TXT / 复制一次带多少个(参与轮数多的在前); 0 是全部
+  var BATCHES = [1000, 5000, 20000];
+  var exportState = { days: 30, batch: 5000 };
+  var FLAG_WORDS = { 1: '是', 0: '否', 2: '查不到账户' };
+
+  function exportAll(options) {
+    options = options || {};
+    var asked = 0, current = null;
+    var rangeSeg = ui.seg(RANGES.map(function (days) {
+      return { value: days, label: days === RANGES[RANGES.length - 1] ? '全部' : '近 ' + days + ' 天', title: days === RANGES[RANGES.length - 1] ? '看板最多往前数 ' + days + ' 天' : null };
+    }), exportState.days, function (value) { exportState.days = +value; load(); }, '算哪几天');
+    var status = h('p', { class: 'note', role: 'status' });
+    var kpis = h('div', { class: 'kpis export-kpis' });
+    var batchBox = h('div', { class: 'row' });
+    var takeNote = h('p', { class: 'note' });
+    var txtButton = h('button', { class: 'btn primary', type: 'button', disabled: true }, '下载还没查的(TXT)');
+    var copyButton = h('button', { class: 'btn', type: 'button', disabled: true }, '复制还没查的');
+    var codeButton = h('button', { class: 'btn', type: 'button', disabled: true, title: '打开"API 用户怎么查"的引导: 复制的查询代码里直接带着这些地址(一次最多 1000 个)' }, '生成查询代码…');
+    var csvButton = h('button', { class: 'btn', type: 'button', disabled: true, title: '每个地址一行: API 用户标记、出现了几天、参与轮数、净盈亏、最近一天' }, '下载全部(CSV)');
+    var importButton = h('button', { class: 'btn', type: 'button' }, '导入查询结果…');
+    var importedNote = h('p', { class: 'note' });
+    var buttons = [txtButton, copyButton, codeButton, csvButton];
+
+    // 这次要拿去查的: 还没查过的里参与轮数最多的前 exportState.batch 个(0 是全部)
+    function taking() {
+      var list = current ? current.unchecked : [];
+      return exportState.batch && exportState.batch < list.length ? list.slice(0, exportState.batch) : list;
+    }
+    function fileName(kind, extension) {
+      return 'predict-' + kind + '-' + current.reply.end + '-' + current.reply.days + 'd.' + extension;
+    }
+    function showImported() {
+      var info = PB.flagInfo.imported;
+      importedNote.textContent = info && info.at
+        ? '上次导入查询结果: ' + fmt.dateTime(info.at, PB.meta.utcOffset || 0) + '; 现在有 ' + fmt.int(info.count) + ' 个地址的标记是导入来的。'
+        : '还没有导入过查询结果。';
+    }
+    // 这次查多少个: 下拉框(还没查的很多时档位有 4 个, 一排按钮在手机上放不下); 只列比还没查的少的档位, 再加"全部"
+    function showBatch() {
+      var waiting = current.unchecked.length;
+      PB.clear(batchBox);
+      var sizes = BATCHES.filter(function (size) { return size < waiting; });
+      if (sizes.length) {
+        var picked = exportState.batch && exportState.batch < waiting ? exportState.batch : 0;
+        batchBox.appendChild(h('span', { class: 'note' }, '这次查'));
+        // 换档只改下面的说明和按钮, 下拉框原样留着(焦点不丢)
+        batchBox.appendChild(ui.select(sizes.map(function (size) { return { value: size, label: '前 ' + fmt.int(size) + ' 个' }; })
+          .concat([{ value: 0, label: '全部 ' + fmt.int(waiting) + ' 个' }]), picked, function (value) { exportState.batch = +value; showTake(); }, '这次查多少个'));
+      }
+      showTake();
+    }
+    function showTake() {
+      var waiting = current.unchecked.length, list = taking();
+      takeNote.textContent = !waiting ? '这些地址都查过了, 不用再查。等有新的地址出现再来导出。'
+        : '这次带上参与轮数最多的 ' + fmt.int(list.length) + ' 个, 查完' + howLong(list.length) + '。'
+          + (list.length < waiting ? '查完导入以后再来导出, 剩下的接着排上。' : '');
+      [txtButton, copyButton, codeButton].forEach(function (button) { button.disabled = !waiting; });
+      txtButton.textContent = waiting ? '下载还没查的 ' + fmt.int(list.length) + ' 个(TXT)' : '下载还没查的(TXT)';
+    }
+    function show() {
+      var reply = current.reply, rows = current.rows, waiting = current.unchecked.length, counts = { 1: 0, 0: 0, 2: 0 };
+      rows.forEach(function (row) { if (row.flag != null) counts[row.flag] = (counts[row.flag] || 0) + 1; });
+      var share = function (count) { return rows.length ? fmt.pct(count / rows.length) : ''; };
+      var failed = (reply.failed || []).length;
+      status.textContent = '到 ' + reply.end + ' 为止的 ' + reply.days + ' 天里, 有数据的 ' + reply.counted + ' 天都算进来了'
+        + (failed ? '(另有 ' + failed + ' 天的数据读不出来, 没算进来, 详情见看板的运行窗口)' : '') + '。';
+      PB.clear(kpis);
+      kpis.appendChild(ui.kpi('去重后的地址', fmt.int(rows.length), '同一个地址只算一次'));
+      kpis.appendChild(ui.kpi('API 用户', fmt.int(counts[1]), share(counts[1])));
+      kpis.appendChild(ui.kpi('不是 API 用户', fmt.int(counts[0]), share(counts[0])));
+      kpis.appendChild(ui.kpi('平台上查不到', fmt.int(counts[2]), '没有 Predict 账户'));
+      kpis.appendChild(ui.kpi('还没查', fmt.int(waiting), waiting ? '全查完' + howLong(waiting) : '都查过了'));
+      csvButton.disabled = !rows.length;
+      showBatch();
+    }
+    function load() {
+      var mine = ++asked;
+      current = null;
+      buttons.forEach(function (button) { button.disabled = true; });
+      PB.clear(kpis);
+      PB.clear(batchBox);
+      takeNote.textContent = '';
+      status.textContent = '正在数这 ' + exportState.days + ' 天出现过的地址…(天数多的话要等几秒到几十秒)';
+      PB.source.allAddresses(null, exportState.days).then(function (reply) {
+        if (mine !== asked || !body.isConnected) return;
+        var parts = PB.data.addressExport(reply);
+        current = { reply: reply, rows: parts.rows, unchecked: parts.unchecked };
+        show();
+      }, function (error) {
+        if (mine !== asked) return;
+        status.textContent = '没能数出来: ' + ((error && error.message) || '请求失败');
+      });
+    }
+    txtButton.addEventListener('click', function () {
+      var list = taking();
+      if (list.length && PB.download(fileName('unchecked', 'txt'), list.join('\n') + '\n', 'text/plain;charset=utf-8')) {
+        PB.toast('已经交给浏览器保存: ' + fmt.int(list.length) + ' 个地址, 一行一个');
+      }
+    });
+    copyButton.addEventListener('click', function () { var list = taking(); if (list.length) PB.copy(list.join('\n')); });
+    codeButton.addEventListener('click', function () {
+      if (!current || !options.onGuide) return;
+      var list = current.unchecked.slice();
+      ui.closeModal();
+      options.onGuide(list);
+    });
+    csvButton.addEventListener('click', function () {
+      if (!current) return;
+      var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
+      PB.csv(fileName('addresses', 'csv'), ['地址', '名称', 'API用户标记', '出现天数', '参与轮数', '净盈亏', '最近一天'], current.rows.map(function (row) {
+        return [row.address, PB.nameOf(row.address), row.flag == null ? '未查' : FLAG_WORDS[row.flag] || '', row.days, row.rounds, usd(row.pnl), row.last];
+      }));
+    });
+    importButton.addEventListener('click', function () {
+      ui.closeModal();
+      if (options.onImport) options.onImport();
+    });
+    var close = h('button', { class: 'btn', type: 'button' }, '关闭');
+    close.addEventListener('click', ui.closeModal);
+
+    var body = h('div', { class: 'guide export' },
+      h('p', { class: 'lead' }, '看板缓存里这些天出现过的地址, 同一个地址只算一次, 带着"是不是 API 用户"的标记。'
+        + '还没查过的可以导出来, 到 predict.fun 上查好再导回来; 隔一阵来一次, 每次只查新出现的。'),
+      h('div', { class: 'row export-range' }, h('span', { class: 'note' }, '算哪几天'), rangeSeg),
+      status,
+      kpis,
+      h('h3', null, '还没查过的'),
+      batchBox,
+      takeNote,
+      h('div', { class: 'row' }, txtButton, copyButton, options.onGuide ? codeButton : null),
+      h('h3', null, '全部地址'),
+      h('div', { class: 'row' }, csvButton, h('span', { class: 'note' }, '每个地址一行: 标记、出现了几天、参与轮数、净盈亏、最近一天')),
+      h('h3', null, '定期更新 API 标记'),
+      h('ol', { class: 'export-steps' },
+        h('li', null, '点"下载还没查的(TXT)"(或者"复制还没查的")。'),
+        h('li', null, '照"API 用户怎么查"的引导, 在 predict.fun 上打开查询窗口, 点"从文件读入"选这个文件(复制的就直接粘贴), 再点"开始查询"。'
+          + '少于 1000 个的话, 点"生成查询代码…"更省事: 代码里直接带着这些地址。'),
+        h('li', null, '查完点窗口里的"下载 CSV", 回到看板点下面的"导入查询结果…"选这个文件。'),
+        h('li', null, '下次再来导出, 就只剩还没查过的(新出现的地址)。量大可以分几次: 中途停下, 先下载 CSV 导入。')),
+      importedNote,
+      h('div', { class: 'row' }, importButton));
+    ui.modal('导出全部地址(去重)', body, [close], true);
+    showImported();
+    load();
+  }
+
+  PB.guide = { open: open, exportAll: exportAll };
 })();

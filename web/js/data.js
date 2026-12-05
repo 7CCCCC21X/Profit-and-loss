@@ -50,6 +50,8 @@
       round: function (start) { return request('/api/round?start=' + start); },
       // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天, 从早到晚; 看板还没算完的日子带着 pending
       totals: function (end, days) { return request('/api/totals?end=' + end + '&days=' + days); },
+      // 到 end(不给就是今天)为止 days 天里出现过的全部地址, 同一个地址只算一次, 带着 API 用户标记(导出、拿去查用)
+      allAddresses: function (end, days) { return request('/api/addresses?days=' + days + (end ? '&end=' + end : '')); },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
       lookupNames: function (list) { return post('/api/names', { addresses: list }).then(function (data) { return data.names; }); },
       // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
@@ -543,6 +545,8 @@
     PB.flagInfo.state = summary.state || 'off';
     PB.flagInfo.reason = summary.reason || '';
     PB.flagInfo.known = summary.known || 0;
+    // 用户导入的结果: { at: 最近一次导入的时间(秒), count: 现在有几个地址的标记是导入来的 }; 没导入过(或旧版看板)是 null
+    PB.flagInfo.imported = summary.imported || null;
     (summary.api || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 1); });
     // 看板查明不是 API 用户的(旧版看板不给这一项): 排行榜"只看非 API"刷新以后也筛得出来
     (summary.human || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 0); });
@@ -717,7 +721,7 @@
       if (['是', 'yes', 'y', 'true', '1', 'api'].indexOf(word) >= 0) return true;
       if (['否', '不是', 'no', 'n', 'false', '0'].indexOf(word) >= 0) return false;
       if (['未找到', '查不到', 'null', 'none'].indexOf(word) >= 0) return null;
-      if (['错误', '已停止', '未知', '等待查询', '查询中', 'error', 'unknown'].indexOf(word) >= 0) return NO_ANSWER;
+      if (['错误', '已停止', '未知', '等待查询', '查询中', '未查', 'error', 'unknown'].indexOf(word) >= 0) return NO_ANSWER;
       return undefined;
     }
     function put(address, value) {
@@ -790,22 +794,47 @@
     if (host === 'localhost' || /\.localhost$/.test(host) || host === '::1') return false;
     return !/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
   };
-  data.importFlags = function (results) {
-    var keys = Object.keys(results), chunks = [];
+  // 一批一批(每批 1000 个)存进看板; onProgress(存好了几个, 一共几个): 几万个地址要存一会儿, 给页面报进度。
+  // 存完再向看板要一次概况: 已知多少个、上次导入是什么时候(要不到也不要紧, 结果已经存好了)
+  data.importFlags = function (results, onProgress) {
+    var keys = Object.keys(results), chunks = [], saved = 0;
     for (var i = 0; i < keys.length; i += 1000) chunks.push(keys.slice(i, i + 1000));
     return chunks.reduce(function (chain, chunk) {
       return chain.then(function () {
         var part = {};
         chunk.forEach(function (key) { part[key] = results[key]; });
-        return PB.source.saveFlags(part, 'import');
+        return PB.source.saveFlags(part, 'import').then(function () {
+          saved += chunk.length;
+          if (onProgress) onProgress(saved, keys.length);
+        });
       });
     }, Promise.resolve()).then(function () {
       var found = {};
       keys.forEach(function (key) { found[key] = results[key] === true ? 1 : results[key] === false ? 0 : 2; });
       setFlags(found);
       PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);
-      return keys.length;
+      return PB.source.flags().then(function (summary) {
+        data.loadFlags(summary);
+        PB.flagInfo.known = Math.max(PB.flagInfo.known, PB.flags.size);
+      }, function () {}).then(function () { return keys.length; });
     });
+  };
+
+  // 导出全部地址(/api/addresses 的回答)拆成页面要用的几样:
+  // unchecked: 还没查过的地址(参与轮数多的在前, 看板已经排好), rows: 每个地址一个对象, 下载 CSV 用。
+  // 页面上后来才知道标记的(自动查到的、刚导入的)也算查过了: 以看板这边和页面手里的, 哪个知道算哪个
+  data.addressExport = function (reply) {
+    var fields = (reply && reply.fields) || [], at = {};
+    fields.forEach(function (name, index) { at[name] = index; });
+    var rows = [], unchecked = [];
+    ((reply && reply.rows) || []).forEach(function (line) {
+      var address = String(line[at.address] || ''), key = address.toLowerCase();
+      if (!PB.isAddress(address)) return;
+      var flag = line[at.flag] == null && PB.flags.has(key) ? PB.flags.get(key) : line[at.flag];
+      rows.push({ address: address, flag: flag == null ? null : flag, days: line[at.days], rounds: line[at.rounds], pnl: line[at.pnl], last: line[at.last] });
+      if (flag == null) unchecked.push(address);
+    });
+    return { rows: rows, unchecked: unchecked };
   };
 
   // ---------- 昵称 ----------

@@ -723,6 +723,24 @@ details.help dd { margin: 0; }
 .guide details.help ul { margin: 6px 0 0; padding-left: 18px; }
 .guide details.help li { margin: 2px 0; }
 textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; margin-top: 8px; }
+/* 导出全部地址(去重): 和引导一个样式, 段落标题小一号, 一排按钮放不下就换行 */
+.guide.export h3 { font-size: 14px; font-weight: 650; margin: 16px 0 4px; }
+.guide.export .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.guide.export .row > .note { margin-top: 0; }
+.guide.export .row:empty { display: none; }
+.export-kpis { margin: 8px 0 2px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.export-kpis .kpi { padding: 10px 12px; }
+.export-kpis .kpi .value { font-size: 20px; }
+.export-kpis .kpi .note { white-space: normal; } /* "全查完大约 3 小时 38 分钟"在手机上也要看全 */
+.export-steps { margin: 4px 0 6px; padding-left: 20px; color: var(--text-2); font-size: 13px; }
+/* 手机上: 去重后的总数占一整行, 下面四个两两一排(不剩一个孤零零的) */
+@media (max-width: 560px) {
+  .export-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .export-kpis .kpi:first-child { grid-column: 1 / -1; }
+  .export-kpis .kpi { padding: 8px 10px; }
+  .export-kpis .kpi .value { font-size: 18px; }
+}
+.export-steps li { margin: 3px 0; }
 .faq p { margin-top: 8px; }
 .faq b { color: var(--text); font-weight: 600; margin-right: 6px; }
 .inline-edit { border: 1px solid transparent; background: none; border-radius: 6px; padding: 2px 6px; width: 100%; min-width: 96px; text-overflow: ellipsis; }

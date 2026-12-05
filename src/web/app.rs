@@ -9,11 +9,12 @@ use jiff::civil::Date;
 use serde_json::{json, Value};
 
 use crate::dec::Dec;
+use crate::py::{dumps, Json};
 use crate::{clock, rank};
 
 use super::assets::Assets;
-use super::engine::{DayTotals, Engine};
-use super::flags::{ApiUsers, Poster, UreqPoster, GRAPHQL_URL};
+use super::engine::{DayTotals, Engine, Seen};
+use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
@@ -67,6 +68,8 @@ pub struct App {
     pub flags: Arc<ApiUsers>,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: Mutex<Option<(Instant, Arc<Value>)>>,
+    /// 导出全部地址一次只算一份(见 address_list)
+    address_lock: Mutex<()>,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -106,6 +109,7 @@ impl App {
             versus,
             flags,
             status_cache: Mutex::new(None),
+            address_lock: Mutex::new(()),
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }
@@ -249,6 +253,53 @@ impl App {
         }
         days.reverse();
         Ok(json!({"end": end.to_string(), "days": days, "pending": pending, "hourFields": HOUR_FIELDS}))
+    }
+
+    /// 到 `end` 为止 `count` 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记(导出、拿去 predict.fun 查用)。
+    ///
+    /// 回答是写好的 JSON 文本(几十天的地址能有十几万个: 不先搭一棵 serde_json 的树, 直接写):
+    /// `{"end", "days", "counted"(算进来了几天), "failed": [{"date", "error"}], "total", "api", "human", "none", "unknown", "fields", "rows"}`。
+    /// rows 一个地址一行(各列见 fields), 参与轮数多的在前(一样多的, 最近出现的在前, 再按地址);
+    /// 标记: 1 是 API 用户、0 不是、2 平台上查不到这个账户、null 还没查过。
+    /// 一次只算一份: 同时来的几个请求排着队(要把好几十天的汇总都展开, 一起算只会更慢、更占内存)。
+    pub fn address_list(&self, end: Date, count: usize) -> Out<Vec<u8>> {
+        use std::fmt::Write as _;
+        let _one_at_a_time = locked(&self.address_lock);
+        let days: Vec<Date> = (0..count as i64).filter_map(|back| clock::shift_date(end, -back)).collect();
+        let (seen, failed, counted) = self.engine.seen_addresses(&days);
+        if let Some((day, detail)) = failed.last() {
+            (self.log)(&format!("[注意] 导出地址时有 {} 天的数据读不出来, 比如 {day}: {detail}", failed.len()));
+        }
+        let flags = self.engine.cache.get_flags::<&str>(None)?;
+        let mut rows: Vec<(&String, &Seen, Option<i64>)> = seen.iter().map(|(key, item)| (key, item, flags.get(key).map(|entry| entry.0))).collect();
+        rows.sort_unstable_by(|left, right| {
+            (std::cmp::Reverse(left.1.rounds), std::cmp::Reverse(left.1.last), left.0).cmp(&(std::cmp::Reverse(right.1.rounds), std::cmp::Reverse(right.1.last), right.0))
+        });
+        let tally = |flag: Option<i64>| rows.iter().filter(|row| row.2 == flag).count();
+        let broken: Vec<Value> = failed.iter().map(|(day, _)| json!({"date": day.to_string(), "error": "这一天的数据读不出来, 详情见运行窗口"})).collect();
+        let head = json!({
+            "end": end.to_string(), "days": count, "counted": counted, "failed": broken,
+            "total": rows.len(), "api": tally(Some(FLAG_YES)), "human": tally(Some(FLAG_NO)), "none": tally(Some(FLAG_NONE)), "unknown": tally(None),
+            "fields": ["address", "flag", "days", "rounds", "pnl", "last"],
+        });
+        let mut text = dumps(&head, Json::COMPACT);
+        text.pop(); // 去掉结尾的 "}", 接着写 rows
+        text.reserve(rows.len() * 80);
+        text.push_str(",\"rows\":[");
+        for (index, (_, item, flag)) in rows.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push('[');
+            text.push_str(&dumps(&Value::from(item.spelling.as_str()), Json::COMPACT));
+            let _ = match flag {
+                Some(flag) => write!(text, ",{flag}"),
+                None => write!(text, ",null"),
+            };
+            let _ = write!(text, ",{},{},{},\"{}\"]", item.days, item.rounds, item.pnl, item.last);
+        }
+        text.push_str("]}");
+        Ok(text.into_bytes())
     }
 
     /// 让下一次 `status()` 重新算(排上了新的拉取任务以后; 测试里也用)。

@@ -27,6 +27,10 @@
   const TIMEOUT_MS = 15000;
   // 连续这么多个地址没查成(被拒绝、限流、断网)就自动停下
   const MAX_STRIKES = 5;
+  // 表格里最多列出多少行: 一次查几万个地址时, 全列出来页面会很卡; 结果照样全在 CSV 里
+  const MAX_ROWS = 500;
+  // 从文件读入: 文件最大多少字节
+  const MAX_FILE = 50 * 1024 * 1024;
 
   // ---- 纯函数开始: 这一段不碰页面, 看板的测试会单独拿出来核对 ----
   const ADDR_RE = /^0x[a-fA-F0-9]{40}$/;
@@ -46,6 +50,26 @@
         seen.add(key);
         return true;
       });
+  }
+
+  // 从文件里挑出地址(看板导出的 TXT、CSV 都行): 只认 0x 加 40 位十六进制、前后不再连着字母数字的, 重复的只留第一个
+  function pickAddresses(text) {
+    const seen = new Set();
+    return (String(text || '').match(/\b0x[a-fA-F0-9]{40}\b/g) || []).filter((item) => {
+      const key = item.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  // 查这么多个地址大约要多久: 同时 2 个请求、每个请求前歇 0.3 秒、一个地址问两次, 算下来每个约 0.6 秒
+  function roughly(seconds) {
+    const minutes = Math.ceil(seconds / 60);
+    if (minutes <= 1) return '一分钟左右';
+    if (minutes < 60) return `大约 ${minutes} 分钟`;
+    const hours = Math.floor(minutes / 60);
+    return `大约 ${hours} 小时` + (minutes % 60 ? ` ${minutes % 60} 分钟` : '');
   }
 
   // 结果写成 CSV: 带 BOM, Excel 能直接打开; 看板的"导入查询结果"认的就是这个格式
@@ -105,6 +129,8 @@
     #status { margin: 12px 0 4px; }
     #notice { min-height: 21px; margin: 4px 0; color: #93c5fd; }
     .table { overflow: auto; max-height: 36vh; margin-top: 8px; border: 1px solid #334155; border-radius: 8px; }
+    #more { font-size: 12px; margin: 6px 0 0; }
+    #more:empty { display: none; }
     table { border-collapse: collapse; width: 100%; font-size: 12px; }
     th, td { text-align: left; padding: 10px; border-bottom: 1px solid #334155; vertical-align: top; }
     th { position: sticky; top: 0; background: #1e293b; white-space: nowrap; }
@@ -115,11 +141,13 @@
 
   const ui = {
     close: el('button', { id: 'close', type: 'button', text: '关闭', 'aria-label': '关闭窗口' }),
-    hint: el('p', { id: 'hint', text: '粘贴地址, 一行一个; 也支持空格、逗号或分号分隔, 重复的地址自动去掉。' }),
+    hint: el('p', { id: 'hint', text: '粘贴地址, 一行一个; 也支持空格、逗号或分号分隔, 重复的地址自动去掉。看板导出的地址文件点"从文件读入"。' }),
     input: el('textarea', {
       id: 'input', spellcheck: false, placeholder: '在这里粘贴地址, 一行一个…',
       'aria-label': '需要查询的地址', 'aria-describedby': 'hint'
     }),
+    open: el('button', { id: 'open', type: 'button', text: '从文件读入…' }),
+    file: el('input', { id: 'file', type: 'file', accept: '.txt,.csv,text/plain,text/csv', hidden: true, 'aria-label': '选择地址文件' }),
     start: el('button', { id: 'start', type: 'button', className: 'primary', text: '开始查询' }),
     stop: el('button', { id: 'stop', type: 'button', text: '停止', disabled: true }),
     copy: el('button', { id: 'copy', type: 'button', text: '复制 CSV', disabled: true }),
@@ -127,20 +155,22 @@
     progress: el('progress', { id: 'progress', value: 0, max: 1, 'aria-label': '查询进度' }),
     status: el('div', { id: 'status', role: 'status', text: '等待输入地址' }),
     notice: el('div', { id: 'notice', role: 'status' }),
-    rows: el('tbody', { id: 'rows' })
+    rows: el('tbody', { id: 'rows' }),
+    more: el('p', { id: 'more' })
   };
   const dialog = el('dialog', { 'aria-labelledby': 'title' },
     el('header', null, el('h2', { id: 'title', text: 'Predict API 用户批量查询' }), ui.close),
     ui.hint,
     ui.input,
-    el('div', { className: 'actions' }, ui.start, ui.stop, ui.copy, ui.download),
+    el('div', { className: 'actions' }, ui.open, ui.file, ui.start, ui.stop, ui.copy, ui.download),
     ui.progress,
     ui.status,
     ui.notice,
     el('div', { className: 'table' },
       el('table', null,
         el('thead', null, el('tr', null, ...['地址', '用户名', 'API 用户', '主页', '错误信息'].map((name) => el('th', { text: name })))),
-        ui.rows)));
+        ui.rows)),
+    ui.more);
 
   const host = document.createElement('div');
   document.documentElement.appendChild(host);
@@ -278,9 +308,10 @@
     return row;
   }
 
-  // 更新表格里的一行
+  // 更新表格里的一行(只列出了前 MAX_ROWS 行: 后面的不在表格里, 结果照样记着)
   function render(index) {
     const row = results[index];
+    if (!cells[index]) return;
     cells[index].forEach((cell, column) => {
       cell.textContent = column === 3 ? '' : String(row[COLS[column]] ?? '');
       if (column === 3 && row.主页链接) {
@@ -302,6 +333,7 @@
     batch = new AbortController();
     const signal = batch.signal;
     ui.input.disabled = true;
+    ui.open.disabled = true;
     ui.start.disabled = true;
     ui.copy.disabled = true;
     ui.download.disabled = true;
@@ -314,11 +346,14 @@
     // 上一次已经查到的直接沿用, 不再去问
     results = items.map((address) => answered.get(address.toLowerCase())
       || { 地址: address, 用户名: '', API用户: '等待查询', 主页链接: '', 错误信息: '' });
-    cells = results.map(() => {
+    cells = results.map((row, index) => {
+      if (index >= MAX_ROWS) return null;
       const tds = COLS.map(() => el('td'));
       ui.rows.appendChild(el('tr', null, ...tds));
       return tds;
     });
+    ui.more.textContent = items.length > MAX_ROWS
+      ? `表格里只列出前 ${MAX_ROWS} 个地址; 全部 ${items.length} 个的结果都会写进 CSV(进度看上面的进度条)。` : '';
     results.forEach((row, index) => render(index));
     const todo = items.map((address, index) => index).filter((index) => results[index].API用户 === '等待查询');
     const reused = items.length - todo.length;
@@ -327,11 +362,21 @@
     let done = reused;
     let strikes = 0;
     let gaveUp = false;
+    const began = Date.now();
     const progress = () => {
       ui.progress.value = done;
-      ui.status.textContent = `查询中: ${done} / ${items.length}` + (reused ? `(其中 ${reused} 个之前已经查到)` : '');
+      // 还要多久: 查过 10 个以后按实际的快慢估, 之前按每个约 0.6 秒估
+      const finished = done - reused;
+      const each = finished >= 10 ? (Date.now() - began) / 1000 / finished : 0.6;
+      const left = items.length - done;
+      ui.status.textContent = `查询中: ${done} / ${items.length}` + (reused ? `(其中 ${reused} 个之前已经查到)` : '')
+        + (left > 20 ? `; 还要${roughly(left * each)}` : '');
     };
     progress();
+    if (todo.length > 2000) {
+      ui.notice.textContent = `这次要查 ${todo.length} 个, ${roughly(todo.length * 0.6)}: 窗口要一直开着。`
+        + '可以随时点"停止", 先下载 CSV 导入看板, 再点"开始查询"接着查(查到的不会重查)。';
+    }
 
     async function worker() {
       while (!signal.aborted && next < todo.length) {
@@ -379,6 +424,7 @@
             ? '有没查成的: 再点一次"开始查询"只会补查它们。查到的可以先点"复制 CSV"导入看板。'
             : '查完了: 点"复制 CSV", 回到看板, 在"导入查询结果"里粘贴。';
         ui.input.disabled = false;
+        ui.open.disabled = false;
         ui.start.disabled = false;
         ui.copy.disabled = false;
         ui.download.disabled = false;
@@ -412,6 +458,32 @@
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     ui.notice.textContent = '已经开始下载 CSV: 到看板的"导入查询结果"里选这个文件。';
+  };
+
+  // 从文件读入(看板"导出全部地址"下载的 TXT, 或者别的列着地址的 TXT、CSV): 只挑出地址, 填进上面的框
+  ui.open.onclick = () => ui.file.click();
+  ui.file.onchange = () => {
+    const picked = ui.file.files && ui.file.files[0];
+    ui.file.value = '';
+    if (!picked || batch) return;
+    if (picked.size > MAX_FILE) {
+      ui.notice.textContent = `文件太大了(超过 ${MAX_FILE / 1024 / 1024} MB)。`;
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const found = pickAddresses(reader.result);
+      if (!found.length) {
+        ui.notice.textContent = `"${picked.name}" 里没有找到地址(要 0x 开头、后面 40 位十六进制)。`;
+        return;
+      }
+      ui.input.value = found.join('\n');
+      ui.notice.textContent = '';
+      ui.status.textContent = `从 "${picked.name}" 读入 ${found.length} 个地址, 查完${roughly(found.length * 0.6)}。点"开始查询"`;
+      ui.start.focus();
+    };
+    reader.onerror = () => { ui.notice.textContent = '读不了这个文件。'; };
+    reader.readAsText(picked);
   };
 
   if (PRESET.length) {

@@ -149,7 +149,7 @@ fn page_lookups_are_queued_answered_and_remembered() {
     assert_eq!(answer, json!({"flags": found, "pending": 0, "state": "ok", "reason": ""}));
     assert_eq!(graph.calls().len(), 6); // 两个账户各问两步, 查不到账户的两个各一步
     assert_eq!(known(&bench).values().map(|entry| entry.1.clone()).collect::<BTreeSet<_>>(), BTreeSet::from(["auto".to_string()]));
-    assert_eq!(flags.summary().unwrap(), json!({"state": "ok", "reason": "", "known": 4, "api": [ME], "human": [ME2]}));
+    assert_eq!(flags.summary().unwrap(), json!({"state": "ok", "reason": "", "known": 4, "api": [ME], "human": [ME2], "imported": null}));
 
     // 查到的结果隔很久才重新查: "不是"和"查不到"三天, "是"三十天; 重新查到之前先用旧的
     // 线程刚存完结果、地址还没放下的那一下, lookup 只把它算进 pending、不再排队; 所以等线程都闲下来再拨钟
@@ -315,6 +315,9 @@ fn results_from_the_browser_or_an_import_are_checked_and_stored() {
     assert_eq!(flags.store(&json!({ME: false}), "browser"), Ok(1)); // 后来的结果盖掉先前的
     let (flag, source, _) = known_of(&bench, ME);
     assert_eq!((flag, source.as_str()), (FLAG_NO, "browser"));
+    // 导入的结果: 最近一次是什么时候、还剩几个(被后来查到的盖掉的不算)
+    assert_eq!(bench.cache.flag_source("import").unwrap(), Some((bench.clock.get() as i64, 2)));
+    assert_eq!(bench.cache.flag_source("auto").unwrap(), None);
 
     let too_many: serde_json::Map<String, Value> = (0..=MAX_FLAG_ITEMS).map(|index| (format!("0x{index:040x}"), json!(true))).collect();
     let bad = [
@@ -351,7 +354,8 @@ fn switched_off_means_cache_and_imports_only() {
     assert_eq!(workers(&flags), 0);
     assert_eq!(flags.resolve_now(ME2), None);
     assert!(graph.calls().is_empty());
-    assert_eq!(flags.summary().unwrap(), json!({"state": "off", "reason": flags.state().1, "known": 1, "api": [ME], "human": []}));
+    let imported = json!({"at": bench.clock.get() as i64, "count": 1}); // 导入过: 什么时候、有几个
+    assert_eq!(flags.summary().unwrap(), json!({"state": "off", "reason": flags.state().1, "known": 1, "api": [ME], "human": [], "imported": imported}));
 }
 
 #[test]

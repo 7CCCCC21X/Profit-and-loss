@@ -137,7 +137,7 @@ fn api_user_lookups() {
     let answer = board.post_json("/api/flags", &json!({"addresses": [ME, ME2, OTHER]}));
     let flags = json!({ME.to_lowercase(): FLAG_YES, ME2.to_lowercase(): FLAG_NO, OTHER.to_lowercase(): FLAG_NONE});
     assert_eq!(answer, json!({"flags": flags, "pending": 0, "state": "ok", "reason": ""}));
-    assert_eq!(board.get_json("/api/flags"), json!({"state": "ok", "reason": "", "known": 3, "api": [ME.to_lowercase()], "human": [ME2.to_lowercase()]}));
+    assert_eq!(board.get_json("/api/flags"), json!({"state": "ok", "reason": "", "known": 3, "api": [ME.to_lowercase()], "human": [ME2.to_lowercase()], "imported": null}));
 
     // 网站开始拒绝看板服务: 页面会被告知, 改由浏览器自己去问, 问到的结果交回来存着
     board.graph.push(reply(403, &[("content-type", "text/html")], b"<html>blocked</html>"));

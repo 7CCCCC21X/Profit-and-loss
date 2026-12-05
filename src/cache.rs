@@ -760,6 +760,15 @@ impl Cache {
         batch.commit().map_err(db_error)
     }
 
+    /// 某个来源(比如 "import": 用户导入的)存下的标记: (最近一次存的时间, 现在还是这个来源的有几个); 一个都没有返回 None。
+    pub fn flag_source(&self, source: &str) -> Res<Option<(i64, i64)>> {
+        self.db()
+            .query_row("SELECT MAX(fetched_at), COUNT(*) FROM api_users WHERE source = ?", params![source], |row| {
+                Ok(row.get::<_, Option<i64>>(0)?.map(|latest| (latest, row.get::<_, i64>(1).unwrap_or(0))))
+            })
+            .map_err(db_error)
+    }
+
     // -- 退出登录时作废的登录凭证(网页看板用) --------------------------------- //
     /// 还没到期的那些: (凭证的摘要, 到期时间)。已经到期的顺手删掉 —— 到期了的凭证本来就不能用, 不必再记着。
     pub fn signed_out(&self, now: i64) -> Res<Vec<(String, i64)>> {

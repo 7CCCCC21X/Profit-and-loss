@@ -235,6 +235,20 @@ impl<'de> Deserialize<'de> for SlimRow {
     }
 }
 
+/// 几天里出现过的一个地址(见 [`Engine::seen_addresses`])。
+pub struct Seen {
+    /// 头一回见到时的写法(大小写照原样; 拿去 predict.fun 查时用)
+    pub spelling: String,
+    /// 出现了几天
+    pub days: u32,
+    /// 参与轮数合计
+    pub rounds: i64,
+    /// 净盈亏合计(百万分之一 USDT)
+    pub pnl: i64,
+    /// 最近出现的那一天
+    pub last: Date,
+}
+
 /// 一天的汇总(render_day 写出来的那份 JSON)里只读排行榜那一部分。
 #[derive(Deserialize)]
 struct SlimDay {
@@ -826,6 +840,46 @@ impl Engine {
         let raw = gunzip(&payload).map_err(Fail::internal)?;
         let slim: SlimDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         Ok(slim.rows)
+    }
+
+    /// 这几天出现过的地址, 同一个地址只算一次: 小写地址 -> [`Seen`]。一轮都没结算的日子跳过;
+    /// 某一天读不出来不连累别的日子, 记在第二项里(日期, 原因)。第三项是算进来了几天。
+    pub fn seen_addresses(&self, days: &[Date]) -> (HashMap<String, Seen>, Vec<(Date, String)>, usize) {
+        let mut seen: HashMap<String, Seen> = HashMap::new();
+        let (mut failed, mut counted) = (Vec::new(), 0);
+        for &day in days {
+            let rows = match self.day_info(day) {
+                Ok(info) if info.settled == 0 => continue,
+                Ok(_) => self.day_slim_rows(day),
+                Err(fail) => Err(fail),
+            };
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(fail) => {
+                    failed.push((day, fail.to_string()));
+                    continue;
+                }
+            };
+            counted += 1;
+            for row in rows {
+                let Some(address) = row.address else {
+                    continue;
+                };
+                let key = address.to_lowercase();
+                match seen.get_mut(&key) {
+                    Some(item) => {
+                        item.days += 1;
+                        item.rounds += row.rounds;
+                        item.pnl += row.pnl;
+                        item.last = item.last.max(day);
+                    }
+                    None => {
+                        seen.insert(key, Seen { spelling: address, days: 1, rounds: row.rounds, pnl: row.pnl, last: day });
+                    }
+                }
+            }
+        }
+        (seen, failed, counted)
     }
 
     // -- 地址明细 ----------------------------------------------------------- //

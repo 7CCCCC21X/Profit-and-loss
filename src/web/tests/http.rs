@@ -561,7 +561,11 @@ fn login_page_stands_in_front_of_the_board() {
         &[("Cookie", "predict_session=v1.4000000000.0000000000000000000000000000000000000000000000000000000000000000")],
         &[("Cookie", "other=1; theme=dark")],
     ];
-    for path in ["/api/meta", "/api/status", "/js/util.js", "/app.css", "/tools/api-check.js", "/api/watchlist", "/login.html", "/nope", "/api/snapshot", "/api/totals?end=2026-12-03&days=3"] {
+    let guarded = [
+        "/api/meta", "/api/status", "/js/util.js", "/app.css", "/tools/api-check.js", "/api/watchlist", "/login.html", "/nope", "/api/snapshot",
+        "/api/totals?end=2026-12-03&days=3", "/api/addresses?days=3",
+    ];
+    for path in guarded {
         for headers in stale {
             let reply = door.ask("GET", path).host("board.example").headers(headers).send();
             assert_eq!(reply.status, 401, "{path} {headers:?}");
@@ -1254,11 +1258,12 @@ fn api_user_flags_can_be_imported_and_read_back() {
     let board = Board::offline("http-flags");
     let origin = format!("http://127.0.0.1:{}", board.port);
     let before = board.get_json("/api/flags");
-    assert_eq!(pick(&before, &["state", "known", "api", "human"]), json!(["off", 0, [], []]));
+    assert_eq!(pick(&before, &["state", "known", "api", "human", "imported"]), json!(["off", 0, [], [], null]));
     let imported = json!({"results": {ME: true, ME2: false, STRANGER: null}, "source": "import"});
     assert_eq!(board.post("/api/flags", &imported).header("Origin", &origin).expect(200), json!({"saved": 3}));
     let summary = board.get_json("/api/flags");
     assert_eq!(pick(&summary, &["state", "known", "api", "human"]), json!(["off", 3, [ME.to_lowercase()], [ME2.to_lowercase()]])); // 查不到账户的不列
+    assert_eq!(summary["imported"], json!({"at": board.bench.clock.get() as i64, "count": 3})); // 什么时候导入的、有几个
     let answer = board.post_json("/api/flags", &json!({"addresses": [ME, ME2, STRANGER, OTHER]}));
     assert_eq!(answer["flags"], json!({ME.to_lowercase(): FLAG_YES, ME2.to_lowercase(): FLAG_NO, STRANGER.to_lowercase(): FLAG_NONE}));
     assert_eq!(pick(&answer, &["pending", "state"]), json!([0, "off"])); // 没联网: 不知道的就是不知道, 不去查

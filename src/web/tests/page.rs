@@ -301,12 +301,18 @@ fn what_the_query_script_exports_can_be_imported() {
         row("不是地址", "", "格式错误", "应当是 0x 开头、共 42 位的地址"),
     ]);
     let pasted = format!("{ME}\n{ME2}, {ME}；{OTHER}|x  \n\n{}", ME2.to_uppercase());
-    let body = "const parts = new Function(input.pure + '; return { splitAddresses, toCsv, COLS, ADDR_RE, ANSWERS };')();\
+    // 从文件读入: 看板导出的 TXT / CSV, 或者别的列着地址的文件。只挑地址: 连着别的字母数字的(交易哈希、写错的)不算
+    let hash = format!("0x{}", "ab".repeat(32));
+    let file = format!("\u{feff}地址,API用户标记\r\n\"{ME}\",未查\r\n{}\t{ME}\r\n{hash}\r\n{OTHER}x,是\r\nx{OTHER2}\r\n({STRANGER})", recased(ME2));
+    let body = "const parts = new Function(input.pure + '; return { splitAddresses, pickAddresses, roughly, toCsv, COLS, ADDR_RE, ANSWERS };')();\
                 const csv = parts.toCsv(input.rows);\
                 output({ lines: csv.split('\\r\\n').length, bom: csv.charCodeAt(0) === 0xFEFF, formula: csv.includes(input.quoted),\
                          parsed: PB.data.parseFlags(csv), split: parts.splitAddresses(input.pasted), blank: parts.splitAddresses(' \\n '),\
+                         picked: parts.pickAddresses(input.file), none: [parts.pickAddresses(''), parts.pickAddresses(null)],\
+                         times: [30, 60, 61, 3540, 3600, 3660, 7200].map(parts.roughly),\
                          columns: parts.COLS, answers: parts.ANSWERS, strict: [input.rows[0]['地址'], '0x12', ' ' + input.rows[0]['地址']].map((text) => parts.ADDR_RE.test(text)) });";
-    let Some(found) = run_node(&page(body), &json!({"pure": &script[from..to], "rows": rows, "pasted": pasted, "quoted": "\"'=HYPERLINK(\"\"https://example.invalid\"\")\""})) else {
+    let input = json!({"pure": &script[from..to], "rows": rows, "pasted": pasted, "file": file, "quoted": "\"'=HYPERLINK(\"\"https://example.invalid\"\")\""});
+    let Some(found) = run_node(&page(body), &input) else {
         return;
     };
     // 一行一个地址(用户名里的换行不会把一行拆成两行), 外加表头
@@ -315,6 +321,9 @@ fn what_the_query_script_exports_can_be_imported() {
     assert_eq!(found["parsed"], json!({"results": {ME: true, ME2: false, OTHER: true, OTHER2: null}, "skipped": 1, "unanswered": 2}));
     assert_eq!(found["split"], json!([ME, ME2, OTHER, "x"]));
     assert_eq!(found["blank"], json!([]));
+    assert_eq!(found["picked"], json!([ME, recased(ME2), STRANGER])); // 重复的(大小写不同也算)只留第一个
+    assert_eq!(found["none"], json!([[], []]));
+    assert_eq!(found["times"], json!(["一分钟左右", "一分钟左右", "大约 2 分钟", "大约 59 分钟", "大约 1 小时", "大约 1 小时 1 分钟", "大约 2 小时"]));
     assert_eq!(found["columns"], json!(["地址", "用户名", "API用户", "主页链接", "错误信息"]));
     assert_eq!(found["answers"], json!(["是", "否", "未找到"]));
     assert_eq!(found["strict"], json!([true, false, false]));

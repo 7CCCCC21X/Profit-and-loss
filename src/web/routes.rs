@@ -11,8 +11,8 @@ use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, 
 use super::lab::{book_request, BOOK_TIMEOUT};
 use super::watch::Saved;
 use super::{
-    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_FLAGS, MAX_TOTAL_DAYS,
-    TOTALS_WAIT,
+    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS,
+    MAX_TOTAL_DAYS, TOTALS_WAIT,
 };
 
 fn json_reply(data: &Value) -> Reply {
@@ -248,6 +248,20 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
             app.totals(end, count as usize, TOTALS_WAIT)?
+        }
+        // 到 end(默认今天)为止 days 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记: 导出全部地址、拿去 predict.fun 查用
+        "addresses" => {
+            let end = match given(query, "end") {
+                "" => engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = py::parse_int(given(query, "days"))
+                .filter(|count| (1..=MAX_ADDRESS_DAYS as i64).contains(count))
+                .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_ADDRESS_DAYS} 天")))?;
+            return Ok(Reply::new(200, app.address_list(end, count as usize)?, JSON_TYPE));
         }
         "names" => json!({"names": engine.cache.all_names()?}),
         "watchlist" => {

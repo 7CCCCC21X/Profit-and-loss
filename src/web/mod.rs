@@ -91,6 +91,8 @@ pub const MAX_FLAGS: usize = 400;
 pub const MAX_FLAG_ITEMS: usize = 5000;
 /// 每天全体地址的合计(平台每天净收的手续费)一次最多要多少天
 pub const MAX_TOTAL_DAYS: usize = 60;
+/// 导出"这几天出现过的全部地址"一次最多看多少天(和 /api/status 列出的日子一样多)
+pub const MAX_ADDRESS_DAYS: usize = 120;
 /// 每天的合计: 没算过的日子要现算, 一次请求最多算几秒(剩下的页面过一会儿再来要)
 pub const TOTALS_WAIT: f64 = 2.5;
 
