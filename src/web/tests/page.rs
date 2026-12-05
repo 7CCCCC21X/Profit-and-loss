@@ -220,7 +220,7 @@ fn check_script() -> &'static str {
 fn the_query_script_asks_what_the_board_itself_would_ask() {
     let script = check_script();
     // 问的是同一个接口、同样的两句话; "稳妥"这一档的节奏和看板服务自己查的时候一样, 另外两档快一点但有上限
-    // (最多同时 4 个、每个请求前至少歇 0.12 秒), 默认是"正常"; 被限流时自动放慢
+    // (最多同时 4 个、每个请求前至少歇 0.12 秒), 默认是"正常"; 被限流时自动放慢, 之后慢慢恢复
     assert!(script.contains(&format!("const EP = '{GRAPHQL_URL}';")));
     assert!(script.contains(&format!("const Q_ACC = '{ACCOUNT_QUERY}';")));
     assert!(script.contains(&format!("const Q_API = '{API_USER_QUERY}';")));
@@ -230,7 +230,23 @@ fn the_query_script_asks_what_the_board_itself_would_ask() {
     );
     assert!(script.contains(&speeds), "速度档变了: {speeds}");
     assert!(script.contains("selected: key === 'normal' }"));
-    assert!(script.contains("    if (speedNow.workers > 1) speedNow.workers--;\n    speedNow.pause = Math.min(1000, Math.round(speedNow.pause * 1.5));"));
+    // 自定义速度也有范围: 同时最多 8 个、每个请求前至少歇 50 毫秒(被限流时照样自动放慢)
+    assert!(script.contains("  const CUSTOM = { workers: [1, 8], pause: [50, 5000] };"));
+    assert!(script.contains("    if (speedNow.workers > 1) speedNow.workers--;\n    speedNow.pause = Math.min(Math.max(1000, target.pause), Math.round(speedNow.pause * 1.5));"));
+    // 被限流以后不会一直慢下去: 同一阵限流(3 秒以内)只降一档; 之后每顺利问完 30 个往回快一步(先把多歇的减回来、再多开一个),
+    // 直到回到选的速度; 降下来时歇着的 worker 恢复以后接着领地址; 被限流的请求多试几次, 免得一阵限流就算成一串"没查成"
+    for line in [
+        "  const RECOVER = 30;",
+        "  const LIMITED_ATTEMPTS = 6;",
+        "    if (!speedNow || Date.now() - lastSlow < 3000) return;",
+        "    if (calm < RECOVER || Date.now() < coolUntil) return;",
+        "    if (speedNow.pause > target.pause) speedNow.pause = Math.max(target.pause, Math.round(speedNow.pause / 1.5));\n    else if (speedNow.workers < target.workers) speedNow.workers++;",
+        "        if (id >= speedNow.workers) {",
+        "        if (!retryable || attempt + 1 >= (limited ? LIMITED_ATTEMPTS : ATTEMPTS)) throw error;",
+        "      await Promise.all(Array.from({ length: Math.min(target.workers, todo.length) }, (_, id) => worker(id)));",
+    ] {
+        assert!(script.contains(line), "查询代码里没有这一句: {line}");
+    }
     assert!(script.contains(&format!("const ATTEMPTS = {FLAG_ATTEMPTS};")));
     assert!(script.contains(&format!("const TIMEOUT_MS = {};", (FLAG_TIMEOUT * 1000.0) as i64)));
     assert!(script.contains("const MAX_STRIKES = 5;")); // 引导里写着"连续 5 个地址查不成就自己停下"
@@ -310,13 +326,14 @@ fn what_the_query_script_exports_can_be_imported() {
     // 从文件读入: 看板导出的 TXT / CSV, 或者别的列着地址的文件。只挑地址: 连着别的字母数字的(交易哈希、写错的)不算
     let hash = format!("0x{}", "ab".repeat(32));
     let file = format!("\u{feff}地址,API用户标记\r\n\"{ME}\",未查\r\n{}\t{ME}\r\n{hash}\r\n{OTHER}x,是\r\nx{OTHER2}\r\n({STRANGER})", recased(ME2));
-    let body = "const parts = new Function(input.pure + '; return { splitAddresses, pickAddresses, roughly, secondsEach, toCsv, COLS, ADDR_RE, ANSWERS };')();\
+    let body = "const parts = new Function(input.pure + '; return { splitAddresses, pickAddresses, roughly, secondsEach, customSpeed, toCsv, COLS, ADDR_RE, ANSWERS };')();\
                 const csv = parts.toCsv(input.rows);\
                 output({ lines: csv.split('\\r\\n').length, bom: csv.charCodeAt(0) === 0xFEFF, formula: csv.includes(input.quoted),\
                          parsed: PB.data.parseFlags(csv), split: parts.splitAddresses(input.pasted), blank: parts.splitAddresses(' \\n '),\
                          picked: parts.pickAddresses(input.file), none: [parts.pickAddresses(''), parts.pickAddresses(null)],\
                          times: [30, 60, 61, 3540, 3600, 3660, 7200].map(parts.roughly),\
                          each: [[2, 300, true], [3, 200, false], [4, 120, false], [1, 1000, false]].map(([workers, pause, names]) => Math.round(parts.secondsEach({ workers, pause }, names) * 1000)),\
+                         custom: [['6', '80'], ['20', '10'], ['0', '99999'], [' 2.6 ', '149.6'], ['', 'abc'], [null, undefined], ['5', '']].map(([w, p]) => { const it = parts.customSpeed(w, p); return [it.label, it.workers, it.pause]; }),\
                          columns: parts.COLS, answers: parts.ANSWERS, strict: [input.rows[0]['地址'], '0x12', ' ' + input.rows[0]['地址']].map((text) => parts.ADDR_RE.test(text)) });";
     let input = json!({"pure": &script[from..to], "rows": rows, "pasted": pasted, "file": file, "quoted": "\"'=HYPERLINK(\"\"https://example.invalid\"\")\""});
     let Some(found) = run_node(&page(body), &input) else {
@@ -333,6 +350,11 @@ fn what_the_query_script_exports_can_be_imported() {
     assert_eq!(found["times"], json!(["一分钟左右", "一分钟左右", "大约 2 分钟", "大约 59 分钟", "大约 1 小时", "大约 1 小时 1 分钟", "大约 2 小时"]));
     // 每个地址大约几毫秒: 原来的节奏(2 路、歇 0.3 秒、问两次)是 600; 默认一档只问一次是 167; 快的是 105; 被限流放慢到底是 1300
     assert_eq!(found["each"], json!([600, 167, 105, 1300]));
+    // 自定义的速度: 取整、超出范围的按边上的算, 空的和不是数的用"正常"那一档(同时 3 个、歇 200 毫秒)
+    assert_eq!(
+        found["custom"],
+        json!([["自定义", 6, 80], ["自定义", 8, 50], ["自定义", 1, 5000], ["自定义", 3, 150], ["自定义", 3, 200], ["自定义", 3, 200], ["自定义", 5, 200]])
+    );
     assert_eq!(found["columns"], json!(["地址", "用户名", "API用户", "主页链接", "错误信息"]));
     assert_eq!(found["answers"], json!(["是", "否", "未找到"]));
     assert_eq!(found["strict"], json!([true, false, false]));
