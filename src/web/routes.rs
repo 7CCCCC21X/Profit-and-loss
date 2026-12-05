@@ -263,6 +263,14 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_ADDRESS_DAYS} 天")))?;
             return Ok(Reply::new(200, app.address_list(end, count as usize)?, JSON_TYPE));
         }
+        // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似): 缓存里没有的当场去查
+        "account" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            app.accounts.lookup(address)?
+        }
         "names" => json!({"names": engine.cache.all_names()?}),
         "watchlist" => {
             let (items, revision) = app.watchlist.current();

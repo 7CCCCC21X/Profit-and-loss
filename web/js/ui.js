@@ -276,6 +276,7 @@
   //   cell(row, hour) -> { cls(颜色等, 接在 hm-cell 后面), label(读出来的这一格), hint() -> { head, rows }(悬停的提示) },
   //   current: 正在看的钟点(在 marked 的那一行标出来), onCell(date, hour): 点了一格
   // }
+  // 一行不是一天的(比如一行一个星期几): 行给 head(行头的字, 读出来也用它)、headTitle 和 key(点格子时代替日期交给 onCell)
   ui.hourGrid = function (config) {
     var grid = h('div', { class: 'hourmap', role: 'grid', 'aria-label': config.label });
     var head = h('div', { class: 'hm-row hm-head', role: 'row' }, h('span', { role: 'columnheader' }));
@@ -284,18 +285,23 @@
     grid.appendChild(head);
     var buttons = [], first = null;
     config.rows.forEach(function (row) {
-      var weekday = PB.dates.weekday(row.date);
-      var line = h('div', { class: 'hm-row' + (row.marked ? ' marked' : ''), role: 'row' },
-        h('span', { class: 'hm-date', role: 'rowheader', title: row.date + ' ' + weekday + (row.marked ? ' · 正在看' : '') },
-          PB.dates.short(row.date), h('span', { class: 'wd' }, ' ' + weekday)));
+      var key = row.key != null ? row.key : row.date, name = row.head != null ? row.head : row.date;
+      var header;
+      if (row.head != null) header = h('span', { class: 'hm-date', role: 'rowheader', title: (row.headTitle || row.head) + (row.marked ? ' · 正在看' : '') }, row.head);
+      else {
+        var weekday = PB.dates.weekday(row.date);
+        header = h('span', { class: 'hm-date', role: 'rowheader', title: row.date + ' ' + weekday + (row.marked ? ' · 正在看' : '') },
+          PB.dates.short(row.date), h('span', { class: 'wd' }, ' ' + weekday));
+      }
+      var line = h('div', { class: 'hm-row' + (row.marked ? ' marked' : ''), role: 'row' }, header);
       for (var hour = 0; hour < 24; hour++) {
         var look = config.cell(row, hour), picked = !!row.marked && config.current === hour;
         var node = h('button', {
           type: 'button', role: 'gridcell', tabindex: '-1', class: 'hm-cell ' + look.cls + (picked ? ' sel' : ''),
-          'aria-label': row.date + ' ' + ui.hourSpan(hour) + ' ' + look.label
+          'aria-label': name + ' ' + ui.hourSpan(hour) + ' ' + look.label
         });
         if (look.hint) PB.hint(node, look.hint);
-        (function (date, at) { node.addEventListener('click', function () { config.onCell(date, at); }); })(row.date, hour);
+        (function (at) { node.addEventListener('click', function () { config.onCell(key, at); }); })(hour);
         if (!first || (picked && !first.picked)) first = { node: node, picked: picked };
         buttons.push(node);
         line.appendChild(node);

@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::py;
 use crate::rounds::{FIELDS, PAIR_FIELDS, SUM_FIELDS};
 
+pub mod account;
 pub mod app;
 pub mod assets;
 pub mod engine;
@@ -105,6 +106,20 @@ pub const MAX_TOTAL_DAYS: usize = 60;
 pub const MAX_ADDRESS_DAYS: usize = 120;
 /// 每天的合计: 没算过的日子要现算, 一次请求最多算几秒(剩下的页面过一会儿再来要)
 pub const TOTALS_WAIT: f64 = 2.5;
+
+/// 找一个地址的第一笔成交(见 account.rs)时, 先假定这一刻(2024-01-01 UTC, Unix 毫秒)以前在 Predict 上没有成交;
+/// 先问一次核实, 不对就从 1970 年找起
+pub const ACCOUNT_FLOOR_MS: i64 = 1_704_067_200_000;
+/// 二分到第一笔成交落在这么长(毫秒)的一段里就停, 再把这一段里的成交要来定准
+pub const ACCOUNT_STEP_MS: i64 = 3_600_000;
+/// 最后那一段一次最多要多少笔: 不到这么多就是要全了, 最旧的那一笔就是第一笔
+pub const ACCOUNT_LAST_PAGE: usize = 50;
+/// 查过、一笔成交都没有的地址, 过多久(秒)可以再查
+pub const ACCOUNT_NONE_TTL: i64 = 86400;
+/// 没查成的地址过多久(秒)可以再查
+pub const ACCOUNT_RETRY: f64 = 60.0;
+/// 同时最多查几个地址的第一笔成交
+pub const ACCOUNT_LOOKUPS: usize = 2;
 
 /// 一轮的概况, 顺序即按天汇总里 rounds 每一行的顺序
 pub const ROUND_FIELDS: [&str; 18] = [

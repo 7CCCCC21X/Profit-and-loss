@@ -84,6 +84,11 @@ const SCHEMA: &str = "
         token TEXT PRIMARY KEY,
         expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS accounts (
+        address TEXT PRIMARY KEY,
+        first_trade INTEGER,
+        fetched_at INTEGER NOT NULL
+    );
 ";
 
 fn db_error(err: rusqlite::Error) -> Error {
@@ -767,6 +772,25 @@ impl Cache {
                 Ok(row.get::<_, Option<i64>>(0)?.map(|latest| (latest, row.get::<_, i64>(1).unwrap_or(0))))
             })
             .map_err(db_error)
+    }
+
+    // -- 账号: 在 Predict 上的第一笔成交(网页看板用) --------------------------- //
+    /// 某个地址查到的第一笔成交: (第一笔成交的时间(Unix 毫秒; 查过但一笔成交都没有的是 None), 查的时间(Unix 秒)); 没查过返回 None。
+    pub fn get_first_trade(&self, address: &str) -> Res<Option<(Option<i64>, i64)>> {
+        self.db()
+            .query_row("SELECT first_trade, fetched_at FROM accounts WHERE address = ?", [address.to_lowercase()], |row| {
+                Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。
+    pub fn save_first_trade(&self, address: &str, first: Option<i64>, now: f64) -> Res<()> {
+        self.db()
+            .execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![address.to_lowercase(), first, now as i64])
+            .map_err(db_error)?;
+        Ok(())
     }
 
     // -- 退出登录时作废的登录凭证(网页看板用) --------------------------------- //

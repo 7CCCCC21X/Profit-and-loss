@@ -654,6 +654,11 @@ details.trend-table .table-wrap { margin-top: 8px; max-height: 360px; overflow: 
 .tbl tbody tr.is-picked td:first-child { box-shadow: inset 2px 0 0 var(--vol); }
 .chip.hour-pick { background: color-mix(in srgb, var(--vol) 16%, var(--surface)); color: var(--text); font-variant-numeric: tabular-nums; }
 .daymap .hour.picked { color: var(--vol); font-weight: 700; }
+/* 地址页"账号与活跃": 星期几那张表里最活跃的一天、平均每天几轮的比例条 */
+.activity-facts { margin: 14px 0 8px; }
+.chip.top-day { height: 18px; margin-left: 6px; padding: 0 6px; font-size: 11px; background: color-mix(in srgb, var(--vol) 16%, var(--surface)); color: var(--text); }
+.mean-cell { display: inline-flex; align-items: center; gap: 8px; }
+.mean-cell .mini { width: 56px; }
 /* 日期 × 钟点的热力图: 一行一天(最近的在上面), 一格一个钟点, 越深成交额越多(分 5 档); 右边是这一天的合计 */
 .hourmap { display: grid; gap: 2px; margin-top: 16px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .hourmap .hm-row { display: grid; grid-template-columns: 66px repeat(24, minmax(0, 1fr)) 52px; gap: 2px; align-items: center; }
@@ -835,6 +840,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .daymap .cell .run-len { left: 1px; min-width: 12px; padding: 0 2px; }
   /* 热力图: 不写星期、不要合计那一栏, 钟点只写 0、3、6…… */
   .hourmap .hm-row { grid-template-columns: 38px repeat(24, minmax(0, 1fr)); gap: 1px; }
+  .mean-cell .mini { display: none; }      /* 星期几那张表: 手机上不画比例条, 省出位置给后面几列 */
   .hourmap .hm-total, .hourmap .wd { display: none; }
   .hourmap .hm-head .minor { visibility: hidden; }
   .hourmap .hm-head span { font-size: 9px; }

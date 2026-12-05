@@ -12,6 +12,7 @@ use crate::dec::Dec;
 use crate::py::{dumps, Json};
 use crate::{clock, rank};
 
+use super::account::Accounts;
 use super::assets::Assets;
 use super::engine::{DayTotals, Engine, Seen};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
@@ -66,6 +67,8 @@ pub struct App {
     pub book: Option<Arc<BookTracker>>,
     pub versus: Versus,
     pub flags: Arc<ApiUsers>,
+    /// 各个地址在 Predict 上的第一笔成交(地址页的"账号与活跃")
+    pub accounts: Accounts,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: Mutex<Option<(Instant, Arc<Value>)>>,
     /// 导出全部地址一次只算一份(见 address_list)
@@ -85,6 +88,7 @@ impl App {
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
         let versus = Versus::new(engine.clone(), api.clone(), workers, log.clone());
+        let accounts = Accounts::new(engine.clone(), api.clone());
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
         let check = api.is_some() && api_check;
         let poster = match poster {
@@ -108,6 +112,7 @@ impl App {
             book,
             versus,
             flags,
+            accounts,
             status_cache: Mutex::new(None),
             address_lock: Mutex::new(()),
             started: AtomicBool::new(false),

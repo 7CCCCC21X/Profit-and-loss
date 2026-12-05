@@ -7,9 +7,10 @@
   var FEE = 0.02;      // 估算跟单回报时用的吃单费率(平台目前是 2%)
   var state = fresh('', 50);
   // 换了地址: 都回到默认(每页几行留着)。hour / hourDate: 下面的明细只看哪个钟点(哪一天的; null 是每一天的);
+  // hourDay: 只看哪个星期几的这个钟点(0 = 周一 … 6 = 周日; null 是不分星期几, "账号与活跃"的格子图里点的);
   // hourSort / hourDir / hourOpen: 逐小时明细按什么排、展开了没有; dates: 这些是哪几天的(换了日期, 只看的钟点不再要)
   function fresh(address, size) {
-    return { address: address, sort: 'start', dir: 'desc', page: 1, size: size, filter: 'all', hour: null, hourDate: null,
+    return { address: address, sort: 'start', dir: 'desc', page: 1, size: size, filter: 'all', hour: null, hourDate: null, hourDay: null,
       hourSort: 'hour', hourDir: 'asc', hourOpen: false, dates: '' };
   }
 
@@ -310,6 +311,8 @@
 
   // ---------- 每小时盈亏 ----------
   var hourSpan = ui.hourSpan;
+  // 下面的明细只看这个钟点、而且是每一天的(没限定哪一天、哪个星期几): 每小时盈亏的柱子和逐小时明细上标出来
+  function wholeHour(hour) { return state.hour === hour && !state.hourDate && state.hourDay == null; }
   // 柱子上、格子图右边标的盈亏: 尽量短(+3.5、-128、+1.2万)
   function shortPnl(micro) {
     var usd = micro / PB.MICRO, size = Math.abs(usd), text;
@@ -355,7 +358,7 @@
       label: multi ? '各个钟点这几天合计的盈亏' : '每小时的盈亏', height: 210, yFormat: PB.charts.axisMoney, tone: 'sign',
       labels: true, labelMin: 30, labelWidth: 26,
       items: view.hours.map(function (sum) {
-        var picked = state.hour === sum.hour && !state.hourDate;
+        var picked = wholeHour(sum.hour);
         return {
           hour: sum.hour, label: PB.pad(sum.hour), value: sum.pnl, marked: picked,
           cls: (sum.pnl >= 0 ? 'fill-gain' : 'fill-loss') + (sum.partial && !multi ? ' bar-partial' : ''),
@@ -370,7 +373,7 @@
   function chartLegend(view, multi) {
     var items = [{ cls: 'bg-gain', label: '赚' }, { cls: 'bg-loss', label: '亏' }];
     if (!multi && view.hours.some(function (sum) { return sum.partial; })) items.push({ cls: 'bg-gain faded', label: '还没结算完的小时' });
-    if (state.hour != null && !state.hourDate) items.push({ cls: 'bg-mark', label: '下面的明细正在看的小时' });
+    if (state.hour != null && wholeHour(state.hour)) items.push({ cls: 'bg-mark', label: '下面的明细正在看的小时' });
     var legend = ui.legend(items);
     legend.classList.add('trend-legend');
     return legend;
@@ -441,7 +444,7 @@
         if (button) button.focus();
       },
       onRow: function (sum) { onPick(sum.hour, true); },
-      rowClass: function (sum) { return state.hour === sum.hour && !state.hourDate ? 'is-picked' : ''; }
+      rowClass: function (sum) { return wholeHour(sum.hour) ? 'is-picked' : ''; }
     }));
     details.open = state.hourOpen;
     details.addEventListener('toggle', function () { state.hourOpen = details.open; });
@@ -471,6 +474,170 @@
       body.appendChild(hourTable(view, multi, onPick));
       PB.charts.flush();
       var again = spot >= 0 ? body.querySelectorAll(FOCUSABLE)[spot] : null;
+      if (again) again.focus({ preventScroll: true });
+    }
+    show();
+    return { card: card, show: show };
+  }
+
+  // ---------- 账号与活跃 ----------
+  // 首次交易: Predict 的接口不给注册日期, 用它在 Predict 上(所有市场)的第一笔成交当"注册了多久"的近似;
+  // 看板服务没查过的当场去查(十几个很小的请求, 一般几秒), 查到的存着。正在查、同时查的太多时, 过一两秒再问
+  var ACCOUNT_AGAIN = { pending: 2000, busy: 4000 };
+  var ACCOUNT_NOTES = {
+    none: 'Predict 上查不到它的成交',
+    offline: '离线运行(只读缓存), 查不了',
+    snapshot: '离线快照里查不了, 请在看板里看'
+  };
+  function accountTile(address) {
+    var value = h('div', { class: 'value' }, '…'), note = h('div', { class: 'note' }, '正在查它在 Predict 上的第一笔成交…');
+    var tile = h('div', { class: 'kpi', title: 'Predict 的接口不给注册日期, 这里是它在 Predict 上(所有市场)的第一笔成交' },
+      h('div', { class: 'label' }, '首次交易'), value, note);
+    var tries = 0;
+    function show(answer) {
+      var kind = (answer && answer.state) || 'failed';
+      PB.clear(value);
+      PB.clear(note);
+      if (kind === 'done') {
+        var date = calc.localDate(answer.firstTrade), age = calc.daysBetween(date, PB.today());
+        value.appendChild(document.createTextNode(date));
+        note.appendChild(document.createTextNode(age > 0 ? '距今 ' + fmt.int(age) + ' 天' + (age >= 60 ? '(约 ' + fmt.num(age / 30.44, 1) + ' 个月)' : '') : '今天刚开始交易'));
+        tile.title = '它在 Predict 上(所有市场)的第一笔成交: ' + date + ' ' + fmt.clock(answer.firstTrade, PB.meta.utcOffset) + '(' + PB.meta.timezone +
+          ')。Predict 的接口不给注册日期, 拿第一笔成交当"注册了多久"的近似';
+      } else if (ACCOUNT_AGAIN[kind]) {
+        value.appendChild(document.createTextNode('…'));
+        note.appendChild(document.createTextNode(kind === 'busy' ? '同时在查的地址多, 稍等…' : '正在查它在 Predict 上的第一笔成交…'));
+      } else if (ACCOUNT_NOTES[kind]) {
+        value.appendChild(document.createTextNode('–'));
+        note.appendChild(document.createTextNode(ACCOUNT_NOTES[kind]));
+      } else {
+        var again = h('button', { type: 'button', class: 'link' }, '再查一次');
+        again.addEventListener('click', function () { tries = 0; show({ state: 'pending' }); ask(); });
+        value.appendChild(document.createTextNode('没查到'));
+        note.appendChild(again);
+        note.appendChild(document.createTextNode(' · ' + ((answer && answer.error) || '查询失败')));
+        note.title = (answer && answer.error) || '';
+      }
+    }
+    function ask() {
+      PB.data.account(address).then(function (answer) {
+        if (!tile.isConnected) return;     // 已经换到别的页面了
+        show(answer);
+        var wait = answer && ACCOUNT_AGAIN[answer.state];
+        if (wait && ++tries <= 30) window.setTimeout(ask, wait);
+      }, function (error) {
+        if (tile.isConnected) show({ state: 'failed', error: error.message || String(error) });
+      });
+    }
+    ask();
+    return tile;
+  }
+  // 连着几个钟点: 21:00–24:00、23:00–02:00
+  function windowSpan(slot) { return PB.pad(slot.from) + ':00–' + (slot.to === 0 ? '24' : PB.pad(slot.to)) + ':00'; }
+  function activityTiles(view, span, rounds) {
+    var busy = view.busiest == null ? null : view.days[view.busiest], weekly = span >= 7;
+    var daysNote = view.covered ? '活跃率 ' + fmt.pct(view.active / view.covered, 0) + (view.streak > 1 ? ' · 最长连着 ' + view.streak + ' 天' : '') : '所选日期还没有数据';
+    var hoursNote = !rounds ? '快照里没带逐轮明细' : !view.window ? '没有成交' :
+      view.activeHours >= 22 ? '几乎全天都在(有成交的钟点 ' + view.activeHours + ' 个)' :
+        '占 ' + fmt.pct(view.window.share, 0) + ' 的轮次 · 有成交的钟点 ' + view.activeHours + ' 个';
+    return [
+      ui.kpi('活跃天数', view.active + ' / ' + view.covered + ' 天', daysNote, {
+        title: '所选日期里有数据的 ' + view.covered + ' 天, 它有成交的天数' + (view.covered < span ? '(另有 ' + (span - view.covered) + ' 天还没有数据)' : '')
+      }),
+      ui.kpi('最活跃的一天', weekly && busy ? busy.name : '–',
+        !weekly ? '选 7 天以上才看得出' : busy ? '每个' + busy.name + '平均 ' + fmt.num(busy.mean, busy.mean < 10 ? 1 : 0) + ' 轮 · 来了 ' + busy.active + '/' + busy.covered + ' 次' : '没有成交',
+        { title: '按星期几算: 平均每个这一天(有数据的)几轮, 一样多的看来得天数' }),
+      ui.kpi('最活跃的时段', view.window ? windowSpan(view.window) : '–', hoursNote,
+        { title: '连着 ' + calc.WINDOW + ' 个钟点里轮次最多的一段(按每一轮开始的时刻, ' + PB.meta.timezone + ')' })
+    ];
+  }
+  // 按星期几一行(周一在上): 来了几天、几轮、平均每天几轮(带比例条)、成交额、净盈亏、胜率; 最活跃的那一天标出来
+  function weekdayTable(view) {
+    var top = Math.max.apply(null, view.days.map(function (sum) { return sum.mean || 0; }));
+    function has(sum) { return sum.covered > 0; }
+    var columns = [
+      { key: 'day', title: '星期', align: 'left', cls: 'left', cell: function (sum) {
+        return h('span', null, sum.name, sum.day === view.busiest ? h('span', { class: 'chip top-day' }, '最活跃') : null);
+      } },
+      { key: 'active', title: '来了几天', tip: '它有成交的天数 / 所选日期里这个星期几有数据的天数',
+        cell: function (sum) { return has(sum) ? sum.active + ' / ' + sum.covered : '–'; } },
+      { key: 'rounds', title: '轮数', cell: function (sum) { return has(sum) ? fmt.int(sum.rounds) : '–'; } },
+      { key: 'mean', title: '平均每天', tip: '平均每个这一天(有数据的, 来没来都算)几轮', cell: function (sum) {
+        if (!has(sum)) return '–';
+        return h('span', { class: 'mean-cell' }, ui.mini(top > 0 ? sum.mean / top : 0, 'bg-vol'), fmt.num(sum.mean, sum.mean > 0 && sum.mean < 10 ? 1 : 0) + ' 轮');
+      } },
+      { key: 'volume', title: '成交额', cell: function (sum) { return sum.active ? fmt.usd(sum.volume) : '–'; } },
+      { key: 'pnl', title: '净盈亏', cell: function (sum) { return sum.active ? ui.pnl(sum.pnl) : '–'; } },
+      { key: 'rate', title: '胜率', tip: '赚了的轮数 ÷ 轮数', cell: function (sum) { return sum.rounds ? fmt.pct(sum.wins / sum.rounds, 0) : '–'; } }
+    ];
+    return ui.table({ columns: columns, rows: view.days, rowClass: function (sum) { return has(sum) ? '' : 'muted'; } });
+  }
+  // 星期几 × 钟点(周一在上): 颜色越深轮次越多, 右边是这个星期几的轮数。点一格: 下面的明细只看那个星期几的那个小时
+  function weekdayHeat(view, onCell) {
+    var scale = { low: 1, high: view.peak };
+    return ui.hourGrid({
+      label: '星期几 × 钟点的轮数, 颜色越深越多', current: state.hour, onCell: onCell,
+      rows: view.days.map(function (sum) {
+        var count = view.cells[sum.day].reduce(function (total, cell) { return total + (cell ? cell.rounds : 0); }, 0);
+        return {
+          head: sum.name, key: sum.day, marked: state.hour != null && state.hourDay === sum.day,
+          headTitle: sum.name + ' · 来了 ' + sum.active + ' / ' + sum.covered + ' 天',
+          total: count ? fmt.int(count) : '–', totalTitle: count ? fmt.int(count) + ' 轮' : '这个星期几没有成交'
+        };
+      }),
+      cell: function (row, hour) {
+        var cell = view.cells[row.key][hour], sum = view.days[row.key];
+        return {
+          cls: 'l' + (cell ? calc.heatLevel(cell.rounds, scale) : 0),
+          label: cell ? cell.rounds + ' 轮, 净盈亏 ' + fmt.signed(cell.pnl) : '没有成交',
+          hint: function () {
+            var rows = cell ? [
+              { label: '轮数', value: fmt.int(cell.rounds) + ' 轮' },
+              { label: '有成交的天数', value: cell.days + ' / ' + sum.covered + ' 个' + sum.name },
+              { label: '净盈亏', value: fmt.signed(cell.pnl) + ' USDT', tone: ui.tone(cell.pnl) },
+              { label: '成交额', value: fmt.usd(cell.volume) }
+            ] : [{ label: '这个钟点', value: '没有成交' }];
+            return { head: sum.name + ' ' + hourSpan(hour), rows: rows };
+          }
+        };
+      }
+    });
+  }
+  function weekdayLegend(view) {
+    var steps = [1, 2, 3, 4, 5].map(function (level) { return h('i', { class: 'hm-cell l' + level }); });
+    return h('div', { class: 'legend hm-legend', 'aria-hidden': 'true' },
+      h('span', { class: 'ramp' }, '少', steps, '多(最多的一格 ' + fmt.int(view.peak) + ' 轮)'),
+      h('span', null, h('i', { class: 'hm-cell l0' }), '没有成交'),
+      h('span', null, '点一格: 下面的明细只看那个星期几的那个小时'));
+  }
+  // 整张卡片。rounds: 逐轮明细(快照里没带时是 null); onCell(day, hour): 点了星期几 × 钟点的一格。
+  // 返回 { card, show() }: 只看的钟点变了, show() 重画下半部分(焦点留在原来那个按钮上); "首次交易"那一格不重画
+  function drawActivity(address, range, rounds, onCell) {
+    var view = calc.activity(address.toLowerCase(), range.days, rounds);
+    var span = range.dates.length, weekly = span >= 7, detail = h('div');
+    var sub = '活跃按所选日期里的 BTC 5 分钟轮次算(' + PB.meta.timezone + ')' + (weekly && view.cells && view.window ? ' · 点格子, 下面的明细只看那个星期几的那个小时' : '');
+    var tiles = [accountTile(address)].concat(activityTiles(view, span, rounds));
+    var card = ui.card('账号与活跃', sub, h('div', { class: 'kpis' }, tiles), detail);
+    var FOCUSABLE = 'button, summary, [tabindex]';
+    function show() {
+      var active = document.activeElement, spot = active && detail.contains(active) ? Array.prototype.indexOf.call(detail.querySelectorAll(FOCUSABLE), active) : -1;
+      PB.clear(detail);
+      if (!weekly) {
+        var wider = PB.meta.snapshot ? null : h('button', { type: 'button', class: 'btn small' }, '看近 30 天');
+        if (wider) wider.addEventListener('click', function () { PB.setSpan({ days: 30 }); });
+        detail.appendChild(h('div', { class: 'trend-facts activity-facts' }, h('span', null, '要看它星期几最活跃, 日期范围选 7 天以上'), wider));
+      } else if (view.active) {
+        var facts = h('div', { class: 'trend-facts activity-facts' },
+          h('span', null, '第一次来 ', h('b', null, PB.dates.short(view.first)), ' · 最近一次 ', h('b', null, PB.dates.short(view.last))));
+        if (view.quiet.length) facts.appendChild(h('span', null, '一次都没来: ', h('b', null, view.quiet.map(function (day) { return calc.WEEKDAYS[day]; }).join('、'))));
+        detail.appendChild(facts);
+        detail.appendChild(weekdayTable(view));
+        if (view.cells && view.window) {
+          detail.appendChild(weekdayHeat(view, onCell));
+          detail.appendChild(weekdayLegend(view));
+        }
+      }
+      var again = spot >= 0 ? detail.querySelectorAll(FOCUSABLE)[spot] : null;
       if (again) again.focus({ preventScroll: true });
     }
     show();
@@ -627,10 +794,11 @@
     ];
   }
 
-  // 只看某个钟点(上面"每小时盈亏"里点的): 那个钟点开始的轮次; hourDate 不是 null 时只看那一天的
+  // 只看某个钟点(上面"每小时盈亏"里点的): 那个钟点开始的轮次; hourDate 不是 null 时只看那一天的, hourDay 不是 null 时只看那个星期几的
   function inHour(item) {
     if (state.hour == null) return true;
     if (state.hourDate && item.date !== state.hourDate) return false;
+    if (state.hourDay != null && calc.weekdayIndex(item.date) !== state.hourDay) return false;
     return calc.hourOf(item.start, item.offset) === state.hour;
   }
   // 明细表上有没有筛(只看某个钟点, 或者只看盈利 / 亏损 / 净买哪边)
@@ -713,13 +881,14 @@
       }
       var row = range.row(data.address), address = row ? row[0] : data.address;
       if (state.address !== address.toLowerCase()) state = fresh(address.toLowerCase(), state.size);
-      if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, page: 1 });
+      if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, page: 1 });
       var box = h('div', { class: 'stack' });
       root.appendChild(drawHead(address, range));
       root.appendChild(box);
       if (!row) {
         box.appendChild(h('div', { class: 'card' }, ui.empty(range.label() + ' 没有它的成交',
           range.rows.length ? '这个地址在所选日期里没有已结算的成交。把日期范围放宽(比如近 7 天)再看看。' : '所选日期还没有已结算的数据。')));
+        box.appendChild(drawActivity(address, range, null, function () {}).card);     // 它在 Predict 上的第一笔成交照样查得到
         return;
       }
       box.appendChild(drawHero(address, range, row));
@@ -727,6 +896,8 @@
       var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
       box.appendChild(drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
       box.appendChild(drawKpis(range, row, prof));
+      var activity = drawActivity(address, range, rounds, pickSlot);
+      box.appendChild(activity.card);
       if (!prof) {
         box.appendChild(h('div', { class: 'card' }, ui.noDetail()));
         return;
@@ -756,11 +927,12 @@
           var count = rounds.filter(inHour).length;
           var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(rounds.length) + ' 轮');
           all.addEventListener('click', function () {
-            pickHour(state.hour, false, state.hourDate);
+            pickHour(state.hour, false, state.hourDate, state.hourDay);
             title.setAttribute('tabindex', '-1');
             title.focus({ preventScroll: true });
           });
-          info.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + (state.hourDate ? PB.dates.short(state.hourDate) + ' ' : '') + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
+          var where = state.hourDate ? PB.dates.short(state.hourDate) + ' ' : state.hourDay != null ? '每个' + calc.WEEKDAYS[state.hourDay] + ' ' : '';
+          info.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + where + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
           info.appendChild(all);
         }
         // 导出: 没筛就是全部; 筛了的话导出的是表里现在这些(按表的排序, 不分页), 另给一个"导出全部"
@@ -780,13 +952,16 @@
           exports.appendChild(whole);
         }
       }
-      // 只看某个钟点(date: 只看那一天的; 再点一次同一个是看全部, only 是一定只看它): 上面的卡片、表头、表跟着变; 表在屏幕下面看不到的话, 滚过去
-      function pickHour(hour, only, date) {
+      // 只看某个钟点(date: 只看那一天的; day: 只看那个星期几的; 再点一次同一个是看全部, only 是一定只看它):
+      // 上面的卡片、表头、表跟着变; 表在屏幕下面看不到的话, 滚过去
+      function pickHour(hour, only, date, day) {
         date = date || null;
-        if (state.hour === hour && state.hourDate === date && !only) { state.hour = null; state.hourDate = null; }
-        else { state.hour = hour; state.hourDate = date; }
+        day = day == null ? null : day;
+        if (state.hour === hour && state.hourDate === date && state.hourDay === day && !only) { state.hour = null; state.hourDate = null; state.hourDay = null; }
+        else { state.hour = hour; state.hourDate = date; state.hourDay = day; }
         state.page = 1;
         hourly.show();
+        activity.show();
         drawTableHead();
         drawRounds(holder, range, rounds.slice());
         if (state.hour != null && tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
@@ -795,6 +970,7 @@
         }
       }
       function pickCell(date, hour) { pickHour(hour, false, date); }
+      function pickSlot(day, hour) { pickHour(hour, false, null, day); }
       box.appendChild(tableCard);
       drawTableHead();
       drawRounds(holder, range, rounds.slice());

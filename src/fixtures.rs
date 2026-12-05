@@ -220,6 +220,8 @@ pub struct FakeApi {
     pub fail: HashMap<String, u16>,
     /// 成交列表每页最多给几条(设小一点可以测翻页)
     pub page: usize,
+    /// 小写地址 -> 它所有成交的时间(Unix 毫秒): 按地址查成交、不带 categoryId 的请求(找第一笔成交)用
+    pub trades: HashMap<String, Vec<i64>>,
     /// 每一次请求: (路径, 参数)。成交列表翻页时只记第一页, 也不记每页条数;
     /// 只问最新几笔的(看板刚收盘时先问一下结算了没有)记着条数, 和拉全的分得开。
     pub calls: Mutex<Vec<Call>>,
@@ -236,8 +238,15 @@ impl FakeApi {
             rebate_bps: 2500,
             fail: HashMap::new(),
             page: 150,
+            trades: HashMap::new(),
             calls: Mutex::default(),
         }
+    }
+
+    /// 某个地址的成交时间(Unix 毫秒, 顺序随意)。
+    pub fn trades(mut self, address: &str, times: &[i64]) -> FakeApi {
+        self.trades.insert(address.to_lowercase(), times.to_vec());
+        self
     }
 
     /// 某一轮(按开始时间)的成交。
@@ -288,11 +297,33 @@ impl FakeApi {
     fn rounds_asked(&self, peeks: bool) -> Vec<String> {
         let calls = self.calls.lock().unwrap();
         let param = |params: &[(String, String)], name: &str| params.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
-        let slugs = calls.iter().filter(|(path, params)| path == "/orders/matches" && param(params, "first").is_some() == peeks);
+        let slugs = calls.iter().filter(|(path, params)| {
+            path == "/orders/matches" && param(params, "categoryId").is_some() && param(params, "first").is_some() == peeks
+        });
         slugs.map(|(_, params)| param(params, "categoryId").unwrap_or_default()).collect()
     }
 
+    /// 按地址查成交、不分轮次(找第一笔成交用): 时间边界是开区间, 新的在前, 每条只带成交时间。
+    fn signed_trades(&self, query: &Query) -> Result<Value, ApiError> {
+        let signer = query.get("signerAddress").expect("不带 categoryId 的成交查询必须带 signerAddress").to_lowercase();
+        if let Some(status) = self.fail.get(&signer) {
+            return Err(failure(*status, "boom"));
+        }
+        let bound = |key: &str| query.get(key).map(|value| value.parse::<i64>().expect("时间边界应该是毫秒"));
+        let (after, before) = (bound("executedAfter"), bound("executedBefore"));
+        let mut times: Vec<i64> = self.trades.get(&signer).cloned().unwrap_or_default();
+        times.retain(|at| after.is_none_or(|after| *at > after) && before.is_none_or(|before| *at < before));
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let size = query.get("first").and_then(|first| first.parse::<usize>().ok()).unwrap_or(self.page).min(self.page).max(1);
+        let cursor = if times.len() > size { Value::from(size.to_string()) } else { Value::Null };
+        let data: Vec<Value> = times.iter().take(size).map(|at| json!({"executedAt": Zone::utc().format(at * 1000, "%Y-%m-%dT%H:%M:%S%.3fZ")})).collect();
+        Ok(json!({"success": true, "cursor": cursor, "data": data}))
+    }
+
     fn matches(&self, query: &Query) -> Result<Value, ApiError> {
+        if query.get("categoryId").is_none() {
+            return self.signed_trades(query);
+        }
         let slug = query.get("categoryId").expect("拉成交必须带 categoryId");
         if let Some(status) = self.fail.get(slug) {
             return Err(failure(*status, "boom"));

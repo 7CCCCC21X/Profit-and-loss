@@ -69,6 +69,8 @@
         return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : ''));
       },
       flags: function () { return request('/api/flags'); },
+      // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似); 看板服务没查过的当场去查, 要几秒
+      account: function (address) { return request('/api/account?address=' + address); },
       // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
       lab: function (name, params) {
         var query = Object.keys(params || {}).filter(function (key) { return params[key] != null && params[key] !== ''; })
@@ -176,6 +178,7 @@
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
+      account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },
       lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
       saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); },
       checkScript: function () { return Promise.reject(new Error('快照是离线文件, 里面没有带查询代码。请运行 predict web。')); }
@@ -510,6 +513,18 @@
   };
 
   data.round = function (start) { return PB.source.round(start); };
+
+  // 一个地址在 Predict 上的第一笔成交: { state: done(firstTrade: Unix 秒) / none(查不到成交) / offline / snapshot /
+  // pending(正在查) / busy(同时查的太多) / failed(error, retry 秒后能再查) }。查到了的(done、none)记着, 同一个地址不再问
+  var accountsKnown = new Map();
+  data.account = function (address) {
+    var key = address.toLowerCase(), known = accountsKnown.get(key);
+    if (known) return Promise.resolve(known);
+    return PB.source.account(key).then(function (answer) {
+      if (answer && (answer.state === 'done' || answer.state === 'none')) accountsKnown.set(key, answer);
+      return answer;
+    });
+  };
 
   // ---------- 是不是 API 用户 ----------
   // PB.flags: 小写地址 -> 1 是 API 用户 / 0 不是 / 2 平台上查不到这个账户; 没查过的地址不在里面。
@@ -1420,6 +1435,104 @@
       var counts = open.get(date);
       return !counts || counts[hour] >= perHour;
     };
+  };
+
+  // ---------- 一个地址的活跃情况(地址页的"账号与活跃") ----------
+  // 星期几: 0 = 周一 … 6 = 周日。日期都是看板时区里的那一天
+  calc.WEEKDAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  calc.weekdayIndex = function (iso) { return (new Date(iso + 'T00:00:00Z').getUTCDay() + 6) % 7; };
+  // 一个时刻(Unix 秒)在看板时区里是哪一天
+  calc.localDate = function (seconds) {
+    return new Date((seconds + PB.offsetAt(seconds, PB.meta.utcOffset || 0)) * 1000).toISOString().slice(0, 10);
+  };
+  // 从 from 到 to(YYYY-MM-DD)过了几天
+  calc.daysBetween = function (from, to) { return Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / 86400000); };
+  // "最活跃的时段"是连着几个钟点
+  calc.WINDOW = 3;
+  // key: 小写地址; days: 区间里取到了的日子(range.days, 按日期先后), 一轮都还没结算的日子不算"有数据";
+  // rounds: 这个地址的逐轮(calc.join 拼好的), 快照里没带明细时不给。返回 {
+  //   covered(有数据的天数), active(它有成交的天数), first / last(第一个 / 最后一个有成交的日子), streak(最长连着几天都有成交),
+  //   rounds, pnl, volume(按每天那一行加起来),
+  //   days: 7 个星期几 { day, name, covered(这个星期几有数据的天数), active, rounds, pnl, volume, wins, losses,
+  //     mean(平均每个有数据的这一天几轮; 区间里没有这个星期几是 null) },
+  //   busiest: 平均每天轮数最多的星期几(一样多的取来得天数多的, 再一样取靠前的), 一轮都没有是 null;
+  //   quiet: 有数据、但一天都没来过的星期几,
+  //   cells: 7 行 × 24 格(星期几 × 每一轮开始的钟点), 一格 { rounds, pnl, volume, days(有成交的天数) } 或 null; peak(一格最多几轮),
+  //   hours: 24 个钟点各几轮, activeHours(有成交的钟点数),
+  //   window: 连着 WINDOW 个钟点轮数最多的一段(可以跨零点; 一样多取开始得早的), 两头没有成交的钟点去掉
+  //     { from, to(不含; 跨零点时比 from 小), rounds, share(占全部轮次) }
+  //   (没给 rounds 时 cells、hours、window 都是 null)
+  // }
+  calc.activity = function (key, days, rounds) {
+    var R = PB.R, out = {
+      covered: 0, active: 0, first: null, last: null, streak: 0, rounds: 0, pnl: 0, volume: 0, days: [], busiest: null, quiet: [],
+      cells: null, peak: 0, hours: null, activeHours: 0, window: null
+    };
+    calc.WEEKDAYS.forEach(function (name, day) {
+      out.days.push({ day: day, name: name, covered: 0, active: 0, rounds: 0, pnl: 0, volume: 0, wins: 0, losses: 0, mean: null });
+    });
+    var run = 0;
+    days.forEach(function (day) {
+      if (!day.rounds || !day.rounds.length) return;
+      var sum = out.days[calc.weekdayIndex(day.date)], row = day.index.get(key);
+      out.covered++;
+      sum.covered++;
+      if (!row) return;
+      // 连着的: 上一个有成交的日子正好是前一天(中间隔着没有数据的日子也算断了)
+      run = out.last && PB.dates.add(out.last, 1) === day.date ? run + 1 : 1;
+      out.streak = Math.max(out.streak, run);
+      if (!out.first) out.first = day.date;
+      out.last = day.date;
+      out.active++;
+      sum.active++;
+      [out, sum].forEach(function (target) {
+        target.rounds += row[R.rounds];
+        target.pnl += row[R.pnl];
+        target.volume += calc.volume(row);
+      });
+      sum.wins += row[R.wins];
+      sum.losses += row[R.losses];
+    });
+    out.days.forEach(function (sum) {
+      if (!sum.covered) return;
+      sum.mean = sum.rounds / sum.covered;
+      if (!sum.active) out.quiet.push(sum.day);
+      var best = out.busiest == null ? null : out.days[out.busiest];
+      if (sum.rounds && (!best || sum.mean > best.mean || (sum.mean === best.mean && sum.active > best.active))) out.busiest = sum.day;
+    });
+    if (!rounds) return out;
+    out.cells = [];
+    out.hours = [];
+    for (var day = 0; day < 7; day++) {
+      var line = [];
+      for (var hour = 0; hour < 24; hour++) line.push(null);
+      out.cells.push(line);
+    }
+    for (var at = 0; at < 24; at++) out.hours.push(0);
+    var seen = new Set();
+    rounds.forEach(function (item) {
+      var day = calc.weekdayIndex(item.date), hour = calc.hourOf(item.start, item.offset), cell = out.cells[day][hour];
+      if (!cell) cell = out.cells[day][hour] = { rounds: 0, pnl: 0, volume: 0, days: 0 };
+      if (!seen.has(item.date + '|' + hour)) { seen.add(item.date + '|' + hour); cell.days++; }
+      cell.rounds++;
+      cell.pnl += item.pnl;
+      cell.volume += item.volume;
+      out.hours[hour]++;
+      out.peak = Math.max(out.peak, cell.rounds);
+    });
+    out.activeHours = out.hours.filter(Boolean).length;
+    if (!rounds.length) return out;
+    var best = null;
+    for (var from = 0; from < 24; from++) {
+      var count = 0;
+      for (var step = 0; step < calc.WINDOW; step++) count += out.hours[(from + step) % 24];
+      if (!best || count > best.rounds) best = { from: from, size: calc.WINDOW, rounds: count };
+    }
+    // 只在 10 点来过的: 是 10:00–11:00, 不是 08:00–11:00
+    while (!out.hours[best.from]) { best.from = (best.from + 1) % 24; best.size--; }
+    while (!out.hours[(best.from + best.size - 1) % 24]) best.size--;
+    out.window = { from: best.from, to: (best.from + best.size) % 24, rounds: best.rounds, share: best.rounds / rounds.length };
+    return out;
   };
 
   // 一天里的"连续": 时间上紧挨着、结果相同(都是 Up 赢或都是 Down 赢)的轮次连成一段, 按时间排。

@@ -302,7 +302,7 @@ fn page_glue_for_the_hourly_volume_card_is_in_place() {
     expect(
         "js/ui.js",
         &[
-            "(function (date, at) { node.addEventListener('click', function () { config.onCell(date, at); }); })(row.date, hour);",
+            "(function (at) { node.addEventListener('click', function () { config.onCell(key, at); }); })(hour);",
             "var look = config.cell(row, hour), picked = !!row.marked && config.current === hour;",
             "      if (index < 0 || move == null) return;\n      event.preventDefault();",
         ],
