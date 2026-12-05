@@ -174,11 +174,13 @@ fn broken_watchlist_replies_keep_the_list_protected() {
           for (const broken of ['broken', {}, { items: [] }, { items: [{ label: 'x' }], revision: 'v1' }, null]) {
             reply = broken;
             await PB.data.init();
+            await PB.data.loadRest();
             seen[JSON.stringify(broken)] = [!!PB.watch.failed, await PB.watch.add(A), posts.length];
           }
           /* 读到了正常的列表: 能改能存 */
           reply = { items: [{ address: B, label: '', note: '', addedAt: 1 }], revision: 'v1' };
           await PB.data.init();
+          await PB.data.loadRest();
           saved = { items: [{ address: B, label: '', note: '', addedAt: 1 }, { address: A, label: '', note: '', addedAt: 2 }], revision: 'v2' };
           seen.normal = [await PB.watch.add(A), posts.length, posts[0].base, PB.watch.revision];
           /* 保存时回答坏了: 改动留着(还在显示), 先不让再改, 去重新读 */
@@ -431,12 +433,14 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
         "js/live.js",
         &["if (document.hidden) { scheduleBook(1000); return; }", "PB.on('overlay', refill);", "scheduleBook(0);"],
     );
-    // 对手方: 进度条按天累计; 弹窗只问碰到过的那几天、关了就停; 键盘也能打开明细
+    // 对手方: 进度条按天累计; 弹窗只问碰到过的那几天(几天一起问, 哪天没读出来只重试那几天)、关了就停; 键盘也能打开明细
     expect(
         "js/versus.js",
         &[
-            "(item.dates && item.dates.length ? item.dates : current.dates).reduce(function (chain, date) {",
+            "var dates = item.dates && item.dates.length ? item.dates : current.dates;",
+            "      return PB.mapLimit(list, 3, function (date) {",
             "if (!holder.isConnected) return null;",
+            "again.addEventListener('click', function () { again.disabled = true; again.textContent = '正在重试…'; polls = 0; ask(broken); });",
             "button.addEventListener('click', function () { openPeer(item, current, range); });",
             // 筛选只重画下面的表格: 上面的数字、排行卡和搜索框不重建
             "state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');",

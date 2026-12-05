@@ -39,6 +39,9 @@ fn the_page_opens_when_only_meta_and_status_load() {
           replies['/api/flags'] = [500, {{ error: '标记读不出来' }}];
           /* /api/remarks: 连不上 */
           await PB.data.init();
+          PB.toast = () => {{}};
+          seen.first = [PB.watch.pending, PB.watch.blocked()];
+          await PB.data.loadRest();
           seen.opened = [PB.meta.today, PB.today(), PB.names.size, PB.watch.failed, PB.watch.items.length, PB.remarks.failed, PB.remarks.get(input.a)];
 
           /* 都取到了: 没有失败的记号 */
@@ -46,6 +49,7 @@ fn the_page_opens_when_only_meta_and_status_load() {
           replies['/api/watchlist'] = [200, {{ items: [{{ address: input.b, label: '', note: '', addedAt: 1 }}], revision: 'v3' }}];
           replies['/api/remarks'] = [200, {{ names: {{ [input.b]: '乙' }} }}];
           await PB.data.init();
+          await PB.data.loadRest();
           seen.healthy = [PB.names.get(input.a), PB.watch.failed, PB.watch.addresses(), PB.watch.revision, PB.remarks.failed, PB.remarks.get(input.b)];
 
           /* meta 没取到: 打不开, 说原因 */
@@ -59,6 +63,8 @@ fn the_page_opens_when_only_meta_and_status_load() {
     let Some(found) = run_node(&page(&body), &input) else {
         return;
     };
+    // 页面先画出来, 观察列表在后台读: 读到以前不让改
+    assert_eq!(found["first"], json!([true, true]));
     assert_eq!(found["opened"], json!(["2026-12-05", "2026-12-05", 0, "观察列表读不出来", 0, "连不上看板服务, 它还在运行吗?", ""]));
     assert_eq!(found["healthy"], json!(["甲", null, [B], "v3", null, "乙"]));
     assert_eq!(found["noMeta"], json!("看板还在启动"));
@@ -248,7 +254,8 @@ fn page_glue_for_trust_is_in_place() {
         "    if (soft && nodes.rangebar.contains(document.activeElement)) { rangebarLater = true; return; }",
         "    drawRangebar(true);",
         "    var alerts = PB.calc.fillAlerts(fresh);",
-        "    if (PB.remarks.failed) {",
+        "      if (!PB.remarks.failed) return;",
+        "    PB.data.loadRest().then(function () {",
     ] {
         assert!(app.lines().any(|candidate| candidate == line), "app.js 里少了: {line}");
     }
@@ -267,8 +274,9 @@ fn page_glue_for_trust_is_in_place() {
     let strategy = embedded("js/strategy.js");
     for line in [
         "        gap: 1, gapText: '这几秒没录到能用的订单簿',      // 每秒一个点: 隔了不止一秒就是中间没录到(或那一边没有挂单), 不连线",
-        "        if (data.analysis.error) stack.appendChild(failedCard('市场定价准不准 · 盘口有多厚', data.analysis.error, ctx));",
-        "        stack.appendChild(data.roundsError ? failedCard('已录的轮次', data.roundsError, ctx) : roundsCard(data.rounds, data.end));",
+        "        stack.appendChild(lazyBlock(data, 'calibration', '市场定价准不准 · 盘口有多厚', function () {",
+        "        stack.appendChild(lazyBlock(data, 'recorded', '已录的轮次', function () {",
+        "        return fetch().then(function (reply) { data.blocks[key] = reply; return build(reply); });",
     ] {
         assert!(strategy.lines().any(|candidate| candidate == line), "strategy.js 里少了: {line}");
     }
@@ -281,4 +289,43 @@ fn page_glue_for_trust_is_in_place() {
     }
     let watch = embedded("js/watch.js");
     assert!(watch.lines().any(|line| line == "      if (PB.watch.failed) {"));
+}
+
+/// 地址页的逐轮明细: 哪一天没读出来只是那一天缺着(写明是哪天、为什么), 别的日子照常; 快照里没带明细的照旧标"没有"。
+#[test]
+fn an_address_range_keeps_the_days_it_got() {
+    let body = r#"
+        const days = [{ date: '2026-12-01' }, { date: '2026-12-02' }, { date: '2026-12-03' }];
+        let broken = new Set(['2026-12-02']), missing = new Set();
+        PB.data.addressDays = (list, day) => {
+          if (broken.has(day.date)) return Promise.reject(new Error('看板忙不过来(503)'));
+          const rows = missing.has(day.date) ? null : [[day.date + '#1'], [day.date + '#2']];
+          return Promise.resolve(new Map([[list[0].toLowerCase(), rows]]));
+        };
+        PB.calc.join = (row, day) => ({ id: row[0], date: day.date });
+        (async () => {
+          const seen = {};
+          const range = { days };
+          seen.partial = await PB.data.addressRange(input.a, range);
+          broken = new Set();
+          seen.retried = (await PB.data.addressRange(input.a, range)).rounds.length;
+          missing = new Set(['2026-12-03']);
+          const snapshot = await PB.data.addressRange(input.a, range);
+          seen.snapshot = [snapshot.available, snapshot.rounds.length, snapshot.failed];
+          output(seen);
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({"a": A})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    assert_eq!(found["partial"]["available"], json!(true));
+    assert_eq!(
+        found["partial"]["rounds"],
+        json!([{"id": "2026-12-01#1", "date": "2026-12-01"}, {"id": "2026-12-01#2", "date": "2026-12-01"},
+               {"id": "2026-12-03#1", "date": "2026-12-03"}, {"id": "2026-12-03#2", "date": "2026-12-03"}])
+    );
+    assert_eq!(found["partial"]["failed"], json!([{"date": "2026-12-02", "error": "看板忙不过来(503)"}]));
+    assert_eq!(found["retried"], json!(6));
+    assert_eq!(found["snapshot"], json!([false, 4, []]));
 }

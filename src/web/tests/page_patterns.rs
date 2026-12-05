@@ -193,7 +193,7 @@ fn page_glue_for_round_patterns_is_in_place() {
         "js/strategy.js",
         &[
             "      var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patternSection());",
-            "      return lab('recorder').catch(soft).then(function (recorder) {",
+            "      return lab('recorder').catch(soft).then(function (recorder) { return { recorder: recorder, end: endDay() }; });",
             "      var stats = calc.patterns(rounds, { fee: calc.TAKER_FEE, stake: STAKE });",
         ],
     );

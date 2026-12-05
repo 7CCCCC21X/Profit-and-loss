@@ -119,7 +119,9 @@
     if (clear) clear.addEventListener('click', function () { finish(''); });
     save.addEventListener('click', function () { finish(input.value); });
     input.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); finish(input.value); } });
-    ui.modal(current ? '改备注名' : '起备注名', h('div', { class: 'rename' },
+    // 标题里写明是给哪个地址起的(名字之外再写一遍地址的头尾): 弹窗开着时页面换了, 也不会弄错是谁
+    var who = (current || nick ? (current || nick) + ' · ' : '') + PB.fmt.short(address);
+    ui.modal((current ? '改备注名: ' : '起备注名: ') + who, h('div', { class: 'rename' },
       h('p', { class: 'note' }, h('span', { class: 'hex' }, address)),
       nick ? h('p', { class: 'note' }, 'Predict 上的昵称: ' + nick) : null,
       ui.formRow('备注名(显示在地址旁边, 最多 40 个字)', input),
@@ -261,6 +263,12 @@
     return h('div', { class: 'empty' }, h('h3', null, title), text ? h('p', null, text) : null, action || null);
   };
 
+  // 几天里有读不出来的日子(看板照样回 200, 那一天带着 error): 说一声, 给"重试"(只重新要这一块)
+  ui.failedDays = function (count, retry) {
+    var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+    again.addEventListener('click', function () { again.disabled = true; again.textContent = '正在重试…'; retry(); });
+    return h('span', { class: 'failed-days loss', role: 'status' }, '有 ' + count + ' 天的数据读不出来(详情见看板运行窗口), 没算进来 ', again);
+  };
   ui.legend = function (items) {
     return h('div', { class: 'legend' }, items.map(function (item) {
       return h('span', null, h('i', { class: item.cls + (item.line ? ' line' : '') }), item.label);

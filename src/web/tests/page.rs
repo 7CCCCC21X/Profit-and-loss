@@ -752,8 +752,8 @@ fn expired_login_reloads_the_page_once() {
     let Some(found) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) else {
         return;
     };
-    // 页面一打开同时发出去 6 个请求(meta、状态、昵称、观察列表、API 用户标记、备注名), 都被告知"需要登录": 只刷新一次
-    assert_eq!(found["first"], json!([RELOGIN, 1, 6]));
+    // 页面一打开先发 2 个请求(meta、状态; 别的等页面画出来以后在后台读), 都被告知"需要登录": 只刷新一次
+    assert_eq!(found["first"], json!([RELOGIN, 1, 2]));
     assert_eq!(found["again"], json!([RELOGIN, RELOGIN, RELOGIN, 1]));
     assert_eq!(found["stored"], json!(["predict-board.relogin"]));
     // 刷新出来的页面(10 秒之内)又遇到: 不再刷新

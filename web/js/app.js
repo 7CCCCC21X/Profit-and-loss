@@ -580,6 +580,7 @@
     while (holder.firstChild) fresh.appendChild(holder.firstChild);
     PB.clear(nodes.view).appendChild(fresh);
     nodes.view.classList.remove('is-loading');
+    nodes.view.inert = false;
     PB.charts.flush();
   }
   function showError(error, token) {
@@ -588,6 +589,7 @@
     retry.addEventListener('click', function () { render({}); });
     PB.clear(nodes.view).appendChild(h('div', { class: 'card' }, ui.empty('没能加载出来', error && error.message ? error.message : String(error), retry)));
     nodes.view.classList.remove('is-loading');
+    nodes.view.inert = false;
     if (window.console) console.error(error);
   }
   // 滚回记着的位置(后退、前进回到看过的记录)。有的块是紧跟着才画出来的(比如用现成数据的走势图), 那一下上面变高,
@@ -618,6 +620,8 @@
     drawRangebar();
     document.title = (view.title ? view.title + ' · ' : '') + 'BTC 5 分钟盈亏看板';
     nodes.view.classList.add('is-loading');
+    // 新的一页还没到: 还显示着的旧页面点不到, 键盘也进不去(不然等着地址 B 的时候, 还能用 Tab 打开旧地址 A 的备注框)
+    nodes.view.inert = true;
     pendingRefresh = false;
     namesLater = false;
     Promise.resolve().then(function () { return view.load(ctx); }).then(function (data) {
@@ -792,14 +796,16 @@
     drawBanner();
     render({});
     pollStatus();
-    // 备注名没读出来: 过几秒再读一次; 还是不行才说(显示的是平台昵称, 改名字照常能存, 存上以后就都回来了)
-    if (PB.remarks.failed) {
+    // 观察列表、备注名、昵称、API 用户标记: 页面画出来以后在后台读, 读到了各自补上(慢的不拖着整个页面)
+    PB.data.loadRest().then(function () {
+      // 备注名没读出来: 过几秒再读一次; 还是不行才说(显示的是平台昵称, 改名字照常能存, 存上以后就都回来了)
+      if (!PB.remarks.failed) return;
       setTimeout(function () {
         PB.remarks.reload().catch(function () {
-          PB.toast('备注名没读出来(' + PB.remarks.failed + '), 现在显示的是平台昵称; 刷新页面会再读一次', 'bad', 10000);
+          if (PB.remarks.failed) PB.toast('备注名没读出来(' + PB.remarks.failed + '), 现在显示的是平台昵称; 刷新页面会再读一次', 'bad', 10000);
         });
       }, 4000);
-    }
+    });
   }).catch(function (error) {
     var app = PB.clear(document.getElementById('app'));
     var again = h('button', { class: 'btn primary', type: 'button' }, '重新打开');

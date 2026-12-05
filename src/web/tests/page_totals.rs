@@ -81,11 +81,12 @@ fn each_day_of_the_platform_fee_trend() {
              "rebates": 400000, "accounts": 7, "settled": 100, "expected": 288},
         ])
     );
-    let summary = |found: &Value| json!([found["total"], found["counted"], found["complete"], found["average"], found["pending"], found["partial"]]);
-    assert_eq!(summary(&found["found"]), json!([1700000, 4, 3, 1000000.0 / 3.0, 1, 1]));
+    let summary = |found: &Value| json!([found["total"], found["counted"], found["complete"], found["average"], found["pending"], found["partial"], found["errors"]]);
+    // 读不出来的那一天(11 月 29 日)单独数出来, 卡片上写"有 1 天的数据读不出来"并给重试
+    assert_eq!(summary(&found["found"]), json!([1700000, 4, 3, 1000000.0 / 3.0, 1, 1, 1]));
     assert_eq!(found["zero"], true); // 不赚不亏的一天是 0, 不是 -0
-    assert_eq!(found["none"], json!({"days": [], "total": 0, "counted": 0, "complete": 0, "average": null, "pending": 0, "partial": 0}));
-    assert_eq!(summary(&found["plain"]), json!([1, 1, 0, null, 0, 1])); // 没有结算完的日子: 不算日均; 没给 marked 也行
+    assert_eq!(found["none"], json!({"days": [], "total": 0, "counted": 0, "complete": 0, "average": null, "pending": 0, "partial": 0, "errors": 0}));
+    assert_eq!(summary(&found["plain"]), json!([1, 1, 0, null, 0, 1, 0])); // 没有结算完的日子: 不算日均; 没给 marked 也行
     assert_eq!(found["plain"]["days"][0]["marked"], false);
 }
 
@@ -120,6 +121,18 @@ fn totals_are_asked_once_per_change_and_unfinished_ones_again() {
           seen.retried = calls.length;
           waiting.shift().resolve({ pending: 0, days: ['newer'] });
           seen.newer = [await fifth, await PB.data.totals('2026-12-03', 3), calls.length];
+          /* 看板回了 200, 但有一天读不出来(那一天带着 error): 不记, 下次再要 */
+          PB.status.days[1].signature = 'd';
+          const sixth = PB.data.totals('2026-12-03', 3);
+          waiting.shift().resolve({ pending: 0, days: [{ date: '2026-12-02', error: '这一天的数据读不出来, 详情见运行窗口' }, 'fine'] });
+          seen.dayError = [(await sixth).days.length, calls.length];
+          const seventh = PB.data.totals('2026-12-03', 3);
+          seen.dayErrorAgain = calls.length;
+          waiting.shift().resolve({ pending: 0, days: ['fine', 'fine'] });
+          await seventh;
+          seen.dayErrorFixed = [await PB.data.totals('2026-12-03', 3), calls.length];
+          seen.settled = [PB.data.settledReply({ pending: 0, days: [] }), PB.data.settledReply({ pending: 1, days: [] }),
+            PB.data.settledReply({ pending: 0, days: [{ error: 'x' }] }), PB.data.settledReply(null)];
           PB.data.totals('2026-12-02', 3);
           PB.data.totals('2026-12-03', 30);
           seen.others = calls.slice(-2);
@@ -143,6 +156,11 @@ fn totals_are_asked_once_per_change_and_unfinished_ones_again() {
     assert_eq!(found["failed"], "连不上看板服务, 它还在运行吗?");
     assert_eq!(found["retried"], 4); // 出错的也不记
     assert_eq!(found["newer"], json!([{"pending": 0, "days": ["newer"]}, {"pending": 0, "days": ["newer"]}, 4]));
+    // 有一天读不出来的回答照样交给页面(页面说哪天没读出来), 但不记: 再要一次; 好了以后记住
+    assert_eq!(found["dayError"], json!([2, 5]));
+    assert_eq!(found["dayErrorAgain"], 6);
+    assert_eq!(found["dayErrorFixed"], json!([{"pending": 0, "days": ["fine", "fine"]}, 6]));
+    assert_eq!(found["settled"], json!([true, false, false, false]));
     assert_eq!(found["others"], json!([["2026-12-02", 3], ["2026-12-03", 30]]));
     assert_eq!(found["ends"], json!(["2026-12-03", "2026-12-03", "2026-11-03", "2026-12-03", "2025-01-01", "2026-03-30", "2026-02-28"]));
     assert_eq!(found["weekdays"], json!(["周四", "周日", "周一", "周五"]));

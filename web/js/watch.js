@@ -5,7 +5,9 @@
   PB.views = PB.views || {};
 
   var SLOTS = ['accent', 'down', 's3', 's4'];        // 对比曲线的颜色, 一个地址占一个, 选定后不变
-  var state = { sort: 'pnl', dir: 'desc', compare: [], touched: false, query: '' };
+  var state = { sort: 'pnl', dir: 'desc', compare: [], touched: false, query: '', pager: { page: 1, size: 100 } };
+  // 逐轮记录一批取几个地址(同时取两批)
+  var ROUND_BATCH = 40;
 
   function compared(address) {
     var key = address.toLowerCase();
@@ -129,6 +131,32 @@
       });
       return details;
     });
+  }
+
+  // 每个地址的逐轮记录按"这几天的数据(range.key) + 地址"记着(正在取的、取到的、没取到的都是一个 Promise):
+  // 页面重画(名字、标记变了)时接着用, 不再发一遍同样的请求; 没取到的一直标着出错, 点"重试"才重新取(见 forgetFailed)
+  var roundJobs = { key: null, map: new Map(), failed: new Set() };
+  function roundJobsFor(range) {
+    if (roundJobs.key !== range.key) roundJobs = { key: range.key, map: new Map(), failed: new Set() };
+    return roundJobs;
+  }
+  // 这几个地址的逐轮记录: 一个地址一个 Promise; 还没有的一起发一次请求
+  function roundsJob(range, entries) {
+    var jobs = roundJobsFor(range), need = entries.filter(function (entry) { return !jobs.map.has(entry.key); });
+    if (need.length) {
+      var batch = roundsOf(range, need.map(function (entry) { return entry.address; }));
+      need.forEach(function (entry) {
+        var job = batch.then(function (details) { return details.get(entry.key); });
+        job.catch(function () { jobs.failed.add(entry.key); });
+        jobs.map.set(entry.key, job);
+      });
+    }
+    return entries.map(function (entry) { return jobs.map.get(entry.key); });
+  }
+  function forgetFailed(range) {
+    var jobs = roundJobsFor(range);
+    jobs.failed.forEach(function (key) { jobs.map.delete(key); });
+    jobs.failed.clear();
   }
 
   // ---------- 画 ----------
@@ -308,12 +336,17 @@
 
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, '观察列表'),
-          h('div', { class: 'sub' }, fmt.int(PB.watch.items.length) + ' 个地址 · ' +
+          h('div', { class: 'sub' }, (PB.watch.pending ? '正在读取…' : fmt.int(PB.watch.items.length) + ' 个地址') + ' · ' +
             (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来')),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, importButton, PB.watch.items.length ? exportButton : null)));
       var undo = drawUndo();
       if (undo) root.appendChild(undo);
 
+      // 还在读(页面先画出来了): 读到了会发 'watch', 这一页跟着重画
+      if (PB.watch.pending) {
+        root.appendChild(h('div', { class: 'card' }, ui.empty('正在读取观察列表…', '读到了就显示; 读到以前先不能添加或移除地址。')));
+        return;
+      }
       // 打开页面时观察列表没读出来: 不能当它是空的(这时候加地址一存, 看板上存着的列表就被冲掉了), 给一个重新读取
       if (PB.watch.failed) {
         var again = h('button', { class: 'btn primary', type: 'button' }, '重新读取');
@@ -362,34 +395,63 @@
         ui.keepFocus(compareBox, function () { PB.clear(compareBox).appendChild(drawCompare(range, rows, retryRounds)); });
         PB.charts.flush();
       }
-      // 取逐轮记录: 当天的每个有成交的地址都要(画表格里的迷你曲线); 多天的只要勾了对比的那几个。取过的不再取
+      // 取逐轮记录: 先取勾了对比的(对比图要), 再取表格这一页上的(当天的迷你曲线; 多天的只要勾了对比的)。
+      // 一批 ROUND_BATCH 个、同时两批, 每批回来就先补上那几格(对比的那几个回来了就先画对比图, 不等别的批);
+      // 哪一批没取到只是那一批标着出错(可以重试), 别的照常。取过的不再取; 翻到别的页再取那一页的
       function fetchRounds() {
-        var want = rows.filter(function (entry) { return entry.row && entry.rounds === undefined && !entry.error && !entry.loading && (!range.multi || compared(entry.address)); });
+        var wanted = function (entry) { return entry.row && entry.rounds === undefined && !entry.error && !entry.loading; };
+        var first = rows.filter(function (entry) { return wanted(entry) && compared(entry.address); });
+        var then = range.multi ? [] : pageRows().filter(function (entry) { return wanted(entry) && !compared(entry.address); });
+        var want = first.concat(then);
         paintCompare();
         if (!want.length) return;
         want.forEach(function (entry) { entry.loading = true; });
-        roundsOf(range, want.map(function (entry) { return entry.address; })).then(function (details) {
-          want.forEach(function (entry) { entry.loading = false; entry.rounds = details.get(entry.key); });
-        }, function (error) {
-          want.forEach(function (entry) { entry.loading = false; entry.error = (error && error.message) || String(error); });
-        }).then(function () {
-          if (!box.isConnected) return;
-          fillTrends();
-          paintCompare();
+        var batches = [];
+        for (var i = 0; i < want.length; i += ROUND_BATCH) batches.push(want.slice(i, i + ROUND_BATCH));
+        // 第一批是在这一页挂到页面上之前就发出去的, 所以这里不看 box 在不在页面上(重画时同一个地址不会再发一遍, 见 roundsJob)
+        PB.mapLimit(batches, 2, function (batch) {
+          return Promise.all(roundsJob(range, batch).map(function (job, index) {
+            var entry = batch[index];
+            return job.then(function (found) { entry.rounds = found; }, function (error) { entry.error = (error && error.message) || String(error); })
+              .then(function () { entry.loading = false; });
+          })).then(function () {
+            if (!box.isConnected) return;
+            fillTrends(batch);
+            paintTrendNote();
+            if (batch.some(function (entry) { return compared(entry.address); })) paintCompare();
+          });
         });
       }
-      function retryRounds() {
-        rows.forEach(function (entry) { entry.error = null; });
-        fetchRounds();
-        fillTrends();
+      // 有几批逐轮记录没读出来: 表格上方说一声, "重试"只重新要没读出来的那些
+      var trendNote = h('span', { class: 'note loss', role: 'status' });
+      function paintTrendNote() {
+        var broken = rows.filter(function (entry) { return entry.error; });
+        PB.clear(trendNote);
+        if (!broken.length || range.multi) return;
+        var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+        again.addEventListener('click', function () { again.disabled = true; retryRounds(); });
+        trendNote.appendChild(document.createTextNode('有 ' + broken.length + ' 个地址的逐轮记录没读出来(' + broken[0].error + '), 迷你曲线先空着 '));
+        trendNote.appendChild(again);
       }
-      // 只换表格里"累计盈亏"那几格, 不重画整张表(正在填的备注名、备注不受影响)
-      function fillTrends() {
+      function retryRounds() {
+        var again = rows.filter(function (entry) { return entry.error; });
+        forgetFailed(range);
+        again.forEach(function (entry) { entry.error = null; });
+        fetchRounds();
+        fillTrends(again);
+        paintTrendNote();
+      }
+      // 只换表格里"累计盈亏"那几格, 不重画整张表(正在填的备注名、备注不受影响)。entries: 只换这几个地址的(默认全部)
+      function fillTrends(entries) {
+        var byKey = new Map();
+        (entries || rows).forEach(function (entry) { byKey.set(entry.key, entry); });
         Array.prototype.forEach.call(holder.querySelectorAll('[data-trend]'), function (cell) {
-          var entry = rows.filter(function (item) { return item.key === cell.getAttribute('data-trend'); })[0];
+          var entry = byKey.get(cell.getAttribute('data-trend'));
           if (entry) cell.parentNode.replaceChild(trendCell(range, entry), cell);
         });
       }
+      // 表格这一页上的(按现在的排序、搜索)
+      function pageRows() { return shown.slice((state.pager.page - 1) * state.pager.size, state.pager.page * state.pager.size); }
 
       var cols = columns(range, fetchRounds), holder = h('div'), shown = [];
       function drawTable() {
@@ -406,17 +468,23 @@
           if (y == null) return -1;
           return x === y ? 0 : (x < y ? -sign : sign);
         });
+        // 地址多时分页(一页 100 个): 几百个地址一次全画出来, 节点和迷你曲线太多, 勾对比、排序都会卡
+        var pages = Math.max(1, Math.ceil(shown.length / state.pager.size));
+        if (state.pager.page > pages) state.pager.page = pages;
         PB.clear(holder).appendChild(shown.length ? ui.table({
-          columns: cols, rows: shown, sort: { key: state.sort, dir: state.dir },
+          columns: cols, rows: pageRows(), sort: { key: state.sort, dir: state.dir },
           onSort: function (key) {
             if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
+            state.pager.page = 1;
             drawTable();
+            fetchRounds();
           },
           onRow: function (entry) { PB.go('/address/' + entry.address); }
         }) : ui.empty('列表里没有符合的地址'));
+        if (shown.length > state.pager.size) holder.appendChild(ui.pager(shown.length, state.pager, function () { drawTable(); fetchRounds(); }));
       }
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '在列表里找: 地址、名字、备注', value: state.query, 'aria-label': '在观察列表里搜索' });
-      search.addEventListener('input', PB.debounce(function () { state.query = search.value; drawTable(); }, 180));
+      search.addEventListener('input', PB.debounce(function () { state.query = search.value; state.pager.page = 1; drawTable(); fetchRounds(); }, 180));
       var csv = h('button', { class: 'btn', type: 'button' }, '导出表格 CSV');
       csv.addEventListener('click', function () {
         var usd = function (value) { return (value / PB.MICRO).toFixed(6); }, ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
@@ -432,7 +500,7 @@
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' }, search,
           PB.meta.online ? h('span', { class: 'chip ok', title: '表格里"这一轮"一列每几秒更新一次' }, h('span', { class: 'pulse' }), h('span', { dataset: { liveStamp: '1' } }, stampText(PB.liveData))) : null,
-          h('span', { class: 'spacer' }), csv),
+          trendNote, h('span', { class: 'spacer' }), csv),
         holder));
       fetchRounds();
     }

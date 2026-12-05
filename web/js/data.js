@@ -221,6 +221,8 @@
     return Promise.all(runners).then(function () { return results; });
   }
 
+  PB.mapLimit = mapLimit;      // 一组请求同时最多发 limit 个(对手方弹窗、观察列表也用)
+
   function indexOf(fields) {
     var map = {};
     fields.forEach(function (name, position) { map[name] = position; });
@@ -238,30 +240,58 @@
   var rangeCache = [];             // 最近算过的几个区间
   var askedNames = new Set();
 
-  // 启动时要的几样里, 只有 meta 和 status 是非要不可的; 别的取不到也照样打开, 各自记下没取到
+  // 启动时要的几样里, 只有 meta 和 status 是非要不可的: 等这两样到了就画页面。观察列表、备注名、昵称、API 用户标记
+  // 在后台读(见 data.loadRest), 哪一样慢都不拖着整个页面; 取不到也照样能用, 各自记下没取到
   function failure(error) { return { failed: (error && error.message) || String(error) }; }
   data.init = function () {
     var element = document.getElementById('snapshot-data');
     PB.source = element ? snapshotSource(JSON.parse(element.textContent)) : httpSource();
-    var flags = PB.source.flags().catch(function () { return null; });     // 取不到标记不影响别的
-    var names = PB.source.names().catch(function () { return {}; });       // 昵称之后看到哪个地址会再要
-    return Promise.all([PB.source.meta(), PB.source.status(), names, PB.source.watchlist().catch(failure), flags, PB.source.remarks().catch(failure)]).then(function (parts) {
+    return Promise.all([PB.source.meta(), PB.source.status()]).then(function (parts) {
       PB.meta = parts[0];
-      data.loadFlags(parts[4]);
       PB.R = indexOf(PB.meta.fields);
       PB.F = indexOf(PB.meta.recordFields);
       PB.D = indexOf(PB.meta.roundFields);
       PB.R.daysActive = PB.meta.fields.length;       // 多天合并后追加的两列
       PB.R.daysWon = PB.meta.fields.length + 1;
       applyStatus(parts[1]);
-      Object.keys(parts[2] || {}).forEach(function (key) { PB.names.set(key.toLowerCase(), parts[2][key]); });
-      if (parts[3] && parts[3].failed) PB.watch.fail(parts[3].failed);
-      else if (!data.validWatch(parts[3])) PB.watch.fail(WATCH_BAD_REPLY);
-      else PB.watch.load(parts[3].items, parts[3].revision);
-      if (parts[5] && parts[5].failed) PB.remarks.fail(parts[5].failed);
-      else if (!validRemarks(parts[5])) PB.remarks.fail('看板回答的备注名格式不对');
-      else PB.remarks.load(parts[5].names);
     });
+  };
+  // 读到以前: 昵称、API 用户标记不另外去问(免得把已经知道的又问一遍); 观察列表不让改(见 PB.watch.pending)
+  var namesLoaded = true, flagsLoaded = true, namesLater = [];
+  // 页面画出来以后在后台读的几样, 读到了各自发事件, 页面跟着补上。返回全部读完(不管成没成)的 Promise
+  data.loadRest = function () {
+    namesLoaded = flagsLoaded = false;
+    PB.watch.pending = true;
+    var flags = PB.source.flags().then(function (summary) { data.loadFlags(summary); }, function () { /* 取不到标记不影响别的 */ })
+      .then(function () { flagsLoaded = true; });
+    var names = PB.source.names().then(function (found) {
+      var fresh = false;
+      Object.keys(found || {}).forEach(function (key) {
+        if (PB.names.get(key.toLowerCase()) !== found[key]) fresh = true;
+        PB.names.set(key.toLowerCase(), found[key]);
+      });
+      if (fresh) PB.emit('names');
+    }, function () { /* 昵称之后看到哪个地址会再要 */ }).then(function () {
+      namesLoaded = true;
+      if (namesLater.length) data.wantNames(namesLater.splice(0));
+    });
+    var watch = PB.source.watchlist().catch(failure).then(function (reply) {
+      if (reply && reply.failed) PB.watch.fail(reply.failed);
+      else if (!data.validWatch(reply)) PB.watch.fail(WATCH_BAD_REPLY);
+      else PB.watch.load(reply.items, reply.revision);
+      PB.emit('watch');
+      // 列表里有地址: 星标、"只看观察的"、旧版本留下的标签(也是名字)跟着重画; 空的就不用动
+      if (PB.watch.items.length) PB.emit('names');
+    });
+    var asked = PB.remarks.generation;
+    var remarks = PB.source.remarks().catch(failure).then(function (reply) {
+      if (PB.remarks.generation !== asked) return;     // 读的时候已经存上过一次: 存完拿到的整份比这份新
+      if (reply && reply.failed) PB.remarks.fail(reply.failed);
+      else if (!validRemarks(reply)) PB.remarks.fail('看板回答的备注名格式不对');
+      else PB.remarks.load(reply.names);
+      if (Object.keys(PB.remarks.shown).length) PB.emit('names');      // 一个备注名都没有就不用重画
+    });
+    return Promise.all([flags, names, watch, remarks]);
   };
 
   // 看板回答的观察列表像不像样: 要有 items(每一项都有地址)和版本号。回答是 200 但内容坏了(不是 JSON、是空对象……)
@@ -462,6 +492,10 @@
       return info ? info.signature : '';
     }).join(',');
   }
+  // 回答里还有没算完的日子, 或者有读不出来的日子(看板照样回 200, 那一天带着 error): 不记 —— 下次再要, 读不出来的那天可能就好了
+  data.settledReply = function (reply) {
+    return !!reply && !reply.pending && !(reply.days || []).some(function (day) { return day && day.error; });
+  };
   data.totals = function (end, count) {
     var key = totalsKey(end, count);
     if (totalsDone.has(key)) {          // 用到的挪到最后, 满了先丢最久没用的
@@ -475,7 +509,7 @@
     function finish() { if (totalsAsking === asking) totalsAsking = null; }
     asking.promise = PB.source.totals(end, count).then(function (reply) {
       finish();
-      if (!reply.pending) {
+      if (data.settledReply(reply)) {
         totalsDone.delete(key);
         totalsDone.set(key, reply);
         if (totalsDone.size > TOTALS_KEEP) totalsDone.delete(totalsDone.keys().next().value);
@@ -500,7 +534,7 @@
     function finish() { if (roundsAsking === asking) roundsAsking = null; }
     asking.promise = PB.source.rounds(end, count).then(function (reply) {
       finish();
-      if (!reply.pending) {
+      if (data.settledReply(reply)) {
         roundsDone.delete(key);
         roundsDone.set(key, reply);
         if (roundsDone.size > ROUNDS_KEEP) roundsDone.delete(roundsDone.keys().next().value);
@@ -557,19 +591,23 @@
     });
   };
 
-  // 一个地址在整个区间里的每一轮(已经和轮次信息对上), 按时间先后
+  // 一个地址在区间里每一轮的明细: { available: 有没有逐轮明细(快照里只带了重点地址), rounds, failed: [{ date, error }] }。
+  // 哪一天没读出来, 只是那一天缺着(写在 failed 里, 页面说一声、给重试), 别的日子照常 —— 不让一天的失败把整页冲掉
   data.addressRange = function (address, range) {
     var key = address.toLowerCase();
     return mapLimit(range.days, 3, function (day) {
-      return data.addressDays([address], day).then(function (found) { return found.get(key); });
+      return data.addressDays([address], day).then(function (found) { return found.get(key); }, function (error) {
+        return { failed: (error && error.message) || String(error) };
+      });
     }).then(function (perDay) {
-      var rounds = [], available = true;
+      var rounds = [], available = true, failed = [];
       perDay.forEach(function (rows, position) {
-        if (rows === null) { available = false; return; }
         var day = range.days[position];
+        if (rows === null) { available = false; return; }
+        if (rows && rows.failed) { failed.push({ date: day.date, error: rows.failed }); return; }
         for (var i = 0; i < rows.length; i++) rounds.push(PB.calc.join(rows[i], day));
       });
-      return { available: available, rounds: rounds };
+      return { available: available, rounds: rounds, failed: failed };
     });
   };
 
@@ -659,6 +697,7 @@
   };
   function askFlags() {
     flagTimer = null;
+    if (!flagsLoaded) { scheduleFlags(300); return; }       // 启动时的标记还没读到: 读到了再问缺的
     if (flagBusy || browser.busy || !flagWaiting.size) return;
     flagBusy = true;
     var asking = Array.from(flagWaiting.keys()).slice(-300);
@@ -919,6 +958,7 @@
   data.wantNames = function (addresses) {
     data.wantFlags(addresses);
     if (!PB.meta.online) return;
+    if (!namesLoaded) { namesLater.push.apply(namesLater, addresses); return; }     // 启动时的昵称还没读到: 读到了再看缺哪些
     var need = [];
     addresses.forEach(function (address) {
       var key = address.toLowerCase();
@@ -995,9 +1035,11 @@
     ops: [],            // 还没存上的改动: [{ changes: {小写地址: 名字}, done }]
     saving: false,
     failed: null,       // 启动时没读出来的原因。存的是改动不是整份, 照样能改; 存上一次就换成看板上的整份
+    generation: 0,      // 看板确认过的那一份换过几次(存上一次加一): 启动时在后台读的那份, 读的时候存上过的就不用了
     load: function (names) {
       this.failed = null;
       this.confirmed = applyNames({}, names);
+      this.generation++;
       this.show();
     },
     fail: function (reason) {
@@ -1125,8 +1167,11 @@
     removed: null,      // 最近一次移除的 { items, at }: 观察列表页给"撤销"用
     // 启动时没读出来的原因。这时页面上的列表是空的, 不是真的: 不许改 —— 一存, 看板上存着的整份就被这份空的换掉了
     failed: null,
+    // 启动时还没读到(页面先画出来了, 在后台读): 也不许改, 道理一样
+    pending: true,
     load: function (items, revision) {
       this.failed = null;
+      this.pending = false;
       this.confirmed = (items || []).slice();
       this.revision = revision == null ? null : revision;
       this.show();
@@ -1160,6 +1205,10 @@
       });
     },
     blocked: function () {
+      if (this.pending) {
+        PB.toast('观察列表还在读取, 稍等一下再改', 'bad', 4000);
+        return true;
+      }
       if (!this.failed) return false;
       PB.toast('观察列表还没读出来(' + this.failed + '), 先不能改, 免得把看板上存着的列表冲掉。到"观察列表"页点"重新读取"', 'bad', 8000);
       return true;
@@ -1186,7 +1235,7 @@
     },
     flush: function () {
       var self = this;
-      if (this.saving || !this.ops.length || this.failed) return;     // 列表没读对的时候不存: 读到了再存
+      if (this.saving || !this.ops.length || this.failed || this.pending) return;     // 列表没读对的时候不存: 读到了再存
       this.saving = true;
       var tries = 0;
       function attempt() {
@@ -1413,7 +1462,7 @@
   var HOUR_SUMS = ['volume', 'rounds', 'events', 'accounts', 'fees', 'up', 'down'];
   calc.hourView = function (days, fields, perHour) {
     var at = {}, hours = [], low = Infinity, high = -Infinity;
-    var out = { days: [], hours: hours, counted: 0, pending: 0, total: 0, mean: null, top: [], low: null, ranked: 0, scale: null };
+    var out = { days: [], hours: hours, counted: 0, pending: 0, errors: 0, total: 0, mean: null, top: [], low: null, ranked: 0, scale: null };
     fields.forEach(function (name, index) { at[name] = index; });
     for (var hour = 0; hour < 24; hour++) {
       var blank = { hour: hour, seen: 0, days: 0, finished: 0 };
@@ -1424,6 +1473,7 @@
       var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, cells: [] };
       out.days.push(row);
       if (day.state === 'pending') out.pending++;
+      if (day.state === 'error') out.errors++;
       if (!day.hours || !day.hours.length) return;
       out.counted++;
       for (var hour = 0; hour < 24; hour++) {
@@ -1725,10 +1775,11 @@
   //        absent 快照里没有这一天 / error 看板读不出这一天 / pending 看板还在算
   // marked: 正在看的那几天。另外给出合计(有数据的日子)和日均(只算结算完的日子)
   calc.platformDays = function (reply, marked) {
-    var out = { days: [], total: 0, counted: 0, complete: 0, average: null, pending: 0, partial: 0 }, completeSum = 0;
+    var out = { days: [], total: 0, counted: 0, complete: 0, average: null, pending: 0, partial: 0, errors: 0 }, completeSum = 0;
     ((reply && reply.days) || []).forEach(function (day) {
       var item = { date: day.date, marked: !!(marked && marked.indexOf(day.date) >= 0), state: totalsState(day) };
       if (item.state === 'pending') out.pending++;
+      else if (item.state === 'error') out.errors++;
       else if (item.state === 'done' || item.state === 'partial') {
         item.net = 0 - day.pnl;
         item.market = day.volume - day.maker;          // 每笔成交只算吃单一侧, 同"市场成交额"

@@ -76,6 +76,20 @@
     pull(current, dates);
     announce(current, 'progress');
   }
+  // 有几轮暂时没拉下来(看板回了 200, 那几天带着 failed): 只重新问这几天(拉过的轮次看板存着, 很快),
+  // 别的日子不动; 问的时候这几天先接着显示现在的结果
+  function retryFailedRounds(current) {
+    if (current.running || current.dead) return;
+    var dates = current.dates.filter(function (date) { var reply = current.replies[date]; return reply && reply.failed > 0; });
+    if (!dates.length) return;
+    dates.forEach(function (date) {
+      current.earlier[date] = current.replies[date];
+      delete current.replies[date];
+      delete current.progress[date];
+    });
+    pull(current, dates);
+    announce(current, 'progress');
+  }
   // 这一天用哪一份: 这次拉到的; 还没拉到(或这次没拉下来)就先用上一次查到的
   function replyFor(current, date) { return current.replies[date] || current.earlier[date] || null; }
   function merge(current) {
@@ -246,8 +260,8 @@
     }
     if (total.failed > 0) {
       var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
-      // 有几轮没拉下来: 重新查一遍(拉过的轮次服务端存着, 很快), 查的时候先接着显示现在的结果
-      retry.addEventListener('click', function () { startJob(current.address, current.range); ctx.redraw(); });
+      // 有几轮没拉下来: 只重新查有这种轮次的那几天(拉过的轮次服务端存着, 很快), 查的时候先接着显示现在的结果
+      retry.addEventListener('click', function () { retry.disabled = true; retry.textContent = '正在重试…'; retryFailedRounds(current); });
       notes.push(h('div', { class: 'banner' }, h('strong', { class: total.online ? 'loss' : '' }, total.online ? '有 ' + fmt.int(total.failed) + ' 轮暂时没拉下来' : '只读模式'),
         total.online
           ? '下面的数字不包含这几轮' + (merged.errors.length ? '(' + merged.errors[0] + ')' : '') + '。'
@@ -536,24 +550,60 @@
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
         '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔 · 相遇 ' + fmt.int(item.rounds) + ' 轮 · ' + label(current.address) + ' 对它的输赢 ', ui.pnl(item.edge)),
       holder), [close], true);
-    // 只问它俩碰到过的那几天; 弹窗关了就不再往下问
-    var meetings = [];
-    (item.dates && item.dates.length ? item.dates : current.dates).reduce(function (chain, date) {
-      return chain.then(function () {
+    // 只问它俩碰到过的那几天, 同时问 3 天。每天各记各的: 读出来的留着; 哪天没读出来只是那天缺着(写明, "重试"只重新要那几天);
+    // 看板还在拉的(pending)过一会儿自动再要那几天; 暂时拉不了的轮次(failed)说一声。弹窗关了就不再问
+    var dates = item.dates && item.dates.length ? item.dates : current.dates;
+    var days = {}, pager = { page: 1, size: 50 }, polls = 0;
+    function ask(list) {
+      return PB.mapLimit(list, 3, function (date) {
         if (!holder.isConnected) return null;
         return PB.source.versus(date, current.address, { peer: item.address }).then(function (reply) {
-          var at = fieldIndex(reply.fields);
+          var at = fieldIndex(reply.fields), rows = [];
           (reply.rows || []).forEach(function (row) {
-            meetings.push({ start: row[at.start], fills: row[at.fills], taker: row[at.taker_usd], maker: row[at.maker_usd], buy: row[at.buy_usd],
+            rows.push({ start: row[at.start], fills: row[at.fills], taker: row[at.taker_usd], maker: row[at.maker_usd], buy: row[at.buy_usd],
               shares: row[at.shares], edge: row[at.edge], first: row[at.t_first], last: row[at.t_last] });
           });
+          days[date] = { rows: rows, pending: reply.pending || 0, failed: reply.failed || 0, reason: reply.error || '' };
+        }, function (error) {
+          days[date] = { rows: (days[date] && days[date].rows) || [], error: (error && error.message) || String(error) };
         });
+      }).then(function () {
+        if (!holder.isConnected) return;
+        paint();
+        // 看板还在拉这几天的对手方: 过一会儿只再要这几天(最多等一分多钟)
+        var waiting = dates.filter(function (date) { return days[date] && !days[date].error && days[date].pending; });
+        if (waiting.length && ++polls <= 40) setTimeout(function () { if (holder.isConnected) ask(waiting); }, 1500);
       });
-    }, Promise.resolve()).then(function () {
-      if (!holder.isConnected) return;
+    }
+    function paint() {
+      var meetings = [], broken = [], pending = 0, failed = 0, reason = '';
+      dates.forEach(function (date) {
+        var day = days[date];
+        if (!day) return;
+        day.rows.forEach(function (row) { meetings.push(row); });
+        if (day.error) broken.push(date);
+        pending += day.pending || 0;
+        failed += day.failed || 0;
+        if (day.failed && day.reason && !reason) reason = day.reason;
+      });
       PB.clear(holder);
-      if (!meetings.length) { holder.appendChild(h('p', { class: 'note' }, '没有找到它俩的成交。')); return; }
+      var notes = [];
+      if (broken.length) {
+        var again = h('button', { class: 'btn small', type: 'button' }, '重试这 ' + broken.length + ' 天');
+        again.addEventListener('click', function () { again.disabled = true; again.textContent = '正在重试…'; polls = 0; ask(broken); });
+        notes.push(h('p', { class: 'note loss', role: 'status' }, '有 ' + broken.length + ' 天没读出来(' + broken.map(PB.dates.short).join('、') + ': ' +
+          days[broken[0]].error + '), 下面不含这几天 ', again));
+      }
+      if (pending) notes.push(h('p', { class: 'note', role: 'status' }, '看板还在拉 ' + fmt.int(pending) + ' 轮的对手方, 拉到了自动补上…'));
+      if (failed) notes.push(h('p', { class: 'note loss' }, fmt.int(failed) + ' 轮的对手方暂时拉不了' + (reason ? '(' + reason + ')' : '') + ', 下面不含这几轮; 过一会儿再打开试试。'));
+      notes.forEach(function (node) { holder.appendChild(node); });
+      if (!meetings.length) {
+        holder.appendChild(h('p', { class: 'note' }, broken.length || pending ? '已经读出来的日子里没有它俩的成交。' : '没有找到它俩的成交。'));
+        return;
+      }
       meetings.sort(function (a, b) { return b.start - a.start; });
+      var shown = meetings.slice((pager.page - 1) * pager.size, pager.page * pager.size);
+      if (shown.length === 0 && pager.page > 1) { pager.page = 1; shown = meetings.slice(0, pager.size); }
       holder.appendChild(ui.table({
         columns: [
           { key: 'start', title: '轮次', align: 'left', cls: 'left num', cell: function (m) {
@@ -572,12 +622,12 @@
           { key: 'edge', title: '输赢', cell: function (m) { return ui.pnl(m.edge); } },
           { key: 'time', title: '成交时间', tip: '第一笔到最后一笔, 距开盘多久', cell: function (m) { return m.first === m.last ? span(m.first) : span(m.first) + ' – ' + span(m.last); } }
         ],
-        rows: meetings.slice(0, 300)
+        rows: shown
       }));
-      if (meetings.length > 300) holder.appendChild(h('p', { class: 'note', style: { 'margin-top': '8px' } }, '只列了最近的 300 轮, 一共 ' + fmt.int(meetings.length) + ' 轮。'));
-    }, function (error) {
-      if (holder.isConnected) PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '没能读出来: ' + ((error && error.message) || error)));
-    });
+      // 一页放不下就分页: 多少轮都翻得到(以前只列最近的 300 轮)
+      if (meetings.length > pager.size || pager.page > 1) holder.appendChild(ui.pager(meetings.length, pager, paint));
+    }
+    ask(dates);
   }
 
   var page = null;            // 现在页面上的: { box, refresh() } —— 名字、标记变了时只重画用到名字的那几块

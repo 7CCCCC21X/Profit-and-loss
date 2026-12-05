@@ -477,6 +477,7 @@
         h('span', null, dates[0] + ' ~ ' + end),
         info.counted ? fact(metric, series, info) : null,
         info.pending ? h('span', null, '还有 ' + info.pending + ' 天在算, 马上就好…') : null,
+        info.errors ? ui.failedDays(info.errors, load) : null,
         me.fetch);
       me.drawFetch();
       var legend = [];

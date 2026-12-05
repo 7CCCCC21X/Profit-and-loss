@@ -1017,6 +1017,24 @@
       }));
   }
 
+  // 明细等多久(毫秒)还没到就先画上面那部分
+  var DETAIL_WAIT = 400;
+  // 有几天的逐轮明细没读出来: 哪几天、为什么; "重试"只重新要明细, 到了整页补上
+  function missingDays(failed, retry) {
+    var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+    again.addEventListener('click', function () {
+      again.disabled = true;
+      again.textContent = '正在重试…';
+      retry().catch(function (error) {
+        PB.toast('还是没读出来: ' + ((error && error.message) || String(error)), 'bad');
+        if (again.isConnected) { again.disabled = false; again.textContent = '重试'; }
+      });
+    });
+    var dates = failed.map(function (item) { return PB.dates.short(item.date); }).join('、');
+    return h('div', { class: 'card' }, h('p', { class: 'note card-body loss', role: 'status' },
+      '有 ' + failed.length + ' 天的逐轮明细没读出来(' + dates + ': ' + failed[0].error + '), 下面的曲线、每小时盈亏和明细不含这几天 ', again));
+  }
+
   PB.views.address = {
     title: '地址详情',
     usesRange: true,
@@ -1024,9 +1042,12 @@
       return PB.data.range(ctx.end, ctx.days).then(function (range) {
         if (!PB.isAddress(ctx.arg)) return { range: range, address: null };
         PB.data.wantNames([ctx.arg]);
-        return PB.data.addressRange(ctx.arg, range).then(function (detail) {
-          return { range: range, address: ctx.arg, detail: detail };
-        });
+        var data = { range: range, address: ctx.arg, detail: null };
+        if (!range.row(ctx.arg)) return data;            // 所选日期里没有它的成交: 用不着明细
+        data.asking = PB.data.addressRange(ctx.arg, range).then(function (detail) { data.detail = detail; });
+        // 明细一般很快就到(看板有现成的), 就等它一起画(后退回来还能滚回原处); 慢的话不等:
+        // 先画排行榜那一行就能算出来的(总盈亏、类型、指标), 明细到了再补上
+        return Promise.race([data.asking, new Promise(function (resolve) { setTimeout(resolve, DETAIL_WAIT); })]).then(function () { return data; });
       });
     },
     draw: function (root, data, ctx) {
@@ -1049,10 +1070,22 @@
         return;
       }
       box.appendChild(drawHero(address, range, row));
-      var rounds = data.detail.available ? data.detail.rounds : null;
+      var detail = data.detail;
+      var rounds = detail && detail.available ? detail.rounds : null;
       var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
       box.appendChild(drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
       box.appendChild(drawKpis(range, row, prof));
+      if (!detail) {
+        // 明细还在路上: 先把上面这些给人看, 到了整页补上(换了页面就不补了)
+        box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
+          '正在读每一轮的明细…(读到了就补上累计盈亏、每小时盈亏、账号与活跃和逐轮明细)')));
+        data.asking.then(function () { if (box.isConnected) ctx.redraw(); });
+        return;
+      }
+      // 有几天的明细没读出来: 只是那几天缺着, 写明是哪几天, "重试"只重新要明细
+      if (detail.failed && detail.failed.length) box.appendChild(missingDays(detail.failed, function () {
+        return PB.data.addressRange(data.address, range).then(function (again) { data.detail = again; if (box.isConnected) ctx.redraw(); });
+      }));
       var activity = drawActivity(address, range, rounds, pickSlot);
       box.appendChild(activity.card);
       if (!prof) {

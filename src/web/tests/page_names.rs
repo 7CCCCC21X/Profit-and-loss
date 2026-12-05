@@ -236,6 +236,7 @@ fn remark_names_are_loaded_and_saved_through_the_board_or_the_snapshot() {
         (async () => {
           const seen = {};
           await PB.data.init();
+          await PB.data.loadRest();
           seen.loaded = [PB.remarks.get(B), PB.nameOf(B)];
           seen.saved = await PB.remarks.set(A, ' 甲 ');
           seen.after = [PB.remarks.get(A), PB.remarks.get(B)];
@@ -251,10 +252,12 @@ fn remark_names_are_loaded_and_saved_through_the_board_or_the_snapshot() {
           };
           global.document = { getElementById: (id) => (id === 'snapshot-data' ? { textContent: JSON.stringify(blob) } : null) };
           await PB.data.init();
+          await PB.data.loadRest();
           seen.snapshot = [PB.nameOf(A), PB.nameOf(B)];
           seen.snapshotSaved = [await PB.remarks.set(B, '快照里起的'), await PB.remarks.set(A, '')];
           seen.stored = PB.store.get('snapshot-remarks.5');
           await PB.data.init();
+          await PB.data.loadRest();
           seen.reopened = [PB.nameOf(A), PB.nameOf(B)];
           output(seen);
         })().catch((error) => output({ error: String(error && error.stack || error) }));

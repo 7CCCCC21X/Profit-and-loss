@@ -451,7 +451,7 @@
   }
 
   // 上面一行: 最热闹的三个钟点、最冷清的一个(点钟点, 下面的表只看那个小时)、平均, 看近几天的再加上日期和合计
-  function hourFacts(view, multi, dates, onPick) {
+  function hourFacts(view, multi, dates, onPick, retry) {
     function pick(hour) {
       var button = h('button', { type: 'button', class: 'link', title: '下面的轮次表只看 ' + hourSpan(hour) }, PB.pad(hour) + ' 点');
       button.addEventListener('click', function () { onPick(hour, true); });
@@ -468,6 +468,7 @@
     }
     if (multi && view.counted) box.appendChild(h('span', { title: fmt.usd(view.total) + ' USDT' }, '合计 ', h('b', null, shortMoney(view.total))));
     if (view.pending) box.appendChild(h('span', null, '还有 ' + view.pending + ' 天在算, 马上就好…'));
+    if (view.errors && retry) box.appendChild(ui.failedDays(view.errors, retry));
     return box;
   }
 
@@ -610,7 +611,7 @@
     function render(view, multi, dates) {
       var active = document.activeElement, spot = active && body.contains(active) ? Array.prototype.indexOf.call(body.querySelectorAll(FOCUSABLE), active) : -1;
       PB.clear(body);
-      body.appendChild(hourFacts(view, multi, dates, onPick));
+      body.appendChild(hourFacts(view, multi, dates, onPick, multi ? me.show : null));
       body.appendChild(hourChart(view, multi, perHour, onPick));
       body.appendChild(chartLegend(view, multi));
       if (multi) {

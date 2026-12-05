@@ -1,6 +1,6 @@
 [package]
 name = "predict"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2021"
 rust-version = "1.89"
 description = "Predict.fun 涨跌市场: 账户盈亏、盈利排行榜、网页看板、订单簿录制与策略分析"

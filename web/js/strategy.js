@@ -570,11 +570,57 @@
   }
 
   // 某一块没算出来: 写明原因, 给一个重试(整页重新要)
-  function failedCard(title, error, ctx) {
+  // 慢的一块(定价校准、已录的轮次): 先放一张"正在算…"的卡片, 页面别的部分照常能看、能用; 到了换上画好的,
+  // 没要到换成说明和只重新要这一块的"重试"。要到的记在这一页的 data 上: 页面重画(比如换了表格的看法)时不再要一遍
+  function lazyBlock(data, key, title, fetch, build) {
+    var holder = h('div', { class: 'stack' });
+    var done = data.blocks && data.blocks[key];
+    function fill(reply) { [].concat(build(reply)).forEach(function (node) { holder.appendChild(node); }); }
+    if (done) { fill(done); return holder; }
+    data.blocks = data.blocks || {};
+    data.asking = data.asking || {};
+    var waiting = ui.card(title, null);
+    waiting.appendChild(h('p', { class: 'note card-body', role: 'status' }, '正在算…(要把录到的订单簿过一遍, 录得多的话要等一会儿; 上面的规律和下面的回测不用等它)'));
+    holder.appendChild(waiting);
+    var asking = data.asking[key] || (data.asking[key] = fetch());
+    asking.then(function (reply) {
+      data.blocks[key] = reply;
+      if (!holder.isConnected) return;
+      PB.clear(holder);
+      fill(reply);
+      PB.charts.flush();
+    }, function (error) {
+      delete data.asking[key];
+      if (!holder.isConnected) return;
+      PB.clear(holder).appendChild(failedCard(title, (error && error.message) || String(error), function () {
+        return fetch().then(function (reply) { data.blocks[key] = reply; return build(reply); });
+      }));
+    });
+    return holder;
+  }
+
+  // 一块没算出来: "重试"只重新要这一块, 别的块不动(以前是整页重来, 算得慢的那几块又要等一遍)。
+  // fetch() 返回这一块重新画好的节点(一个或几个), 换掉这张卡片
+  function failedCard(title, error, fetch) {
     var again = h('button', { class: 'btn', type: 'button' }, '重试');
-    again.addEventListener('click', function () { ctx.reload(); });
-    var card = ui.card(title, null);
-    card.appendChild(h('div', { class: 'card-body' }, ui.empty('这一块没算出来', error, again)));
+    var card = ui.card(title, null), body = h('div', { class: 'card-body' }, ui.empty('这一块没算出来', error, again));
+    card.appendChild(body);
+    again.addEventListener('click', function () {
+      again.disabled = true;
+      again.textContent = '正在重试…';
+      fetch().then(function (nodes) {
+        if (!card.isConnected) return;
+        var parent = card.parentNode;
+        [].concat(nodes).forEach(function (node) { parent.insertBefore(node, card); });
+        parent.removeChild(card);
+        PB.charts.flush();
+      }, function (failure) {
+        if (!card.isConnected) return;
+        again.disabled = false;
+        again.textContent = '重试';
+        PB.clear(body).appendChild(ui.empty('这一块没算出来', (failure && failure.message) || String(failure), again));
+      });
+    });
     return card;
   }
 
@@ -898,16 +944,22 @@
     }
     function paint(reply) {
       var rounds = calc.patternRounds(reply), days = reply.days || [];
-      var info = { days: days.length, covered: days.filter(function (day) { return day.settled > 0; }).length, pending: reply.pending || 0 };
+      var info = { days: days.length, covered: days.filter(function (day) { return day.settled > 0; }).length, pending: reply.pending || 0,
+        errors: days.filter(function (day) { return day.error; }).length };
       PB.clear(box);
+      // 有读不出来的日子: 说一声, "重试"只重新要这一块(回答没被记住, 再要会重新读)
+      var failed = info.errors ? h('p', { class: 'note card-body' }, ui.failedDays(info.errors, load)) : null;
       if (!rounds.length) {
-        box.appendChild(ui.card('这段时间的规律', rangeText(key), h('div', { class: 'card-body' }, ui.empty(info.pending ? '还在算…' : '这段时间还没有已结算的轮次',
-          info.pending ? '看板正在整理这几天的数据, 马上就好。' : '先到排行榜拉取这几天的数据(走势图上有"补拉缺的天"), 这里就有规律可看。'))));
+        box.appendChild(ui.card('这段时间的规律', rangeText(key), h('div', { class: 'card-body' }, ui.empty(info.pending ? '还在算…' : info.errors ? '没读出来' : '这段时间还没有已结算的轮次',
+          info.pending ? '看板正在整理这几天的数据, 马上就好。' : info.errors ? '这几天的数据读不出来(详情见看板运行窗口)。' :
+            '先到排行榜拉取这几天的数据(走势图上有"补拉缺的天"), 这里就有规律可看。')), failed));
         return;
       }
       var interval = rounds[0].interval || PB.meta.interval || 300;
       var stats = calc.patterns(rounds, { fee: calc.TAKER_FEE, stake: STAKE });
-      box.appendChild(factsCard(stats, interval, info));
+      var facts = factsCard(stats, interval, info);
+      if (failed) facts.appendChild(failed);
+      box.appendChild(facts);
       box.appendChild(playsCard(stats, interval));
       box.appendChild(h('div', { class: 'cols-2' }, leadCard(stats, interval), streakCard(stats)));
       PB.charts.flush();
@@ -930,16 +982,10 @@
           });
         });
       }
-      // 统计和"已录的轮次"各要各的: 哪一样没要到(比如统计的日子太多算超时了), 只是那一块说没算出来, 别的照常显示
+      // 录制状态没要到(比如离线快照里没有)也照样画页面: 上面各轮的规律不用录制。
+      // 定价校准、已录的轮次不在这里等(校准要把几天的订单簿过一遍, 慢): 页面先画出来, 那两块各自去要、各自换上(见 lazyBlock)
       function soft(error) { return { error: (error && error.message) || String(error) }; }
-      // 录制状态没要到(比如离线快照里没有)也照样画页面: 上面各轮的规律不用录制
-      return lab('recorder').catch(soft).then(function (recorder) {
-        var end = endDay();
-        if (!recorder.store || !recorder.store.exists) return { recorder: recorder, end: end };
-        return Promise.all([lab('calibration', { date: end, days: state.days }).catch(soft), lab('recorded', { date: end, days: 1 }).catch(soft)]).then(function (parts) {
-          return { recorder: recorder, end: end, analysis: parts[0], rounds: parts[1].error ? null : parts[1].rounds, roundsError: parts[1].error || null };
-        });
-      });
+      return lab('recorder').catch(soft).then(function (recorder) { return { recorder: recorder, end: endDay() }; });
     },
     draw: function (root, data, ctx) {
       if (data.replay) { drawReplay(root, data, ctx.params); return; }
@@ -950,14 +996,14 @@
       stack.appendChild(h('div', { class: 'section-head' }, h('h2', null, '订单簿: 盘口和回测'),
         h('span', { class: 'sub' }, '要先把订单簿录下来; 下面的定价、盘口和回测都按当时录到的盘口算')));
       stack.appendChild(recorderCard(data.recorder, ctx));
-      if (data.analysis) {
-        if (data.analysis.error) stack.appendChild(failedCard('市场定价准不准 · 盘口有多厚', data.analysis.error, ctx));
-        else {
-          stack.appendChild(calibrationCard(data.analysis, ctx));
-          stack.appendChild(liquidityCard(data.analysis));
-        }
+      if (data.recorder.store && data.recorder.store.exists) {
+        stack.appendChild(lazyBlock(data, 'calibration', '市场定价准不准 · 盘口有多厚', function () {
+          return lab('calibration', { date: data.end, days: state.days });
+        }, function (analysis) { return [calibrationCard(analysis, ctx), liquidityCard(analysis)]; }));
         stack.appendChild(backtestCard(data));
-        stack.appendChild(data.roundsError ? failedCard('已录的轮次', data.roundsError, ctx) : roundsCard(data.rounds, data.end));
+        stack.appendChild(lazyBlock(data, 'recorded', '已录的轮次', function () {
+          return lab('recorded', { date: data.end, days: 1 });
+        }, function (reply) { return roundsCard(reply.rounds, data.end); }));
       }
       root.appendChild(stack);
     }

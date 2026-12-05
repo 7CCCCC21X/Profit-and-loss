@@ -154,7 +154,7 @@
     var box = PB.clear(parts.positions), positions = round.positions || [];
     PB.data.wantNames(positions.map(function (position) { return position.address; }));
     if (!positions.length) {
-      box.appendChild(ui.empty('观察的地址和聪明钱这一轮都还没出手', PB.watch.items.length ? '' : '观察列表还是空的: 到排行榜里点地址前面的 ☆ 加几个进来。'));
+      box.appendChild(ui.empty('观察的地址和聪明钱这一轮都还没出手', PB.watch.items.length || PB.watch.pending ? '' : '观察列表还是空的: 到排行榜里点地址前面的 ☆ 加几个进来。'));
       return;
     }
     box.appendChild(ui.table({ columns: positionColumns(round.win, 'now'), rows: positions, onRow: function (position) { PB.go('/address/' + position.address); } }));
