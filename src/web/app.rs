@@ -14,7 +14,7 @@ use crate::{clock, rank};
 
 use super::account::Accounts;
 use super::assets::Assets;
-use super::engine::{DayTotals, Engine, Seen};
+use super::engine::{DayRounds, DayTotals, Engine, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
@@ -260,6 +260,52 @@ impl App {
         }
         days.reverse();
         Ok(json!({"end": end.to_string(), "days": days, "pending": pending, "hourFields": HOUR_FIELDS}))
+    }
+
+    /// 策略页用的: 到 `end` 为止 `count` 天里每一天各轮的概况(见 PATTERN_FIELDS), 从早到晚。和 totals 一样, 要现算的日子
+    /// 这次时间不够就先标 pending(页面过一会儿再来要); 某一天读不出来不连累别的日子。
+    ///
+    /// 回答是写好的 JSON 文本(各轮已经是文本, 直接拼): `{"end", "fields", "pending", "days": [...]}`,
+    /// days 每一天是 `{"date", "utcOffset", "interval", "slots", "settled", "complete", "rounds"}`, 或者 `{"date", "pending": true}` / `{"date", "error"}`。
+    pub fn round_days(&self, end: Date, count: usize, wait: f64) -> Out<Vec<u8>> {
+        let began = Instant::now();
+        let mut pieces: Vec<String> = Vec::with_capacity(count);
+        let (mut computed, mut pending) = (false, 0);
+        let mut broken: Vec<(Date, String)> = Vec::new();
+        for back in 0..count as i64 {
+            let Some(day) = clock::shift_date(end, -back) else {
+                break;
+            };
+            let mut attempt = || -> Out<Option<DayRounds>> {
+                let found = self.engine.day_rounds(day, false)?;
+                if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
+                    return Ok(found);
+                }
+                computed = true;
+                self.engine.day_rounds(day, true)
+            };
+            match attempt() {
+                Ok(Some(rounds)) => pieces.push(rounds.json_text(day)),
+                Ok(None) => {
+                    pending += 1;
+                    pieces.push(dumps(&json!({"date": day.to_string(), "pending": true}), Json::COMPACT));
+                }
+                Err(fail) => {
+                    broken.push((day, fail.to_string()));
+                    pieces.push(dumps(&json!({"date": day.to_string(), "error": "这一天的数据读不出来, 详情见运行窗口"}), Json::COMPACT));
+                }
+            }
+        }
+        if let Some((day, detail)) = broken.last() {
+            (self.log)(&format!("[注意] 有 {} 天的轮次概况读不出来, 比如 {day}: {detail}", broken.len()));
+        }
+        pieces.reverse();
+        let mut text = dumps(&json!({"end": end.to_string(), "fields": PATTERN_FIELDS, "pending": pending}), Json::COMPACT);
+        text.pop(); // 去掉结尾的 "}", 接着写 days
+        text.push_str(",\"days\":[");
+        text.push_str(&pieces.join(","));
+        text.push_str("]}");
+        Ok(text.into_bytes())
     }
 
     /// 到 `end` 为止 `count` 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记(导出、拿去 predict.fun 查用)。

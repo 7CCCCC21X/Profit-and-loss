@@ -645,10 +645,17 @@
   }
 
   // ---------- 交易类型 ----------
-  // 九类怎么分(rule)、是什么意思(text); 名字和先后在 PB.calc(排行榜也用)。text 里说的都是判断时已经对上了的事; 怎么判断见 PB.calc.style
+  // 十类怎么分(rule)、是什么意思(text); 名字和先后在 PB.calc(排行榜也用)。text 里说的都是判断时已经对上了的事; 怎么判断见 PB.calc.style
   function pct0(value) { return fmt.pct(value, 0); }
   var KIND_ORDER = calc.STYLE_KINDS;
   var KINDS = {
+    pre: {
+      rule: function (S) { return '买入额里开盘前成交的 ≥ ' + pct0(S.pre) + '(挂单、吃单都算)'; },
+      text: function (m) {
+        var how = m.maker >= 0.6 ? '多是开盘前挂好的单被人吃到(挂单 ' + pct0(m.maker) + ')' : m.maker > 0.4 ? '挂单、吃单都有(挂单 ' + pct0(m.maker) + ')' : '多是开盘前主动去吃单(挂单 ' + pct0(m.maker) + ')';
+        return '买入额里 ' + pct0(m.early) + ' 是开盘前成交的, ' + how + ': 只接开盘前的单, 开盘以后基本不再买。'
+          + '开盘前还看不出这一轮会涨还是跌, 它的均买价 ' + (m.avg == null ? '–' : fmt.price(m.avg)) + ', 赚亏主要看买得够不够便宜。';
+      } },
     maker: {
       rule: function (S) { return '挂单占比 ≥ ' + pct0(S.maker) + ', 而且两边都有成交的轮次 ≥ ' + pct0(S.both); },
       text: function () { return '挂单为主, 多数轮次 Up、Down 两边都有成交: 在两边挂单等别人来吃, 赚买卖差价和挂单返佣, 不是在押方向。照着它买没有意义。'; } },
@@ -683,10 +690,11 @@
       text: function () { return '上面几类都对不上: 押一边、不追尾盘、不常倒手, 看不出一直在下单, 金额也不大 —— 普通的个人玩家。'; } }
   };
   // 依据表里, 哪几行决定了它是这一类(行的第一条检查)
-  var DECIDING = { maker: ['maker', 'both'], sniper: ['late'], limit: ['maker', 'both'], arb: ['both', 'pair'], hedge: ['both', 'pair'],
+  var DECIDING = { pre: ['pre'], maker: ['maker', 'both'], sniper: ['late'], limit: ['maker', 'both'], arb: ['both', 'pair'], hedge: ['both', 'pair'],
     flip: ['sold'], bot: ['busy'], whale: ['big'], retail: [] };
   // 离门槛很近的那条检查, 说成"挂单占比 57%, 门槛 60%"
   var EDGES = {
+    pre: function (m, S) { return '开盘前的买入 ' + fmt.pct(m.early) + ', 门槛 ' + pct0(S.pre); },
     maker: function (m, S) { return '挂单占比 ' + fmt.pct(m.maker) + ', 门槛 ' + pct0(S.maker); },
     both: function (m, S) { return '两边都有成交的轮次 ' + fmt.pct(m.both) + ', 门槛 ' + pct0(S.both); },
     late: function (m, S) { return '最后两段的买入 ' + fmt.pct(m.late) + ', 门槛 ' + pct0(S.late); },
@@ -703,6 +711,7 @@
   function styleRows(m, S) {
     var resell = m.resell === Infinity ? '只卖没买' : fmt.pct(m.resell);
     return [
+      { keys: ['pre'], label: '开盘前的买入', value: fmt.pct(m.early), rule: '≥ ' + pct0(S.pre) + ' 算盘前预挂(只接开盘前的单)' },
       { keys: ['maker'], label: '挂单占比', value: fmt.pct(m.maker), rule: '≥ ' + pct0(S.maker) + ' 算挂单为主' },
       { keys: ['both'], label: '两边都有成交的轮次', value: fmt.pct(m.both), rule: '≥ ' + pct0(S.both) + ' 算两边都做' },
       { keys: ['late', 'high'], all: true, label: '最后两段的买入 · 均买价', value: fmt.pct(m.late) + ' · ' + fmt.price(m.avg),
@@ -765,7 +774,7 @@
       also,
       h('div', { class: 'table-wrap style-checks' }, table),
       h('div', { class: 'style-foot' },
-        ui.help('九类是怎么分的(从上往下, 第一条对上的就是)', KIND_ORDER.map(function (key) { return [calc.STYLE_NAMES[key], KINDS[key].rule(S)]; })),
+        ui.help('十类是怎么分的(从上往下, 第一条对上的就是)', KIND_ORDER.map(function (key) { return [calc.STYLE_NAMES[key], KINDS[key].rule(S)]; })),
         h('p', { class: 'note' }, '按成交行为推断, 不是平台标的身份。门槛是照着真实数据里各类地址的分布定的; 轮数越多越准, 看多天的更稳。')));
   }
 

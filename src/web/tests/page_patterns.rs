@@ -1,0 +1,212 @@
+//! 策略页"从已经拉下来的轮次里找规律": 把 /api/rounds 的回答整理成各轮、涨跌各几轮、每一段领先的一边最后赢了多少、
+//! 连续以后的下一轮、常见打法挑哪边按什么价买和它们的成绩。用 node 跑页面的数据层(全是虚构的数据); 机器上没有 node 时跳过。
+//! 卡片怎么画在最后核对写法(界面另用无头浏览器实际走过)。
+
+use serde_json::{json, Value};
+
+use super::page::{embedded, page, run_node};
+use crate::web::engine::PATTERN_FIELDS;
+
+/// 两天(UTC 偏移 8 小时, 5 分钟一轮)。价格走势是开盘前 + 十段, 每段 Up 的成交均价, 没写的段是 null。
+/// 第一天: R1 Up 赢、R2 Up 赢、R3 Up 赢、R4 Down 赢、R5 平局、R6 Down 赢, 一轮挨着一轮(故意打乱了顺序给);
+/// 第二天: 隔了一轮(缺了)以后 R7 Down 赢; R8 还没结算。
+const ROUNDS: &str = r#"
+    const S = 1796083200, P = (cells) => { const path = Array(11).fill(null); Object.keys(cells).forEach((k) => { path[k] = cells[k]; }); return path; };
+    const line = (start, win, cells) => [start, win, 100000, 100010, 5000000, P(cells), Array(11).fill(0)];
+    const R1 = line(S, 0, { 0: 0.5, 2: 0.6, 3: 0.62, 6: 0.7, 7: 0.72, 8: 0.8, 9: 0.85, 10: 0.95 });
+    const R2 = line(S + 300, 0, { 0: 0.4, 2: 0.3, 3: 0.35, 8: 0.6, 9: 0.7, 10: 0.9 });
+    const R3 = line(S + 600, 0, { 0: 0.52 });
+    const R4 = line(S + 900, 1, { 0: 0.55, 2: 0.5, 3: 0.45, 8: 0.2, 9: 0.1, 10: 0.05 });
+    const R5 = line(S + 1200, 2, { 0: 0.5, 2: 0.6, 3: 0.6 });
+    const R6 = line(S + 1500, 1, { 0: 0.45 });
+    const R7 = line(S + 2100, 1, { 0: 0.6 });
+    const R8 = line(S + 2400, null, { 0: 0.5 });
+    const reply = { end: '2026-12-02', pending: 0, fields: input.fields, days: [
+      { date: '2026-12-01', utcOffset: 28800, interval: 300, slots: 288, settled: 6, complete: false, rounds: [R4, R2, R6, R1, R5, R3] },
+      { date: '2026-12-02', utcOffset: 28800, interval: 300, slots: 288, settled: 1, complete: false, rounds: [R8, R7] }
+    ] };
+    // 按价格 p 吃单买 1 USDT、兑付 pay 时的盈亏(手续费 2% × min(p, 1 − p) × 份数, 从份数里扣)
+    const ret = (p, pay) => (1 / p) * (1 - 0.02 * Math.min(p, 1 - p) / p) * pay - 1;
+    const round3 = (value) => Math.round(value * 1000) / 1000;
+"#;
+
+fn inputs() -> Value {
+    json!({"fields": PATTERN_FIELDS})
+}
+
+/// 整理: 只留分出了结果的(平局也算), 按开始时间排好, 带着是哪一天、时区偏移、一轮多长;
+/// 涨跌各几轮; 每一段领先的一边(正好 0.5 不算领先, 平局的轮次不算)最后赢了几轮、领先一边的价格加起来多少。
+#[test]
+fn rounds_and_who_leads_when() {
+    let body = format!(
+        "{ROUNDS}{}",
+        r#"
+        const rounds = PB.calc.patternRounds(reply);
+        const stats = PB.calc.patterns(rounds);
+        output({
+          rounds: rounds.map((r) => [r.start - S, r.win, r.date, r.offset, r.interval]),
+          counts: [stats.rounds, stats.up, stats.down, stats.ties],
+          lead: stats.lead.map((slot) => [slot.n, slot.wins, round3(slot.price)])
+        });
+        "#
+    );
+    let Some(found) = run_node(&page(&body), &inputs()) else {
+        return;
+    };
+    assert_eq!(
+        found["rounds"],
+        json!([
+            [0, 0, "2026-12-01", 28800, 300], [300, 0, "2026-12-01", 28800, 300], [600, 0, "2026-12-01", 28800, 300], [900, 1, "2026-12-01", 28800, 300],
+            [1200, 2, "2026-12-01", 28800, 300], [1500, 1, "2026-12-01", 28800, 300], [2100, 1, "2026-12-02", 28800, 300]
+        ])
+    );
+    assert_eq!(found["counts"], json!([7, 3, 3, 1]));
+    assert_eq!(
+        found["lead"],
+        json!([
+            [5, 2, 2.82], [0, 0, 0], [2, 1, 1.3], [3, 2, 1.82], [0, 0, 0], [0, 0, 0],
+            [1, 1, 0.7], [1, 1, 0.72], [3, 3, 2.2], [3, 3, 2.45], [3, 3, 2.8]
+        ]),
+        "开盘前: R1 正好 0.5 不算, R2 Down 领先输了, R3 Up 领先赢了, R4 Up 领先输了, R6 Down 领先赢了, R7 Up 领先输了; 平局的 R5 哪一段都不算"
+    );
+}
+
+/// 连续以后的下一轮: 正好连着 k 轮同一边以后下一轮接着的有几次; 平局、中间缺了轮次都会断开, 下一轮是平局的不算。
+#[test]
+fn what_follows_a_streak() {
+    let body = format!(
+        "{ROUNDS}{}",
+        r#"
+        const stats = PB.calc.patterns(PB.calc.patternRounds(reply));
+        // 再造一串: Up ×7 都挨着, 接着一轮 Down: 连着 6 轮以上的合在一起算
+        const long = [];
+        for (let i = 0; i < 8; i++) long.push({ start: S + i * 300, win: i < 7 ? 0 : 1, date: 'd', interval: 300, path: [] });
+        const merged = PB.calc.patterns(long);
+        output({ streaks: stats.streaks, long: merged.streaks.map((cell) => [cell.k, cell.n, cell.same]) });
+        "#
+    );
+    let Some(found) = run_node(&page(&body), &inputs()) else {
+        return;
+    };
+    let none = json!({"n": 0, "same": 0});
+    assert_eq!(
+        found["streaks"],
+        json!([
+            {"k": 1, "n": 1, "same": 1, "up": {"n": 1, "same": 1}, "down": none},
+            {"k": 2, "n": 1, "same": 1, "up": {"n": 1, "same": 1}, "down": none},
+            {"k": 3, "n": 1, "same": 0, "up": {"n": 1, "same": 0}, "down": none},
+            {"k": 4, "n": 0, "same": 0, "up": none, "down": none},
+            {"k": 5, "n": 0, "same": 0, "up": none, "down": none},
+            {"k": 6, "n": 0, "same": 0, "up": none, "down": none}
+        ]),
+        "R1 之后 R2 接着(连 1), R3 接着(连 2), R4 反过来(连 3); R5 平局断开, R6 是新的开头, R7 前面缺了一轮"
+    );
+    assert_eq!(found["long"], json!([[1, 1, 1], [2, 1, 1], [3, 1, 1], [4, 1, 1], [5, 1, 1], [6, 2, 1]]), "连 6 轮、连 7 轮都算在最后一行");
+}
+
+/// 常见打法挑哪边、按什么价买: 开盘前的按开盘前那一段; 跟着 / 反着上一轮要紧挨着、上一轮不是平局; 连着 3 轮以后的;
+/// 盘中、收盘前的看上一段谁领先(正好 0.5 不买), 按下一段的价格买。成绩: 次数、胜率(平局算半次)、平均买入价、每 1 USDT 的平均和标准误、
+/// 每次 100 USDT 的合计和最大回撤、赚钱的天数。
+#[test]
+fn common_plays_and_their_scores() {
+    let body = format!(
+        "{ROUNDS}{}",
+        r#"
+        const stats = PB.calc.patterns(PB.calc.patternRounds(reply));
+        const byKey = {};
+        stats.plays.forEach((play) => { byKey[play.key] = play; });
+        // 照着上面的规则, 每个打法应当买的几笔: [价格, 兑付]
+        const want = {
+          preUp: [[0.5, 1], [0.4, 1], [0.52, 1], [0.55, 0], [0.5, 0.5], [0.45, 0], [0.6, 0]],
+          preDown: [[0.5, 0], [0.6, 0], [0.48, 0], [0.45, 1], [0.5, 0.5], [0.55, 1], [0.4, 1]],
+          follow: [[0.4, 1], [0.52, 1], [0.55, 0], [0.5, 0.5]],
+          fade: [[0.6, 0], [0.48, 0], [0.45, 1], [0.5, 0.5]],
+          runFade: [[0.45, 1]],
+          runFollow: [[0.55, 0]],
+          lead: [[0.62, 1], [0.65, 0], [0.6, 0.5]],
+          lag: [[0.38, 0], [0.35, 1], [0.4, 0.5]],
+          leadMid: [[0.72, 1]],
+          leadLate: [[0.85, 1], [0.7, 1], [0.9, 1]],
+          leadLast: [[0.95, 1], [0.9, 1], [0.95, 1]],
+          lagLate: [[0.15, 0], [0.3, 0], [0.1, 0]]
+        };
+        const close = (a, b) => a === b || (a != null && b != null && Math.abs(a - b) < 1e-9);
+        const wrong = [];
+        Object.keys(want).forEach((key) => {
+          const trades = want[key], play = byKey[key], n = trades.length;
+          const rets = trades.map(([p, pay]) => ret(p, pay)), sum = rets.reduce((a, b) => a + b, 0), mean = sum / n;
+          const err = n > 1 ? Math.sqrt(rets.reduce((a, r) => a + (r - mean) * (r - mean), 0) / (n - 1) / n) : null;
+          const expect = { n, wins: trades.reduce((a, t) => a + t[1], 0), price: trades.reduce((a, t) => a + t[0], 0) / n, mean, err, total: sum * 100 };
+          Object.keys(expect).forEach((name) => { if (!close(play[name], expect[name])) wrong.push([key, name, play[name], expect[name]]); });
+        });
+        output({
+          keys: stats.plays.map((play) => play.key),
+          groups: stats.plays.map((play) => play.group),
+          wrong,
+          preUp: [byKey.preUp.days, byKey.preUp.upDays, round3(byKey.preUp.drawdown)],
+          leadLast: [byKey.leadLast.days, byKey.leadLast.upDays, byKey.leadLast.drawdown],
+          free: round3(PB.calc.patterns(PB.calc.patternRounds(reply), { fee: 0, stake: 10 }).plays[0].total),
+          bets: [1, 0, 0.5].map((pay) => PB.calc.betReturn(0.5, pay, 0.02)),
+          noise: [PB.calc.isNoise(0.05, 0.02), PB.calc.isNoise(0.05, 0.03), PB.calc.isNoise(-0.05, 0.025), PB.calc.isNoise(null, 0.01), PB.calc.isNoise(0.05, null)],
+          empty: PB.calc.patterns([]).plays.map((play) => [play.n, play.mean, play.days])[0]
+        });
+        "#
+    );
+    let Some(found) = run_node(&page(&body), &inputs()) else {
+        return;
+    };
+    assert_eq!(
+        found["keys"],
+        json!(["preUp", "preDown", "follow", "fade", "runFade", "runFollow", "lead", "lag", "leadMid", "leadLate", "leadLast", "lagLate"])
+    );
+    assert_eq!(found["groups"], json!(["pre", "pre", "pre", "pre", "pre", "pre", "mid", "mid", "mid", "late", "late", "late"]));
+    assert_eq!(found["wrong"], json!([]), "每个打法买的几笔、成绩都要对得上");
+    // 开盘前买 Up: 第一天合计赚、第二天亏, 赚钱的天 1 / 2; 累计盈亏从 329.76 跌到 27.76, 回撤 302
+    assert_eq!(found["preUp"], json!([2, 1, 302]));
+    assert_eq!(found["leadLast"], json!([1, 1, 0]));
+    // 不收手续费、每次 10 USDT: 开盘前买 Up 七笔 = 10 × (1 + 1.5 + 0.923 − 1 + 0 − 1 − 1)
+    assert_eq!(found["free"], json!(4.231));
+    // 0.5 的价格: 1 USDT 买到 1.96 份(扣了 0.04 份手续费), 赢 +0.96, 输 −1, 平局兑回一半 −0.02
+    let bets: Vec<f64> = found["bets"].as_array().unwrap().iter().map(|value| (value.as_f64().unwrap() * 1e9).round() / 1e9).collect();
+    assert_eq!(bets, [0.96, -1.0, -0.02]);
+    assert_eq!(found["noise"], json!([false, true, false, true, true]), "离 0 不到两个标准误(正好两个不算)、没有标准误的都算运气");
+    assert_eq!(found["empty"], json!([0, null, 0]));
+}
+
+#[test]
+fn page_glue_for_round_patterns_is_in_place() {
+    let expect = |file: &str, lines: &[&str]| {
+        let text = embedded(file);
+        for line in lines {
+            assert!(text.contains(line), "{file} 里没有这一句: {line}");
+        }
+        assert!(!text.contains("innerHTML"), "{file} 不用 innerHTML");
+    };
+    expect(
+        "js/data.js",
+        &[
+            "      rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },",
+            "  calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];",
+        ],
+    );
+    expect(
+        "js/strategy.js",
+        &[
+            "      var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patternSection());",
+            "      return lab('recorder').catch(soft).then(function (recorder) {",
+            "      var stats = calc.patterns(rounds, { fee: calc.TAKER_FEE, stake: STAKE });",
+        ],
+    );
+    let style = embedded("app.css");
+    for line in [".facts-list {", ".section-head {", ".play-name {"] {
+        assert!(style.contains(line), "app.css 里没有 {line}");
+    }
+}
+
+/// 页面上的字段名和看板一致。
+#[test]
+fn page_and_board_agree_on_the_round_fields() {
+    let text = embedded("js/data.js");
+    let listed = format!("calc.PATTERN_FIELDS = {};", serde_json::to_string(&PATTERN_FIELDS).unwrap().replace('"', "'").replace(',', ", "));
+    assert!(text.contains(&listed), "data.js 里应当有: {listed}");
+}

@@ -220,7 +220,8 @@
     return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
   };
 
-  PB.copy = function (text) {
+  // note: 复制成了时提示的话(默认"已复制")
+  PB.copy = function (text, note) {
     function fallback() {
       var area = PB.h('textarea', { class: 'sr-only' });
       area.value = text;
@@ -231,7 +232,7 @@
       area.remove();
       return ok;
     }
-    var done = function (ok) { PB.toast(ok ? '已复制' : '复制失败, 请手动选中复制', ok ? '' : 'bad'); return ok; };
+    var done = function (ok) { PB.toast(ok ? note || '已复制' : '复制失败, 请手动选中复制', ok ? '' : 'bad'); return ok; };
     // 返回的 Promise 说明复制成了没有, 需要接着做点什么的地方可以用
     if (navigator.clipboard && navigator.clipboard.writeText) {
       return navigator.clipboard.writeText(text).then(function () { return done(true); }, function () { return done(fallback()); });

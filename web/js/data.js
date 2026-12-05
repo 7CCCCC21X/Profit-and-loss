@@ -50,6 +50,8 @@
       round: function (start) { return request('/api/round?start=' + start); },
       // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天, 从早到晚; 看板还没算完的日子带着 pending
       totals: function (end, days) { return request('/api/totals?end=' + end + '&days=' + days); },
+      // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
+      rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },
       // 到 end(不给就是今天)为止 days 天里出现过的全部地址, 同一个地址只算一次, 带着 API 用户标记(导出、拿去查用)
       allAddresses: function (end, days) { return request('/api/addresses?days=' + days + (end ? '&end=' + end : '')); },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
@@ -156,6 +158,22 @@
             end: end, pending: 0, hourFields: PB.calc.HOUR_FIELDS,
             days: PB.dates.list(end, count).map(function (date) {
               return Object.prototype.hasOwnProperty.call(blob.days, date) ? PB.calc.dayTotals(getDay(date)) : { date: date, absent: true };
+            })
+          };
+        });
+      },
+      // 各轮的概况: 用带进来的那几天自己挑; 没带的日子标上 absent
+      rounds: function (end, count) {
+        return attempt(function () {
+          var fields = PB.calc.PATTERN_FIELDS;
+          return {
+            end: end, pending: 0, fields: fields,
+            days: PB.dates.list(end, count).map(function (date) {
+              if (!Object.prototype.hasOwnProperty.call(blob.days, date)) return { date: date, absent: true };
+              var day = getDay(date), at = {};
+              (day.roundFields || []).forEach(function (name, index) { at[name] = index; });
+              return { date: date, utcOffset: day.utcOffset, interval: day.interval, slots: day.slots, settled: day.settled, complete: day.complete,
+                rounds: (day.rounds || []).map(function (line) { return fields.map(function (name) { return at[name] == null ? null : line[at[name]]; }); }) };
             })
           };
         });
@@ -447,6 +465,31 @@
       return reply;
     }, function (error) { finish(); throw error; });
     totalsAsking = asking;
+    return asking.promise;
+  };
+  // 策略页的各轮概况: 和每天的合计一样按"到哪天、几天、这几天各自的数据签名"记住, 还有日子没算完的回答不记
+  var ROUNDS_KEEP = 4, roundsDone = new Map(), roundsAsking = null;
+  data.rounds = function (end, count) {
+    var key = totalsKey(end, count);
+    if (roundsDone.has(key)) {
+      var kept = roundsDone.get(key);
+      roundsDone.delete(key);
+      roundsDone.set(key, kept);
+      return Promise.resolve(kept);
+    }
+    if (roundsAsking && roundsAsking.key === key) return roundsAsking.promise;
+    var asking = { key: key };
+    function finish() { if (roundsAsking === asking) roundsAsking = null; }
+    asking.promise = PB.source.rounds(end, count).then(function (reply) {
+      finish();
+      if (!reply.pending) {
+        roundsDone.delete(key);
+        roundsDone.set(key, reply);
+        if (roundsDone.size > ROUNDS_KEEP) roundsDone.delete(roundsDone.keys().next().value);
+      }
+      return reply;
+    }, function (error) { finish(); throw error; });
+    roundsAsking = asking;
     return asking.promise;
   };
   // 走势图画到哪一天: 一般到今天(点柱子换日子时, 图不跟着挪); 看的日子比这 count 天还早, 就画到看的那天
@@ -1748,8 +1791,9 @@
 
   // ---------- 交易类型: 一个地址像哪类交易者 ----------
   // 按成交行为推断, 不是平台标的身份。门槛照着真实数据里各类地址的分布定(见 README"地址的交易类型")。
-  // 从上往下一条条看, 第一条对上的就是它: 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
+  // 从上往下一条条看, 第一条对上的就是它: 盘前预挂 → 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户 → 散户。
   var STYLE = calc.STYLE = {
+    pre: 0.9,         // 买入额里开盘前成交的 ≥ 90%: 盘前预挂(只接开盘前的单, 挂单吃单都算)
     maker: 0.6,       // 挂单占比 ≥ 60%: 挂单为主
     both: 0.4,        // Up、Down 两边都有成交的轮次 ≥ 40%: 两边都做
     late: 0.6,        // 买入额里最后两段的占 60% 以上 ...
@@ -1763,7 +1807,7 @@
     botRounds: 30,
     wideHours: 12,
     big: 200,         // 每轮买入 ≥ 200 USDT: 大资金
-    early: 0.5,       // 买入额里开盘前的占一半以上: 标"开盘前下单"
+    early: 0.5,       // 买入额里开盘前的占一半以上(还不到盘前预挂): 标"开盘前下单"
     few: 10,          // 不到 10 轮: 仅供参考
     enough: 30        // 不到 30 轮: 最多算"比较像"
   };
@@ -1806,9 +1850,9 @@
     return day.openHours;
   };
 
-  // 九类按判断的先后, 和各自的名字
-  calc.STYLE_KINDS = ['maker', 'sniper', 'limit', 'arb', 'hedge', 'flip', 'bot', 'whale', 'retail'];
-  calc.STYLE_NAMES = { maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };
+  // 十类按判断的先后, 和各自的名字
+  calc.STYLE_KINDS = ['pre', 'maker', 'sniper', 'limit', 'arb', 'hedge', 'flip', 'bot', 'whale', 'retail'];
+  calc.STYLE_NAMES = { pre: '盘前预挂', maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };
 
   // 一条检查: 够不够门槛(pass), 离门槛近不近(near: 换一天很可能就落到另一边)。没有这个数的(比如没买过就没有均买价)算不够
   var UNMET = { pass: false, near: false };
@@ -1819,6 +1863,7 @@
   function styleChecks(m) {
     var bot = m.rounds >= STYLE.botRounds, wide = m.openHours >= STYLE.wideHours, big = STYLE.big * PB.MICRO;
     return {
+      pre: meets(m.early, STYLE.pre, 0.05),
       maker: meets(m.maker, STYLE.maker, 0.08),
       both: meets(m.both, STYLE.both, 0.08),
       late: meets(m.late, STYLE.late, 0.08),
@@ -1832,6 +1877,7 @@
     };
   }
   function styleKind(pass) {
+    if (pass.pre) return 'pre';
     if (pass.maker && pass.both) return 'maker';
     if (pass.late && pass.high) return 'sniper';
     if (pass.maker) return 'limit';
@@ -1859,11 +1905,11 @@
     var level = m.rounds < STYLE.few ? 'weak' : also.length || m.rounds < STYLE.enough ? 'fair' : 'strong';
     if (kind !== 'bot' && (pass.busy || pass.allDay)) tags.push('allDay');
     if (kind !== 'whale' && pass.big) tags.push('big');
-    if (m.early != null && m.early >= STYLE.early) tags.push('early');
+    if (kind !== 'pre' && m.early != null && m.early >= STYLE.early) tags.push('early');
     return { kind: kind, level: level, checks: checks, also: also, tags: tags };
   };
   // 对手方按交易类型合计。items 是对手方页合并好的对手: { kind, usd, edge, self }; 自成交那一行不算。
-  // 返回各组 { kind, peers, usd, edge, won, lost }: 按 STYLE_KINDS 的先后, 只列有对手的; kind 不是这九类之一的(排行榜里找不到, 判断不了)归到 'unknown', 放最后
+  // 返回各组 { kind, peers, usd, edge, won, lost }: 按 STYLE_KINDS 的先后, 只列有对手的; kind 不是这十类之一的(排行榜里找不到, 判断不了)归到 'unknown', 放最后
   calc.peerKinds = function (items) {
     var groups = {};
     items.forEach(function (item) {
@@ -1878,6 +1924,141 @@
     });
     return calc.STYLE_KINDS.concat(['unknown']).map(function (key) { return groups[key]; }).filter(Boolean);
   };
+
+  // ---------- 策略: 从各轮的概况里找规律 ----------
+  // 一轮的价格走势(path)是开盘前 + 把一轮十等分, 每一格里 Up 的成交均价(那一格没有成交是 null); 买 Down 的价格按 1 − Up 算。
+  calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];
+  calc.TAKER_FEE = 0.02;        // 吃单费率(平台目前是 2%): 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣
+  calc.STREAK_MAX = 6;          // 连续几轮: 1 ~ 5 轮各算各的, 6 轮以上合在一起
+  // 按价格 price 吃单买 1 USDT、拿到结算, 兑付 payout(赢 1 / 平局 0.5 / 输 0)时的盈亏。和 calc.copyReturn、回测里的式子一样
+  calc.betReturn = function (price, payout, fee) {
+    var shares = (1 / price) * (1 - fee * Math.min(price, 1 - price) / price);
+    return shares * payout - 1;
+  };
+  function payoutOf(side, win) { return win === 2 ? 0.5 : win === side ? 1 : 0; }
+  // 第 bucket 格的价格买 side 那一边: { side, price }; 那一格没有成交, 或者价格太极端(低于 0.01 / 高于 0.99)就不买
+  function priceAt(round, bucket, side) {
+    var up = round.path[bucket];
+    if (typeof up !== 'number' || !(up > 0 && up < 1)) return null;
+    var price = side === 0 ? up : 1 - up;
+    return price >= 0.01 && price <= 0.99 ? { side: side, price: price } : null;
+  }
+  // 看第 look 格谁领先(Up 的均价高于 0.5 就是 Up), 在下一格(fill)按均价买领先(leader 为 true)或者落后的一边
+  function leaderAt(round, look, fill, leader) {
+    var up = round.path[look];
+    if (typeof up !== 'number' || up === 0.5 || !(up > 0 && up < 1)) return null;
+    return priceAt(round, fill, (up > 0.5) === leader ? 0 : 1);
+  }
+  // 常见打法: pick(这一轮, 紧挨着的上一轮, 到上一轮为止的连续 { side, length }) -> 买哪边、什么价, 或者不买。
+  // 开盘前的按开盘前那一格的均价买; 盘中的看上一格谁领先, 在下一格按均价买(不用还没发生的价格挑边; 赢的时候多半比真去买贵一点, 偏保守)。
+  // name 里的时刻按一轮多长算(5 分钟一轮: 一格 30 秒)
+  calc.PATTERN_PLAYS = [
+    { key: 'preUp', group: 'pre', pick: function (r) { return priceAt(r, 0, 0); } },
+    { key: 'preDown', group: 'pre', pick: function (r) { return priceAt(r, 0, 1); } },
+    { key: 'follow', group: 'pre', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 0, prev.win) : null; } },
+    { key: 'fade', group: 'pre', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 0, 1 - prev.win) : null; } },
+    { key: 'runFade', group: 'pre', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 0, 1 - run.side) : null; } },
+    { key: 'runFollow', group: 'pre', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 0, run.side) : null; } },
+    { key: 'lead', group: 'mid', look: 2, pick: function (r) { return leaderAt(r, 2, 3, true); } },
+    { key: 'lag', group: 'mid', look: 2, pick: function (r) { return leaderAt(r, 2, 3, false); } },
+    { key: 'leadMid', group: 'mid', look: 6, pick: function (r) { return leaderAt(r, 6, 7, true); } },
+    { key: 'leadLate', group: 'late', look: 8, pick: function (r) { return leaderAt(r, 8, 9, true); } },
+    { key: 'leadLast', group: 'late', look: 9, pick: function (r) { return leaderAt(r, 9, 10, true); } },
+    { key: 'lagLate', group: 'late', look: 8, pick: function (r) { return leaderAt(r, 8, 9, false); } }
+  ];
+  // /api/rounds 的回答 -> 分出了结果(Up / Down / 平局)的各轮, 按开始时间排好
+  calc.patternRounds = function (reply) {
+    var at = {}, list = [];
+    (reply.fields || []).forEach(function (name, index) { at[name] = index; });
+    (reply.days || []).forEach(function (day) {
+      (day.rounds || []).forEach(function (line) {
+        var win = line[at.win];
+        if (win !== 0 && win !== 1 && win !== 2) return;
+        list.push({ start: line[at.start], win: win, date: day.date, offset: day.utcOffset || 0, interval: day.interval || 300,
+          open: line[at.startPrice], close: line[at.endPrice], volume: line[at.volume] || 0, path: line[at.path] || [], flow: line[at.flow] || [] });
+      });
+    });
+    list.sort(function (a, b) { return a.start - b.start; });
+    return list;
+  };
+  // 一个打法的成绩: n 次、胜率(平局算半次)、平均买入价、每 1 USDT 的平均盈亏和它的标准误、每次投 stake 的合计和最大回撤、赚钱的天数
+  function playScore(play, trades, stake) {
+    var out = { key: play.key, group: play.group, n: trades.length, wins: 0, price: null, mean: null, err: null, total: 0, drawdown: 0, days: 0, upDays: 0 };
+    if (!trades.length) return out;
+    var sum = 0, square = 0, prices = 0, run = 0, peak = 0, byDay = new Map();
+    trades.forEach(function (trade) {
+      out.wins += trade.payout;
+      prices += trade.price;
+      sum += trade.ret;
+      square += trade.ret * trade.ret;
+      run += trade.ret * stake;
+      peak = Math.max(peak, run);
+      out.drawdown = Math.max(out.drawdown, peak - run);
+      byDay.set(trade.date, (byDay.get(trade.date) || 0) + trade.ret);
+    });
+    var n = trades.length;
+    out.price = prices / n;
+    out.mean = sum / n;
+    out.err = n > 1 ? Math.sqrt(Math.max(0, (square - sum * sum / n) / (n - 1)) / n) : null;
+    out.total = sum * stake;
+    out.days = byDay.size;
+    byDay.forEach(function (value) { if (value > 0) out.upDays++; });
+    return out;
+  }
+  // 从各轮里找规律。rounds: calc.patternRounds 的结果; options.fee 吃单费率, options.stake 每次投多少(算合计用)。返回:
+  // - up / down / ties: 各赢了几轮(rounds 是一共几轮)
+  // - lead[格]: { n, wins, price } 这一格里领先(Up 均价不是正好 0.5)的一边最后赢了几轮(平局不算), 领先一边的平均价格之和
+  // - streaks[k - 1]: 紧挨着的轮次里, 正好连着 k 轮同一边(最后一项是 STREAK_MAX 轮以上)以后, 下一轮 { n, same, up: { n, same }, down: { n, same } }
+  //   (平局、中间缺了轮次都会断开; 下一轮是平局的不算)
+  // - plays: 每个常见打法的成绩(见 playScore), 顺序同 PATTERN_PLAYS
+  calc.patterns = function (rounds, options) {
+    options = options || {};
+    var fee = options.fee == null ? calc.TAKER_FEE : options.fee, stake = options.stake || 100;
+    var out = { rounds: rounds.length, up: 0, down: 0, ties: 0, lead: [], streaks: [], plays: [] };
+    var buckets = rounds.reduce(function (most, round) { return Math.max(most, round.path.length); }, 0);
+    for (var b = 0; b < buckets; b++) out.lead.push({ n: 0, wins: 0, price: 0 });
+    for (var k = 0; k < calc.STREAK_MAX; k++) out.streaks.push({ k: k + 1, n: 0, same: 0, up: { n: 0, same: 0 }, down: { n: 0, same: 0 } });
+    var trades = calc.PATTERN_PLAYS.map(function () { return []; });
+    var run = { side: null, length: 0 };
+    rounds.forEach(function (round, index) {
+      if (round.win === 0) out.up++;
+      else if (round.win === 1) out.down++;
+      else out.ties++;
+      var before = index > 0 ? rounds[index - 1] : null;
+      var prev = before && round.start === before.start + round.interval ? before : null;
+      if (!prev) run = { side: null, length: 0 };
+      // 连续以后的下一轮
+      if (run.length > 0 && round.win !== 2) {
+        var cell = out.streaks[Math.min(run.length, calc.STREAK_MAX) - 1], part = run.side === 0 ? cell.up : cell.down, same = round.win === run.side ? 1 : 0;
+        cell.n++; cell.same += same; part.n++; part.same += same;
+      }
+      // 各格里领先的一边
+      if (round.win !== 2) {
+        round.path.forEach(function (up, bucket) {
+          if (typeof up !== 'number' || up === 0.5 || !(up >= 0 && up <= 1)) return;
+          var slot = out.lead[bucket];
+          slot.n++;
+          slot.price += Math.max(up, 1 - up);
+          if ((up > 0.5 ? 0 : 1) === round.win) slot.wins++;
+        });
+      }
+      // 常见打法
+      calc.PATTERN_PLAYS.forEach(function (play, at) {
+        var bet = play.pick(round, prev, run);
+        if (!bet) return;
+        var payout = payoutOf(bet.side, round.win);
+        trades[at].push({ date: round.date, price: bet.price, payout: payout, ret: calc.betReturn(bet.price, payout, fee) });
+      });
+      // 这一轮算进连续里(给下一轮用)
+      if (round.win === 2) run = { side: null, length: 0 };
+      else if (run.length > 0 && run.side === round.win) run = { side: round.win, length: run.length + 1 };
+      else run = { side: round.win, length: 1 };
+    });
+    out.plays = calc.PATTERN_PLAYS.map(function (play, at) { return playScore(play, trades[at], stake); });
+    return out;
+  };
+  // 平均数离 0 不到两个标准误: 多半是运气(样本太少也算)
+  calc.isNoise = function (mean, err) { return mean == null || err == null || Math.abs(mean) < 2 * err; };
 
   // ---------- 订单簿 ----------
   // 接口按 Up 报价: bids 是想买 Up 的挂单, asks 是想卖 Up 的挂单, 每一档是 [价格, 份数], 最优的在前。

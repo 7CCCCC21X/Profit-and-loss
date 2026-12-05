@@ -1,5 +1,6 @@
-// 策略: 录订单簿 -> 看市场定价准不准、盘口有多厚 -> 在录下来的订单簿上回测吃单规则。
-// 录制、统计和回测都在看板服务那一头做, 这里只负责问和画。
+// 策略: 先从已经拉下来的各轮里找规律(不用录订单簿): 这段时间的结论、常见打法的成绩、多早能看出结果、连续以后的下一轮;
+// 再往下是订单簿: 录订单簿 -> 看市场定价准不准、盘口有多厚 -> 在录下来的订单簿上回测吃单规则。
+// 订单簿的录制、统计和回测都在看板服务那一头做; 各轮的规律在页面上算(PB.calc.patterns)。
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
@@ -24,7 +25,9 @@
     entries: '', top: '', sort: 'pnl'          // 批量比较时: 至少成交几次、显示前几组、按盈亏还是收益率排
   };
 
-  var state = { end: null, days: 1, mode: 'ret' };
+  var state = { end: null, days: 7, mode: 'ret' };
+  var STAKE = 100;               // 常见打法: 每次投多少 USDT(算合计和回撤用)
+  var calc = PB.calc;
   var form = Object.assign({}, DEFAULT_FORM, PB.store.get('strategy-form', {}));
   if (!Array.isArray(form.side) || !form.side.length) form.side = ['favorite'];
   // 最近一次回测: { loading } / { error } / { data }, 都带着它是按哪个统计范围(range)算的。
@@ -109,7 +112,7 @@
       ui.seg(SPANS.map(function (count) { return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天' }; }),
         state.days, function (count) { state.days = +count; ctx.reload(); }, '统计几天'),
       h('span', { class: 'spacer' }),
-      h('span', { class: 'note' }, '下面的定价、盘口和回测都按这个范围算'));
+      h('span', { class: 'note' }, '下面的规律、定价、盘口和回测都按这个范围算'));
   }
 
   // ---------- 定价校准 ----------
@@ -730,6 +733,170 @@
     else fetchLadder();
   }
 
+  // ---------- 从已经拉下来的轮次里找规律(不用录订单簿) ----------
+  // 一轮十等分(5 分钟一轮就是一段 30 秒): 打法的名字、"多早能看出结果"的横轴都按一轮多长写
+  function spanText(seconds) {
+    seconds = Math.round(seconds);
+    if (seconds < 60) return seconds + ' 秒';
+    return seconds % 60 ? Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒' : seconds / 60 + ' 分钟';
+  }
+  function mmss(seconds) { seconds = Math.round(seconds); return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'); }
+  function bucketName(bucket, interval) { return bucket === 0 ? '开盘前' : mmss((bucket - 1) * interval / 10) + '–' + mmss(bucket * interval / 10); }
+  var GROUP_LABEL = { pre: '开盘前', mid: '盘中', late: '收盘前' };
+  // 开盘前的几种(表里前面有"开盘前"的标签, 名字里就不再写; full 为 true 时写全, 给上面的大白话用)
+  var PLAY_TEXT = {
+    preUp: '买 Up', preDown: '买 Down', follow: '买上一轮赢的一边', fade: '买上一轮输的一边',
+    runFade: '连着 3 轮同一边以后, 买反过来的一边', runFollow: '连着 3 轮同一边以后, 接着买这一边'
+  };
+  // 盘中、收盘前的: 看第 look 段结束时谁领先(那一段的成交均价), 在下一段买
+  function playName(play, interval, full) {
+    if (PLAY_TEXT[play.key]) return (full ? '开盘前' : '') + PLAY_TEXT[play.key];
+    var at = play.look * interval / 10, which = play.key.indexOf('lag') === 0 ? '落后' : '领先';
+    return (play.group === 'late' ? '最后 ' + spanText(interval - at) : '开盘 ' + spanText(at) + '时') + '买' + which + '的一边';
+  }
+  function playOf(key) { return calc.PATTERN_PLAYS.filter(function (play) { return play.key === key; })[0]; }
+  // 比例 rate(样本 n)离一半差了两个标准差以上: 不太像运气
+  function offHalf(rate, n) { return n > 0 && Math.abs(rate - 0.5) >= 2 * Math.sqrt(0.25 / n); }
+
+  // 这段时间的规律: 涨跌各几成、多早能看出结果、连续以后的下一轮、常见打法里哪个最好, 用大白话写
+  function factsCard(stats, interval, info) {
+    var items = [], total = stats.rounds, decided = stats.up + stats.down;
+    function item(label, text) { items.push(h('li', null, h('b', null, label), text)); }
+    var upRate = decided ? stats.up / decided : null;
+    item('涨跌', 'Up 赢了 ' + fmt.pct(stats.up / total, 1) + '、Down 赢了 ' + fmt.pct(stats.down / total, 1) + (stats.ties ? '(平局 ' + stats.ties + ' 轮)' : '') + '。' +
+      (offHalf(upRate, decided) ? '偏 ' + (upRate > 0.5 ? 'Up' : 'Down') + ', 按这么多轮算不太像运气。' : '和一半差不多: 光押一边没有优势。'));
+    var points = [0, 2, 6, 9, 10].filter(function (bucket) { return stats.lead[bucket] && stats.lead[bucket].n >= 20; });
+    if (points.length) {
+      item('多早能看出结果', '那一段领先的一边最后赢的比例: ' + points.map(function (bucket) {
+        var slot = stats.lead[bucket];
+        return bucketName(bucket, interval) + ' ' + fmt.pct(slot.wins / slot.n, 0);
+      }).join(' → ') + '。越往后越准, 但价格也越贵。');
+    }
+    var three = stats.streaks[2], odd = stats.streaks.filter(function (cell) { return cell.n >= 30 && offHalf(cell.same / cell.n, cell.n); });
+    if (three && three.n) {
+      item('连续以后', '连着 3 轮同一边以后, 下一轮接着是这一边的 ' + fmt.pct(three.same / three.n, 0) + '(' + fmt.int(three.n) + ' 次)。' +
+        (odd.length ? odd.map(function (cell) {
+          var rate = cell.same / cell.n;
+          return '连着 ' + cell.k + (cell.k === calc.STREAK_MAX ? ' 轮以上' : ' 轮') + '以后' + (rate > 0.5 ? '接着' : '反过来') + '的明显多(接着的 ' + fmt.pct(rate, 0) + ', ' + fmt.int(cell.n) + ' 次)';
+        }).join('; ') + '。' : '看不出连了几轮以后更容易反转或者接着: 押反转、押接着都没有优势。'));
+    }
+    var usable = stats.plays.filter(function (play) { return play.n >= 30; });
+    if (usable.length) {
+      var best = usable.slice().sort(function (a, b) { return b.mean - a.mean; })[0];
+      var earning = usable.filter(function (play) { return play.mean > 0; }), solid = earning.filter(function (play) { return !calc.isNoise(play.mean, play.err); });
+      item('常见打法', '下面 ' + usable.length + ' 种里, 扣掉手续费以后赚钱的有 ' + earning.length + ' 种' + (earning.length ? '(不太像运气的 ' + solid.length + ' 种)' : '') + '; ' +
+        '成绩最好的是"' + playName(playOf(best.key), interval, true) + '": 每 1 USDT 平均 ' + fmt.signedPct(best.mean, 1) + '(' + fmt.int(best.n) + ' 次, 赚钱的天 ' + best.upDays + ' / ' + best.days + ')' +
+        (calc.isNoise(best.mean, best.err) ? ', 但离 0 不到两个标准误, 多半是运气。' : '。'));
+    }
+    if (total < 2000) item('样本', '只有 ' + fmt.int(total) + ' 轮, 上面的规律多半有运气成分; 统计范围选近 14 / 30 天更可靠。');
+    var sub = fmt.int(total) + ' 轮 · ' + rangeText(rangeKey()) + (info.covered < info.days ? ' · 有数据的 ' + info.covered + ' / ' + info.days + ' 天' : '') +
+      (info.pending ? ' · 还有 ' + info.pending + ' 天在算…' : '');
+    return ui.card('这段时间的规律', sub, h('ul', { class: 'facts-list' }, items));
+  }
+
+  // 常见打法的成绩: 一种一行, 按开盘前 / 盘中 / 收盘前排
+  function playsCard(stats, interval) {
+    var table = ui.table({
+      rows: stats.plays,
+      columns: [
+        { title: '打法', align: 'left', cls: 'left', cell: function (play) {
+          return h('span', { class: 'play-name' }, h('span', { class: 'chip' }, GROUP_LABEL[play.group]), h('span', null, playName(playOf(play.key), interval)));
+        } },
+        { title: '每 1 USDT', align: 'num', tip: '扣掉吃单手续费以后, 平均每投 1 USDT 赚多少; ± 后面是标准误。离 0 不到两个标准误的写着"可能是运气"', cell: function (play) {
+          if (play.mean == null) return h('span', { class: 'muted' }, '–');
+          var noise = calc.isNoise(play.mean, play.err);
+          return h('span', { class: 'nowrap' }, h('span', { class: ui.tone(play.mean) }, fmt.signedPct(play.mean, 1)),
+            play.err != null ? h('small', { class: 'muted' }, ' ± ' + fmt.pct(play.err, 1)) : null,
+            noise ? h('small', { class: 'muted', title: '离 0 不到两个标准误' }, ' 可能是运气') : null);
+        } },
+        { title: '胜率', align: 'num', tip: '平局算半次', cell: function (play) { return play.n ? fmt.pct(play.wins / play.n, 1) : '–'; } },
+        { title: '平均买入价', align: 'num', cell: function (play) { return fmt.price(play.price, 3); } },
+        { title: '次数', align: 'num', cell: function (play) { return fmt.int(play.n); } },
+        { title: '合计(每次 ' + STAKE + ' USDT)', align: 'num', cell: function (play) { return play.n ? money(play.total) : h('span', { class: 'muted' }, '–'); } },
+        { title: '赚钱的天', align: 'num', tip: '有进场的日子里, 这一天合计是赚的有几天', cell: function (play) { return play.days ? play.upDays + ' / ' + play.days : '–'; } },
+        { title: '最大回撤', align: 'num', tip: '每次 ' + STAKE + ' USDT 时, 累计盈亏从高点往下跌得最多的一段', cell: function (play) { return play.n ? fmt.num(play.drawdown, 0) : '–'; } }
+      ]
+    });
+    return ui.card('常见打法的成绩', '每轮最多进一次, 吃单买、扣手续费、拿到结算', table,
+      h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 盘中、收盘前的先看上一段(' + spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
+        ' 不拿还没发生的价格挑边(赢的时候多半比真去买的价格贵一点, 所以偏保守)。吃单手续费按 ' + fmt.pct(calc.TAKER_FEE, 0) + ' × min(价格, 1 − 价格) 扣。' +
+        '只是按成交均价粗算; 想按当时真实的盘口回测, 用下面"订单簿"里的回测。'));
+  }
+
+  // 多早能看出结果: 每一段领先的一边最后赢了多少
+  function leadCard(stats, interval) {
+    var chart = h('div');
+    var items = stats.lead.map(function (slot, bucket) {
+      var rate = slot.n ? slot.wins / slot.n : 0;
+      return {
+        label: bucket === 0 ? '盘前' : mmss(bucket * interval / 10), value: rate, text: slot.n ? fmt.pct(rate, 0) : '', head: bucketName(bucket, interval),
+        cls: 'fill-accent',
+        rows: slot.n ? [{ label: '领先的一边最后赢了', value: fmt.pct(rate, 1) + ' (' + fmt.int(slot.wins) + ' / ' + fmt.int(slot.n) + ' 轮)' },
+          { label: '领先一边的平均价格', value: fmt.price(slot.price / slot.n, 2) }] : [{ label: '这一段', value: '没有成交' }]
+      };
+    });
+    PB.charts.bars(chart, { label: '每一段领先的一边最后赢的比例', height: 210, items: items, labels: true, labelMin: 22, xLabels: 'all', labelWidth: 30, guide: 0.5,
+      yFormat: function (value) { return fmt.pct(value, 0); } });
+    return ui.card('多早能看出结果', '每一段里领先的一边(那段时间 Up 的成交均价高于 0.5 就算 Up 领先)最后赢了多少 · 虚线是一半', chart);
+  }
+
+  // 连续以后的下一轮: 连着 k 轮同一边以后, 下一轮接着还是反过来
+  function streakCard(stats) {
+    function rate(part) { return part.n ? fmt.pct(part.same / part.n, 0) : '–'; }
+    var table = ui.table({
+      rows: stats.streaks,
+      columns: [
+        { title: '连着几轮', align: 'left', cls: 'left', cell: function (cell) { return cell.k + (cell.k === calc.STREAK_MAX ? ' 轮以上' : ' 轮'); } },
+        { title: '次数', align: 'num', cell: function (cell) { return fmt.int(cell.n); } },
+        { title: '下一轮接着', align: 'num', tip: '下一轮还是这一边赢; 平局不算', cell: function (cell) {
+          if (!cell.n) return h('span', { class: 'muted' }, '–');
+          var value = cell.same / cell.n, odd = cell.n >= 30 && offHalf(value, cell.n);
+          return h('span', { class: odd ? 'streak-odd' : '', title: odd ? '离一半差了两个标准差以上, 不太像运气' : '离一半不远, 或者次数太少' }, fmt.pct(value, 0) + (odd ? ' *' : ''));
+        } },
+        { title: '连涨以后接着涨', align: 'num', cell: function (cell) { return h('span', { title: fmt.int(cell.up.n) + ' 次' }, rate(cell.up)); } },
+        { title: '连跌以后接着跌', align: 'num', cell: function (cell) { return h('span', { title: fmt.int(cell.down.n) + ' 次' }, rate(cell.down)); } }
+      ]
+    });
+    return ui.card('连续以后的下一轮', '紧挨着的轮次; 平局、中间缺了轮次都算断开', table,
+      h('p', { class: 'note card-body' }, '带 * 的是离一半差了两个标准差以上(而且至少 30 次), 不太像运气; 其余的和抛硬币差不多。'));
+  }
+
+  // 整块: 按页面上的统计范围要各轮的概况(看板还在算的日子过一会儿再要), 算好画出来
+  function patternSection() {
+    var box = h('div', { class: 'stack' }), key = rangeKey();
+    box.appendChild(ui.card('这段时间的规律', rangeText(key), h('p', { class: 'note card-body', role: 'status' }, '正在读各轮的数据…')));
+    function load() {
+      PB.data.rounds(endDay(), state.days).then(function (reply) {
+        if (!box.isConnected || rangeKey() !== key) return;
+        paint(reply);
+        if (reply.pending) setTimeout(function () { if (box.isConnected && rangeKey() === key) load(); }, 800);
+      }, function (error) {
+        if (!box.isConnected || rangeKey() !== key) return;
+        var again = h('button', { class: 'btn', type: 'button' }, '重试');
+        again.addEventListener('click', function () { load(); });
+        PB.clear(box).appendChild(ui.card('这段时间的规律', rangeText(key), h('div', { class: 'card-body' }, ui.empty('没读出来', error.message, again))));
+      });
+    }
+    function paint(reply) {
+      var rounds = calc.patternRounds(reply), days = reply.days || [];
+      var info = { days: days.length, covered: days.filter(function (day) { return day.settled > 0; }).length, pending: reply.pending || 0 };
+      PB.clear(box);
+      if (!rounds.length) {
+        box.appendChild(ui.card('这段时间的规律', rangeText(key), h('div', { class: 'card-body' }, ui.empty(info.pending ? '还在算…' : '这段时间还没有已结算的轮次',
+          info.pending ? '看板正在整理这几天的数据, 马上就好。' : '先到排行榜拉取这几天的数据(走势图上有"补拉缺的天"), 这里就有规律可看。'))));
+        return;
+      }
+      var interval = rounds[0].interval || PB.meta.interval || 300;
+      var stats = calc.patterns(rounds, { fee: calc.TAKER_FEE, stake: STAKE });
+      box.appendChild(factsCard(stats, interval, info));
+      box.appendChild(playsCard(stats, interval));
+      box.appendChild(h('div', { class: 'cols-2' }, leadCard(stats, interval), streakCard(stats)));
+      PB.charts.flush();
+    }
+    load();
+    return box;
+  }
+
   // ---------- 视图 ----------
   PB.views.strategy = {
     title: '策略',
@@ -746,7 +913,8 @@
       }
       // 统计和"已录的轮次"各要各的: 哪一样没要到(比如统计的日子太多算超时了), 只是那一块说没算出来, 别的照常显示
       function soft(error) { return { error: (error && error.message) || String(error) }; }
-      return lab('recorder').then(function (recorder) {
+      // 录制状态没要到(比如离线快照里没有)也照样画页面: 上面各轮的规律不用录制
+      return lab('recorder').catch(soft).then(function (recorder) {
         var end = endDay();
         if (!recorder.store || !recorder.store.exists) return { recorder: recorder, end: end };
         return Promise.all([lab('calibration', { date: end, days: state.days }).catch(soft), lab('recorded', { date: end, days: 1 }).catch(soft)]).then(function (parts) {
@@ -758,10 +926,12 @@
       if (data.replay) { drawReplay(root, data, ctx.params); return; }
       data.ctx = ctx;
       root.appendChild(h('div', { class: 'page-head' }, h('div', null, h('h1', null, '策略'),
-        h('div', { class: 'sub' }, '把订单簿录下来 → 看市场定价准不准、盘口有多厚 → 在录下来的订单簿上回测吃单规则'))));
-      var stack = h('div', { class: 'stack' }, recorderCard(data.recorder, ctx));
+        h('div', { class: 'sub' }, '从已经拉下来的轮次里找规律(不用录订单簿): 涨跌、多早能看出结果、连续以后的下一轮、常见打法的成绩; 录了订单簿还能看盘口、按规则回测'))));
+      var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patternSection());
+      stack.appendChild(h('div', { class: 'section-head' }, h('h2', null, '订单簿: 盘口和回测'),
+        h('span', { class: 'sub' }, '要先把订单簿录下来; 下面的定价、盘口和回测都按当时录到的盘口算')));
+      stack.appendChild(recorderCard(data.recorder, ctx));
       if (data.analysis) {
-        stack.appendChild(h('div', { class: 'card' }, rangeBar(ctx)));
         if (data.analysis.error) stack.appendChild(failedCard('市场定价准不准 · 盘口有多厚', data.analysis.error, ctx));
         else {
           stack.appendChild(calibrationCard(data.analysis, ctx));

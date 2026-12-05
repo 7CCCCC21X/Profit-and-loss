@@ -1,5 +1,5 @@
-//! 地址的交易类型: 从排行榜那一行(合计 + 看板数好的几项, 见 board_style)算出判断用的数, 再按顺序看它像哪一类(做市商、尾盘扫货、
-//! 挂单押方向、套利、对冲、短线倒手、程序化押方向、大户、散户), 像到什么程度, 离门槛近的换一边会是哪一类。
+//! 地址的交易类型: 从排行榜那一行(合计 + 看板数好的几项, 见 board_style)算出判断用的数, 再按顺序看它像哪一类(盘前预挂、做市商、
+//! 尾盘扫货、挂单押方向、套利、对冲、短线倒手、程序化押方向、大户、散户), 像到什么程度, 离门槛近的换一边会是哪一类。
 //! 用 node 跑页面的数据层; 机器上没有 node 时跳过。卡片、排行榜那一列怎么画在最后核对写法(界面另用无头浏览器实际走过)。
 
 use serde_json::{json, Value};
@@ -98,8 +98,11 @@ fn each_kind_of_trader() {
         const whale = trader([day], ALL.slice(200, 220), (slot, v) => buy(v, 'b', 500, 0.5, 2));
         const retail = trader([day], ALL.slice(20, 32), (slot, v) => buy(v, 'a', 5, 0.5, 2));
         const few = trader([day], [3, 9, 40], (slot, v) => buy(v, 'b', 2, 0.6, 3));
+        // 盘前预挂: 每轮开盘前挂单买一边(0.49), 开盘以后不再买
+        const pre = trader([day], ALL.slice(230, 270), (slot, v) => {{ buy(v, slot % 2 ? 'a' : 'b', 10, 0.49, 0); v.maker_volume = 10 * M; }});
         output({{
-          kinds: [maker, sniper, limit, arb, hedge, flip, bot, whale, retail, few].map(brief),
+          kinds: [pre, maker, sniper, limit, arb, hedge, flip, bot, whale, retail, few].map(brief),
+          pre: (() => {{ const m = judge(pre).m; return [m.early, m.maker, m.both]; }})(),
           maker: judge(maker).m,
           pair: [arb, hedge].map((who) => {{ const m = judge(who).m; return [m.pair, m.pairLow, m.pairs]; }})
         }});
@@ -111,6 +114,7 @@ fn each_kind_of_trader() {
     assert_eq!(
         found["kinds"],
         json!([
+            ["pre", "strong", [], []],
             ["maker", "strong", [], ["allDay"]],
             ["sniper", "strong", [], []],
             ["limit", "strong", [], []],
@@ -122,8 +126,9 @@ fn each_kind_of_trader() {
             ["retail", "fair", [], []],
             ["retail", "weak", [], []]
         ]),
-        "依次是: 做市商(参与一大半的轮次, 标上全天在线)、尾盘扫货、挂单押方向、套利、对冲、短线倒手、程序化押方向、大户(20 轮)、散户(12 轮)、只有 3 轮的"
+        "依次是: 盘前预挂、做市商(参与一大半的轮次, 标上全天在线)、尾盘扫货、挂单押方向、套利、对冲、短线倒手、程序化押方向、大户(20 轮)、散户(12 轮)、只有 3 轮的"
     );
+    assert_eq!(found["pre"], json!([1, 1, 0]), "盘前预挂的那个: 买入全在开盘前、全是挂单、每轮只买一边(不然就是挂单押方向)");
     let m = &found["maker"];
     assert_eq!(
         [&m["rounds"], &m["settled"], &m["days"], &m["hours"], &m["openHours"], &m["both"], &m["pair"], &m["pairs"], &m["sold"]],
@@ -210,7 +215,7 @@ fn being_always_there_needs_enough_rounds_and_hours() {
 }
 
 /// 没有买入、只卖(拆分后两边卖)的地址: 没有均价、尾盘占比, 卖出 ÷ 买入是无穷大, 照样判断得出来;
-/// 买入多在开盘前的标"开盘前下单", 每轮买入 200 以上又不是大户的标"大资金"。
+/// 买入全在开盘前的(两边挂单, 本来像做市商)算盘前预挂, 不再标"开盘前下单"; 每轮买入 200 以上又不是大户的标"大资金"。
 #[test]
 fn odd_traders_and_tags() {
     let body = format!(
@@ -227,12 +232,12 @@ fn odd_traders_and_tags() {
     let Some(found) = run_node(&page(&body), &inputs()) else {
         return;
     };
-    assert_eq!(found["kinds"], json!([["maker", "strong", [], []], ["maker", "strong", [], ["big", "early"]]]));
+    assert_eq!(found["kinds"], json!([["maker", "strong", [], []], ["pre", "strong", [], ["big"]]]));
     assert_eq!(found["seller"], json!([null, null, null, true, 0, 0, null]));
 }
 
-/// 门槛: 正好等于门槛的算够, 差一点的不够; 几类重叠时按先后(做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户);
-/// "接近门槛"的范围; 轮数决定像到什么程度; 开盘前买入过半的标"开盘前下单"。直接拿造好的数判断, 不经过逐轮记录。
+/// 门槛: 正好等于门槛的算够, 差一点的不够; 几类重叠时按先后(盘前预挂 → 做市商 → 尾盘扫货 → 挂单押方向 → 套利 / 对冲 → 短线倒手 → 程序化押方向 → 大户);
+/// "接近门槛"的范围; 轮数决定像到什么程度; 开盘前买入过半(还不到盘前预挂)的标"开盘前下单"。直接拿造好的数判断, 不经过逐轮记录。
 #[test]
 fn edges_and_order_of_the_rules() {
     let body = r#"
@@ -242,6 +247,8 @@ fn edges_and_order_of_the_rules() {
         const style = (patch) => PB.calc.style(Object.assign({}, base, patch));
         const kind = (patch) => style(patch).kind;
         output({
+          pre: [kind({ early: 0.9 }), kind({ early: 0.8999 }), kind({ early: 0.95, maker: 0.9, both: 0.9, late: 0.9, avg: 0.9 }), kind({ early: null })],
+          preNear: [style({ early: 0.86 }).also, style({ early: 0.94 }).also, style({ early: 0.85 }).also, style({ early: 0.86, maker: 0.9 }).also],
           maker: [kind({ maker: 0.6, both: 0.4 }), kind({ maker: 0.5999, both: 0.4 }), kind({ maker: 0.6, both: 0.3999 })],
           late: [kind({ late: 0.6, avg: 0.8 }), kind({ late: 0.5999, avg: 0.8 }), kind({ late: 0.6, avg: 0.7999 })],
           pair: [kind({ both: 0.5, pair: 0.51, pairs: 100 }), kind({ both: 0.5, pair: 0.5, pairs: 2 }), kind({ both: 0.5 })],
@@ -256,12 +263,18 @@ fn edges_and_order_of_the_rules() {
             style({ avg: 0.74, late: 0.9 }).also],
           levels: [9, 10, 29, 30].map((rounds) => style({ rounds }).level),
           same: [style({ maker: 0.9, both: 0.9, stake: 190e6 }).also, style({ maker: 0.9, both: 0.9, stake: 190e6 }).level],
-          tags: [style({ early: 0.5 }).tags, style({ early: 0.4999 }).tags, style({ early: null }).tags]
+          tags: [style({ early: 0.5 }).tags, style({ early: 0.4999 }).tags, style({ early: null }).tags, style({ early: 0.9 }).tags, style({ early: 0.8999 }).tags]
         });
     "#;
     let Some(found) = run_node(&page(body), &json!({})) else {
         return;
     };
+    assert_eq!(found["pre"], json!(["pre", "retail", "pre", "retail"]), "开盘前的买入正好 90% 算盘前预挂, 差一点不算; 同时像做市商、尾盘扫货的也先算盘前预挂; 没买过的不算");
+    assert_eq!(
+        found["preNear"],
+        json!([[{"kind": "pre", "checks": ["pre"]}], [{"kind": "retail", "checks": ["pre"]}], [], [{"kind": "pre", "checks": ["pre"]}]]),
+        "离 90% 不到 5 个百分点算接近(两边都是), 正好差 5 个不算; 挂单为主的(本来是挂单押方向)差一点就是盘前预挂"
+    );
     assert_eq!(found["maker"], json!(["maker", "hedge", "limit"]));
     assert_eq!(found["late"], json!(["sniper", "retail", "retail"]));
     assert_eq!(found["pair"], json!(["arb", "hedge", "hedge"]), "两边均价合计不到 0.97 的轮次过半才算套利(正好一半不算); 没有两边都买的轮次算对冲");
@@ -285,10 +298,10 @@ fn edges_and_order_of_the_rules() {
     );
     assert_eq!(found["levels"], json!(["weak", "fair", "fair", "strong"]));
     assert_eq!(found["same"], json!([[], "strong"]), "离门槛近、但换过去还是同一类的, 不算");
-    assert_eq!(found["tags"], json!([["early"], [], []]));
+    assert_eq!(found["tags"], json!([["early"], [], [], [], ["early"]]), "开盘前下单的标签: 过半就标; 算成盘前预挂的不再标");
 }
 
-/// 地址页上的写法: 按排行榜那一行判断(和排行榜同一份, 没有逐轮明细也能看), 卡片放在总盈亏下面; 九类的名字; 不用 innerHTML。
+/// 地址页上的写法: 按排行榜那一行判断(和排行榜同一份, 没有逐轮明细也能看), 卡片放在总盈亏下面; 十类的名字; 不用 innerHTML。
 /// 排行榜: "类型"一列(在最前面)、按类型筛选、导出里有类型、"谁在赚钱"按类型分组(点一行只看这一类)。
 #[test]
 fn page_glue_for_trader_kinds_is_in_place() {
@@ -309,7 +322,8 @@ fn page_glue_for_trader_kinds_is_in_place() {
     expect(
         "js/data.js",
         &[
-            "  calc.STYLE_NAMES = { maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };",
+            "  calc.STYLE_NAMES = { pre: '盘前预挂', maker: '做市商', sniper: '尾盘扫货', limit: '挂单押方向', arb: '套利', hedge: '对冲', flip: '短线倒手', bot: '程序化押方向', whale: '大户', retail: '散户' };",
+            "    if (pass.pre) return 'pre';",
             "      var m = PB.calc.styleMetrics(row, this.days);",
             "          for (var j = lastAt + 1; j < extra; j++) total[j] += row[j];",
         ],

@@ -498,6 +498,32 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .hours .tick { font-size: 10px; color: var(--text-2); text-align: center; }
 
 /* ---------- 实时 ---------- */
+/* 实时监控: 顶上一行(这一轮和走了多少、距收盘、Up 的最新成交价、几个数) */
+.live-status { display: grid; grid-template-columns: minmax(170px, 1.1fr) auto auto minmax(230px, 1.4fr); gap: 12px 34px; align-items: center; }
+.live-round h2 { font-size: 15px; font-weight: 650; }
+.live-round .sub { color: var(--text-2); font-size: 12px; margin: 2px 0 10px; }
+.live-stat .label { color: var(--text-2); font-size: 12px; white-space: nowrap; }
+.live-big { display: inline-block; font-size: 34px; font-weight: 700; line-height: 1.1; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.live-price { display: flex; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; }
+.live-price .muted { font-size: 13px; white-space: nowrap; }
+.live-facts { display: grid; grid-template-columns: repeat(2, minmax(0, max-content)); gap: 4px 22px; font-size: 13px; color: var(--text-2); justify-content: end; }
+.live-facts span { white-space: nowrap; }
+.live-facts b { color: var(--text); font-weight: 600; }
+/* 钱往哪边走: 一行一项, 细条, 右边写数 */
+.flow-rows { display: grid; gap: 12px; margin-bottom: 12px; }
+.flow-row { display: grid; grid-template-columns: 96px minmax(60px, 1fr) auto; gap: 8px 14px; align-items: center; font-size: 13px; }
+.flow-row .segbar { height: 10px; }
+.flow-row .figure { color: var(--text-2); text-align: right; white-space: nowrap; }
+.flow-row .figure b { color: var(--text); font-weight: 600; }
+.who-sub { margin: -4px 0 10px; }
+.buy-lines { display: grid; gap: 2px; }
+/* 两栏各自往下排, 不互相撑高(左边短了就短着) */
+.live-cols { align-items: start; }
+.live-cols > .stack { align-content: start; }
+@media (max-width: 1100px) {
+  .live-status { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .live-facts { grid-column: 1 / -1; justify-content: start; grid-template-columns: repeat(4, max-content); }
+}
 .countdown { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .countdown i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 1s linear; }
 .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; animation: pulse 2s infinite; }
@@ -766,6 +792,15 @@ textarea.code { font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, mo
 .card:not(.flush) > .toolbar:last-child { padding-bottom: 0; }
 .head-tools { display: inline-flex; align-items: center; gap: 8px; }
 .sub-title { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+/* 策略页: 用大白话写的规律、打法名字前的小标签、带 * 的连续、订单簿那一节的标题 */
+.facts-list { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 13.5px; line-height: 1.65; }
+.facts-list b { font-weight: 650; margin-right: 6px; }
+.play-name { display: inline-flex; align-items: center; gap: 6px; }
+.play-name .chip { flex: none; }
+.streak-odd { font-weight: 650; }
+.section-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin: 10px 2px 0; }
+.section-head h2 { font-size: 15px; font-weight: 650; }
+.section-head .sub { color: var(--text-2); font-size: 12px; }
 .heat-table th[scope="row"] { text-align: left; font-variant-numeric: tabular-nums; }
 .heat-table td.heat { position: relative; min-width: 84px; line-height: 1.25; }
 .heat .heat-fill { position: absolute; inset: 2px; border-radius: 4px; }
@@ -797,6 +832,9 @@ details.exec > .form-grid { margin: 10px 0 0; }
 
 @media (max-width: 1100px) {
   .cols-main, .cols-3 { grid-template-columns: minmax(0, 1fr); }
+  /* 实时监控合成一栏时: 两栏里的卡片排在一起, 订单簿挪到走势图后面 */
+  .live-cols > .stack { display: contents; }
+  .live-chart { order: 1; } .live-book { order: 2; } .live-flows { order: 3; } .live-who { order: 4; } .live-fills { order: 5; }
   .search input { width: 170px; }
 }
 @media (max-width: 760px) {
@@ -841,6 +879,15 @@ details.exec > .form-grid { margin: 10px 0 0; }
   /* 热力图: 不写星期、不要合计那一栏, 钟点只写 0、3、6…… */
   .hourmap .hm-row { grid-template-columns: 38px repeat(24, minmax(0, 1fr)); gap: 1px; }
   .mean-cell .mini { display: none; }      /* 星期几那张表: 手机上不画比例条, 省出位置给后面几列 */
+  /* 策略页的打法名字: 手机上标签放在名字上面、名字可以换行, 后面的成绩露出来 */
+  .tbl td .play-name { white-space: normal; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 130px; max-width: 46vw; }
+  /* 实时监控: 手机上顶上一行分成两列(这一轮占一整行), 钱往哪边走的数挪到条的下面 */
+  .live-status { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+  .live-round { grid-column: 1 / -1; }
+  .live-big { font-size: 28px; }
+  .live-facts { grid-template-columns: repeat(2, max-content); gap: 4px 16px; }
+  .flow-row { grid-template-columns: 84px minmax(0, 1fr); }
+  .flow-row .figure { grid-column: 1 / -1; text-align: left; white-space: normal; }
   .hourmap .hm-total, .hourmap .wd { display: none; }
   .hourmap .hm-head .minor { visibility: hidden; }
   .hourmap .hm-head span { font-size: 9px; }

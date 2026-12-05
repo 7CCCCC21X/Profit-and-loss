@@ -508,6 +508,91 @@ impl DayTotals {
     }
 }
 
+/// 策略页每一轮要用的几项(/api/rounds 的 fields), 顺序即每一轮的顺序。都是一天汇总里 ROUND_FIELDS 中的同名项:
+/// 开始时间、结果、BTC 起止价、市场成交额、价格走势(开盘前 + 十等分, 每格 Up 的成交均价)和每格的成交额。不带任何地址。
+pub const PATTERN_FIELDS: [&str; 7] = ["start", "win", "startPrice", "endPrice", "volume", "path", "flow"];
+
+/// 一天里各轮的概况(策略页用), 连同算的时候的数据签名。各轮写成 JSON 数组的文本存着(一天几十 KB), 回答时直接拼进去。
+#[derive(Clone)]
+pub struct DayRounds {
+    /// 是按哪一版数据算的(同 DayInfo.signature)
+    pub signature: String,
+    pub utc_offset: i64,
+    pub interval: i64,
+    pub slots: i64,
+    pub settled: i64,
+    pub complete: bool,
+    /// 各轮(每一轮是 PATTERN_FIELDS 那几项)的 JSON 数组
+    pub rounds: Arc<String>,
+}
+
+/// 一天的汇总里, 策略页要用的: 时区偏移、每轮多长、轮数, 和每一轮的概况(排行榜的行不展开)。
+#[derive(Deserialize)]
+struct RoundsDay {
+    #[serde(rename = "utcOffset", default)]
+    utc_offset: i64,
+    interval: i64,
+    slots: i64,
+    settled: i64,
+    complete: bool,
+    #[serde(default)]
+    rounds: Vec<Vec<Value>>,
+}
+
+impl DayRounds {
+    /// 从一天的汇总(day_payload 给的那份压缩数据)里挑出来。
+    fn from_payload(signature: &str, payload: &[u8]) -> Out<DayRounds> {
+        let raw = gunzip(payload).map_err(Fail::internal)?;
+        let day: RoundsDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        let columns: Vec<Option<usize>> = PATTERN_FIELDS.iter().map(|name| ROUND_FIELDS.iter().position(|field| field == name)).collect();
+        let rounds: Vec<Value> = day
+            .rounds
+            .into_iter()
+            .map(|round| Value::Array(columns.iter().map(|at| at.and_then(|at| round.get(at).cloned()).unwrap_or(Value::Null)).collect()))
+            .collect();
+        Ok(DayRounds {
+            signature: signature.to_string(),
+            utc_offset: day.utc_offset,
+            interval: day.interval,
+            slots: day.slots,
+            settled: day.settled,
+            complete: day.complete,
+            rounds: Arc::new(dumps(&Value::Array(rounds), Json::COMPACT)),
+        })
+    }
+
+    /// 一轮都还没结算的日子: 没有轮次。
+    fn empty(info: &DayInfo, utc_offset: i64, interval: i64) -> DayRounds {
+        DayRounds {
+            signature: info.signature.clone(),
+            utc_offset,
+            interval,
+            slots: info.total as i64,
+            settled: 0,
+            complete: info.complete,
+            rounds: Arc::new("[]".to_string()),
+        }
+    }
+
+    /// 这一天写成 JSON 文本: {"date", "utcOffset", "interval", "slots", "settled", "complete", "rounds"}。
+    pub fn json_text(&self, day: Date) -> String {
+        let head = json!({
+            "date": day.to_string(),
+            "utcOffset": self.utc_offset,
+            "interval": self.interval,
+            "slots": self.slots,
+            "settled": self.settled,
+            "complete": self.complete,
+        });
+        let mut text = dumps(&head, Json::COMPACT);
+        text.pop(); // 去掉结尾的 "}", 接着写 rounds
+        text.push_str(",\"rounds\":");
+        text.push_str(&self.rounds);
+        text.push('}');
+        text
+    }
+}
+
 /// 一个地址在某一天的逐轮记录, 以及已经查过哪些轮次(新结算的轮次只需要补查)。
 #[derive(Clone, Default)]
 struct AddressDay {
@@ -590,6 +675,8 @@ pub struct Engine {
     top_cache: Mutex<HashMap<String, Arc<Vec<Value>>>>,
     /// 每天全体地址的合计(连同算的时候的数据签名)
     totals_cache: Mutex<HashMap<Date, DayTotals>>,
+    /// 每天各轮的概况(策略页用, 连同算的时候的数据签名)
+    rounds_cache: Mutex<HashMap<Date, DayRounds>>,
 }
 
 impl Engine {
@@ -607,6 +694,7 @@ impl Engine {
             address_cache: Mutex::default(),
             top_cache: Mutex::default(),
             totals_cache: Mutex::default(),
+            rounds_cache: Mutex::default(),
         }
     }
 
@@ -826,6 +914,28 @@ impl Engine {
         }
         cache.insert(day, totals.clone());
         Ok(Some(totals))
+    }
+
+    /// 某一天各轮的概况(策略页用), 和 day_totals 一样: 算过而且数据没变的直接拿; 要现算的, `may_compute` 为 false 时返回 None。
+    pub fn day_rounds(&self, day: Date, may_compute: bool) -> Out<Option<DayRounds>> {
+        let info = self.day_info(day)?;
+        if info.settled == 0 {
+            return Ok(Some(DayRounds::empty(&info, self.utc_offset(day), self.interval)));
+        }
+        if let Some(known) = locked(&self.rounds_cache).get(&day).filter(|known| known.signature == info.signature) {
+            return Ok(Some(known.clone()));
+        }
+        if !may_compute {
+            return Ok(None);
+        }
+        let (signature, payload) = self.day_payload(day)?;
+        let rounds = DayRounds::from_payload(&signature, &payload)?;
+        let mut cache = locked(&self.rounds_cache);
+        if cache.len() > 120 {
+            cache.clear();
+        }
+        cache.insert(day, rounds.clone());
+        Ok(Some(rounds))
     }
 
     pub fn day_data(&self, day: Date) -> Out<Value> {

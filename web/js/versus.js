@@ -9,6 +9,7 @@
   var painter = null;        // 当前页面上负责把 job 画出来的函数
   var calc = PB.calc;
   var UNKNOWN = 'unknown';   // 排行榜里找不到这个对手(判断不了类型)
+  var RANK_SHOWN = 8;        // "它从谁身上赚得最多" / "它输给谁最多" 各列前几个
 
   function persist() { PB.store.set('versus', { size: state.size }); }
   function pause(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
@@ -291,14 +292,27 @@
     return h('div', { class: 'kpis' }, kpis);
   }
 
-  function rankCard(title, sub, items, cls, emptyText) {
-    var top = items.length ? Math.abs(items[0].edge) : 0;
-    return ui.card(title, sub, items.length ? h('div', { class: 'rank-list' }, items.map(function (item) {
+  // 地址一行一个复制下来(粘到观察列表、查询窗口里都认)
+  function copyAddresses(items, what) {
+    if (!items.length) return;
+    PB.copy(items.map(function (item) { return item.address; }).join('\n'), '已复制 ' + fmt.int(items.length) + ' 个' + what + '的地址, 一行一个');
+  }
+  // all: 这一边的全部对手(按输赢的金额排好), 卡片上只列前几个; 标题行的按钮复制全部
+  function rankCard(title, sub, all, cls, emptyText, what) {
+    var items = all.slice(0, RANK_SHOWN), top = items.length ? Math.abs(items[0].edge) : 0;
+    var card = ui.card(title, sub, items.length ? h('div', { class: 'rank-list' }, items.map(function (item) {
       return h('div', { class: 'rank-row' },
         ui.address(item.address, { star: false }),
         h('span', { class: 'track', title: '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔' }, h('i', { class: cls, style: { width: (top ? Math.abs(item.edge) / top * 100 : 0).toFixed(1) + '%' } })),
         h('span', { class: 'figure' }, ui.pnl(item.edge)));
     })) : h('p', { class: 'note' }, emptyText));
+    if (all.length) {
+      var copy = h('button', { class: 'btn small', type: 'button', title: '把' + what + '的全部 ' + fmt.int(all.length) + ' 个地址复制下来(不只是这里列出的), 按金额从大到小, 一行一个' },
+        (all.length > items.length ? '复制全部 ' : '复制这 ') + fmt.int(all.length) + ' 个地址');
+      copy.addEventListener('click', function () { copyAddresses(all, what); });
+      card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, copy));
+    }
+    return card;
   }
 
   function columns(merged, range) {
@@ -465,6 +479,14 @@
     }
     var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部对手导出成 CSV', 'data-keep': 'export' }, '导出 CSV');
     exportButton.addEventListener('click', function () { if (self.merged) exportCsv(current, self.merged, listRows(self.merged), range); });
+    // 复制地址: 当前筛选出来的全部对手(所有页, 按表格现在的排序), 自成交那一行(它自己)不算
+    var copyButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部对手的地址复制下来(所有页, 按表格现在的排序), 一行一个', 'data-keep': 'copy' }, '复制地址');
+    copyButton.addEventListener('click', function () {
+      if (!self.merged) return;
+      var rows = listRows(self.merged).filter(function (item) { return !item.self; });
+      if (rows.length) copyAddresses(rows, '对手');
+      else PB.toast('没有可复制的地址', 'bad');
+    });
     var filters = ui.seg([{ value: 'all', label: '全部' }, { value: 'api', label: 'API 用户', title: '只列已经查明是 API 用户的' }, { value: 'human', label: '非 API', title: '只列已经查明不是 API 用户的' },
       { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],
       state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');  // 筛选只影响下面的表格
@@ -472,7 +494,7 @@
     holder.appendChild(ranks);
     holder.appendChild(kinds);
     holder.appendChild(h('section', { class: 'card flush' },
-      h('div', { class: 'toolbar' }, h('h2', { style: { 'font-size': '14px' } }, '全部对手方'), count, filters, kindSelect, search, h('span', { class: 'spacer' }), exportButton),
+      h('div', { class: 'toolbar' }, h('h2', { style: { 'font-size': '14px' } }, '全部对手方'), count, filters, kindSelect, search, h('span', { class: 'spacer' }), copyButton, exportButton),
       table));
     holder.appendChild(ui.help('这些数字是怎么算的', [
       ['对手方', '每一笔成交都正好有两方: 吃单的一方, 和被它吃到的某一笔挂单。它吃单时, 对手是被吃到的每一笔挂单; 它挂单时, 对手是来吃单的那个地址。'],
@@ -487,13 +509,13 @@
       self.merged = merged;
       var others = merged.rows.filter(function (item) { return !item.self; });
       PB.data.wantFlags(others.slice(0, 80).map(function (item) { return item.address; }));     // 成交额靠前的对手都查一下是不是 API 用户
-      var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; }).slice(0, 8);
-      var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; }).slice(0, 8);
-      PB.data.wantNames(winners.concat(losers).map(function (item) { return item.address; }));
+      var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; });
+      var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
+      PB.data.wantNames(winners.slice(0, RANK_SHOWN).concat(losers.slice(0, RANK_SHOWN)).map(function (item) { return item.address; }));
       PB.clear(kpis).appendChild(drawKpis(merged, range));
       PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
-        rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。'),
-        rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。')));
+        rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手'),
+        rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手')));
       paintKinds();
       count.textContent = '共 ' + fmt.int(merged.rows.length) + ' 个 · 点一行看逐轮的往来';
       redrawTable();

@@ -249,6 +249,17 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
             app.totals(end, count as usize, TOTALS_WAIT)?
         }
+        // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
+        "rounds" => {
+            let end = parse_iso_day(given(query, "end"))?;
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = py::parse_int(given(query, "days"))
+                .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
+                .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
+            return Ok(Reply::new(200, app.round_days(end, count as usize, TOTALS_WAIT)?, JSON_TYPE));
+        }
         // 到 end(默认今天)为止 days 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记: 导出全部地址、拿去 predict.fun 查用
         "addresses" => {
             let end = match given(query, "end") {
