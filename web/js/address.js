@@ -800,7 +800,100 @@
       { key: 'fills', title: '笔数', sort: true, value: function (i) { return i.fills; }, cell: function (i) { return fmt.int(i.fills); } },
       { key: 'maker', title: '挂单占比', sort: true, value: function (i) { return i.volume ? i.makerVolume / i.volume : null; }, cell: function (i) { return fmt.pct(i.volume ? i.makerVolume / i.volume : null, 0); } },
       { key: 'phases', title: '入场时间', align: 'center', cls: 'center', cell: function (i) { return ui.phaseBars(i.phases); } }
-    ];
+    ].concat(PB.meta.snapshot ? [] : [{
+      // 点整行是打开这一轮; 这个按钮看这一轮它和谁成交、对每个对手是赢是输(离线快照里没有对手方数据, 不给)
+      key: 'peers', title: '', align: 'left', cls: 'left nowrap', cell: function (i) {
+        var button = h('button', { class: 'btn small', type: 'button', title: '看这一轮它和谁成交、对每个对手是赢是输' }, '对手方');
+        button.addEventListener('click', function () { openRoundPeers(state.address, i, range); });
+        return button;
+      }
+    }]);
+  }
+
+  // ---------- 这一轮的对手方 ----------
+  // 逐轮明细里点"对手方": 这一轮它和每个对手成交了多少、是赢是输(按结算价算, 不含手续费和返佣), 赢得多的在前。
+  // 第一次查要把这一轮它自己的成交拉下来(一般几秒钟), 拉好的存在看板里, 以后直接读; 弹窗关了就不再往下问
+  var ROUND_PEER_TRIES = 40;
+  function openRoundPeers(address, item, range) {
+    var interval = PB.meta.interval || 300, offset = item.offset;
+    var when = (range.multi ? item.date + ' ' : '') + fmt.clock(item.start, offset) + '–' + fmt.clock(item.start + interval, offset);
+    var holder = h('div', { class: 'round-peers' }, h('p', { class: 'note', role: 'status' }, '正在读取这一轮的对手…'));
+    var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把这一轮全部对手的地址复制下来(按它的输赢从赢到输), 一行一个' }, '复制对手地址');
+    var day = PB.link('/versus/' + address + '?end=' + item.date + '&days=1', { class: 'btn', title: '它这一天和每个对手的往来' }, '看这一天的全部对手方');
+    var close = h('button', { class: 'btn', type: 'button' }, '关闭');
+    close.addEventListener('click', ui.closeModal);
+    var peers = [];
+    copy.addEventListener('click', function () {
+      if (peers.length) PB.copy(peers.join('\n'), '已复制这一轮 ' + fmt.int(peers.length) + ' 个对手的地址, 一行一个');
+    });
+    ui.modal('这一轮的对手方', h('div', null,
+      h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } },
+        ui.address(address, { star: false }), h('span', { class: 'muted' }, when), h('span', null, '结果 ', ui.side(item.win, item.win == null ? '未结算' : null)),
+        h('span', null, '它这一轮净盈亏 ', ui.pnl(item.pnl)),
+        PB.link('/round/' + item.start, { class: 'link', title: '这一轮全部地址的盈亏' }, '打开这一轮 →')),
+      holder), [copy, day, close], true);
+    var tries = 0;
+    function ask() {
+      if (!holder.isConnected) return;
+      PB.source.versusRound(item.start, address).then(function (reply) {
+        if (!holder.isConnected) return;
+        if (reply.pending > 0 && tries++ < ROUND_PEER_TRIES) {
+          PB.clear(holder).appendChild(h('p', { class: 'note', role: 'status' }, '正在拉这一轮它自己的成交(第一次查要几秒钟)…'));
+          setTimeout(ask, 700);
+          return;
+        }
+        paint(reply);
+      }, function (error) {
+        if (holder.isConnected) PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '没能读出来: ' + ((error && error.message) || error)));
+      });
+    }
+    function paint(reply) {
+      var at = {};
+      (reply.fields || []).forEach(function (name, index) { at[name] = index; });
+      var rows = (reply.rows || []).map(function (line) {
+        var taker = line[at.taker_usd], maker = line[at.maker_usd];
+        return { address: line[at.address], fills: line[at.fills], taker: taker, maker: maker, usd: taker + maker, buy: line[at.buy_usd], sell: taker + maker - line[at.buy_usd],
+          edge: line[at.edge], first: line[at.t_first], last: line[at.t_last], self: line[at.address].toLowerCase() === address.toLowerCase() };
+      });
+      PB.clear(holder);
+      if (!rows.length) {
+        var why = !reply.rounds ? '它这一轮没有成交记录, 或者这一轮还没结算。'
+          : reply.error ? '这一轮它的成交暂时拉不下来: ' + reply.error
+            : reply.online === false ? '看板没有联网(离线运行), 以前也没查过这一轮, 查不了。' : '这一轮它的成交还没拉下来, 过一会儿再点一次。';
+        holder.appendChild(ui.empty('没有这一轮的对手', why));
+        return;
+      }
+      peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
+      copy.disabled = !peers.length;
+      PB.data.wantNames(rows.map(function (row) { return row.address; }));
+      var won = rows.filter(function (row) { return !row.self && row.edge > 0; }).length, lost = rows.filter(function (row) { return !row.self && row.edge < 0; }).length;
+      var edges = PB.sum(rows, function (row) { return row.edge; });
+      holder.appendChild(h('p', { class: 'note' }, fmt.int(peers.length) + ' 个对手: 它赢了 ' + won + ' 个、输给 ' + lost + ' 个 · 对各个对手的输赢合计 ', ui.pnl(edges),
+        '(按结算价算, 不含手续费和返佣; 再扣掉手续费、加上返佣, 就是这一轮的净盈亏 ', ui.pnl(item.pnl), ')'));
+      if (reply.mismatch > 0) holder.appendChild(h('p', { class: 'note loss' }, '拉回来的成交和排行榜里这一轮的记录对不上(多半是后来又有成交补进来了), 下面的数仅供参考。'));
+      holder.appendChild(ui.table({
+        columns: [
+          { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
+            return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
+          } },
+          { key: 'kind', title: '类型', align: 'left', cls: 'left', cell: function (row) {
+            var line = range.row(row.address);
+            return line ? ui.kindTag(range, line) : h('span', { class: 'muted', title: '所选日期的排行榜里没有它, 判断不了' }, '–');
+          } },
+          { key: 'edge', title: '它的输赢', tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对方的输赢正好相反', cell: function (row) { return ui.pnl(row.edge); } },
+          { key: 'usd', title: '成交额', cell: function (row) { return fmt.usd(row.usd); } },
+          { key: 'fills', title: '笔数', cell: function (row) { return fmt.int(row.fills); } },
+          { key: 'taker', title: '它吃单占比', tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
+          { key: 'buy', title: '它买入', cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'sell', title: '它卖出', cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'time', title: '成交时间', align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交, 距开盘多久', cell: function (row) {
+            return row.first === row.last ? fmt.offset(row.first) : fmt.offset(row.first) + ' – ' + fmt.offset(row.last);
+          } }
+        ],
+        rows: rows
+      }));
+    }
+    ask();
   }
 
   // 只看某个钟点(上面"每小时盈亏"里点的): 那个钟点开始的轮次; hourDate 不是 null 时只看那一天的, hourDay 不是 null 时只看那个星期几的

@@ -70,6 +70,8 @@
         options = options || {};
         return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : ''));
       },
+      // 某个地址在某一轮里的对手方(每个对手一行, 赢得多的在前); 第一次查要把这一轮它自己的成交拉下来, 没拉完时带着 pending
+      versusRound: function (start, address) { return request('/api/versus?address=' + address + '&start=' + start); },
       flags: function () { return request('/api/flags'); },
       // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似); 看板服务没查过的当场去查, 要几秒
       account: function (address) { return request('/api/account?address=' + address); },
@@ -194,6 +196,7 @@
       live: function () { return ok({ enabled: false, round: null, prev: null, smart: [] }); },
       book: function () { return ok({ enabled: false, book: null }); },
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
+      versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },

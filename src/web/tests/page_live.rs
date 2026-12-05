@@ -37,3 +37,22 @@ fn page_glue_for_live_layout_and_copying_is_in_place() {
         assert!(style.contains(line), "app.css 里没有 {line}");
     }
 }
+
+/// 地址页逐轮明细里的"对手方": 每一轮一个按钮(离线快照里不给), 问的是只看这一轮的对手方; 页面上这几处的写法。
+#[test]
+fn page_glue_for_round_counterparties_is_in_place() {
+    let address = embedded("js/address.js");
+    for line in [
+        "    ].concat(PB.meta.snapshot ? [] : [{",
+        "        button.addEventListener('click', function () { openRoundPeers(state.address, i, range); });",
+        "      PB.source.versusRound(item.start, address).then(function (reply) {",
+        "        if (reply.pending > 0 && tries++ < ROUND_PEER_TRIES) {",
+        "      peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    assert!(!address.contains("innerHTML"));
+    let data = embedded("js/data.js");
+    assert!(data.contains("      versusRound: function (start, address) { return request('/api/versus?address=' + address + '&start=' + start); },"));
+    assert!(data.contains("      versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },"));
+}

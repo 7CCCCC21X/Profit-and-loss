@@ -291,12 +291,23 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         "live" => app.live_view()?,
         "book" => app.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
         "versus" => {
-            let day = parse_iso_day(given(query, "date"))?;
             let address = given(query, "address");
             let peer = query.get("peer").map(String::as_str);
             if !is_address(address) || peer.is_some_and(|peer| !is_address(peer)) {
                 return Err(Fail::bad(WRONG_ADDRESS));
             }
+            // 只看某一轮(地址页逐轮明细里点的): 给 start 就行, 日期从它算
+            if let Some(text) = query.get("start") {
+                let start = py::parse_int(text).filter(|start| (0..1i64 << 40).contains(start)).ok_or_else(|| Fail::bad(WRONG_START))?;
+                if peer.is_some() {
+                    return Err(Fail::bad("只看某一轮时不能再给 peer"));
+                }
+                if too_late(site, engine.day_of(start)) {
+                    return Err(Fail::bad("这一天还没到"));
+                }
+                return Ok(json_reply(&app.versus.round(start, address)?));
+            }
+            let day = parse_iso_day(given(query, "date"))?;
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }

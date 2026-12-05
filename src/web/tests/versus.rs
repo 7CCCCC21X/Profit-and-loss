@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::support::*;
 use crate::rounds::p;
 use crate::web::versus::Versus;
-use crate::web::{meeting_fields, versus_fields, SharedApi, VERSUS_RETRY};
+use crate::web::{meeting_fields, round_peer_fields, versus_fields, SharedApi, VERSUS_RETRY};
 
 /// ME 在第一轮(7 号市场)的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。
 fn pair_events(winner: Option<&'static str>) -> Vec<Value> {
@@ -129,6 +129,11 @@ impl Board {
     fn peer(&self, address: &str, peer: &str) -> Value {
         self.versus.day(day(), address, Some(peer), false).unwrap()
     }
+
+    /// 这个地址在某一轮里的对手方。
+    fn round(&self, start: i64, address: &str) -> Value {
+        self.versus.round(start, address).unwrap()
+    }
 }
 
 impl Drop for Board {
@@ -207,6 +212,50 @@ fn one_counterparty_round_by_round() {
     let theirs = board.peer(OTHER, ME);
     let edges: Vec<Value> = rows(&theirs).iter().map(|line| line[1 + p::EDGE].clone()).collect();
     assert_eq!(edges, [json!(-usd("47.2")), json!(usd("50"))]);
+}
+
+/// 只看一轮: 每个对手一行(这一轮的各项原样给, 连首末成交时间), 它赢得多的在前; 只拉这一轮; 进度只算这一轮;
+/// 它没成交的轮次、别的日子的轮次是空的; 拉过的以后直接读, 和看一整天的共用。
+#[test]
+fn counterparties_of_one_round() {
+    let desk = Desk::new("versus-round");
+    let board = desk.versus();
+    let info = board.round(MIDNIGHT, &recased(ME));
+    assert_eq!(json!([info["date"], info["start"], info["fields"]]), json!(["2026-12-03", MIDNIGHT, round_peer_fields()]));
+    assert_eq!(json!([info["rounds"], info["done"], info["pending"], info["failed"], info["mismatch"]]), json!([1, 1, 0, 0, 0]));
+    // 地址, 笔数, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 首笔、末笔距开盘的秒数: 赢得多的在前
+    assert_eq!(
+        info["rows"],
+        json!([
+            [OTHER, 2, usd("57.2"), 0, usd("50"), usd("110"), usd("47.2"), 60, 80],
+            [OTHER2, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), 70, 80],
+            [ME2, 1, 0, usd("10"), 0, usd("40"), usd("10"), 100, 100],
+        ])
+    );
+    // 这一轮它自己的账(页面拿对手的输赢合计和它对账)
+    let ranking = desk.bench.engine().address_days(day(), &[ME.to_string()]).unwrap();
+    let mine = ranking[&ME.to_lowercase()].iter().find(|record| record[0] == MIDNIGHT).unwrap().clone();
+    assert_eq!(json!([info["covered"]["pnl"], info["covered"]["volume"]]), json!([mine[1 + crate::rounds::f::PNL], usd("141")]));
+    assert_eq!(desk.count("/orders/matches"), 1, "只拉了这一轮");
+    // 输了的那一轮: 输得多的在后
+    let lost = board.round(MIDNIGHT + 300, ME);
+    assert_eq!(lost["rows"], json!([[OTHER, 1, usd("50"), 0, usd("50"), usd("100"), -usd("50"), 60, 60]]));
+    // 看一整天的时候不再拉这两轮
+    assert_eq!(rows(&board.day(ME)).len(), 3);
+    assert_eq!(desk.count("/orders/matches"), 2);
+    // 它没成交的轮次、还没有的轮次: 空的, 不去问接口
+    for start in [MIDNIGHT + 600, MIDNIGHT - 86400] {
+        let none = board.round(start, ME);
+        assert_eq!(json!([none["rounds"], none["done"], none["pending"], none["failed"], none["rows"]]), json!([0, 0, 0, 0, []]));
+    }
+    assert_eq!(board.round(MIDNIGHT, STRANGER)["rows"], json!([]));
+    assert_eq!(desk.count("/orders/matches"), 2);
+    // 离线: 拉过的照样有, 没拉过的算暂时拉不了
+    let other = Desk::new("versus-round-offline");
+    let offline = other.offline();
+    let info = offline.round(MIDNIGHT, ME);
+    assert_eq!(json!([info["online"], info["rounds"], info["done"], info["failed"], info["rows"]]), json!([false, 1, 0, 1, []]));
+    assert_eq!(desk.offline().round(MIDNIGHT, ME)["rows"].as_array().unwrap().len(), 3);
 }
 
 #[test]

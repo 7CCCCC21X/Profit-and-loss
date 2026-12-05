@@ -184,6 +184,13 @@ pub fn meeting_fields() -> Vec<&'static str> {
     fields
 }
 
+/// 一个地址在某一轮里的各个对手(只看一轮的对手方): 对手的地址, 后面是和它在这一轮里的往来
+pub fn round_peer_fields() -> Vec<&'static str> {
+    let mut fields = vec!["address"];
+    fields.extend(PAIR_FIELDS);
+    fields
+}
+
 /// 网址里 `?` 后面的参数: 名字 -> 值(同一个名字给了几次的话, 取最后一次)。
 pub type Params = std::collections::HashMap<String, String>;
 

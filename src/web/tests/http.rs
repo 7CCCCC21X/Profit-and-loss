@@ -17,7 +17,7 @@ use crate::web::flags::{FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use crate::web::http::{DEVICE_SECONDS, DEVICE_TRIES, LOGIN_CSP, LOGIN_DELAY, LOGIN_TRIES, LOGIN_WINDOW, MAX_LOGIN_BODY, PAGE_CSP, SESSION_SECONDS};
 use crate::web::routes::LOGIN_MESSAGE_SLOT;
 use crate::web::watch::revision;
-use crate::web::{meeting_fields, record_fields, row_fields, versus_fields, Clock, MAX_ADDRESSES, MAX_BODY, MAX_FLAGS, ROUND_FIELDS};
+use crate::web::{meeting_fields, record_fields, round_peer_fields, row_fields, versus_fields, Clock, MAX_ADDRESSES, MAX_BODY, MAX_FLAGS, ROUND_FIELDS};
 
 use super::site::*;
 
@@ -1238,6 +1238,19 @@ fn order_book_and_counterparties_without_a_connection() {
     assert_eq!(versus["fields"], json!(versus_fields()));
     let meetings = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&peer={OTHER}&brief=1"));
     assert_eq!(pick(&meetings, &["peer", "fields", "rows"]), json!([OTHER, meeting_fields(), []]));
+    // 只看某一轮: 给 start 就行, 不用给日期
+    let round = board.get_json(&format!("/api/versus?address={ME}&start={MIDNIGHT}"));
+    assert_eq!(pick(&round, &["date", "start", "rounds", "failed", "fields", "rows"]), json!(["2026-12-03", MIDNIGHT, 1, 1, round_peer_fields(), []]));
+    for (path, message) in [
+        (format!("/api/versus?address={ME}&start={MIDNIGHT}&peer={OTHER}"), "只看某一轮时不能再给 peer"),
+        (format!("/api/versus?address={ME}&start=abc"), "start 应当是这一轮开始的 Unix 秒"),
+        (format!("/api/versus?address={ME}&start=-300"), "start 应当是这一轮开始的 Unix 秒"),
+        (format!("/api/versus?address={ME}&start={}", MIDNIGHT + 3 * 86400), "这一天还没到"),
+        (format!("/api/versus?address=0x123&start={MIDNIGHT}"), "地址应当是 0x 开头"),
+    ] {
+        let answer = board.ask("GET", &path).expect(400);
+        assert!(error_of(&answer).starts_with(message), "{path}: {}", error_of(&answer));
+    }
     let wrong = [
         "/api/versus".to_string(),
         "/api/versus?date=2026-12-03".to_string(),

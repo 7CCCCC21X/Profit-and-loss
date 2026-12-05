@@ -19,7 +19,7 @@ use crate::error::{Error, Res};
 use crate::rounds::{f, fetch_pairs, p, record_volume, same_trades};
 
 use super::engine::Engine;
-use super::{guarded, locked, meeting_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
+use super::{guarded, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
 
 type Slot = (String, i64);
 
@@ -167,6 +167,21 @@ impl Versus {
     ///
     /// peer 给了的话, 改为返回它和这一个对手逐轮的往来。brief 为真时, 还没拉完就先不带明细(页面只要进度)。
     pub fn day(&self, day: Date, address: &str, peer: Option<&str>, brief: bool) -> Out<Value> {
+        self.collect(day, address, peer, brief, None)
+    }
+
+    /// 某个地址在某一轮(start 开始的那一轮)里的对手方: 每个对手一行, 这一轮的各项原样给(连首末成交时间, 列见
+    /// round_peer_fields), 它赢得多的在前、输得多的在后。进度那几项(rounds、done、pending……)只算这一轮;
+    /// 它这一轮没有成交、或者这一轮还没结算, rounds 是 0、rows 是空的。
+    pub fn round(&self, start: i64, address: &str) -> Out<Value> {
+        let day = self.inner.engine.day_of(start);
+        let mut info = self.collect(day, address, None, false, Some(start))?;
+        info["start"] = json!(start);
+        Ok(info)
+    }
+
+    /// day 和 round 的共同部分。only: 只看这一轮。
+    fn collect(&self, day: Date, address: &str, peer: Option<&str>, brief: bool, only: Option<i64>) -> Out<Value> {
         let inner = &self.inner;
         let engine = &inner.engine;
         let cache = &engine.cache;
@@ -176,7 +191,7 @@ impl Versus {
             .swap_remove(&key)
             .unwrap_or_default()
             .into_iter()
-            .filter(|record| !record.is_empty())
+            .filter(|record| !record.is_empty() && only.is_none_or(|start| record[0] == start))
             .map(|record| (record[0], record[1..].to_vec()))
             .collect();
         let starts: Vec<i64> = cached.keys().copied().collect();
@@ -270,6 +285,17 @@ impl Versus {
             info["peer"] = json!(peer);
             info["fields"] = json!(meeting_fields());
             info["rows"] = Value::Array(rows);
+            return Ok(info);
+        }
+        if only.is_some() {
+            // 只看一轮: 每个对手一行, 原样给这一轮的各项; 它赢得多的在前, 一样多的按地址
+            let mut rows: Vec<(&String, &Vec<i64>)> = have.values().flat_map(|(_, pairs)| pairs.iter()).collect();
+            rows.sort_by_cached_key(|(other, values)| (Reverse(values.get(p::EDGE).copied().unwrap_or(0)), other.to_lowercase()));
+            info["fields"] = json!(round_peer_fields());
+            info["rows"] = rows
+                .into_iter()
+                .map(|(other, values)| Value::Array(std::iter::once(Value::from(other.as_str())).chain(values.iter().map(|value| Value::from(*value))).collect()))
+                .collect();
             return Ok(info);
         }
         info["fields"] = json!(versus_fields());
