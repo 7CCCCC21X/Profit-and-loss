@@ -64,11 +64,15 @@
     else chip = h('span', { class: 'chip bad' }, h('span', { class: 'dot' }), '没在录');
     var card = ui.card('订单簿录制', null);
     card.querySelector('.card-head').appendChild(h('span', { class: 'head-tools' }, chip, refresh));
-    if (!store || !store.exists) {
+    // 看板只在后台录第一个市场的订单簿(录制每秒都要问一次接口): 别的市场没录过的, 说清楚要另外怎么录
+    var first = (PB.meta.markets || [])[0], other = !!first && first.series !== PB.meta.series && !recorder.managed;
+    var elsewhere = other ? '看板只在后台录 ' + first.label + ' 的订单簿(录制每秒都要问一次接口)。这个市场想录的话, 另外运行 predict book record --series '
+      + PB.meta.series + '(和看板用同一个数据目录)。' : '';
+    if (!store || !store.exists || (other && !store.rounds)) {
       card.appendChild(h('div', { class: 'card-body' }, ui.empty('还没有录制数据',
-        recorder.error && !/不存在/.test(recorder.error) ? recorder.error
+        other ? elsewhere : recorder.error && !/不存在/.test(recorder.error) ? recorder.error
           : (recorder.managed ? '刚开始录, 过一会儿点"刷新"。' : '启动看板时加上 --record(或设置环境变量 PREDICT_RECORD=1), 看板就会在后台一直录; 也可以单独运行 predict book record。'),
-        h('p', { class: 'note' }, '录制只读公开的订单簿, 每秒一次。至少录满几轮(每轮 5 分钟), 下面的统计才有内容; 想得出靠谱的结论, 要录上好几天。'))));
+        h('p', { class: 'note' }, '录制只读公开的订单簿, 每秒一次。至少录满几轮(每轮 ' + PB.roundSpan() + '), 下面的统计才有内容; 想得出靠谱的结论, 要录上好几天。'))));
       return card;
     }
     card.appendChild(h('div', { class: 'card-body' }, h('div', { class: 'kpis' },
@@ -86,7 +90,7 @@
     if (!store.recording) {
       // 看板负责录的时候分两种: 录制在运行但还没有新的一帧(刚启动, 或者暂时拿不到数据); 录制停了(过一会儿会自动重新开始)
       card.appendChild(h('p', { class: 'note card-body' }, !recorder.managed
-        ? '现在没有在录。启动看板时加上 --record, 或者单独运行 predict book record。'
+        ? (other ? '现在没有在录。' + elsewhere : '现在没有在录。启动看板时加上 --record, 或者单独运行 predict book record。')
         : recorder.running
           ? '录制在运行, 但最近半分钟没有录到新的一帧: 刚启动的话, 过几秒点"刷新"就好; 一直这样的话, 原因见下面的输出。'
           : '看板负责的录制现在停着' + (recorder.exit != null ? '(上次结束时的代码 ' + recorder.exit + ')' : '') + ', 它会自动重新开始; 原因见下面的输出。'));
@@ -276,6 +280,7 @@
     var days = +params.days || 1, guessed = (data.results || []).filter(function (row) { return row.guessedFees > 0; }).length;
     var notes = [
       ['统计范围', (days > 1 ? PB.dates.add(params.date, 1 - days) + ' ~ ' : '') + params.date + '(' + days + ' 天, ' + PB.meta.timezone + ')'],
+      ['市场', PB.marketLabel()],
       ['样本', fmt.int(data.rounds || 0) + ' 轮有录制的订单簿' + (data.staleFrames ? '; ' + fmt.int(data.staleFrames) + ' 帧接口给的是旧盘口, 当作没录到' : '')],
       ['比较了几组', fmt.int(data.combinations || 0) + ' 组参数, ' + fmt.int(data.qualified || 0) + ' 组' + (+params.entries > 1 ? '成交不少于 ' + params.entries + ' 次' : '有成交') +
         ', 按' + (params.sort === 'roi' ? '收益率' : '盈亏') + '从高到低列了前 ' + (data.results || []).length + ' 组'],
@@ -283,7 +288,7 @@
       guessed ? ['手续费', guessed + ' 组里有交易所在的那一轮接口没给费率, 按最近一次知道的(一次都没有就按 2%)估的'] : null,
       ['导出时间', PB.exportTime()]
     ].filter(Boolean);
-    PB.csv('backtest-' + params.date + (params.days > 1 ? '-' + params.days + 'd' : '') + '.csv',
+    PB.csv('backtest-' + PB.fileTag() + params.date + (params.days > 1 ? '-' + params.days + 'd' : '') + '.csv',
       ['名次', '方向', '进场开始(距收盘秒)', '进场结束(距收盘秒)', '卖一价下限', '卖一价上限', '回看秒数', '至少变动', '止盈', '止损', '平仓(距收盘秒)',
         '次数', '胜率', '盈亏', '收益率', '最大回撤', '前半段', '后半段'],
       owner.data.results.map(function (row, index) {
@@ -673,7 +678,7 @@
     root.appendChild(h('div', { class: 'page-head' }, h('div', null,
       h('h1', null, dayTime(round.start) + ' 轮 · 订单簿回放'),
       h('div', { class: 'sub' }, '结果: ' + (RESULT_LABEL[round.result] || '未结算') +
-        (round.startPrice != null && round.endPrice != null ? ' · BTC ' + fmt.num(round.startPrice, 2) + ' → ' + fmt.num(round.endPrice, 2) : '') +
+        (round.startPrice != null && round.endPrice != null ? ' · ' + PB.marketSymbol() + ' ' + fmt.num(round.startPrice, 2) + ' → ' + fmt.num(round.endPrice, 2) : '') +
         ' · ' + (round.frames == null ? '还在录' : fmt.int(round.frames) + ' 帧'))),
       h('div', { class: 'addr-row' },
         PB.link('/strategy/' + (round.start - length), { class: 'btn', title: '回放上一轮的订单簿' }, '‹ 上一轮'),

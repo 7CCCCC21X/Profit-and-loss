@@ -45,9 +45,10 @@ struct Cli {
 /// 每个子命令都认的选项。
 #[derive(Args, Clone)]
 pub struct Common {
-    /// 市场系列
-    #[arg(long, global = true, default_value = api::DEFAULT_SERIES)]
-    pub series: String,
+    /// 市场系列, 默认 btc-updown-5m。predict web 可以用逗号写几个(第一个是页面默认看的); 不写时看板管
+    /// BTC 5 分钟、BTC 15 分钟、ETH 5 分钟三个市场(容器里也可以设环境变量 PREDICT_SERIES)
+    #[arg(long, global = true, value_name = "SERIES")]
+    pub series: Option<String>,
     /// 数据目录, 默认是当前目录下的 cache/(排行榜、看板、订单簿录制共用)
     #[arg(long, global = true, env = "PREDICT_CACHE_DIR", value_name = "DIR")]
     pub cache_dir: Option<OsString>,
@@ -69,6 +70,11 @@ pub struct Common {
 }
 
 impl Common {
+    /// 要看的系列: 没写就是 btc-updown-5m(写了空白的照样交下去, 由各个命令说"系列不对")。
+    pub fn series(&self) -> &str {
+        self.series.as_deref().map(crate::py::strip).unwrap_or(api::DEFAULT_SERIES)
+    }
+
     /// 接口地址: `--base-url` 优先, 其次看 `--testnet`。
     pub fn base_url(&self) -> String {
         match (&self.base_url, self.testnet) {
@@ -169,7 +175,7 @@ fn pnl_options(common: &Common, args: &PnlArgs) -> pnl::Options {
         end: args.end.clone(),
         all: args.all,
         tz: common.tz.clone(),
-        series: common.series.clone(),
+        series: common.series().to_string(),
         detail: args.detail,
         csv: args.csv.clone(),
         detail_csv: args.detail_csv.clone(),
@@ -256,7 +262,7 @@ fn rank_options(common: &Common, args: &RankArgs) -> rank::Options {
         losers: args.losers,
         addresses: args.address.clone(),
         tz: common.tz.clone(),
-        series: common.series.clone(),
+        series: common.series().to_string(),
         cache_dir: common.data_dir(),
         refresh: args.refresh,
         offline: args.offline,
@@ -385,6 +391,12 @@ fn switched_on(value: Option<String>) -> bool {
     matches!(crate::py::strip(&value.unwrap_or_default()).to_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+/// 看板管哪几个市场: --series 写了就照它(可以用逗号写几个), 没写看环境变量 PREDICT_SERIES, 都没有就是默认的三个。
+fn web_series(common: &Common, env: Env) -> String {
+    let given = |text: Option<String>| text.map(|text| crate::py::strip(&text).to_string()).filter(|text| !text.is_empty());
+    given(common.series.clone()).or_else(|| given(env(web::run::SERIES_ENV))).unwrap_or_else(|| web::run::DEFAULT_MARKETS.join(","))
+}
+
 fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
     // --public-url 和环境变量 PREDICT_PUBLIC_URL(容器里改启动命令不方便, 多个用逗号或空格隔开)合在一起
     let listed = env(web::http::PUBLIC_URL_ENV).unwrap_or_default().replace(',', " ");
@@ -396,7 +408,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         public_urls,
         open: args.open,
         tz: common.tz.clone(),
-        series: common.series.clone(),
+        series: web_series(common, env),
         cache_dir: common.data_dir(),
         watchlist: args.watchlist.clone(),
         remarks: args.remarks.clone(),

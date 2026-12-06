@@ -66,7 +66,7 @@
   // hour: 下面的轮次表只看哪个钟点(null 是全部); wantHour: 点热力图的一格换到别的日子时, 到了那一天只看哪个钟点
   // 一天的轮次看哪种: 走势图(BTC 每一轮一根) 或 地图(一行一个小时)。记在本机, 默认走势图
   var VIEWS = [
-    { value: 'trend', label: '走势图', title: 'BTC 每一轮一根: 从开盘价到收盘价, 蓝色 Up 赢、橙色 Down 赢' },
+    { value: 'trend', label: '走势图', title: '每一轮一根: 从开盘价到收盘价, 蓝色 Up 赢、橙色 Down 赢' },
     { value: 'map', label: '地图', title: '一行一个小时, 一格一轮, 右边是这个小时涨跌各几轮' }
   ];
   function savedView() { return PB.store.get('round-view', 'trend') === 'map' ? 'map' : 'trend'; }
@@ -117,7 +117,7 @@
       ui.kpi('已结算', fmt.int(count) + ' / ' + fmt.int(day.slots), day.complete ? '这一天收齐了' : '还在进行或没拉完'),
       ui.kpi('Up : Down', stats.up + ' : ' + stats.down, (stats.tie ? '平局 ' + stats.tie + ' · ' : '') + 'Up 占 ' + fmt.pct(decided ? stats.up / decided : null, 0)),
       streakKpi(runs, onRun),
-      ui.kpi('BTC 这一天', move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
+      ui.kpi(PB.marketSymbol() + ' 这一天', move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
         { tone: move == null ? '' : ui.tone(move), title: '第一轮的开盘价到最后一轮的收盘价' }),
       ui.kpi('成交额合计', fmt.compact(stats.volume), '平均每轮 ' + fmt.compact(count ? stats.volume / count : null), { title: fmt.usd(stats.volume) + ' USDT, 每笔成交只算一次' }),
       ui.kpi('平均每轮地址数', count ? fmt.int(stats.accounts / count) : '–', '每一轮有多少个地址参与'));
@@ -126,7 +126,7 @@
   function roundHint(day, round, mine, run) {
     var D = PB.D, delta = change(round), rows = [
       { label: '结果', value: sideName(round[D.win]) },
-      { label: 'BTC', value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + (delta > 0 ? '+' : '') + fmt.num(delta, 2) + ')') },
+      { label: PB.marketSymbol(), value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + (delta > 0 ? '+' : '') + fmt.num(delta, 2) + ')') },
       { label: '成交额', value: fmt.usd(round[D.volume]) },
       { label: '地址数', value: fmt.int(round[D.accounts]) }
     ];
@@ -277,7 +277,7 @@
     function nowAt() { var now = PB.now(); return now >= day.first && now < day.end ? (now - day.first) / interval : null; }
     var options = {
       slots: day.slots, first: day.first, interval: interval, offset: day.utcOffset, items: items, bands: [], shade: null, selected: null, now: nowAt(),
-      height: 260, label: day.date + ' 的 BTC 走势: 每一轮一根, 从开盘价到收盘价',
+      height: 260, label: day.date + ' 的 ' + PB.marketSymbol() + ' 走势: 每一轮一根, 从开盘价到收盘价',
       lane: mine ? { label: '它的盈亏', values: starts.map(function (start) { var own = start != null ? mine.get(start) : null; return own ? own.pnl : null; }) } : null,
       hint: function (at) {
         var start = day.first + at * interval, round = day.roundIndex.get(start);
@@ -289,7 +289,7 @@
       onOpen: function (at) { if (starts[at] != null) PB.go('/round/' + starts[at]); }
     };
     var node = h('div', { class: 'trend-chart', tabindex: '0', role: 'group', 'aria-roledescription': '走势图',
-      'aria-label': day.date + ' 的 BTC 走势, 每一轮一根。左右键换一轮, 上下键换一小时, 回车打开这一轮' });
+      'aria-label': day.date + ' 的 ' + PB.marketSymbol() + ' 走势, 每一轮一根。左右键换一轮, 上下键换一小时, 回车打开这一轮' });
     var view = { node: node, kind: 'trend', states: {}, empty: !priced };
     if (!priced) {
       view.pick = view.reveal = view.pickHour = view.tick = function () {};
@@ -401,7 +401,7 @@
     var info = h('div', { class: 'round-info' }), body = h('div', { class: 'round-body' }, info,
       h('div', { class: 'round-path' }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + Math.round(day.interval / 10) + ' 秒一格)'), chart));
     info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
-      h('span', null, 'BTC ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
+      h('span', null, PB.marketSymbol() + ' ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
       h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round[D.volume]))),
       h('span', null, '地址 ', h('b', { class: 'num' }, fmt.int(round[D.accounts]))),
       h('span', null, '笔数 ', h('b', { class: 'num' }, fmt.int(round[D.events]))))));
@@ -670,8 +670,8 @@
         return PB.link('/round/' + r[D.start], { class: 'link' }, span(r[D.start], day.utcOffset, day.interval));
       } },
       { key: 'win', title: '结果', align: 'left', cls: 'left', sort: true, value: function (r) { return r[D.win]; }, cell: function (r) { return ui.side(r[D.win]); } },
-      { key: 'open', title: 'BTC 开盘', cell: function (r) { return btc(r[D.startPrice]); } },
-      { key: 'close', title: 'BTC 收盘', cell: function (r) { return btc(r[D.endPrice]); } },
+      { key: 'open', title: PB.marketSymbol() + ' 开盘', cell: function (r) { return btc(r[D.startPrice]); } },
+      { key: 'close', title: PB.marketSymbol() + ' 收盘', cell: function (r) { return btc(r[D.endPrice]); } },
       { key: 'change', title: '涨跌', sort: true, value: change, cell: function (r) { return changeNode(change(r)); } },
       { key: 'volume', title: '成交额', sort: true, tip: '每笔成交只按吃单一侧算一次', value: function (r) { return r[D.volume]; }, cell: function (r) { return fmt.usd(r[D.volume]); } },
       { key: 'accounts', title: '地址数', sort: true, value: function (r) { return r[D.accounts]; }, cell: function (r) { return fmt.int(r[D.accounts]); } },
@@ -817,7 +817,7 @@
         if (trend && view.empty) {
           var toMap = h('button', { class: 'btn', type: 'button' }, '换成地图看');
           toMap.addEventListener('click', function () { viewSeg.querySelector('button[data-value="map"]').click(); });
-          view.node = ui.empty('这一天的轮次没有 BTC 价格', '画不出走势图。地图上照样能看每一轮的结果。', toMap);
+          view.node = ui.empty('这一天的轮次没有 ' + PB.marketSymbol() + ' 价格', '画不出走势图。地图上照样能看每一轮的结果。', toMap);
         }
         var legend = [{ cls: 'bg-up', label: 'Up 赢' }, { cls: 'bg-down', label: 'Down 赢' }, { cls: 'bg-neutral', label: '平局' }];
         if (view.states.now) legend.push({ cls: 'wait-now', label: '正在进行' });
@@ -831,7 +831,7 @@
         } else if (data.overlay) {
           mineNote = h('p', { class: 'note mine-note' }, data.records === null ? '快照里没有带这个地址的逐轮明细。' : '标记的地址这一天没有成交。');
         }
-        var card = ui.card(trend ? 'BTC 走势' : '轮次地图', trend ? '每一轮一根: 从开盘价到收盘价' : null,
+        var card = ui.card(trend ? PB.marketSymbol() + ' 走势' : '轮次地图', trend ? '每一轮一根: 从开盘价到收盘价' : null,
           view.node, note,
           view.empty ? null : h('div', { class: 'map-foot' }, ui.legend(legend), h('span', { class: 'muted' }, trend ? '点一根看这一轮, 双击打开全部地址; 选中以后 ← → 换一轮' : '点一格看这一轮, 双击打开全部地址')),
           view.empty ? null : mineNote);
@@ -1031,7 +1031,7 @@
       if (round) {
         var delta = change(round), sharesA = round[D.sharesA], sharesB = round[D.sharesB];
         box.appendChild(h('div', { class: 'kpis' },
-          ui.kpi('BTC 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2), btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]), { tone: delta == null ? '' : ui.tone(delta) }),
+          ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2), btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]), { tone: delta == null ? '' : ui.tone(delta) }),
           ui.kpi('成交额', fmt.compact(round[D.volume]), '每笔成交只算一次', { title: fmt.usd(round[D.volume]) + ' USDT' }),
           ui.kpi('参与地址', fmt.int(round[D.accounts]), fmt.int(round[D.events]) + ' 笔成交'),
           ui.kpi('买入 Up', fmt.compact(round[D.buyA]), sharesA ? '均价 ' + fmt.price(round[D.buyA] / sharesA) + ' · ' + fmt.compact(sharesA) + ' 份' : ''),

@@ -29,7 +29,7 @@ fn options(bench: &Bench) -> Options {
 fn plain_app(bench: &Bench) -> Arc<App> {
     let log = Lines::default().log();
     let common = crate::cli::Common {
-        series: SERIES.into(),
+        series: Some(SERIES.into()),
         cache_dir: Some(bench.dir.0.clone().into_os_string()),
         tz: "UTC+08:00".into(),
         api_key: None,
@@ -51,6 +51,7 @@ fn plain_app(bench: &Bench) -> Arc<App> {
         api_check: false,
         poster: None,
         lab: Arc::new(Lab::new(common, false, log)),
+        more: Vec::new(),
     }))
 }
 
@@ -314,7 +315,7 @@ fn recording_is_opt_in_and_needs_a_key() {
         let app = make_app(&ready, bench.cache.clone(), api, bench.clock.clock(), Lines::default().log()).unwrap();
         // 导出快照时不录: 这里不真的导出, 只看决定
         let exporting = parsed.export.is_some();
-        (app.lab.record && !exporting, parsed)
+        (app.primary().lab.record && !exporting, parsed)
     };
     let key = ["--api-key", "sk-test-not-real"];
     let none = ["--api-key", ""];
@@ -336,7 +337,7 @@ fn recording_is_opt_in_and_needs_a_key() {
     let exporting = Options { record: true, api_key: Some("sk-test-not-real".into()), export: Some(bench.dir.0.join("x.html")), ..options(&bench) };
     let fake: SharedApi = Arc::new(FakeApi::new());
     let app = make_app(&exporting, bench.cache.clone(), Some(fake), bench.clock.clock(), Lines::default().log()).unwrap();
-    assert!(!app.lab.record);
+    assert!(!app.primary().lab.record);
 }
 
 #[test]
@@ -347,27 +348,28 @@ fn app_from_arguments() {
     let made = Options { tz: "UTC+8".into(), backfill: 0, ..options(&bench) };
     let app = make_app(&made, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone()).unwrap();
     assert_eq!((app.engine.interval, app.engine.offset, app.engine.series.as_str()), (300, 0, SERIES));
-    assert_eq!(app.rebate_rate, d("0.25"));
+    assert_eq!(app.primary().rebate_rate, d("0.25"));
     let meta = app.meta();
     assert_eq!((&meta["online"], &meta["timezone"]), (&json!(true), &json!("UTC+08:00")));
     assert_eq!(meta["apiCheck"], json!(true)); // 联网时默认会去查"是不是 API 用户"
-    assert!(app.syncer.is_some() && app.live.is_some() && app.book.is_some());
-    let settings = app.syncer.as_ref().unwrap().settings();
+    assert!(app.primary().syncer.is_some() && app.primary().live.is_some() && app.primary().book.is_some());
+    let settings = app.primary().syncer.as_ref().unwrap().settings();
     assert_eq!((settings.rebate_rate.clone(), settings.auto_days), (d("0.25"), 0)); // --backfill 0: 只自动拉今天
     assert_eq!(settings.keep_days, 0);
     let keeping = make_app(&Options { cache_keep_days: 45, ..made.clone() }, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone()).unwrap();
-    assert_eq!(keeping.syncer.as_ref().unwrap().settings().keep_days, 45);
+    assert_eq!(keeping.primary().syncer.as_ref().unwrap().settings().keep_days, 45);
     let manual = make_app(&Options { no_api_check: true, ..options(&bench) }, bench.cache.clone(), Some(api.clone()), bench.clock.clock(), log.clone()).unwrap();
     assert_eq!((&manual.meta()["apiCheck"], &manual.meta()["online"], manual.flags.state().0), (&json!(false), &json!(true), "off"));
 
     // 系列信息已经在缓存里: 离线也能搭起来
     let offline = Options { offline: true, maker_rebate_bps: Some(1000), ..options(&bench) };
     let offline = make_app(&offline, bench.cache.clone(), None, bench.clock.clock(), log.clone()).unwrap();
-    assert!(offline.syncer.is_none() && offline.live.is_none() && offline.book.is_none());
+    assert!(offline.primary().syncer.is_none() && offline.primary().live.is_none() && offline.primary().book.is_none());
     assert_eq!((&offline.meta()["online"], &offline.meta()["apiCheck"]), (&json!(false), &json!(false)));
-    assert_eq!(offline.rebate_rate, d("0.1"));
+    assert_eq!(offline.primary().rebate_rate, d("0.1"));
     let bad = [
-        Options { series: "a,b".into(), ..options(&bench) },
+        Options { series: " , ".into(), ..options(&bench) },
+        Options { series: "btc-updown-5m;eth".into(), ..options(&bench) },
         Options { workers: 0, ..options(&bench) },
         Options { tz: "Mars/Olympus".into(), ..options(&bench) },
     ];

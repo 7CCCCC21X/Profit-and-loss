@@ -65,7 +65,7 @@ pub fn write_sample(path: &Path) {
 
 fn common(dir: &Path) -> Common {
     Common {
-        series: SERIES.into(),
+        series: Some(SERIES.into()),
         cache_dir: Some(dir.as_os_str().to_os_string()),
         tz: "UTC+08:00".into(),
         api_key: None,

@@ -473,7 +473,7 @@ impl Drop for Door {
 /// "是不是 API 用户"问的是假的网站(测试里绝不去连真的 predict.fun), 不录订单簿。
 pub fn parts(bench: &Bench, watchlist: Watchlist, api: Option<Arc<FakeApi>>, graph: &FakeGraph, log: Log) -> Parts {
     let common = Common {
-        series: SERIES.to_string(),
+        series: Some(SERIES.to_string()),
         cache_dir: Some(bench.dir.0.clone().into_os_string()),
         tz: shanghai().label,
         api_key: None,
@@ -495,6 +495,7 @@ pub fn parts(bench: &Bench, watchlist: Watchlist, api: Option<Arc<FakeApi>>, gra
         api_check: true,
         poster: Some(Box::new(graph.clone())),
         lab: Arc::new(Lab::new(common, false, log)),
+        more: Vec::new(),
     }
 }
 

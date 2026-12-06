@@ -168,18 +168,47 @@
     nodes.isDark = isDark;
     var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、API 用户标记、导出快照' }, '设置');
     app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
-      PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'BTC 5 分钟', h('small', null, '盈亏看板'),
-        h('small', { class: 'build-tag', title: versionLine() }, versionTag())),
+      drawBrand(),
       nodes.nav,
       h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings)))));
     nodes.banner = h('div');
     nodes.rangebar = h('div', { class: 'rangebar' });
     nodes.view = h('main', { class: 'view', id: 'view' });
     // 页脚: 版本(手机上顶栏放不下, 在这里看)。一段一段的, 每段不拆开; 段和段之间的"·"在段外面, 放不下就在那里换行
-    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {
+    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? PB.marketLabel() + ' · 离线快照, 生成它的看板' : PB.marketLabel() + '盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {
       return [i ? ' · ' : null, h('span', null, part)];
     }));
     app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view, nodes.foot));
+  }
+
+  // ---------- 市场 ----------
+  // 顶栏左边: 标志、市场的名字、"盈亏看板"和版本。看板管着几个市场时, 名字是个下拉框: 选了就换到那个市场(重新打开一页)
+  function drawBrand() {
+    var markets = (PB.meta.markets || []).filter(function (item) { return item && item.series && item.label; });
+    var tag = h('small', { class: 'build-tag', title: versionLine() }, versionTag());
+    if (PB.meta.snapshot || markets.length < 2) {
+      return PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), PB.marketLabel(), h('small', null, '盈亏看板'), tag);
+    }
+    var current = PB.meta.series;
+    var pick = ui.select(markets.map(function (item) { return { value: item.series, label: item.label }; }), current, function (value) {
+      if (value === current) return;
+      pick.disabled = true;
+      window.location.assign(marketUrl(value, markets[0].series));
+    }, '换一个市场看');
+    pick.classList.add('market-pick');
+    return h('div', { class: 'brand' },
+      PB.link('/board', { class: 'brand-home', title: '回到排行榜', 'aria-label': PB.marketLabel() + ' 排行榜' }, h('span', { class: 'brand-mark' })),
+      pick, h('small', null, '盈亏看板'), tag);
+  }
+  // 换到另一个市场的地址: 留着在看的页面和日期, 地址页、对手方页留着那个地址; 页面自己的参数(某一轮、第几页……)
+  // 是这个市场的, 不带过去 —— 排行榜的榜单和筛选除外(哪个市场都一样用)
+  function marketUrl(series, first) {
+    var keepArg = route.view === 'address' || route.view === 'versus';
+    var text = '#/' + route.view + (keepArg && route.arg ? '/' + route.arg : ''), query = [];
+    if (span.end) query.push('end=' + span.end);
+    if (span.days !== 1) query.push('days=' + span.days);
+    if (keeps(route.view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));
+    return window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + text + (query.length ? '?' + query.join('&') : '');
   }
 
   // ---------- 版本 ----------
@@ -477,7 +506,7 @@
         exportButton.disabled = true;
         exportButton.textContent = '正在生成…';
         PB.source.snapshot(current.end, snapDays, keepWatch.checked).then(function (file) {
-          if (PB.download('predict-board-' + current.end + (keepWatch.checked ? '-private' : '') + '.html', file, 'text/html;charset=utf-8')) {
+          if (PB.download('predict-board-' + PB.fileTag() + current.end + (keepWatch.checked ? '-private' : '') + '.html', file, 'text/html;charset=utf-8')) {
             close();
             PB.toast('离线快照已经交给浏览器保存');
           }
@@ -676,7 +705,7 @@
     if (options.top) ui.closeModal();        // 换页了: 之前开着的浮层不再对应当前页面
     drawNav();
     drawRangebar();
-    document.title = (view.title ? view.title + ' · ' : '') + 'BTC 5 分钟盈亏看板';
+    document.title = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';
     nodes.view.classList.add('is-loading');
     // 新的一页还没到: 还显示着的旧页面点不到, 键盘也进不去(不然等着地址 B 的时候, 还能用 Tab 打开旧地址 A 的备注框)
     nodes.view.inert = true;
@@ -854,6 +883,7 @@
     drawBanner();
     render({});
     pollStatus();
+    if (PB.marketMissing) PB.toast('看板没有管 ' + PB.marketMissing + ' 这个市场, 现在看的是 ' + PB.marketLabel(), 'bad', 8000);
     // 观察列表、备注名、昵称、API 用户标记: 页面画出来以后在后台读, 读到了各自补上(慢的不拖着整个页面)
     PB.data.loadRest().then(function () {
       // 备注名没读出来: 过几秒再读一次; 还是不行才说(显示的是平台昵称, 改名字照常能存, 存上以后就都回来了)

@@ -104,7 +104,7 @@
       { key: 'stake', title: '每轮买入', tip: '买入额 ÷ 轮数', value: calc.stake, cell: function (r) { return fmt.usd(calc.stake(r)); } },
       { key: 'perRound', title: '每轮盈亏', tip: '净盈亏 ÷ 轮数', value: calc.perRound, cell: function (r) { var v = calc.perRound(r); return v == null ? '–' : ui.pnl(v); } },
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', tip: '买入金额里 Up 和 Down 各占多少; 按 Up 的占比排序', value: calc.upShare, cell: function (r) { return ui.leanBar(r[R.buy_a], r[R.buy_b]); } },
-      { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(5 分钟市场每段 1 分钟); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
+      { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
       { key: 'last', title: '最近活跃', tip: '最后一次成交所在的轮次', value: function (r) { return r[R.last]; }, cell: function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
@@ -197,7 +197,7 @@
       ['地址数', rows.length + ' 个' + (rows.length < range.rows.length ? '(全部 ' + range.rows.length + ' 个里符合条件的)' : '')],
       ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
     ]);
-    PB.csv(PB.partialName('predict-rank-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial), header, body, info.notes);
+    PB.csv(PB.partialName('predict-rank-' + PB.fileTag() + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial), header, body, info.notes);
   }
 
   // ---------- 上半部分: 一行指标卡; 盈亏分布、谁在赚钱、平台每天的手续费收在"市场概况"里(可以收起) ----------
@@ -751,7 +751,7 @@
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],
         ['挂单占比', '以挂单(maker, 挂着等别人来吃)方式成交的金额占比, 剩下的就是主动吃单(主动买、主动卖)。100% 是一笔主动吃单都没有。高的通常是做市地址, 它们还会拆分/合并份额, 所以卖出额可能远大于买入额。'],
         ['类型', '按成交行为推断像哪类交易者: 盘前预挂(只挂单、只接开盘前的单, 一笔主动吃单都没有)、做市商、尾盘扫货、挂单押方向、套利、对冲、短线倒手、程序化押方向、大户、散户。不是平台标的身份; 轮数不到 10 的仅供参考(标签淡一些)。点地址进去能看到每一条依据。'],
-        ['入场时间', '买入金额在一轮里的分布: 开盘前, 以及把一轮均分成 5 段(5 分钟市场就是每分钟一段)。'],
+        ['入场时间', '买入金额在一轮里的分布: 开盘前, 以及把一轮均分成 5 段(这个市场一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + ')。'],
         ['市场成交额', '每笔成交只按吃单一侧计一次, 所以比各地址成交额相加要小。'],
         ['平台净收手续费', '所有地址的净盈亏加起来再取负: 大家互相输赢会抵消, 剩下亏掉的就是平台收走的手续费, 已经扣掉了返佣。按份额收的手续费, 平台实际收到多少要看结算时这些份额值多少, 所以和"手续费合计 − 返佣"会差一点。']
       ])));

@@ -653,7 +653,7 @@
   function drawActivity(address, range, rounds, onCell) {
     var view = calc.activity(address.toLowerCase(), range.days, rounds);
     var span = range.dates.length, weekly = span >= 7, detail = h('div');
-    var sub = '活跃按所选日期里的 BTC 5 分钟轮次算(' + PB.meta.timezone + ')' + (weekly && view.cells && view.window ? ' · 点格子, 下面的明细只看那个星期几的那个小时' : '');
+    var sub = '活跃按所选日期里的 ' + PB.marketLabel() + ' 轮次算(' + PB.meta.timezone + ')' + (weekly && view.cells && view.window ? ' · 点格子, 下面的明细只看那个星期几的那个小时' : '');
     var tiles = [accountTile(address)].concat(activityTiles(view, span, rounds));
     var card = ui.card('账号与活跃', sub, h('div', { class: 'kpis' }, tiles), detail);
     var FOCUSABLE = 'button, summary, [tabindex]';
@@ -1004,7 +1004,7 @@
 
   // 文件名写上整段日期; 只是筛出来的一部分的话末尾加 -filtered
   function exportName(address, range, filtered) {
-    return 'predict-address-' + address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') +
+    return 'predict-address-' + PB.fileTag() + address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') +
       (filtered ? '-filtered' : '') + '.csv';
   }
   var FILTER_NAMES = { win: '只看盈利的轮次', lose: '只看亏损的轮次', up: '只看净买 Up 的', down: '只看净买 Down 的' };

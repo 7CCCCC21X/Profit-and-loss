@@ -83,7 +83,7 @@ fn snapshot_carries_known_api_user_flags_but_never_looks_any_up() {
     let online = App::new(parts(&board.bench, watchlist, Some(Arc::new(FakeApi::new())), &board.graph, silent()));
     assert_eq!(online.meta()["apiCheck"], true);
     online.flags.store(&json!({ME: true, OTHER: false, STRANGER: true}), "import").unwrap();
-    let data = data_of(&online.snapshot(&[day()], 20, true).unwrap());
+    let data = data_of(&online.snapshot(online.primary(), &[day()], 20, true).unwrap());
     assert_eq!(data["flags"], json!({ME.to_lowercase(): FLAG_YES, OTHER.to_lowercase(): FLAG_NO})); // 只带榜上有的地址
     assert_eq!(pick(&data["meta"], &["apiCheck", "online"]), json!([false, false])); // 打开快照的人不会因此去连任何网站
     assert!(board.graph.calls().is_empty());
@@ -96,7 +96,7 @@ fn snapshot_options() {
     let app = &board.app;
     app.watchlist.replace(&json!([{"address": STRANGER, "label": "私人备注"}])).unwrap();
     app.remarks.change(&json!({ME: "私人起的名字"})).unwrap();
-    let page = app.snapshot(&[day()], 0, false).unwrap();
+    let page = app.snapshot(app.primary(), &[day()], 0, false).unwrap();
     let data = data_of(&page);
     assert_eq!(pick(&data, &["watchlist", "detailAddresses", "remarks"]), json!([[], [], {}]));
     assert_eq!(unpack(&data["details"]), json!({"2026-12-03": {}}));
@@ -112,11 +112,11 @@ fn snapshot_options() {
     let board_day = board.bench.day_data(&board.bench.engine());
     let rows = board_day["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 8);
-    let data = data_of(&app.snapshot(&[day()], 1, false).unwrap());
+    let data = data_of(&app.snapshot(app.primary(), &[day()], 1, false).unwrap());
     assert_eq!(data["detailAddresses"], sorted_lower(&[rows[0][0].as_str().unwrap(), rows[7][0].as_str().unwrap()]));
-    let data = data_of(&app.snapshot(&[day()], 5, false).unwrap());
+    let data = data_of(&app.snapshot(app.primary(), &[day()], 5, false).unwrap());
     assert_eq!(data["detailAddresses"].as_array().map(Vec::len), Some(8)); // 不够两头各五个: 全部带上, 不重复
-    assert!(matches!(app.snapshot(&[], 20, true), Err(Fail::Bad(_))));
+    assert!(matches!(app.snapshot(app.primary(), &[], 20, true), Err(Fail::Bad(_))));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn text_from_the_platform_cannot_break_out_of_the_page() {
     board.bench.cache.save_names(&[(ME, evil)], board.bench.clock.get()).unwrap();
     board.app.watchlist.replace(&json!([{"address": ME, "label": "</script><img src=x>", "note": evil}])).unwrap();
     board.app.remarks.change(&json!({OTHER: evil})).unwrap();
-    let page = board.app.snapshot(&[day()], 20, true).unwrap();
+    let page = board.app.snapshot(board.app.primary(), &[day()], 20, true).unwrap();
     let blob = embedded(&page);
     assert!(!blob.contains('<')); // 数据里的尖括号全部转义了
     assert_eq!(data_of(&page)["names"][ME.to_lowercase()], evil);
@@ -143,7 +143,7 @@ fn missing_asset_is_reported() {
     std::fs::create_dir_all(&empty).unwrap();
     kit.parts.assets = Assets::Folder(empty);
     let board = kit.open();
-    assert!(matches!(board.app.snapshot(&[day()], 20, true), Err(Fail::NotFound(_))));
+    assert!(matches!(board.app.snapshot(board.app.primary(), &[day()], 20, true), Err(Fail::NotFound(_))));
     assert_eq!(board.get("/").status, 404);
 }
 

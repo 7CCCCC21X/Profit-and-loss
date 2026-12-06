@@ -31,7 +31,7 @@ fn sync_names_and_live() {
     assert_eq!(pick(last(&board.get_json("/api/status")["sync"]["jobs"]), &["date", "state"]), json!(["2026-12-03", "queued"]));
     board.post("/api/sync", &json!({"date": "2026-12-09"})).expect(400);
     board.post("/api/sync", &json!({"date": "昨天"})).expect(400);
-    assert!(app.syncer.as_ref().unwrap().step().unwrap()); // 测试里手动走一步(真的服务里是后台线程在走)
+    assert!(app.primary().syncer.as_ref().unwrap().step().unwrap()); // 测试里手动走一步(真的服务里是后台线程在走)
     app.forget_status();
     let status = board.get_json("/api/status");
     assert_eq!(last(&status["days"])["settled"], 3);
@@ -49,7 +49,7 @@ fn sync_names_and_live() {
     board.api().set_round(current, vec![taker_buy_at(market(), ME, UP, "100", "0.5", &iso(current + 5))]);
     board.post_json("/api/watchlist", &json!({"items": [{"address": ME}]}));
     assert_eq!(board.get_json("/api/live").get("round"), Some(&Value::Null)); // 页面第一次来问: 后台还没开始拉
-    let tracker = app.live.as_ref().unwrap();
+    let tracker = app.primary().live.as_ref().unwrap();
     tracker.poll().unwrap();
     let live = board.get_json("/api/live");
     assert_eq!(json!([live["round"]["start"], live["round"]["positions"][0]["address"]]), json!([current, ME]));
@@ -83,7 +83,7 @@ fn order_book() {
     api.books.insert(42, json!({"bids": [], "asks": [[0.6, 5]], "updateTimestampMs": current * 1000}));
     kit.connect(api);
     let board = kit.open();
-    let tracker = board.app.book.as_ref().unwrap();
+    let tracker = board.app.primary().book.as_ref().unwrap();
     // 页面第一次来问时会等后台线程一会儿(BOOK_FIRST_WAIT); 测试里后台线程没有开, 不用等它:
     // 先告诉它不会有后台线程了(停下以后就不等), 手动走一步照样拉得到
     tracker.stop();
@@ -107,8 +107,8 @@ fn order_book() {
 #[test]
 fn counterparties() {
     let board = Kit::online("online-versus", api()).open_with(|app| {
-        app.versus.batch = 1;
-        app.versus.wait = 10.0;
+        app.markets[0].versus.batch = 1;
+        app.markets[0].versus.wait = 10.0;
     });
     let path = format!("/api/versus?date=2026-12-03&address={ME}");
     board.api().set_round(MIDNIGHT, round_events(MIDNIGHT, &Trade::default()));

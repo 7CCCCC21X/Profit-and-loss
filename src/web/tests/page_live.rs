@@ -87,8 +87,8 @@ fn page_glue_for_exporting_every_address_is_in_place() {
 fn page_glue_for_the_version_is_in_place() {
     let app = embedded("js/app.js");
     for line in [
-        "        h('small', { class: 'build-tag', title: versionLine() }, versionTag())),",
-        "    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? '离线快照, 生成它的看板' : 'BTC 5 分钟盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {",
+        "    var tag = h('small', { class: 'build-tag', title: versionLine() }, versionTag());",
+        "    nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? PB.marketLabel() + ' · 离线快照, 生成它的看板' : PB.marketLabel() + '盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {",
         "      return [i ? ' · ' : null, h('span', null, part)];",
         "    return 'v' + PB.meta.version + (build.commit ? ' · ' + build.commit : '');",
         "    if (build.time > 0) parts.push(fmt.dateTime(build.time, PB.meta.utcOffset || 0) + ' 构建');",

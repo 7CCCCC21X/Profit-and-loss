@@ -23,8 +23,13 @@
 
   // ---------- 数据来源 ----------
   function httpSource() {
+    // 看的不是第一个市场时, 每个请求都说是哪个市场(series=系列名; 和市场无关的接口不看它)
+    function withMarket(path) {
+      if (!PB.market || path.indexOf('/api/') !== 0) return path;
+      return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'series=' + encodeURIComponent(PB.market);
+    }
     function request(path, options) {
-      return fetch(path, options).then(function (response) {
+      return fetch(withMarket(path), options).then(function (response) {
         needLogin(response);
         return response.json().catch(function () { return null; }).then(function (data) {
           if (!response.ok) {
@@ -89,7 +94,7 @@
       logout: function () { return post('/api/logout', {}); },
       // 离线快照: 到 end 为止的 days 天打成一个网页文件; withWatch: 带不带观察列表、备注名和备注。拿到的是文件内容
       snapshot: function (end, days, withWatch) {
-        return fetch('/api/snapshot?end=' + end + '&days=' + days + '&watchlist=' + (withWatch ? 1 : 0)).then(function (response) {
+        return fetch(withMarket('/api/snapshot?end=' + end + '&days=' + days + '&watchlist=' + (withWatch ? 1 : 0))).then(function (response) {
           needLogin(response);
           if (response.ok) return response.blob();
           return response.json().catch(function () { return null; }).then(function (data) {
@@ -246,7 +251,18 @@
   data.init = function () {
     var element = document.getElementById('snapshot-data');
     PB.source = element ? snapshotSource(JSON.parse(element.textContent)) : httpSource();
-    return Promise.all([PB.source.meta(), PB.source.status()]).then(function (parts) {
+    var meta = PB.source.meta(), status = PB.source.status().catch(function (error) { return { failed: error }; });
+    return Promise.all([meta, status]).then(function (parts) {
+      if (parts[0].seriesMissing && PB.market) {
+        // 地址里写的市场看板没管(旧链接, 或者看板改了管哪几个市场): 换回第一个市场, 地址栏里也去掉, 页面上说一声
+        PB.marketMissing = PB.market;
+        PB.market = '';
+        try { window.history.replaceState(window.history.state, '', window.location.pathname + window.location.hash); } catch (error) { /* 改不了就算了 */ }
+        return PB.source.status().then(function (fresh) { return [parts[0], fresh]; });
+      }
+      if (parts[1] && parts[1].failed) throw parts[1].failed;
+      return parts;
+    }).then(function (parts) {
       PB.meta = parts[0];
       PB.R = indexOf(PB.meta.fields);
       PB.F = indexOf(PB.meta.recordFields);
@@ -1743,12 +1759,12 @@
 
   // 这几天里还没拉全的日子, 和一共还差多少轮。今天以后的不算; busy(date) 为真的也不算(比如已经在排队的);
   // 给了 fresh(比如昨天)的话, 从这天起只差一两轮(不超过 3 轮)的也不算: 刚结束的轮次看板马上会自动补上。
-  // info(date) 是看板给的这一天的状态(没有就是一轮都还没拉, 按一整天 288 轮算)
+  // info(date) 是看板给的这一天的状态(没有就是一轮都还没拉, 按一整天的轮数算: 5 分钟一轮是 288 轮)
   calc.behind = function (dates, today, info, busy, fresh) {
     var out = { dates: [], lag: 0 };
     dates.forEach(function (date) {
       if (date > today || (busy && busy(date))) return;
-      var day = info(date), lag = day ? day.ended - day.settled - day.missing : 288;
+      var day = info(date), lag = day ? day.ended - day.settled - day.missing : Math.round(86400 / ((PB.meta && PB.meta.interval) || 300));
       if (lag > 0 && !(fresh && date >= fresh && lag <= 3)) { out.dates.push(date); out.lag += lag; }
     });
     return out;

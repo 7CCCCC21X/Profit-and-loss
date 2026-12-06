@@ -73,7 +73,7 @@
         h('div', { class: 'live-price' }, h('b', { class: 'num live-big' }, has ? price.toFixed(3) : '–'),
           h('span', { class: 'muted' }, has ? '≈ ' + fmt.pct(price, 0) + ' 收涨 · Down ' + (1 - price).toFixed(3) : '还没有成交'))),
       h('div', { class: 'live-facts' },
-        fact('BTC 开盘价', round.startPrice == null ? '–' : fmt.num(round.startPrice, 2)),
+        fact(PB.marketSymbol() + ' 开盘价', round.startPrice == null ? '–' : fmt.num(round.startPrice, 2)),
         fact('成交额', fmt.compact(round.volume || 0)),
         fact('地址', fmt.int(round.accounts)),
         fact('笔数', fmt.int(round.events)))));

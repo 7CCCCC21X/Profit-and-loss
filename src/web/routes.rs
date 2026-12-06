@@ -73,7 +73,7 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return Err(Fail::not_found("没有这个接口"));
         }
-        return if posting { api_post(site, exchange, name) } else { api_get(site, name, &query) };
+        return if posting { api_post(site, exchange, name, &query) } else { api_get(site, name, &query) };
     }
     if posting {
         return Err(Fail::not_found("没有这个接口"));
@@ -209,20 +209,29 @@ const WRONG_ADDRESS: &str = "地址应当是 0x 开头、后面 40 位十六进�
 
 fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
-    let engine = &app.engine;
+    // 页面要看的市场(series=系列名, 不给就是第一个市场)。和市场无关的接口(观察列表、备注名、昵称、API 用户标记……)不看它
+    let market = || app.market(given(query, "series"));
     let data = match name {
         "meta" => {
-            let mut meta = app.meta();
+            // 看板没管页面要的那个市场(旧链接、看板改了管哪几个市场)不算错: 给第一个市场的, 告诉页面要的那个没有
+            let mut meta = match market() {
+                Ok(market) => app.meta_for(market),
+                Err(_) => {
+                    let mut meta = app.meta();
+                    meta["seriesMissing"] = json!(true);
+                    meta
+                }
+            };
             meta["login"] = json!(site.gate.locked()); // 设了访问密码: 页面上给一个"退出登录"
             meta
         }
-        "status" => return Ok(json_reply(&*app.status()?)),
+        "status" => return Ok(json_reply(&*market()?.status()?)),
         "day" => {
             let day = parse_iso_day(given(query, "date"))?;
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }
-            let (_, payload) = engine.day_payload(day)?;
+            let (_, payload) = market()?.engine.day_payload(day)?;
             return Ok(Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() });
         }
         "address" => {
@@ -232,11 +241,11 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if addresses.is_empty() {
                 return Err(Fail::bad("缺少地址"));
             }
-            json!({"date": day.to_string(), "fields": record_fields(), "addresses": engine.address_days(day, &addresses)?})
+            json!({"date": day.to_string(), "fields": record_fields(), "addresses": market()?.engine.address_days(day, &addresses)?})
         }
         "round" => {
             let start = py::parse_int(given(query, "start")).filter(|start| (0..1i64 << 40).contains(start)).ok_or_else(|| Fail::bad(WRONG_START))?;
-            engine.round_detail(start)?
+            market()?.engine.round_detail(start)?
         }
         // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天
         "totals" => {
@@ -247,7 +256,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let count = py::parse_int(given(query, "days"))
                 .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
-            app.totals(end, count as usize, TOTALS_WAIT)?
+            market()?.totals(end, count as usize, TOTALS_WAIT)?
         }
         // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
         "rounds" => {
@@ -258,12 +267,13 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let count = py::parse_int(given(query, "days"))
                 .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
-            return Ok(Reply::new(200, app.round_days(end, count as usize, TOTALS_WAIT)?, JSON_TYPE));
+            return Ok(Reply::new(200, market()?.round_days(end, count as usize, TOTALS_WAIT)?, JSON_TYPE));
         }
         // 到 end(默认今天)为止 days 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记: 导出全部地址、拿去 predict.fun 查用
         "addresses" => {
+            let market = market()?;
             let end = match given(query, "end") {
-                "" => engine.today(),
+                "" => market.engine.today(),
                 text => parse_iso_day(text)?,
             };
             if too_late(site, end) {
@@ -272,7 +282,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let count = py::parse_int(given(query, "days"))
                 .filter(|count| (1..=MAX_ADDRESS_DAYS as i64).contains(count))
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_ADDRESS_DAYS} 天")))?;
-            return Ok(Reply::new(200, app.address_list(end, count as usize)?, JSON_TYPE));
+            return Ok(Reply::new(200, app.address_list(market, end, count as usize)?, JSON_TYPE));
         }
         // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似): 缓存里没有的当场去查
         "account" => {
@@ -282,13 +292,13 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             }
             app.accounts.lookup(address)?
         }
-        "names" => json!({"names": engine.cache.all_names()?}),
+        "names" => json!({"names": app.engine.cache.all_names()?}),
         "watchlist" => {
             let (items, revision) = app.watchlist.current();
             json!({"items": items, "revision": revision})
         }
         "remarks" => json!({"names": app.remarks.get()}),
-        "live" => app.live_view()?,
+        "live" => market()?.live_view(&app.watchlist.addresses())?,
         // 实时监控里一个地址这一轮(round=prev: 上一轮)的对手方
         "livepeers" => {
             let address = given(query, "address");
@@ -300,10 +310,11 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 "prev" => true,
                 _ => return Err(Fail::bad("round 应当是 now(这一轮)或 prev(上一轮)")),
             };
-            app.live_peers(address, prev)?
+            market()?.live_peers(address, prev)?
         }
-        "book" => app.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
+        "book" => market()?.book_view(if given(query, "round") == "next" { 1 } else { 0 }),
         "versus" => {
+            let market = market()?;
             let address = given(query, "address");
             let peer = query.get("peer").map(String::as_str);
             if !is_address(address) || peer.is_some_and(|peer| !is_address(peer)) {
@@ -315,22 +326,23 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 if peer.is_some() {
                     return Err(Fail::bad("只看某一轮时不能再给 peer"));
                 }
-                if too_late(site, engine.day_of(start)) {
+                if too_late(site, market.engine.day_of(start)) {
                     return Err(Fail::bad("这一天还没到"));
                 }
-                return Ok(json_reply(&app.versus.round(start, address)?));
+                return Ok(json_reply(&market.versus.round(start, address)?));
             }
             let day = parse_iso_day(given(query, "date"))?;
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }
-            app.versus.day(day, address, peer, given(query, "brief") == "1")?
+            market.versus.day(day, address, peer, given(query, "brief") == "1")?
         }
         "flags" => app.flags.summary()?,
-        "recorder" => app.lab.status(),
+        "recorder" => market()?.lab.status(),
         "snapshot" => {
+            let market = market()?;
             let end = match given(query, "end") {
-                "" => engine.today(),
+                "" => market.engine.today(),
                 text => parse_iso_day(text)?,
             };
             let count = match given(query, "days") {
@@ -351,20 +363,22 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let Some(_turn) = site.snapshots.enter() else {
                 return Err(Fail::bad("另一份离线快照还在生成, 请等它做完再导出"));
             };
-            let page = app.snapshot(&days, 20, with_watchlist)?;
-            let disposition = format!("attachment; filename=\"predict-board-{end}.html\"");
+            let page = app.snapshot(market, &days, 20, with_watchlist)?;
+            // 第一个市场的文件名和以前一样; 别的市场的写上系列名
+            let file = if std::ptr::eq(market, app.primary()) { format!("predict-board-{end}.html") } else { format!("predict-board-{}-{end}.html", market.series()) };
+            let disposition = format!("attachment; filename=\"{file}\"");
             return Ok(Reply { extra: vec![("Content-Disposition", disposition)], ..Reply::new(200, page.into_bytes(), HTML_TYPE) });
         }
         // 订单簿录制与策略分析: 页面的请求先变成检查过的选项, 再交给 `predict book` 的命令
-        name => match book_request(name, query, engine.today())? {
-            Some(request) => app.lab.call(request.command, &request.options, BOOK_TIMEOUT, request.heavy)?,
+        name => match book_request(name, query, app.engine.today())? {
+            Some(request) => market()?.lab.call(request.command, &request.options, BOOK_TIMEOUT, request.heavy)?,
             None => return Err(Fail::not_found("没有这个接口")),
         },
     };
     Ok(json_reply(&data))
 }
 
-fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
+fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
     if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags") && !(name == "logout" && site.gate.locked()) {
         return Err(Fail::not_found("没有这个接口"));
@@ -414,7 +428,8 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str) -> Out<Reply> {
             };
             json!({"names": app.remarks.change(changes)?})
         }
-        "sync" => json!({"job": app.sync(parse_iso_day_value(field("date"))?)?}),
+        // 拉哪个市场的: 地址里的 series(不给就是第一个市场)
+        "sync" => json!({"job": app.market(given(query, "series"))?.sync(parse_iso_day_value(field("date"))?)?}),
         // addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果
         _ => {
             let Some(fields) = body.as_object() else {

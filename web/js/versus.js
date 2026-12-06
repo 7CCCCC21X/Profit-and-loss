@@ -390,7 +390,7 @@
       ['对手数', rows.length + ' 个'],
       ['昵称或备注名一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称']
     ]);
-    PB.csv(PB.partialName('对手方-' + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+    PB.csv(PB.partialName('对手方-' + PB.fileTag() + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
       info.partial || failedDays.length > 0 || lostRounds > 0),
       ['对手方地址', '昵称或备注名', 'API用户', '类型', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
       rows.map(function (item) {
@@ -688,7 +688,7 @@
       };
       if (!address) {
         box.appendChild(h('section', { class: 'card' }, ui.empty(ctx.arg ? '这不是一个完整的地址' : '先输入一个地址',
-          '可以粘贴任意一个参与过 BTC 5 分钟市场的地址; 在排行榜或地址页里点"查看对手方"也会跳到这里。')));
+          '可以粘贴任意一个参与过 ' + PB.marketLabel() + ' 市场的地址; 在排行榜或地址页里点"查看对手方"也会跳到这里。')));
         return;
       }
       remember(address);

@@ -13,7 +13,7 @@ use crate::dec::Dec;
 use crate::error::{Error, Res};
 use crate::rank;
 
-use super::app::{App, Parts};
+use super::app::{App, MarketParts, Parts};
 use super::assets::Assets;
 use super::engine::Engine;
 use super::http::{Listening, Refusal, Server, NO_PASSWORD_ENV, PASSWORD_ENV};
@@ -128,6 +128,34 @@ impl Options {
 /// 没给 --remarks 时备注名文件的名字(放在观察列表旁边)
 pub const REMARKS_FILE: &str = "remarks.json";
 
+/// 没写 --series 时看板也可以从这个环境变量读管哪几个市场(容器里改启动命令不方便)
+pub const SERIES_ENV: &str = "PREDICT_SERIES";
+/// 没写 --series、也没设 PREDICT_SERIES 时看板管的市场: BTC 5 分钟(页面默认看的)、BTC 15 分钟、ETH 5 分钟
+pub const DEFAULT_MARKETS: [&str; 3] = ["btc-updown-5m", "btc-updown-15m", "eth-updown-5m"];
+/// 一个看板最多管几个市场(每个市场都有自己的后台同步, 要占接口额度)
+pub const MAX_MARKETS: usize = 6;
+
+/// --series 里写的市场: 逗号或空格隔开, 去掉重复的, 先后照写的(第一个是页面默认看的)。
+pub fn market_list(text: &str) -> Res<Vec<String>> {
+    let mut list: Vec<String> = Vec::new();
+    for item in text.split(|c: char| c == ',' || crate::py::is_space(c)).map(crate::py::strip).filter(|item| !item.is_empty()) {
+        let fine = item.len() <= 60 && item.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-') && !item.starts_with('-');
+        if !fine {
+            return Err(Error::usage(format!("--series 里的 \"{item}\" 不像系列名(小写字母、数字和连字符, 比如 btc-updown-5m)")));
+        }
+        if !list.iter().any(|known| known == item) {
+            list.push(item.to_string());
+        }
+    }
+    if list.is_empty() {
+        return Err(Error::usage("--series 至少要写一个系列"));
+    }
+    if list.len() > MAX_MARKETS {
+        return Err(Error::usage(format!("--series 最多写 {MAX_MARKETS} 个市场")));
+    }
+    Ok(list)
+}
+
 /// 两个路径是不是同一个文件(还不存在的文件按写法比)。
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -175,13 +203,69 @@ fn internal(fail: Fail) -> Error {
     }
 }
 
+/// 启动时最多等别的市场的设置(一轮多长)几秒: 接口连不上时客户端要重试好一阵, 不能让看板跟着一直起不来。
+pub const MARKET_WAIT: f64 = 8.0;
+
+/// 一个市场的设置: 缓存里有而且没过期就直接用, 不然去接口问(问到了存进缓存); 接口没问到时, 缓存里有旧的也先用。
+fn market_settings(cache: &Cache, series: &str, api: Option<&SharedApi>, now: f64) -> Res<(i64, i64, i64)> {
+    let mut connect = || -> Res<()> { Ok(()) };
+    let mut load = || -> Res<(i64, i64, i64)> {
+        match api {
+            Some(api) => rank::load_series_info(api.as_ref(), series),
+            None => Err(Error::Api(ApiError::network("接口客户端没有建好"))),
+        }
+    };
+    let online: Option<&mut dyn FnMut() -> Res<()>> = if api.is_some() { Some(&mut connect) } else { None };
+    rank::series_settings(cache, series, now, online, &mut load, false)
+        .or_else(|err| rank::series_settings(cache, series, now, None, &mut load, false).map_err(|_| err))
+}
+
+/// 第一个以外的市场: 一起去问各自的设置, 最多等 `MARKET_WAIT` 秒。等不到的用缓存里存过的(旧的也行), 缓存里也没有的
+/// 这次先不显示(后台照样问着, 问到了存下来, 下次启动就有); 读不出来的(比如没有这个系列)在运行窗口里说一声。先后照 --series 写的。
+fn other_markets(listed: &[String], cache: &Arc<Cache>, api: Option<&SharedApi>, now: &Clock, log: &Log) -> Vec<(String, (i64, i64, i64))> {
+    let (sender, answers) = mpsc::channel::<(String, Res<(i64, i64, i64)>)>();
+    for series in listed {
+        let (sender, cache, api, now, series) = (sender.clone(), cache.clone(), api.cloned(), now.clone(), series.clone());
+        let ask = move || {
+            let found = market_settings(&cache, &series, api.as_ref(), now());
+            let _ = sender.send((series, found));
+        };
+        if let Err(err) = super::spawn("predict-market", ask) {
+            log(&format!("[注意] 问市场设置的线程启动不了: {err}"));
+        }
+    }
+    drop(sender);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(MARKET_WAIT);
+    let mut found: std::collections::HashMap<String, Res<(i64, i64, i64)>> = std::collections::HashMap::new();
+    while found.len() < listed.len() {
+        match answers.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok((series, answer)) => {
+                found.insert(series, answer);
+            }
+            Err(_) => break, // 到时间了, 或者问的线程都结束了
+        }
+    }
+    let mut kept = Vec::new();
+    for series in listed {
+        match found.remove(series) {
+            Some(Ok(settings)) => kept.push((series.clone(), settings)),
+            Some(Err(err)) => log(&format!("[注意] 市场 {series} 的设置读不出来({}), 这次先不显示它; 接口能连上以后重启看板就有了", err.line())),
+            None => match cache.get_series_info(series) {
+                Ok(Some(info)) => kept.push((series.clone(), (info.0, info.1, info.2))),
+                _ => log(&format!(
+                    "[注意] 市场 {series} 的设置 {MARKET_WAIT:.0} 秒内没问到(接口可能连不上), 这次先不显示它; 问到以后会存下来, 重启看板就有了"
+                )),
+            },
+        }
+    }
+    kept
+}
+
 /// 按命令行参数把看板搭起来。`api` 可以传入现成的接口客户端(测试用)。
 pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, now: Clock, log: Log) -> Res<App> {
     let zone = clock::resolve_zone(&options.tz).map_err(Error::usage)?;
-    let series = crate::py::strip(&options.series);
-    if series.is_empty() || series.contains(',') {
-        return Err(Error::usage("--series 只能指定一个系列"));
-    }
+    let markets = market_list(&options.series)?;
+    let series = markets[0].as_str();
     if options.workers < 1 {
         return Err(Error::usage("--workers 至少为 1"));
     }
@@ -216,8 +300,10 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
     if let Some(bps) = options.maker_rebate_bps {
         rebate_bps = bps;
     }
-    let rebate_rate = Dec::from(rebate_bps.max(0)) / Dec::from(10000);
-    let engine = Arc::new(Engine::new(cache, series, zone.clone(), interval, offset, now));
+    let rate = |bps: i64| Dec::from(bps.max(0)) / Dec::from(10000);
+    let rebate_rate = rate(rebate_bps);
+    let others = other_markets(&markets[1..], &cache, api.as_ref(), &now, &log);
+    let engine = Arc::new(Engine::new(cache.clone(), series, zone.clone(), interval, offset, now.clone()));
     let watchlist = Watchlist::open(Some(&options.watchlist)).map_err(Error::usage)?;
     let remarks_path = options.remarks_path();
     if same_file(&remarks_path, &options.watchlist) {
@@ -230,9 +316,9 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         Ok(count) => log(&format!("观察列表里的 {count} 个标签已经抄成备注名, 存在 {}", remarks_path.display())),
         Err(err) => log(&format!("[注意] 观察列表里的标签抄成了备注名, 但没能存下来({err}); 这次照样显示, 下次启动再抄一遍")),
     }
-    // 订单簿录制和策略分析: 和看板用同一个数据目录、同一个时区
-    let common = Common {
-        series: series.to_string(),
+    // 订单簿录制和策略分析: 和看板用同一个数据目录、同一个时区。只录第一个市场(录制每秒都要问一次接口)
+    let common = |series: &str| Common {
+        series: Some(series.to_string()),
         cache_dir: Some(options.cache_dir.clone().into_os_string()),
         tz: zone.label.clone(),
         api_key: options.api_key.clone(),
@@ -240,7 +326,15 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         base_url: options.base_url.clone().filter(|url| !url.is_empty()),
         help: None,
     };
-    let lab = Arc::new(Lab::new(common, options.record && options.can_record(), log.clone()));
+    let lab = Arc::new(Lab::new(common(series), options.record && options.can_record(), log.clone()));
+    let more = others
+        .into_iter()
+        .map(|(other, (interval, offset, rebate_bps))| MarketParts {
+            engine: Arc::new(Engine::new(cache.clone(), &other, zone.clone(), interval, offset, now.clone())),
+            lab: Arc::new(Lab::new(common(&other), false, log.clone())),
+            rebate_rate: rate(options.maker_rebate_bps.unwrap_or(rebate_bps)),
+        })
+        .collect();
     let assets = match &options.web_dir {
         Some(folder) => Assets::Folder(folder.clone()),
         None => Assets::Embedded,
@@ -259,22 +353,24 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         api_check: !options.no_api_check,
         poster: None,
         lab,
+        more,
     }))
 }
 
-/// 导出快照: 先把这几天还没缓存的轮次补齐, 再把页面和数据写成一个文件。
+/// 导出快照: 先把这几天还没缓存的轮次补齐, 再把页面和数据写成一个文件。只导出第一个市场(--series 写的第一个)。
 pub fn export_snapshot(options: &Options, app: &App, log: &Log) -> Result<(), Halt> {
     let Some(path) = &options.export else {
         return Ok(());
     };
-    let engine = &app.engine;
+    let market = app.primary();
+    let engine = &market.engine;
     if !(1..=14).contains(&options.days) {
         return Err(Error::usage("--days 应当在 1 到 14 之间").into());
     }
     let last = rank::parse_day(&options.date, engine.today())?;
     let days: Option<Vec<Date>> = (0..options.days).rev().map(|back| shift_date(last, -back)).collect();
     let days = days.ok_or_else(|| Error::usage("日期超出了能表示的范围"))?;
-    if let (Some(syncer), Some(api)) = (&app.syncer, &app.api) {
+    if let (Some(syncer), Some(api)) = (&market.syncer, &app.api) {
         for day in &days {
             let todo = syncer.pending(*day, false).map_err(internal)?;
             if todo.is_empty() {
@@ -286,7 +382,7 @@ pub fn export_snapshot(options: &Options, app: &App, log: &Log) -> Result<(), Ha
                 api: api.as_ref(),
                 series: &engine.series,
                 interval: engine.interval,
-                rebate_rate: &app.rebate_rate,
+                rebate_rate: &market.rebate_rate,
                 now_ts: engine.now(),
                 workers: app.workers,
             };
@@ -295,7 +391,7 @@ pub fn export_snapshot(options: &Options, app: &App, log: &Log) -> Result<(), Ha
         }
     }
     let detail_top = usize::try_from(options.detail_top.max(0)).unwrap_or(0);
-    let page = app.snapshot(&days, detail_top, !options.no_watchlist)?;
+    let page = app.snapshot(market, &days, detail_top, !options.no_watchlist)?;
     std::fs::write(path, &page)?;
     log(&format!(
         "快照已写入 {}({:.1} MB), 用浏览器直接打开即可",
@@ -363,20 +459,27 @@ pub fn run(options: &Options) -> Result<(), Halt> {
     let url = server.url();
     log(&format!("看板已启动: {url}   (按 Ctrl+C 退出)"));
     log(&format!("版本 {}", crate::version::build().line()));
-    log(&format!("系列 {} · 按 {} 划分每一天 · 缓存 {}", app.engine.series, app.engine.zone.label, cache_path.display()));
+    if app.markets.len() == 1 {
+        log(&format!("系列 {} · 按 {} 划分每一天 · 缓存 {}", app.engine.series, app.engine.zone.label, cache_path.display()));
+    } else {
+        let listed: Vec<String> = app.markets.iter().map(|market| format!("{}({})", market.label, market.series())).collect();
+        log(&format!("市场 {}(页面默认看第一个) · 按 {} 划分每一天 · 缓存 {}", listed.join("、"), app.engine.zone.label, cache_path.display()));
+    }
     if app.api.is_none() {
         log("[注意] 没有 API Key 或处于离线模式: 只能看已经缓存的日期, 没有实时监控");
     } else if options.backfill >= 0 {
         let span = if options.backfill == 0 { "今天".to_string() } else { format!("今天和之前 {} 天", options.backfill) };
         log(&format!("后台会自动补拉{span}还没缓存的轮次"));
     }
-    if let Some(syncer) = app.syncer.as_ref().filter(|syncer| syncer.settings().keep_days > 0) {
+    if let Some(syncer) = app.primary().syncer.as_ref().filter(|syncer| syncer.settings().keep_days > 0) {
         // 保留天数比自动补拉的还短时按自动补拉的算(见 Syncer::tidy)
         let keep = syncer.settings().keep_days.max(options.backfill + 1);
         log(&format!("排行缓存只保留最近 {keep} 天(含今天), 更早的每小时清理一次; 想再看的话在页面上重新拉"));
     }
-    if app.lab.record {
-        log(&format!("后台在录订单簿(相当于 predict book record), 存到 {}; \"策略\"页面里看", app.lab.store_path().display()));
+    let primary = app.primary();
+    if primary.lab.record {
+        let which = if app.markets.len() > 1 { format!(" {} 的", primary.label) } else { String::new() };
+        log(&format!("后台在录{which}订单簿(相当于 predict book record), 存到 {}; \"策略\"页面里看", primary.lab.store_path().display()));
     } else if options.record {
         log("[注意] 要求了录订单簿, 但没法录: 没有 API Key 或处于离线模式");
     }

@@ -28,7 +28,16 @@ use super::{
     ROUND_FIELDS, TIDY_EVERY,
 };
 
-/// 搭一个看板要用到的东西。
+/// 一个市场(系列, 比如 BTC 5 分钟)要用到的东西。
+pub struct MarketParts {
+    pub engine: Arc<Engine>,
+    /// 订单簿录制与策略分析(只读这个市场的录制)
+    pub lab: Arc<Lab>,
+    /// 挂单返佣的比例(各个市场可以不一样)
+    pub rebate_rate: Dec,
+}
+
+/// 搭一个看板要用到的东西。`engine`、`lab`、`rebate_rate` 是第一个(默认的)市场的, 别的市场在 `more` 里。
 pub struct Parts {
     pub engine: Arc<Engine>,
     pub watchlist: Watchlist,
@@ -50,109 +59,76 @@ pub struct Parts {
     /// 查"是不是 API 用户"用的那条路; `None` 表示用真的(测试里换成假的)
     pub poster: Option<Box<dyn Poster>>,
     pub lab: Arc<Lab>,
+    /// 别的市场(看板同时管几个市场时), 按页面上排的先后
+    pub more: Vec<MarketParts>,
 }
 
-pub struct App {
+/// 页面上市场的名字: 币种 + 一轮多长, 比如 btc-updown-5m(一轮 300 秒)是"BTC 5 分钟"。
+pub fn market_label(series: &str, interval: i64) -> String {
+    let span = match interval {
+        seconds if seconds > 0 && seconds % 3600 == 0 => format!("{} 小时", seconds / 3600),
+        seconds if seconds > 0 && seconds % 60 == 0 => format!("{} 分钟", seconds / 60),
+        seconds => format!("{seconds} 秒"),
+    };
+    format!("{} {span}", market_symbol(series))
+}
+
+/// 这个市场押的是哪个币的价格: 系列名开头那一段(btc-updown-5m 是 BTC); 看不出来就用整个系列名。
+pub fn market_symbol(series: &str) -> String {
+    match series.split('-').next() {
+        Some(head) if (2..=8).contains(&head.len()) && head.bytes().all(|byte| byte.is_ascii_alphanumeric()) => head.to_ascii_uppercase(),
+        _ => series.to_string(),
+    }
+}
+
+/// 运行窗口里的话前面写上是哪个市场的(看板同时管几个市场时才写)。
+fn tagged(log: &Log, label: &str) -> Log {
+    let log = log.clone();
+    let tag = format!("[{label}] ");
+    Arc::new(move |message: &str| log(&format!("{tag}{message}")))
+}
+
+/// 一个市场: 它自己的数据引擎、后台同步、实时监控、订单簿、对手方和策略实验室。缓存、观察列表、备注名、昵称、
+/// API 用户标记这些和市场无关的, 各个市场共用(在 `App` 上)。
+pub struct Market {
     pub engine: Arc<Engine>,
-    pub lab: Arc<Lab>,
-    pub watchlist: Watchlist,
-    pub remarks: Remarks,
-    pub api: Option<SharedApi>,
+    /// 页面上的名字, 比如"BTC 5 分钟"
+    pub label: String,
     pub rebate_rate: Dec,
-    pub workers: usize,
-    pub assets: Assets,
-    pub log: Log,
+    pub lab: Arc<Lab>,
     pub syncer: Option<Arc<Syncer>>,
     pub live: Option<Arc<LiveTracker>>,
     pub book: Option<Arc<BookTracker>>,
     pub versus: Versus,
-    pub flags: Arc<ApiUsers>,
-    /// 各个地址在 Predict 上的第一笔成交(地址页的"账号与活跃")
-    pub accounts: Accounts,
+    log: Log,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: Mutex<Option<(Instant, Arc<Value>)>>,
-    /// 导出全部地址一次只算一份(见 address_list)
-    address_lock: Mutex<()>,
-    started: AtomicBool,
-    /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
-    tidy: Arc<Signal>,
 }
 
-impl App {
-    pub fn new(parts: Parts) -> App {
-        let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab } = parts;
+impl Market {
+    fn new(parts: MarketParts, api: &Option<SharedApi>, settings: &Settings, log: Log) -> Market {
+        let MarketParts { engine, lab, rebate_rate } = parts;
+        let label = market_label(&engine.series, engine.interval);
         let syncer = api.as_ref().map(|api| {
-            let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
+            let settings = Settings { rebate_rate: rebate_rate.clone(), ..settings.clone() };
             Arc::new(Syncer::new(engine.clone(), api.clone(), settings, log.clone()))
         });
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
-        let versus = Versus::new(engine.clone(), api.clone(), workers, log.clone());
-        let accounts = Accounts::new(engine.clone(), api.clone());
-        // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
-        let check = api.is_some() && api_check;
-        let poster = match poster {
-            Some(poster) => Some(poster),
-            None if check => UreqPoster::new().ok().map(|poster| Box::new(poster) as Box<dyn Poster>),
-            None => None,
-        };
-        let flags = Arc::new(ApiUsers::new(engine.cache.clone(), engine.clock.clone(), check, poster, log.clone()));
-        App {
-            engine,
-            lab,
-            watchlist,
-            remarks,
-            api,
-            rebate_rate,
-            workers,
-            assets,
-            log,
-            syncer,
-            live,
-            book,
-            versus,
-            flags,
-            accounts,
-            status_cache: Mutex::new(None),
-            address_lock: Mutex::new(()),
-            started: AtomicBool::new(false),
-            tidy: Arc::new(Signal::new()),
-        }
+        let versus = Versus::new(engine.clone(), api.clone(), settings.workers, log.clone());
+        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache: Mutex::new(None) }
     }
 
-    /// 把后台的几个线程跑起来。
-    pub fn start(&self) {
-        if self.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let launch = |name: &str, work: Box<dyn FnOnce() + Send>| {
-            if let Err(err) = super::spawn(name, work) {
-                (self.log)(&format!("[注意] 后台线程 {name} 启动不了: {err}"));
-            }
-        };
-        if let Some(syncer) = self.syncer.clone() {
-            launch("predict-sync", Box::new(move || syncer.run()));
-        }
-        if let Some(live) = self.live.clone() {
-            launch("predict-live", Box::new(move || live.run()));
-        }
-        if let Some(book) = self.book.clone() {
-            launch("predict-book", Box::new(move || book.run()));
-        }
-        self.flags.start();
-        self.lab.start();
-        let tidy = self.tidy.clone();
-        launch(
-            "predict-tidy",
-            Box::new(move || {
-                while !tidy.pause(TIDY_EVERY) {
-                    release_memory();
-                }
-            }),
-        );
+    pub fn series(&self) -> &str {
+        &self.engine.series
     }
 
-    pub fn stop(&self) {
+    /// 页面上介绍这个市场用的: 系列名、名字、币种、一轮多长。
+    pub fn json(&self) -> Value {
+        json!({"series": self.engine.series, "label": self.label, "symbol": market_symbol(&self.engine.series), "interval": self.engine.interval})
+    }
+
+    fn stop(&self) {
         if let Some(syncer) = &self.syncer {
             syncer.stop();
         }
@@ -162,38 +138,8 @@ impl App {
         if let Some(book) = &self.book {
             book.stop();
         }
-        self.flags.stop();
         self.versus.stop();
         self.lab.stop();
-        self.tidy.stop();
-    }
-
-    // -- 各个接口的数据 ----------------------------------------------------- //
-    pub fn meta(&self) -> Value {
-        let engine = &self.engine;
-        let today = engine.today();
-        json!({
-            "version": APP_VERSION,
-            // 这一版的来历: 版本号、提交号(前 7 位)、构建时间、比较用的 id(/api/status 里也带着 id, 页面发现变了就提示刷新)
-            "build": crate::version::build().json(),
-            "snapshot": false,
-            "series": engine.series,
-            "interval": engine.interval,
-            // 轮次的开始时间对齐到哪: 开始时间 = interval 的整数倍 + roundOffset(页面算每一轮什么时候收盘)
-            "roundOffset": engine.offset,
-            "timezone": engine.zone.label,
-            "today": today.to_string(),
-            "now": engine.now(),
-            "utcOffset": engine.utc_offset(today),
-            "fields": row_fields(),
-            "recordFields": record_fields(),
-            "roundFields": ROUND_FIELDS,
-            "online": self.api.is_some(),       // 能不能请求接口(拉取新数据、查昵称、实时监控)
-            "bigFill": BIG_FILL,
-            "apiCheck": self.flags.enabled,     // 会不会自动去查"是不是 API 用户"
-            "graphql": GRAPHQL_URL,
-            "lab": {"managed": self.lab.record, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
-        })
     }
 
     pub fn status(&self) -> Out<Arc<Value>> {
@@ -222,6 +168,10 @@ impl App {
         Ok(data)
     }
 
+    /// 让下一次 `status()` 重新算(排上了新的拉取任务以后; 测试里也用)。
+    pub fn forget_status(&self) {
+        *locked(&self.status_cache) = None;
+    }
     /// 到 `end` 为止 `count` 天, 每天全体地址的合计(看板上"平台每天净收的手续费"用), 从早到晚。
     /// 每一天还带着每个钟点的合计(`hours`, 各列见回答里的 `hourFields`): 轮次复盘页看近几天的"每小时成交额"用。
     ///
@@ -311,6 +261,226 @@ impl App {
         Ok(text.into_bytes())
     }
 
+    /// "聪明钱": 昨天和今天合计盈利最多的地址。
+    pub fn smart(&self) -> Out<Arc<Vec<Value>>> {
+        let today = self.engine.today();
+        let yesterday = clock::shift_date(today, -1).ok_or_else(|| Fail::internal("日期超出了能表示的范围"))?;
+        self.engine.smart_addresses(&[yesterday, today])
+    }
+
+    /// 实时监控: 这一轮、上一轮的持仓和成交; `watch` 是观察列表里的地址。
+    pub fn live_view(&self, watch: &[String]) -> Out<Value> {
+        let Some(live) = &self.live else {
+            return Ok(json!({
+                "enabled": false,
+                "now": self.engine.now(),
+                "interval": self.engine.interval,
+                "round": null,
+                "prev": null,
+                "smart": [],
+                "error": null,
+            }));
+        };
+        live.touch();
+        live.view(watch, &self.smart()?)
+    }
+
+    /// 实时监控的"对手方": 一个地址在这一轮(`prev`: 上一轮)里和每个对手的往来。
+    pub fn live_peers(&self, address: &str, prev: bool) -> Out<Value> {
+        let Some(live) = &self.live else {
+            return Ok(json!({"enabled": false, "now": self.engine.now(), "round": null}));
+        };
+        live.touch(); // 开着"对手方"的时候, 实时数据照样往下拉
+        live.peers(address, prev)
+    }
+
+    pub fn book_view(&self, ahead: i64) -> Value {
+        let Some(book) = &self.book else {
+            return json!({"enabled": false, "now": self.engine.now(), "book": null, "error": null});
+        };
+        book.touch(ahead);
+        book.view(ahead, BOOK_FIRST_WAIT)
+    }
+
+    pub fn sync(&self, day: Date) -> Out<Value> {
+        match &self.syncer {
+            Some(syncer) => {
+                let job = syncer.request(day)?;
+                // 页面排完马上就刷新状态, 要看得到刚排上的任务(状态平时缓存 1.5 秒; 看不到的话页面以为没在拉, 12 秒后才再问)
+                self.forget_status();
+                Ok(job)
+            }
+            None => Err(Fail::bad("没有 API Key 或处于离线模式, 无法拉取数据")),
+        }
+    }
+}
+
+pub struct App {
+    /// 第一个(默认的)市场的数据引擎。缓存、时钟这些各个市场共用的东西也从这里拿
+    pub engine: Arc<Engine>,
+    /// 看板管的市场, 第一个是默认的(页面没说看哪个市场时就是它)。至少有一个
+    pub markets: Vec<Market>,
+    pub watchlist: Watchlist,
+    pub remarks: Remarks,
+    pub api: Option<SharedApi>,
+    pub workers: usize,
+    pub assets: Assets,
+    pub log: Log,
+    pub flags: Arc<ApiUsers>,
+    /// 各个地址在 Predict 上的第一笔成交(地址页的"账号与活跃")
+    pub accounts: Accounts,
+    /// 导出全部地址一次只算一份(见 address_list)
+    address_lock: Mutex<()>,
+    started: AtomicBool,
+    /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
+    tidy: Arc<Signal>,
+}
+
+impl App {
+    pub fn new(parts: Parts) -> App {
+        let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab, more } = parts;
+        let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
+        let several = !more.is_empty();
+        let mut markets = Vec::with_capacity(1 + more.len());
+        for parts in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more) {
+            // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
+            let label = market_label(&parts.engine.series, parts.engine.interval);
+            let market_log = if several { tagged(&log, &label) } else { log.clone() };
+            markets.push(Market::new(parts, &api, &settings, market_log));
+        }
+        let accounts = Accounts::new(engine.clone(), api.clone());
+        // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
+        let check = api.is_some() && api_check;
+        let poster = match poster {
+            Some(poster) => Some(poster),
+            None if check => UreqPoster::new().ok().map(|poster| Box::new(poster) as Box<dyn Poster>),
+            None => None,
+        };
+        let flags = Arc::new(ApiUsers::new(engine.cache.clone(), engine.clock.clone(), check, poster, log.clone()));
+        App {
+            engine,
+            markets,
+            watchlist,
+            remarks,
+            api,
+            workers,
+            assets,
+            log,
+            flags,
+            accounts,
+            address_lock: Mutex::new(()),
+            started: AtomicBool::new(false),
+            tidy: Arc::new(Signal::new()),
+        }
+    }
+
+    /// 第一个(默认的)市场。
+    pub fn primary(&self) -> &Market {
+        &self.markets[0]
+    }
+
+    /// 页面要看的市场: `series` 是系列名, 空的是第一个(默认的)市场; 看板没管这个市场的不认。
+    pub fn market(&self, series: &str) -> Out<&Market> {
+        let wanted = crate::py::strip(series);
+        if wanted.is_empty() {
+            return Ok(self.primary());
+        }
+        self.markets.iter().find(|market| market.engine.series == wanted).ok_or_else(|| {
+            let shown = wanted.len() <= 60 && wanted.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+            Fail::bad(if shown { format!("看板没有管这个市场: {wanted}") } else { "看板没有管这个市场".to_string() })
+        })
+    }
+
+    /// 把后台的几个线程跑起来。
+    pub fn start(&self) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let launch = |name: &str, work: Box<dyn FnOnce() + Send>| {
+            if let Err(err) = super::spawn(name, work) {
+                (self.log)(&format!("[注意] 后台线程 {name} 启动不了: {err}"));
+            }
+        };
+        for market in &self.markets {
+            if let Some(syncer) = market.syncer.clone() {
+                launch("predict-sync", Box::new(move || syncer.run()));
+            }
+            if let Some(live) = market.live.clone() {
+                launch("predict-live", Box::new(move || live.run()));
+            }
+            if let Some(book) = market.book.clone() {
+                launch("predict-book", Box::new(move || book.run()));
+            }
+            market.lab.start();
+        }
+        self.flags.start();
+        let tidy = self.tidy.clone();
+        launch(
+            "predict-tidy",
+            Box::new(move || {
+                while !tidy.pause(TIDY_EVERY) {
+                    release_memory();
+                }
+            }),
+        );
+    }
+
+    pub fn stop(&self) {
+        for market in &self.markets {
+            market.stop();
+        }
+        self.flags.stop();
+        self.tidy.stop();
+    }
+
+    // -- 各个接口的数据 ----------------------------------------------------- //
+    /// 第一个(默认的)市场的 meta。
+    pub fn meta(&self) -> Value {
+        self.meta_for(self.primary())
+    }
+
+    /// 页面启动时要的: 版本、时区、各列的名字, 和这个市场的系列、一轮多长; `markets` 是看板管的全部市场(页面上切换用)。
+    pub fn meta_for(&self, market: &Market) -> Value {
+        let engine = &market.engine;
+        let today = engine.today();
+        json!({
+            "version": APP_VERSION,
+            // 这一版的来历: 版本号、提交号(前 7 位)、构建时间、比较用的 id(/api/status 里也带着 id, 页面发现变了就提示刷新)
+            "build": crate::version::build().json(),
+            "snapshot": false,
+            "series": engine.series,
+            "interval": engine.interval,
+            // 轮次的开始时间对齐到哪: 开始时间 = interval 的整数倍 + roundOffset(页面算每一轮什么时候收盘)
+            "roundOffset": engine.offset,
+            "market": market.json(),
+            "markets": self.markets.iter().map(Market::json).collect::<Vec<_>>(),
+            "timezone": engine.zone.label,
+            "today": today.to_string(),
+            "now": engine.now(),
+            "utcOffset": engine.utc_offset(today),
+            "fields": row_fields(),
+            "recordFields": record_fields(),
+            "roundFields": ROUND_FIELDS,
+            "online": self.api.is_some(),       // 能不能请求接口(拉取新数据、查昵称、实时监控)
+            "bigFill": BIG_FILL,
+            "apiCheck": self.flags.enabled,     // 会不会自动去查"是不是 API 用户"
+            "graphql": GRAPHQL_URL,
+            "lab": {"managed": market.lab.record, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
+        })
+    }
+
+    /// 第一个市场每天的合计(见 `Market::totals`)。
+    #[cfg(test)]
+    pub fn totals(&self, end: Date, count: usize, wait: f64) -> Out<Value> {
+        self.primary().totals(end, count, wait)
+    }
+
+    /// 第一个市场每天各轮的概况(见 `Market::round_days`)。
+    #[cfg(test)]
+    pub fn round_days(&self, end: Date, count: usize, wait: f64) -> Out<Vec<u8>> {
+        self.primary().round_days(end, count, wait)
+    }
+
     /// 到 `end` 为止 `count` 天里出现过的地址, 同一个地址只算一次, 带着各自的 API 用户标记(导出、拿去 predict.fun 查用)。
     ///
     /// 回答是写好的 JSON 文本(几十天的地址能有十几万个: 不先搭一棵 serde_json 的树, 直接写):
@@ -318,11 +488,11 @@ impl App {
     /// rows 一个地址一行(各列见 fields), 参与轮数多的在前(一样多的, 最近出现的在前, 再按地址);
     /// 标记: 1 是 API 用户、0 不是、2 平台上查不到这个账户、null 还没查过。
     /// 一次只算一份: 同时来的几个请求排着队(要把好几十天的汇总都展开, 一起算只会更慢、更占内存)。
-    pub fn address_list(&self, end: Date, count: usize) -> Out<Vec<u8>> {
+    pub fn address_list(&self, market: &Market, end: Date, count: usize) -> Out<Vec<u8>> {
         use std::fmt::Write as _;
         let _one_at_a_time = locked(&self.address_lock);
         let days: Vec<Date> = (0..count as i64).filter_map(|back| clock::shift_date(end, -back)).collect();
-        let (seen, failed, counted) = self.engine.seen_addresses(&days);
+        let (seen, failed, counted) = market.engine.seen_addresses(&days);
         if let Some((day, detail)) = failed.last() {
             (self.log)(&format!("[注意] 导出地址时有 {} 天的数据读不出来, 比如 {day}: {detail}", failed.len()));
         }
@@ -358,9 +528,12 @@ impl App {
         Ok(text.into_bytes())
     }
 
-    /// 让下一次 `status()` 重新算(排上了新的拉取任务以后; 测试里也用)。
+    /// 让下一次 `status()` 重新算(各个市场都是; 测试里用)。
+    #[cfg(test)]
     pub fn forget_status(&self) {
-        *locked(&self.status_cache) = None;
+        for market in &self.markets {
+            market.forget_status();
+        }
     }
 
     /// 这些地址的昵称(小写地址 -> 昵称, 没有昵称的是空字符串); 缓存里没有的去接口查。
@@ -389,61 +562,9 @@ impl App {
         Ok(known)
     }
 
-    /// "聪明钱": 昨天和今天合计盈利最多的地址。
-    pub fn smart(&self) -> Out<Arc<Vec<Value>>> {
-        let today = self.engine.today();
-        let yesterday = clock::shift_date(today, -1).ok_or_else(|| Fail::internal("日期超出了能表示的范围"))?;
-        self.engine.smart_addresses(&[yesterday, today])
-    }
-
-    pub fn live_view(&self) -> Out<Value> {
-        let Some(live) = &self.live else {
-            return Ok(json!({
-                "enabled": false,
-                "now": self.engine.now(),
-                "interval": self.engine.interval,
-                "round": null,
-                "prev": null,
-                "smart": [],
-                "error": null,
-            }));
-        };
-        live.touch();
-        live.view(&self.watchlist.addresses(), &self.smart()?)
-    }
-
-    /// 实时监控的"对手方": 一个地址在这一轮(`prev`: 上一轮)里和每个对手的往来。
-    pub fn live_peers(&self, address: &str, prev: bool) -> Out<Value> {
-        let Some(live) = &self.live else {
-            return Ok(json!({"enabled": false, "now": self.engine.now(), "round": null}));
-        };
-        live.touch(); // 开着"对手方"的时候, 实时数据照样往下拉
-        live.peers(address, prev)
-    }
-
-    pub fn book_view(&self, ahead: i64) -> Value {
-        let Some(book) = &self.book else {
-            return json!({"enabled": false, "now": self.engine.now(), "book": null, "error": null});
-        };
-        book.touch(ahead);
-        book.view(ahead, BOOK_FIRST_WAIT)
-    }
-
-    pub fn sync(&self, day: Date) -> Out<Value> {
-        match &self.syncer {
-            Some(syncer) => {
-                let job = syncer.request(day)?;
-                // 页面排完马上就刷新状态, 要看得到刚排上的任务(状态平时缓存 1.5 秒; 看不到的话页面以为没在拉, 12 秒后才再问)
-                self.forget_status();
-                Ok(job)
-            }
-            None => Err(Fail::bad("没有 API Key 或处于离线模式, 无法拉取数据")),
-        }
-    }
-
-    /// 把页面和这几天的数据打成一个可以离线打开的 HTML 文件。
-    pub fn snapshot(&self, days: &[Date], detail_top: usize, with_watchlist: bool) -> Out<String> {
-        super::snapshot::build_snapshot(self, days, detail_top, with_watchlist)
+    /// 把页面和这个市场这几天的数据打成一个可以离线打开的 HTML 文件。
+    pub fn snapshot(&self, market: &Market, days: &[Date], detail_top: usize, with_watchlist: bool) -> Out<String> {
+        super::snapshot::build_snapshot(self, market, days, detail_top, with_watchlist)
     }
 }
 

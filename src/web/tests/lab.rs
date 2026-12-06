@@ -27,7 +27,7 @@ use crate::web::{gunzip, Fail};
 /// 录制和分析用的那几个公共选项: 数据放在测试自己的临时目录里。
 fn common(bench: &Bench) -> Common {
     Common {
-        series: SERIES.into(),
+        series: Some(SERIES.into()),
         cache_dir: Some(bench.dir.0.clone().into_os_string()),
         tz: "UTC+08:00".into(),
         api_key: None,
@@ -53,6 +53,7 @@ fn site(bench: &Bench, lab: Arc<Lab>) -> Site {
         api_check: false,
         poster: None,
         lab,
+        more: Vec::new(),
     });
     Site::new(Arc::new(app), Gate::open(), false)
 }

@@ -5,6 +5,28 @@
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var MICRO = 1e6;
 
+  // ---------- 市场 ----------
+  // 看哪个市场: 地址里 # 前面的 ?market=系列名(比如 ?market=eth-updown-5m); 不写就是看板的第一个市场(默认 BTC 5 分钟),
+  // 以前的链接照旧。换市场就是重新打开一页: 各个市场的数据、页面上记着的东西互不掺和
+  PB.market = (function () {
+    var found = /(?:^\?|&)market=([a-z0-9-]{1,60})(?:&|$)/.exec((window.location && window.location.search) || '');
+    return found ? found[1] : '';
+  })();
+  // 现在看的市场的名字(BTC 5 分钟)、押的是哪个币的价格(BTC)
+  PB.marketLabel = function () { return (PB.meta && PB.meta.market && PB.meta.market.label) || 'BTC 5 分钟'; };
+  PB.marketSymbol = function () { return (PB.meta && PB.meta.market && PB.meta.market.symbol) || 'BTC'; };
+  // 一段时间怎么写: 3600 → 1 小时, 300 → 5 分钟, 90 → 1 分 30 秒, 45 → 45 秒
+  PB.spanText = function (seconds) {
+    seconds = Math.round(seconds);
+    if (seconds >= 3600 && seconds % 3600 === 0) return seconds / 3600 + ' 小时';
+    if (seconds >= 60) return seconds % 60 ? Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒' : seconds / 60 + ' 分钟';
+    return seconds + ' 秒';
+  };
+  // 现在看的市场一轮多长(5 分钟、15 分钟)
+  PB.roundSpan = function () { return PB.spanText((PB.meta && PB.meta.interval) || 300); };
+  // 导出文件名里的市场: 第一个市场不写(和以前一样), 别的写上系列名, 几个市场导出的文件不重名
+  PB.fileTag = function () { return PB.market ? PB.market + '-' : ''; };
+
   // ---------- DOM ----------
   // 文字一律走 textContent / createTextNode: 昵称、备注都是别人能随便填的内容, 不能当成 HTML。
   function append(node, child) {
@@ -273,6 +295,7 @@
     var empty = days.filter(function (day) { return !day.settled; }).map(function (day) { return day.date; });
     var notes = [
       ['统计范围', dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '') + '(' + dates.length + ' 天)'],
+      ['市场', PB.marketLabel()],
       ['时区', PB.meta.timezone + '(每一天按这个时区划分)'],
       ['实际计入', (dates.length - failed.length) + ' / ' + dates.length + ' 天']
     ];

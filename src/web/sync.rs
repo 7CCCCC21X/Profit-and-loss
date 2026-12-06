@@ -128,6 +128,7 @@ impl Queue {
     }
 }
 
+#[derive(Clone)]
 pub struct Settings {
     pub rebate_rate: Dec,
     pub workers: usize,

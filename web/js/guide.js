@@ -221,7 +221,7 @@
       return exportState.batch && exportState.batch < list.length ? list.slice(0, exportState.batch) : list;
     }
     function fileName(kind, extension) {
-      return 'predict-' + kind + '-' + current.reply.end + '-' + current.reply.days + 'd.' + extension;
+      return 'predict-' + kind + '-' + PB.fileTag() + current.reply.end + '-' + current.reply.days + 'd.' + extension;
     }
     // TXT 里只放地址(一行一个, 拿去查询工具用), 写不了说明: 有日子没读出来、这份不全时, 和 CSV 一样在文件名上加 -partial, 提示里也说
     function txtName(kind) { return PB.partialName(fileName(kind, 'txt'), (current.reply.failed || []).length > 0); }

@@ -236,6 +236,7 @@ fn exports_say_what_they_cover() {
         found["info"]["notes"],
         json!([
             ["统计范围", "2026-12-01 ~ 2026-12-03(3 天)"],
+            ["市场", "BTC 5 分钟"],
             ["时区", "Asia/Shanghai(每一天按这个时区划分)"],
             ["实际计入", "2 / 3 天"],
             ["没读出来的日子(不在这份数里)", "2026-12-02(看板忙不过来)"],
@@ -249,10 +250,10 @@ fn exports_say_what_they_cover() {
     let text = found["file"]["text"].as_str().unwrap();
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').split("\r\n").collect();
     assert_eq!(lines[0], "# 统计范围,2026-12-01 ~ 2026-12-03(3 天)");
-    assert_eq!(lines[3], "# 没读出来的日子(不在这份数里),2026-12-02(看板忙不过来)");
-    assert_eq!(&lines[7..], ["", "地址,净盈亏", "0xabc,1.5", "'=1+1,-2", ""], "说明后面空一行接表头; 像公式的格子照旧加 '");
+    assert_eq!(lines[4], "# 没读出来的日子(不在这份数里),2026-12-02(看板忙不过来)");
+    assert_eq!(&lines[8..], ["", "地址,净盈亏", "0xabc,1.5", "'=1+1,-2", ""], "说明后面空一行接表头; 像公式的格子照旧加 '");
     assert_eq!(found["whole"]["partial"], json!(false));
-    assert_eq!(found["whole"]["notes"][2], json!(["实际计入", "1 / 1 天"]));
+    assert_eq!(found["whole"]["notes"][3], json!(["实际计入", "1 / 1 天"]));
     assert_eq!((&found["plain"], &found["names"]), (&json!("a.csv"), &json!(["x.y-partial.csv", "t-partial.txt"])));
 }
 

@@ -341,7 +341,7 @@ fn record_session(
 ) -> Outcome<RecordEnd> {
     let tz = common.tz()?;
     let settings = record::Settings {
-        series: common.series.clone(),
+        series: common.series().to_string(),
         interval_ms: milliseconds(args.interval, "--interval", 0.2, 60.0)?,
         lead_ms: milliseconds(args.lead, "--lead", 0.0, 3600.0)?,
         lead_interval_ms: milliseconds(args.lead_interval, "--lead-interval", 0.2, 600.0)?,
@@ -450,7 +450,7 @@ fn store_status(common: &Common) -> Outcome<Option<StoreStatus>> {
     }
     let store = common.open_store()?;
     let now_ms = util::now_ms();
-    let totals = store.totals(&common.series, now_ms / 1000)?;
+    let totals = store.totals(common.series(), now_ms / 1000)?;
     let age_ms = totals.last_frame_ms.map(|last| now_ms - last);
     // 在不在录, 看有没有录制程序拿着这份数据的锁(录制程序一退出锁就放开了, 不会像只看新帧那样, 刚停的半分钟里还说在录);
     // 锁看不出来(文件系统不支持)时才退回去看: 录制器每隔几秒至少写一帧, 半分钟没有新帧就当它没在跑
@@ -498,12 +498,12 @@ fn unresolved_line(totals: &store::Totals, tz: &TimeZone) -> Option<String> {
 fn status_value(common: &Common) -> Outcome<Value> {
     let path = common.db_path();
     let Some(StoreStatus { totals, age_ms, recording, space }) = store_status(common)? else {
-        return Ok(json!({"exists": false, "path": path.display().to_string(), "series": common.series}));
+        return Ok(json!({"exists": false, "path": path.display().to_string(), "series": common.series()}));
     };
     Ok(json!({
         "exists": true,
         "path": path.display().to_string(),
-        "series": common.series,
+        "series": common.series(),
         "rounds": totals.rounds,
         "resolved": totals.resolved,
         "frames": totals.frames,
@@ -536,7 +536,7 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
     for line in space.iter().flat_map(disk_lines) {
         println!("{line}");
     }
-    println!("系列: {}", common.series);
+    println!("系列: {}", common.series());
     match (totals.first_start, totals.last_start) {
         (Some(first), Some(last)) => println!(
             "轮次: {} 轮(已结算 {}), {} ~ {}",
@@ -587,14 +587,14 @@ fn recorded_rounds(common: &Common, args: &RoundsArgs) -> Outcome<(TimeZone, i64
     let store = common.open_existing_store()?;
     let (from, to) = date_window(&args.date, args.days, &tz)?;
     // 只是来看的, 不改库: 录制器被杀掉时留下的、还没统计过帧数的轮次, 现算一份
-    let rounds = store.with_stats(store.rounds(&common.series, from, to)?, util::now_ms() / 1000 - 60)?;
+    let rounds = store.with_stats(store.rounds(common.series(), from, to)?, util::now_ms() / 1000 - 60)?;
     Ok((tz, from, to, rounds))
 }
 
 fn rounds_value(common: &Common, args: &RoundsArgs) -> Outcome<Value> {
     let (tz, from, to, rounds) = recorded_rounds(common, args)?;
     let items: Vec<_> = rounds.iter().map(|round| round_json(round, &tz)).collect();
-    Ok(json!({"series": common.series, "from": from, "to": to, "rounds": items}))
+    Ok(json!({"series": common.series(), "from": from, "to": to, "rounds": items}))
 }
 
 fn run_rounds(common: &Common, args: &RoundsArgs) -> Outcome<()> {
@@ -742,7 +742,7 @@ fn load_shown(common: &Common, args: &ShowArgs) -> Outcome<Shown> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
     let max_stale = stale_ms(args.max_stale)?;
-    let round = find_round(&store, &common.series, &args.round, &tz)?;
+    let round = find_round(&store, common.series(), &args.round, &tz)?;
     let replay = load_replay(&store, round, lag_ms(args.max_lag)?)?;
     let lead = ((replay.start_ms() - replay.snaps[0].recv_ms) / 1000).clamp(0, 3600);
     Ok(Shown { tz, replay, max_stale, lead })
@@ -897,14 +897,14 @@ fn analysis_of(common: &Common, args: &AnalyzeArgs, deadline: Option<Instant>) -
     }
     let spec = analyze::Spec { checkpoints, buckets: args.buckets, max_stale_ms: stale_ms(args.window.max_stale)?, budgets };
     let mut analysis = Analysis::new(spec);
-    visit_rounds(&store, &common.series, (from, to), lag_ms(args.window.max_lag)?, deadline, |replay| analysis.add(&replay))?;
+    visit_rounds(&store, common.series(), (from, to), lag_ms(args.window.max_lag)?, deadline, |replay| analysis.add(&replay))?;
     Ok((tz, from, to, analysis))
 }
 
 fn analyze_value(common: &Common, args: &AnalyzeArgs, deadline: Option<Instant>) -> Outcome<Value> {
     let (_, from, to, analysis) = analysis_of(common, args, deadline)?;
     let mut body = analysis.to_json();
-    body["series"] = json!(common.series);
+    body["series"] = json!(common.series());
     body["from"] = json!(from);
     body["to"] = json!(to);
     Ok(body)
@@ -1100,7 +1100,7 @@ impl Tested {
     fn json(&self, common: &Common, args: &BacktestArgs) -> Value {
         if let (true, Some(report)) = (self.single(), self.reports.first()) {
             let mut body = report.summary_json();
-            body["series"] = json!(common.series);
+            body["series"] = json!(common.series());
             body["from"] = json!(self.from);
             body["to"] = json!(self.to);
             body["staleFrames"] = json!(self.stale_frames);
@@ -1110,7 +1110,7 @@ impl Tested {
         }
         let items: Vec<_> = self.shown(args).iter().map(Report::summary_json).collect();
         json!({
-            "series": common.series,
+            "series": common.series(),
             "from": self.from,
             "to": self.to,
             "rounds": self.rounds,
@@ -1138,7 +1138,7 @@ fn backtest_of(common: &Common, args: &BacktestArgs, deadline: Option<Instant>) 
     if args.csv.is_some() && total != 1 {
         return Err(Failure("--csv 只在单个策略时可用(每个参数只给一个值)".into()));
     }
-    let (mut reports, stale_frames) = run_strategies(&store, &common.series, (from, to), strategies, (max_stale, max_lag), deadline)?;
+    let (mut reports, stale_frames) = run_strategies(&store, common.series(), (from, to), strategies, (max_stale, max_lag), deadline)?;
     let rounds = reports.first().map(|report| report.rounds).unwrap_or(0);
     if total != 1 {
         reports.retain(|report| report.entries() >= args.min_entries.max(1));
@@ -1374,10 +1374,10 @@ fn run_export(common: &Common, args: &ExportArgs) -> Outcome<()> {
         return Err(Failure("--depth 要在 1 到 50 之间(jsonl 可以更大)".into()));
     }
     let replays: Vec<StoredRound> = match &args.round {
-        Some(text) => vec![find_round(&store, &common.series, text, &tz)?],
+        Some(text) => vec![find_round(&store, common.series(), text, &tz)?],
         None => {
             let (from, to) = args.window.range(&tz)?;
-            store.rounds(&common.series, from, to)?
+            store.rounds(common.series(), from, to)?
         }
     };
     let file = std::fs::File::create(&args.out).map_err(|err| Failure(format!("写不了 {}: {err}", args.out.display())))?;

@@ -168,6 +168,10 @@ h1, h2, h3, p { margin: 0; }
 .brand small { font-weight: 400; color: var(--text-2); }
 /* 顶栏上的版本(窄屏、手机上收起来, 看页脚) */
 .brand .build-tag { font-size: 11px; font-variant-numeric: tabular-nums; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; }
+/* 看板管着几个市场时: 市场的名字是个下拉框(和标题一样粗, 带着边框一看就知道能点), 选了就换到那个市场 */
+.brand-home { display: flex; }
+select.market-pick { font-family: inherit; font-size: 15px; font-weight: 650; color: var(--text); cursor: pointer; }
+select.input.market-pick { padding: 0 4px 0 8px; }
 .app-foot { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-2); font-size: 12px; text-align: center; font-variant-numeric: tabular-nums; }
 .app-foot span { white-space: nowrap; }
 .nav { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; align-self: stretch; }

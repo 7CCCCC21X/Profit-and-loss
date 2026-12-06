@@ -492,7 +492,7 @@
           ['地址数', shown.length + ' 个' + (state.query.trim() ? '(按"' + state.query.trim() + '"搜出来的)' : '') + '; 所选日期里没成交的那几列空着'],
           ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
         ]);
-        PB.csv(PB.partialName('predict-watch-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial),
+        PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial),
           ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比'],
           shown.map(function (entry) {
             var r = entry.row;

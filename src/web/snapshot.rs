@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::py::{dumps, Json};
 use crate::rounds::s;
 
-use super::app::{idle_sync, App};
+use super::app::{idle_sync, App, Market};
 use super::{gzip, Fail, Out};
 
 pub const SNAPSHOT_CSP: &str =
@@ -74,9 +74,10 @@ fn rows_of(payload: &Value) -> &[Value] {
     payload["rows"].as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-/// `detail_top`: 每天盈亏最多的前后各多少个地址带逐轮明细; `with_watchlist`: 带不带观察列表、备注名和备注。
-pub fn build_snapshot(app: &App, days: &[Date], detail_top: usize, with_watchlist: bool) -> Out<String> {
-    let engine = &app.engine;
+/// 快照只带一个市场(`market`)的数据。`detail_top`: 每天盈亏最多的前后各多少个地址带逐轮明细;
+/// `with_watchlist`: 带不带观察列表、备注名和备注。
+pub fn build_snapshot(app: &App, market: &Market, days: &[Date], detail_top: usize, with_watchlist: bool) -> Out<String> {
+    let engine = &market.engine;
     let mut days: Vec<Date> = days.to_vec();
     days.sort();
     days.dedup();
@@ -151,7 +152,8 @@ pub fn build_snapshot(app: &App, days: &[Date], detail_top: usize, with_watchlis
         .filter(|(key, _)| present.contains(key))
         .map(|(key, entry)| (key, Value::from(entry.0)))
         .collect();
-    let mut meta = app.meta();
+    let mut meta = app.meta_for(market);
+    meta["markets"] = json!([market.json()]); // 快照里只有这一个市场, 页面上不给换
     meta["snapshot"] = json!(true);
     meta["online"] = json!(false);
     meta["apiCheck"] = json!(false);
