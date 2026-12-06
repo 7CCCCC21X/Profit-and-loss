@@ -10,12 +10,17 @@
     quick: 'all', query: '', minRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
     hidden: saved.hidden || ['fees', 'rebates', 'stake', 'perRound', 'last']
   };
-  var overviewOpen = saved.overview !== false;        // "市场概况"展开着没有(默认展开, 记在本机)
+  // "市场概况"展开着没有, 记在本机。手机上默认收起(打开就先看到榜单), 宽一点的屏幕默认展开; 两种屏幕各记各的
+  function phoneScreen() { return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches); }
+  var overviewWide = saved.overview !== false, overviewPhone = saved.overviewPhone === true;
+  var overviewOpen = phoneScreen() ? overviewPhone : overviewWide;
   var trendMetric = calc.TREND_METRICS.indexOf(saved.trend) >= 0 ? saved.trend : 'net';     // 30 天走势看哪一项(记在本机)
   // "谁在赚钱"那张表按哪一列排(点表头选的, 记在本机; 没选过就是本来的顺序)
   var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')
     ? { key: saved.whoSort.key, dir: saved.whoSort.dir } : null;
-  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen, trend: trendMetric, whoSort: whoSort }); }
+  function persist() {
+    PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });
+  }
 
   var PRESETS = [
     { key: 'profit', label: '盈利榜', sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按净盈亏从高到低' },
@@ -266,17 +271,31 @@
     who.appendChild(h('p', { class: 'note', style: { 'margin-top': '10px' } },
       '盈利前 10 名合计 ', ui.pnl(sum.topGain), sum.gain ? '(占全部盈利的 ' + fmt.pct(sum.topGain / sum.gain, 0) + ')' : '',
       ' · 亏损前 10 名合计 ', ui.pnl(bottom)));
-    return [h('div', { class: 'cols-main' }, distribution, who), drawTrend(range)];
+    // 1280 宽的笔记本上"谁在赚钱"也要放得下五列(按 2:1 分它只剩 375px, 数字一长就要横着滑), 见 app.css 的 .overview-cols
+    return [h('div', { class: 'cols-main overview-cols' }, distribution, who), drawTrend(range)];
   }
-  // 收起时里面的图都不画(也不去要 30 天的合计), 展开时才画
-  function overviewBox(range, sum) {
+  // 收起时里面的图都不画(也不去要 30 天的合计), 展开时才画。手机上那一排指标卡也收在里面(收起时打开排行榜第一屏就是榜单),
+  // 宽一点的屏幕上指标卡一直在最上面
+  function overviewBox(range, sum, kpis) {
+    var phone = phoneScreen();
     var box = h('div', { class: 'stack', id: 'board-overview' });
     var toggle = h('button', { class: 'btn small', type: 'button', 'aria-controls': 'board-overview' });
     var note = h('span', { class: 'sub' });
+    // 展开着的时候榜单在三张图下面, 第一屏看不到: 给一个直接跳过去的
+    var jump = h('button', { class: 'btn small jump-list', type: 'button', title: '跳过上面的图, 直接看榜单' }, '跳到榜单 ↓');
+    jump.addEventListener('click', function () {
+      var list = document.getElementById('board-list'), bar = document.querySelector('.topbar');
+      if (!list) return;
+      // 顶栏是停在上面的, 滚到榜单的上边正好露在顶栏下面
+      window.scrollTo(0, Math.max(0, list.getBoundingClientRect().top + window.scrollY - (bar ? bar.offsetHeight : 0) - 10));
+      list.focus({ preventScroll: true });
+    });
     function show() {
       toggle.textContent = overviewOpen ? '收起' : '展开';
       toggle.setAttribute('aria-expanded', String(overviewOpen));
-      note.textContent = overviewOpen ? '盈亏分布 · 谁在赚钱 · 最近 30 天走势' : '已收起: 盈亏分布、谁在赚钱、最近 30 天走势';
+      note.textContent = overviewOpen ? '盈亏分布 · 谁在赚钱 · 最近 30 天走势' : '已收起: ' + (phone ? '指标、' : '') + '盈亏分布、谁在赚钱、最近 30 天走势';
+      jump.classList.toggle('hidden', !overviewOpen);
+      kpis.classList.toggle('hidden', phone && !overviewOpen);
       PB.clear(box);
       whoCard = null;
       distCard = null;
@@ -286,12 +305,33 @@
     }
     toggle.addEventListener('click', function () {
       overviewOpen = !overviewOpen;
+      if (phoneScreen()) overviewPhone = overviewOpen;
+      else overviewWide = overviewOpen;
       persist();
       show();
       PB.charts.flush();
     });
     show();
-    return [h('div', { class: 'section-head' }, h('h2', null, '市场概况'), note, h('span', { class: 'spacer' }), toggle), box];
+    var head = h('div', { class: 'section-head board-head' }, h('h2', null, '市场概况'), note, h('span', { class: 'spacer' }), jump, toggle);
+    return phone ? [head, kpis, box] : [kpis, head, box];
+  }
+  // 这几天一个有成交的地址都没有(刚过零点还没有结算的轮次、那几天看板没开着……): 最上面直接说清楚, 不然下面一排 0 像是真的;
+  // 有更早的、有数据的日子就给一个"查看最近有数据的日期"(几天的范围照旧, 截止到那一天)
+  function emptyNotice(range) {
+    if (range.rows.length) return null;
+    var first = range.dates[0], last = range.dates[range.dates.length - 1], days = PB.status.days || [], found = null;
+    for (var i = days.length - 1; i >= 0; i--) {
+      if (days[i].date < first && days[i].settled > 0) { found = days[i].date; break; }
+    }
+    var what = range.dates.length > 1 ? PB.dates.short(first) + ' ~ ' + PB.dates.short(last) + ' 这 ' + range.dates.length + ' 天' :
+      (last === PB.today() ? '今天(' + PB.dates.short(last) + ')' : PB.dates.short(last) + ' 这一天');
+    var go = null;
+    if (found) {
+      go = h('button', { class: 'btn small primary', type: 'button', title: '换到 ' + found + (range.dates.length > 1 ? ', 照旧看 ' + range.dates.length + ' 天' : '') }, '查看最近有数据的日期(' + PB.dates.short(found) + ')');
+      go.addEventListener('click', function () { PB.setSpan({ end: found }); });
+    }
+    return h('div', { class: 'banner empty-day', role: 'status' }, h('strong', null, what + '还没有数据'),
+      '没有已结算、有成交的轮次, 下面的数都是 0。' + (found ? '' : PB.meta.online && !PB.meta.snapshot ? '可以点右上方的"拉取数据"。' : ''), go);
   }
 
   // ---------- 谁在赚钱: 按交易类型(做市商、散户……)或按成交方式(挂单占比)分组 ----------
@@ -571,6 +611,8 @@
       if (sortAt > 2) tableColumns.splice(2, 0, tableColumns.splice(sortAt, 1)[0]);
     }
 
+    // 重画(查到了昵称、换了排序、翻了页)时表格横着滑到哪儿还在哪儿: 手机上滑到后面几列看着, 不会一下子跳回最左边
+    var before = holder.querySelector('.table-wrap'), left = before ? before.scrollLeft : 0;
     PB.clear(holder);
     if (!rows.length) {
       var clear = range.rows.length && activeFilters().length ? h('button', { class: 'btn', type: 'button' }, '清空筛选条件') : null;
@@ -582,7 +624,7 @@
       return rows;
     }
     holder.appendChild(ui.table({
-      columns: tableColumns, rows: slice, offset: from,
+      columns: tableColumns, rows: slice, offset: from, stickyHead: true,
       sort: { key: state.sort, dir: state.dir },
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc';
@@ -592,6 +634,7 @@
       onRow: function (row) { PB.go('/address/' + row[0]); },
       rowClass: function (row) { return PB.watch.has(row[0]) ? 'is-watch' : ''; }
     }));
+    if (left) holder.querySelector('.table-wrap').scrollLeft = left;
     holder.appendChild(ui.pager(rows.length, state, function (sizeChanged) {
       if (sizeChanged) persist();
       drawTable();
@@ -622,7 +665,17 @@
       preset && (preset.minRounds || preset.minDir || preset.minVolume) ? { preset: '' } : {}));
     if (live()) page.controls.search.focus();
   }
+  // 手机上"筛选"按钮: 写着那一行里有几个条件在生效
+  var filtersOpen = false;
+  function paintFold() {
+    var count = [state.quick !== 'all', state.minRounds, state.minDir, state.minVolume, state.kind !== 'all', state.role !== 'all', state.api !== 'all'].filter(Boolean).length;
+    page.fold.textContent = '筛选' + (count ? ' ' + count : '') + (filtersOpen ? ' ▴' : ' ▾');
+    page.fold.setAttribute('aria-expanded', String(filtersOpen));
+    page.fold.title = filtersOpen ? '收起筛选条件' : '展开筛选条件' + (count ? '(' + count + ' 个在生效)' : '');
+    page.filters.classList.toggle('folded', !filtersOpen);
+  }
   function drawChips() {
+    paintFold();
     var box = PB.clear(page.chips), list = activeFilters();
     box.classList.toggle('hidden', !list.length);
     if (!list.length) return;
@@ -693,7 +746,9 @@
         Object.assign(state, { sort: 'pnl', dir: 'desc', preset: 'profit', minRounds: 0, minVolume: 0 });
       }
       var sum = range.summary();
-      root.appendChild(h('div', { class: 'stack' }, [drawKpis(range, sum)].concat(overviewBox(range, sum))));
+      var empty = emptyNotice(range);
+      if (empty) root.appendChild(empty);
+      root.appendChild(h('div', { class: 'stack' }, overviewBox(range, sum, drawKpis(range, sum))));
 
       var holder = h('div');
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址' });
@@ -752,14 +807,22 @@
         api: ui.select([{ value: 'all', label: 'API 用户不限' }, { value: 'api', label: '只看 API 用户' }, { value: 'human', label: '只看非 API' }],
           state.api, function (value) { change({ api: value }); }, '是不是 API 用户(只认已经查明的)')
       };
+      // 手机上第二行的筛选条件收在"筛选"后面(宽屏上一直摆着, 这个按钮不出现): 打开排行榜第一屏能看到榜单;
+      // 生效中的条件照样在下面一行列着(可以点 × 去掉)
+      var foldButton = h('button', { class: 'btn filters-toggle', type: 'button', 'aria-controls': 'board-filters' });
+      foldButton.addEventListener('click', function () {
+        filtersOpen = !filtersOpen;
+        if (live()) paintFold();
+      });
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
-      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, h('span', { class: 'spacer' }), columnMenu, everyoneButton, exportButton);
-      var filters = h('div', { class: 'toolbar filters', role: 'group', 'aria-label': '筛选条件' },
+      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, foldButton, h('span', { class: 'spacer' }), columnMenu, everyoneButton, exportButton);
+      var filters = h('div', { class: 'toolbar filters', id: 'board-filters', role: 'group', 'aria-label': '筛选条件' },
         controls.quick, controls.rounds, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
       controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
       var chips = h('div', { class: 'filter-chips hidden' });
-      root.appendChild(h('section', { class: 'card flush board-list', style: { 'margin-top': '14px' } }, toolbar, filters, chips, holder));
-      page = { range: range, all: all, holder: holder, chips: chips, controls: controls };
+      // "跳到榜单"跳到这里(焦点也放过来, 键盘接着 Tab 就是榜单的工具栏)
+      root.appendChild(h('section', { class: 'card flush board-list', id: 'board-list', tabindex: '-1', 'aria-label': '榜单', style: { 'margin-top': '14px' } }, toolbar, filters, chips, holder));
+      page = { range: range, all: all, holder: holder, chips: chips, controls: controls, filters: filters, fold: foldButton };
       drawTable();
       drawChips();
       writeParams();

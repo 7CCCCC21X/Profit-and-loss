@@ -712,7 +712,7 @@
     PB.data.wantNames(names);
     PB.clear(holder);
     holder.appendChild(ui.table({
-      columns: columns, rows: slice, sort: { key: state.sort, dir: state.dir },
+      columns: columns, rows: slice, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;
@@ -981,7 +981,7 @@
         { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
         { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (item) { return ui.address(item.address); } }
       ].concat(columns),
-      rows: slice, offset: from, sort: { key: state.sort, dir: state.dir },
+      rows: slice, offset: from, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;

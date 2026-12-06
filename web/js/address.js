@@ -990,7 +990,7 @@
     PB.clear(holder);
     if (!rows.length) { holder.appendChild(ui.empty('没有符合条件的轮次')); return rows; }
     holder.appendChild(ui.table({
-      columns: columns, rows: rows.slice(from, from + state.size), sort: { key: state.sort, dir: state.dir },
+      columns: columns, rows: rows.slice(from, from + state.size), sort: { key: state.sort, dir: state.dir }, stickyHead: true,
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;

@@ -472,7 +472,7 @@
         var pages = Math.max(1, Math.ceil(shown.length / state.pager.size));
         if (state.pager.page > pages) state.pager.page = pages;
         PB.clear(holder).appendChild(shown.length ? ui.table({
-          columns: cols, rows: pageRows(), sort: { key: state.sort, dir: state.dir },
+          columns: cols, rows: pageRows(), sort: { key: state.sort, dir: state.dir }, stickyHead: true,
           onSort: function (key) {
             if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
             state.pager.page = 1;

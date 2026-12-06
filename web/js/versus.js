@@ -168,12 +168,13 @@
 
   // ---------- 输入地址 ----------
   function lookupCard(range, address) {
-    var input = h('input', { class: 'input', type: 'text', placeholder: '粘贴一个 0x 开头的地址', value: address || '', 'aria-label': '要查对手方的地址', autocomplete: 'off', spellcheck: 'false' });
+    // 也认备注名和昵称(下拉里有候选), 不用每次去复制 42 位的地址
+    var picker = ui.addressInput({ placeholder: '地址, 或者备注名、昵称', value: address || '', 'aria-label': '要查对手方的地址(也认备注名、昵称)' }), input = picker.input;
     var button = h('button', { class: 'btn primary', type: 'button' }, '查看对手方');
     function submit() {
-      var text = input.value.trim();
-      if (!PB.isAddress(text)) { PB.toast('这不是一个完整的地址(0x 加 40 位十六进制)', 'bad'); input.focus(); return; }
-      PB.go('/versus/' + text);
+      var got = picker.resolve();
+      if (got.error) { PB.toast(got.error, 'bad'); input.focus(); return; }
+      PB.go('/versus/' + got.address);
     }
     button.addEventListener('click', submit);
     input.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); });
@@ -202,7 +203,7 @@
     }
     paintPicks();
     var card = h('section', { class: 'card' },
-      h('div', { class: 'lookup' }, input, button,
+      h('div', { class: 'lookup' }, input, picker.list, button,
         h('span', { class: 'note' }, '查的是上面所选日期里已经结算的轮次; 数字都是站在这个地址的角度说的')),
       shortcuts);
     card.refresh = function () { ui.keepFocus(shortcuts, paintPicks); };
@@ -421,7 +422,7 @@
           return button;
         }
       }]),
-      rows: slice, offset: from,
+      rows: slice, offset: from, stickyHead: true,
       sort: { key: state.sort, dir: state.dir },
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc';

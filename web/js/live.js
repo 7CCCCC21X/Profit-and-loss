@@ -245,7 +245,8 @@
   function openPeers(address, which) {
     // sort: 表格按哪一列排(默认份额从多到少), 每 3 秒更新时照旧
     var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false, sort: { key: 'shares', dir: 'desc' } };
-    var input = h('input', { class: 'input mono', type: 'text', value: view.address, placeholder: '粘贴一个地址(0x 开头)', 'aria-label': '看哪个地址的对手方', spellcheck: 'false', autocomplete: 'off' });
+    // 也认备注名和昵称(下拉里有候选)
+    var picker = ui.addressInput({ value: view.address, placeholder: '地址, 或者备注名、昵称', 'aria-label': '看哪个地址的对手方(也认备注名、昵称)' }), input = picker.input;
     var find = h('button', { class: 'btn', type: 'button' }, '查');
     var tabs = h('div'), head = h('div', { class: 'addr-row live-peers-head' }), holder = h('div', { class: 'round-peers', role: 'status' });
     var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把全部对手的地址复制下来(和表格现在的顺序一样), 一行一个' }, '复制对手地址');
@@ -258,9 +259,10 @@
       if (peers.length) PB.copy(peers.join('\n'), '已复制 ' + fmt.int(peers.length) + ' 个对手的地址, 一行一个');
     });
     function choose() {
-      var text = input.value.trim();
-      if (!PB.isAddress(text)) { PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '地址应当是 0x 开头、后面 40 位十六进制字符。')); input.focus(); return; }
-      view.address = text;
+      var got = picker.resolve();
+      if (got.error) { PB.clear(holder).appendChild(h('p', { class: 'note loss' }, got.error)); input.focus(); return; }
+      input.value = got.address;
+      view.address = got.address;
       view.start = null;
       view.followed = false;
       open.disabled = false;
@@ -279,7 +281,7 @@
     }
     drawTabs();
     ui.modal('对手方(实时)', h('div', null,
-      h('div', { class: 'addr-row peer-find' }, input, find, tabs),
+      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs),
       head, holder), [copy, open, close], true);
     // fresh: 换了地址或者换了哪一轮, 马上重问(之前问着的回答不要了)
     function ask(fresh) {

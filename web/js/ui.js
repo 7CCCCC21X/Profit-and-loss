@@ -107,6 +107,37 @@
     });
   });
 
+  // 填地址的输入框: 也认备注名和昵称。打字时下拉里给候选(观察列表、备注名、看板认得的昵称), 选一个就填进完整地址;
+  // 回车时框里写的是名字也能对上(名字一样的只有一个, 或者只有一个名字里带着这几个字)。返回 { input, list, resolve() }:
+  // list(datalist)要和 input 一起放进页面; resolve() 给 { address } 或 { error: 给人看的一句 }
+  var choiceSeq = 0;
+  ui.addressInput = function (attrs) {
+    var id = 'address-choices-' + (++choiceSeq);
+    var list = h('datalist', { id: id });
+    var input = h('input', Object.assign({ class: 'input', type: 'text', autocomplete: 'off', spellcheck: 'false', list: id }, attrs || {}));
+    function fill() {
+      var lower = input.value.trim().toLowerCase(), found = [], seen = {};
+      function add(address, name) {
+        var key = address.toLowerCase();
+        if (seen[key] || found.length >= 20) return;
+        seen[key] = true;
+        found.push({ address: key, name: name || '' });
+      }
+      if (lower && !PB.isAddress(lower)) {
+        PB.watch.items.forEach(function (item) {
+          var name = PB.nameOf(item.address);
+          if ((name && name.toLowerCase().indexOf(lower) >= 0) || item.address.toLowerCase().indexOf(lower) >= 0) add(item.address, name);
+        });
+        PB.remarks.each(function (name, key) { if (name.toLowerCase().indexOf(lower) >= 0) add(key, name); });
+        if (lower.length >= 2) PB.names.forEach(function (name, key) { if (name && name.toLowerCase().indexOf(lower) >= 0) add(key, PB.nameOf(key) || name); });
+      }
+      PB.clear(list);
+      found.forEach(function (item) { list.appendChild(h('option', { value: item.address, label: (item.name ? item.name + ' · ' : '') + fmt.short(item.address) })); });
+    }
+    input.addEventListener('input', PB.debounce(fill, 120));
+    return { input: input, list: list, resolve: function () { return PB.data.findAddress(input.value); } };
+  };
+
   // 去 predict.fun 上看这个地址的个人主页: 新标签页打开, 不告诉那边是从哪个网页点过去的
   ui.profileLink = function (address, attrs) {
     return h('a', Object.assign({ href: PB.profileUrl(address), target: '_blank', rel: 'noopener noreferrer',
@@ -142,7 +173,7 @@
   };
 
   // ---------- 地址卡片 ----------
-  // 鼠标在地址上停一会儿, 旁边弹出一张小卡片: 完整地址、Predict 上的主页、起备注名、复制地址。
+  // 鼠标在地址上停一会儿, 旁边弹出一张小卡片: 完整地址、Predict 上的主页、查看对手方、起备注名、复制地址。
   // 只给鼠标用: 触屏一点就进了地址页, 键盘一格一格 Tab 过去也不会弹; 同样几样在地址页上方都有按钮。
   // 卡片挂在 body 上(表格外面套着可以横着滚动的框, 挂在格子里会被裁掉), 滚动、点别处、按 Esc、换页都会收起来。
   var card = null;          // 开着的卡片: { node, anchor }
@@ -162,9 +193,12 @@
     if (!anchor.isConnected || document.querySelector('.modal-back')) return;
     var name = PB.remarkOf(address), nick = PB.names.get(address.toLowerCase()) || '';
     var link = ui.profileLink(address, { class: 'act' });
+    // 离线快照里没有对手方页
+    var peers = PB.meta && PB.meta.snapshot ? null : PB.link('/versus/' + address, { class: 'act', title: '看它的成交都是和谁做的' }, '查看对手方');
     var rename = h('button', { class: 'act', type: 'button' }, name ? '改备注名…' : '起备注名…');
     var copy = h('button', { class: 'act', type: 'button' }, '复制地址');
     link.addEventListener('click', hideCard);
+    if (peers) peers.addEventListener('click', hideCard);
     rename.addEventListener('click', function () { hideCard(); ui.renameDialog(address); });
     copy.addEventListener('click', function () { hideCard(); PB.copy(address); });
     var node = h('div', { class: 'addr-card' },
@@ -172,7 +206,7 @@
         name || nick ? h('b', null, name || nick) : null,
         name && nick && nick !== name ? h('div', { class: 'also' }, '平台昵称: ' + nick) : null,
         h('div', { class: 'full' }, address)),
-      link, rename, copy);
+      link, peers, rename, copy);
     node.addEventListener('pointerenter', function () { clearTimeout(cardTimer); });
     node.addEventListener('pointerleave', hideCardSoon);
     document.body.appendChild(node);
@@ -478,8 +512,80 @@
     });
     var table = h('table', { class: 'tbl' }, h('thead', null, head), body);
     if (config.foot) table.appendChild(h('tfoot', null, config.foot));
-    return h('div', { class: 'table-wrap' }, table);
+    if (!config.stickyHead) return h('div', { class: 'table-wrap' }, table);
+    // 长表格: 往下翻时表头停在顶栏下面(见下面的"表头吸顶")。调用方挂到页面上以后摆一次: 换了排序、翻了页, 新表一出来表头就在
+    setTimeout(scheduleHeads, 0);
+    return h('div', { class: 'table-wrap sticky-head' }, table);
   };
+
+  // ---------- 长表格的表头吸顶 ----------
+  // 往下翻长表格(排行榜、观察列表、逐轮明细……)时表头停在顶栏下面。表格外面套着能横着滑的框(手机上列多),
+  // CSS 的 position: sticky 只认这个框, 跟着页面滚不起来; 所以另放一份表头: 原来的表头滚到顶栏后面时把它摆在顶栏下面,
+  // 列宽照原来的量, 横着滑表格时跟着挪, 表格快翻完时跟着往上走; 点上面的表头排序就是点原来的那个。
+  // 这一份对读屏软件和 Tab 键是藏起来的(原来的表头一直都在)。它挂在表格的框里: 表格重画、换页时跟着一起没了
+  var headFrame = 0;
+  function scheduleHeads() {
+    if (headFrame) return;
+    headFrame = window.requestAnimationFrame ? window.requestAnimationFrame(placeHeads) : setTimeout(placeHeads, 16);
+  }
+  function placeHeads() {
+    headFrame = 0;
+    var bar = document.querySelector('.topbar'), top = bar ? Math.max(0, bar.getBoundingClientRect().bottom) : 0;
+    var wraps = document.querySelectorAll('.table-wrap.sticky-head'), plans = [];
+    // 先量完再改, 不来回逼浏览器重新排版
+    for (var i = 0; i < wraps.length; i++) plans.push(measureHead(wraps[i], top));
+    plans.forEach(function (plan) { if (plan) applyHead(plan); });
+  }
+  function measureHead(wrap, top) {
+    var table = wrap.firstElementChild, head = table && table.tHead, float = wrap.lastElementChild;
+    if (!head || !head.rows.length) return null;
+    if (!float.classList.contains('float-head')) float = null;
+    var box = table.getBoundingClientRect(), headBox = head.getBoundingClientRect();
+    // 原来的表头已经滚到顶栏后面、表格还没翻完才要; 表格快翻完时跟着表格的底边往上走(像 CSS 的 sticky)
+    var show = box.height > 0 && headBox.top < top && box.bottom > top + 4;
+    if (!show) return float ? { float: float, show: false } : null;
+    var cells = head.rows[0].cells, widths = [];
+    for (var n = 0; n < cells.length; n++) widths.push(cells[n].getBoundingClientRect().width);
+    return {
+      wrap: wrap, head: head, float: float, show: true, widths: widths, tableWidth: box.width,
+      top: Math.min(top, box.bottom - headBox.height), left: wrap.getBoundingClientRect().left, width: wrap.clientWidth
+    };
+  }
+  function applyHead(plan) {
+    var float = plan.float;
+    if (!plan.show) { float.classList.add('hidden'); return; }
+    if (!float) {
+      var head = plan.head;
+      float = h('div', { class: 'float-head', 'aria-hidden': 'true' }, h('table', { class: 'tbl' }, head.cloneNode(true)));
+      Array.prototype.forEach.call(float.querySelectorAll('button'), function (button) { button.tabIndex = -1; });
+      float.addEventListener('click', function (event) {
+        var th = event.target.closest('th');
+        if (!th) return;
+        var real = head.rows[0].cells[Array.prototype.indexOf.call(th.parentNode.children, th)];
+        var button = real && real.querySelector('button');
+        if (button) button.click();
+      });
+      plan.wrap.appendChild(float);
+    }
+    float.classList.remove('hidden');
+    float.style.setProperty('top', Math.round(plan.top) + 'px');
+    float.style.setProperty('left', Math.round(plan.left) + 'px');
+    float.style.setProperty('width', plan.width + 'px');
+    var copy = float.firstElementChild, clones = copy.tHead.rows[0].cells;
+    copy.style.setProperty('width', plan.tableWidth + 'px');
+    for (var n = 0; n < clones.length && n < plan.widths.length; n++) {
+      var width = plan.widths[n] + 'px';
+      if (clones[n].style.getPropertyValue('width') === width) continue;
+      clones[n].style.setProperty('width', width);
+      clones[n].style.setProperty('min-width', width);
+      clones[n].style.setProperty('max-width', width);
+    }
+    float.scrollLeft = plan.wrap.scrollLeft;
+  }
+  // 页面滚动和表格横着滑都要跟着(滚动事件不冒泡, 在捕获阶段一起听)
+  document.addEventListener('scroll', scheduleHeads, { capture: true, passive: true });
+  window.addEventListener('resize', scheduleHeads);
+  ui.placeHeads = scheduleHeads;
 
   // state: { page, size }; total 行数
   ui.pager = function (total, state, onChange, extra) {

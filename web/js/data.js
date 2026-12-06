@@ -277,6 +277,31 @@
   };
   // 读到以前: 昵称、API 用户标记不另外去问(免得把已经知道的又问一遍); 观察列表不让改(见 PB.watch.pending)
   var namesLoaded = true, flagsLoaded = true, namesLater = [];
+  // 启动时的昵称还在读(顶栏搜索这时候搜不到昵称, 说"正在读"而不是"没找到")
+  data.namesLoading = function () { return !namesLoaded; };
+  // 按备注名、昵称找地址(填地址的输入框用, 回车时框里写的可能是名字): 完整地址直接用; 名字一模一样(不分大小写)的
+  // 只有一个就是它; 没有一模一样的, 就看名字里带着这几个字的是不是只有一个。返回 { address } 或 { error: 给人看的一句 }
+  data.findAddress = function (text) {
+    text = String(text || '').trim();
+    if (PB.isAddress(text)) return { address: text };
+    if (!text) return { error: '先填一个地址, 或者备注名、昵称' };
+    var lower = text.toLowerCase(), exact = [], partial = [];
+    function consider(name, key) {
+      if (!name) return;
+      var low = String(name).toLowerCase();
+      if (low === lower) { if (exact.indexOf(key) < 0) exact.push(key); } else if (low.indexOf(lower) >= 0 && partial.indexOf(key) < 0) partial.push(key);
+    }
+    PB.remarks.each(consider);
+    PB.names.forEach(function (name, key) { consider(name, key); });
+    // 一个地址既有备注名又有昵称、两个都对上: 只算一次
+    partial = partial.filter(function (key) { return exact.indexOf(key) < 0; });
+    var hits = exact.length ? exact : partial;
+    if (hits.length === 1) return { address: hits[0] };
+    if (hits.length) return { error: '有 ' + hits.length + ' 个地址的名字里有"' + text + '", 从下拉里选一个' };
+    // 看着是想填地址、只是位数不对(少粘了几位、多了一位): 说地址的格式, 别说"没找到叫 0x12 的"
+    if (/^0x[0-9a-f]*$/i.test(text)) return { error: '地址应当是 0x 开头、后面 40 位十六进制字符(这里是 ' + (text.length - 2) + ' 位); 也可以填备注名、昵称' };
+    return { error: '没找到叫"' + text + '"的地址; 也可以粘贴完整的 0x 地址' };
+  };
   // 页面画出来以后在后台读的几样, 读到了各自发事件, 页面跟着补上。返回全部读完(不管成没成)的 Promise
   data.loadRest = function () {
     namesLoaded = flagsLoaded = false;

@@ -223,6 +223,8 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .cols-2 { display: grid; gap: 14px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .cols-3 { display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .cols-main { display: grid; gap: 14px; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+/* 排行榜的市场概况: "谁在赚钱"五列要放得下(1280 宽的笔记本上按 2:1 分只剩 375px), 右边至少 430px */
+@media (min-width: 1101px) { .cols-main.overview-cols { grid-template-columns: minmax(0, 1.35fr) minmax(430px, 1fr); } }
 
 /* ---------- 控件 ---------- */
 .btn {
@@ -310,6 +312,8 @@ button.tag.ask:hover { text-decoration: underline; }
 .toolbar-search { width: 230px; }
 .toolbar .bits { display: contents; }          /* 一组会整组重画的东西: 里面的照样是工具栏上的一项项 */
 .toolbar.filters { padding-top: 0; }
+/* 手机上筛选条件收在"筛选"后面(board.js); 宽屏上一直摆着, 没有这个按钮 */
+.filters-toggle { display: none; }
 /* 生效中的筛选条件: 一个个小标签, 点 × 去掉 */
 .filter-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 0 16px 12px; font-size: 13px; color: var(--text-2); }
 .filter-chips .filter-count b { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -340,6 +344,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .tbl tbody tr.clickable { cursor: pointer; }
 .tbl tbody tr.is-watch td:first-child { box-shadow: inset 2px 0 0 var(--series-4); }
 .tbl .sticky { position: sticky; left: 0; background: var(--surface); z-index: 1; }
+/* 长表格往下翻时停在顶栏下面的那一份表头(位置、列宽由 ui.js 摆; 在顶栏下面一层, 跟着表格往上走时藏到顶栏后面) */
+.float-head { position: fixed; z-index: 20; overflow: hidden; background: var(--surface); box-shadow: 0 1px 0 var(--border), 0 6px 10px -8px rgba(0, 0, 0, 0.35); }
+.float-head table.tbl { table-layout: fixed; }
+.float-head .tbl thead th { border-bottom: 0; }
 .tbl tbody tr:hover .sticky { background: var(--surface-2); }
 .tbl .rank { color: var(--text-2); width: 1%; }
 .tbl tfoot td { font-weight: 600; background: var(--surface-2); }
@@ -876,6 +884,10 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .meter { grid-template-columns: minmax(60px, 90px) minmax(40px, 1fr) auto; }
   /* 输入框的字小于 16px 时, iPhone 一点进去就把整页放大(登录页也是这样处理的) */
   .input, textarea.input, select.input, .inline-edit { font-size: 16px; }
+  .filters-toggle { display: inline-flex; }
+  .toolbar.filters.folded { display: none; }
+  /* 排行榜"市场概况"那一行: 标题和展开按钮在一行, 说明另起一行(不然按钮掉到第二行, 多占一行) */
+  .board-head .sub { order: 3; flex-basis: 100%; }
 }
 @media (max-width: 560px) {
   /* 手机竖着拿: 换主题在"设置"里, 顶栏上不放这个按钮, 搜索框宽一点 */

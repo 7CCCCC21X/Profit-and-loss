@@ -158,7 +158,7 @@
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
     var narrow = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);      // 手机上框窄, 提示写短些
     // 组合框(读屏软件按标准的"输入框 + 候选列表"念): 候选列表开着时 aria-expanded, 方向键选到的那一个用 aria-activedescendant 指着
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址 / 备注名' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址',
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址/备注' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址',
       title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
@@ -404,25 +404,38 @@
       PB.watch.items.forEach(function (item) {
         if (item.address.toLowerCase().indexOf(lower) >= 0 || PB.remarkOf(item.address).toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
       });
-      var range = PB.currentRange;
+      // 这一页看着的那几天(策略、实时监控这些不看日期的页面上没有: 别拿上一个页面留下的)
+      var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;
       // 起了备注名的(不一定在观察列表里): 按名字找; 榜上有的用榜上的写法
       PB.remarks.each(function (name, key) {
         if (picks.length < 8 && name.toLowerCase().indexOf(lower) >= 0) push(range && range.index.has(key) ? range.index.get(key)[0] : key, '备注名');
       });
+      var hex = /^0x[0-9a-f]{3,}$/.test(lower) || /^[0-9a-f]{4,}$/.test(lower);
       if (range && picks.length < 8) {
         if (lower.length >= 2) {
           PB.names.forEach(function (name, key) {
             if (picks.length < 8 && name && name.toLowerCase().indexOf(lower) >= 0 && range.index.has(key)) push(range.index.get(key)[0], '昵称');
           });
         }
-        if (/^0x[0-9a-f]{3,}$/.test(lower) || /^[0-9a-f]{4,}$/.test(lower)) {
+        if (hex) {
           for (var i = 0; i < range.rows.length && picks.length < 8; i++) {
             if (range.rows[i][0].toLowerCase().indexOf(lower) >= 0) push(range.rows[i][0], '第 ' + (i + 1) + ' 名');
           }
         }
       }
+      // 这一页的日期里没有的(看别的日子时出现过、或者在策略、实时监控这些不看日期的页面上): 从看板认得的全部昵称和地址里接着找,
+      // 在哪个页面上搜都一样找得到(以前只认这一页榜单上的, 别的页面上直接"没找到")
+      if (picks.length < 8 && (lower.length >= 2 || hex)) {
+        var outside = range ? '昵称 · 不在这一页的日期里' : '昵称';
+        PB.names.forEach(function (name, key) {
+          if (picks.length >= 8 || (range && range.index.has(key))) return;
+          if ((lower.length >= 2 && name && name.toLowerCase().indexOf(lower) >= 0) || (hex && key.indexOf(lower) >= 0)) push(key, name ? outside : (range ? '不在这一页的日期里' : '地址'));
+        });
+      }
       list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': '找到的地址' });
-      if (!picks.length) list.appendChild(h('div', { class: 'empty', role: 'status' }, '没找到。可以直接粘贴完整的 0x 地址。'));
+      if (!picks.length) {
+        list.appendChild(h('div', { class: 'empty', role: 'status' }, PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(完整的 0x 地址可以直接粘贴)' : '没找到。可以直接粘贴完整的 0x 地址。'));
+      }
       active = 0;
       picks.forEach(function (item, index) {
         // 选中用 click(鼠标、触屏、读屏软件的"点一下"、按钮上的空格都会触发); mousedown 只是不让输入框先失去焦点、把列表收起来
@@ -433,6 +446,12 @@
         list.appendChild(row);
       });
       nodes.searchBox.appendChild(list);
+      // 候选框不超出屏幕左右(手机上搜索框在中间, 照右边对齐会越过屏幕左边): 宽度和位置按屏幕夹一下
+      var box = nodes.searchBox.getBoundingClientRect(), width = Math.min(360, window.innerWidth - 16);
+      var left = Math.max(8, Math.min(box.right - width, window.innerWidth - 8 - width));
+      list.style.setProperty('width', width + 'px');
+      list.style.setProperty('right', 'auto');
+      list.style.setProperty('left', Math.round(left - box.left) + 'px');
       nodes.search.setAttribute('aria-expanded', 'true');
       nodes.search.setAttribute('aria-controls', LIST_ID);
       mark();

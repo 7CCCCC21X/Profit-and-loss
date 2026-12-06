@@ -407,7 +407,7 @@ fn page_glue_for_sorting_who_earns_is_in_place() {
     let board = embedded("js/board.js");
     for line in [
         "  var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')",
-        "  function persist() { PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewOpen, trend: trendMetric, whoSort: whoSort }); }",
+        "    PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });",
         "        { key: 'count', title: '地址数', sort: true, cell: function (g) { return fmt.int(g.count); } },",
         "        { key: 'pnl', title: '合计盈亏', sort: true, cell: function (g) { return ui.pnl(g.pnl); } },",
         "        columns.unshift({ key: 'order', title: '类型', sort: true, tip: '点一下回到本来的顺序, 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) {",
