@@ -154,7 +154,7 @@ fn page_glue_for_hourly_pnl_is_in_place() {
         &[
             "    var view = calc.addressHours(rounds, range.dates, calc.doneHours(range.days, PB.meta.interval));",
             "      var hourly = drawHourly(range, rounds, pickHour, pickCell);",
-            "      box.appendChild(hourly.card);",
+            "      box.appendChild(targets.hourly = hourly.card);",
             "      if (!inHour(item)) return false;",
             "    return calc.hourOf(item.start, item.offset) === state.hour;",
             "      if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, page: 1 });",

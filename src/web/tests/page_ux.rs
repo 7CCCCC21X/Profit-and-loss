@@ -173,3 +173,119 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
         assert!(css.contains(line), "app.css 里没有这一句: {line}");
     }
 }
+
+/// 第三批: 策略页的结论照看到的数说。"多早能看出结果"里中间高两头低的说"中段最高, 末段比首段高 10 个百分点"(以前只比首尾,
+/// 50% → 90% → 60% 说成越来越高); 连着 3 轮以后 19 次全反转的照实写"样本内 19/19 次反转", 注明样本少(以前一处写反转赚 +96%,
+/// 另一处写押反转没有优势); 这段时间应有几轮(今天只算已经结束的, 没拉全的日子按一整天); 轮次复盘"标出连续"太碎时收起来。
+#[test]
+fn strategy_summary_says_what_it_saw() {
+    let body = r#"
+        const slot = (n, wins, price) => ({ n, wins, price: price * n });
+        const names = ['盘前', '开盘 1:00 时', '开盘 3:00 时', '开盘 4:30 时'];
+        const words = (points) => PB.calc.leadWords(PB.calc.leadTrend(points), names);
+        const cell = (k, n, same) => ({ k, n, same, up: { n: 0, same: 0 }, down: { n: 0, same: 0 } });
+        const streaks = (three, four) => [cell(1, 200, 100), cell(2, 90, 45), three, four || cell(4, 3, 3), cell(5, 1, 1)];
+        const runs = (up, down, list) => ({ longest: { up, down }, list });
+        const run = (win, length) => ({ win, length });
+        const choppy = Array.from({ length: 30 }, (_, n) => run(n % 2, 2));
+        output({
+          words: [
+            words([slot(40, 20, 0.60), slot(40, 36, 0.80), slot(40, 24, 0.65)]),
+            words([slot(20, 15, 0.60), slot(20, 8, 0.68)]),
+            words([slot(40, 24, 0.60), slot(40, 20, 0.60), slot(40, 28, 0.60)]),
+            words([slot(100, 50, 0.6), slot(100, 70, 0.6), slot(100, 62, 0.6), slot(100, 80, 0.6)])
+          ],
+          streaks: [
+            PB.calc.streakNote(streaks(cell(3, 19, 0))),
+            PB.calc.streakNote(streaks(cell(3, 60, 15))),
+            PB.calc.streakNote(streaks(cell(3, 40, 21), cell(4, 12, 12))),
+            PB.calc.streakNote(streaks(cell(3, 40, 21))),
+            PB.calc.streakNote([cell(1, 0, 0), cell(2, 0, 0), cell(3, 0, 0)])
+          ],
+          quiet: [
+            PB.calc.quietRuns(runs(2, 2, choppy), 'longest', choppy),
+            PB.calc.quietRuns(runs(7, 5, []), 'longest', [run(0, 7), run(1, 5)]),
+            PB.calc.quietRuns(runs(5, 3, []), 'longest', Array.from({ length: 9 }, () => run(0, 5))),
+            PB.calc.quietRuns(runs(7, 5, []), '4', Array.from({ length: 9 }, () => run(0, 4))),
+            PB.calc.quietRuns(runs(1, 1, []), 'longest', [])
+          ],
+          expected: PB.calc.expectedRounds([
+            { date: '2026-12-03', slots: 288, settled: 24, complete: false },
+            { date: '2026-12-04', slots: 288, settled: 288, complete: true },
+            { date: '2026-12-05', pending: true },
+            { date: '2026-12-06', slots: 288, settled: 100, complete: false }
+          ], (date) => ({ '2026-12-03': { ended: 288 }, '2026-12-06': { ended: 101 } })[date] || null)
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(
+        found["words"],
+        json!([
+            {"rate": "中段最高(开盘 1:00 时), 末段比首段高 10 个百分点", "price": "中段最贵(开盘 1:00 时), 末段比首段贵 0.05"},
+            {"rate": "反而越来越低(低了 35 个百分点)", "price": "越来越贵(贵了 0.08)"},
+            {"rate": "中段最低(开盘 1:00 时), 末段比首段高 10 个百分点", "price": "差不多"},
+            {"rate": "有起有落, 末段比首段高 30 个百分点", "price": "差不多"}
+        ])
+    );
+    assert_eq!(
+        found["streaks"],
+        json!([
+            "连着 3 轮同一边以后, 下一轮接着是这一边的 0%(19 次)。样本内一边倒的: 连着 3 轮以后 19/19 次反转 —— 次数不到 30, 样本较少, 不能当规律。",
+            "连着 3 轮同一边以后, 下一轮接着是这一边的 25%(60 次)。连着 3 轮以后反过来的明显多(接着的 25%, 60 次)。",
+            "连着 3 轮同一边以后, 下一轮接着是这一边的 53%(40 次)。样本内一边倒的: 连着 4 轮以后 12/12 次接着 —— 次数不到 30, 样本较少, 不能当规律。",
+            "连着 3 轮同一边以后, 下一轮接着是这一边的 53%(40 次)。看不出连了几轮以后更容易反转或者接着。",
+            null
+        ]),
+        "一边倒但次数少的照实写, 不说\"没有优势\"; 次数够的才说明显多"
+    );
+    assert_eq!(found["quiet"], json!([true, false, true, false, false]), "最长只连 2 轮、或者一样长的最长段超过 8 段: 收起来; 自己选的 ≥4 照常标");
+    assert_eq!(found["expected"], json!(288 + 288 + 101), "没拉全的过去那天按一整天(只拿到 24 轮), 还在算的那天不算, 今天只算已经结束的");
+}
+
+/// 第三批的写法。界面另用无头浏览器实际走过(造的数据): 策略页的覆盖、中段最高、样本内几次里几次、"次数少"、顶上的直达、
+/// 定价校准换看哪一项不跳、对比表点整行; 轮次复盘段太碎时收起; 地址页判断依据收起、定位条。
+#[test]
+fn page_glue_for_the_third_ux_batch_is_in_place() {
+    let expect = |file: &str, lines: &[&str]| {
+        let text = embedded(file);
+        for line in lines {
+            assert!(text.contains(line), "{file} 里没有这一句: {line}");
+        }
+        assert!(!text.contains("innerHTML"), "{file} 不用 innerHTML");
+    };
+    expect(
+        "js/strategy.js",
+        &[
+            "    var thinCover = info.expected > 0 && total < info.expected * 0.9;",
+            "        errors: days.filter(function (day) { return day.error; }).length, expected: calc.expectedRounds(days, PB.dayInfo) };",
+            "    var streakNote = calc.streakNote(stats.streaks);",
+            "    ], state.mode, function (mode) { state.mode = mode; PB.clear(tableBox).appendChild(heatTable(analysis)); }, '显示什么');",
+            "      onRow: function (row) { if (row !== picked) hooks.detail(data.results.indexOf(row)); }",
+            "      head.appendChild(ui.jumpBar('跳到', [",
+        ],
+    );
+    expect(
+        "js/rounds.js",
+        &[
+            "        if (first && !quiet) first.appendChild(h('span', { class: 'run-len', 'aria-hidden': 'true' }, String(run.length)));",
+            "        return { from: slotOf(run.from), to: slotOf(run.to), cls: run.win === 0 ? 'up' : 'down', label: quiet ? null : (run.win === 0 ? '涨 ' : '跌 ') + run.length, faint: quiet };",
+            "    if (calc.quietRuns(runs, mode, chosen)) {",
+        ],
+    );
+    expect("js/charts.js", &["        var cls = 'candle ' + item.cls + (bands.length && !faint && !inBand.has(index) ? ' dim' : '');"]);
+    expect(
+        "js/address.js",
+        &[
+            "    var checks = h('details', { class: 'help style-details' }, h('summary', null, '查看全部 ' + rows.length + ' 项判断依据'),",
+            "    checks.open = styleOpen;",
+            "        PB.clear(jumps).appendChild(ui.jumpBar('跳到这一页的', [",
+        ],
+    );
+    expect("js/ui.js", &["  ui.jumpTo = function (node) {", "  ui.jumpBar = function (label, items, attrs) {"]);
+    let css = embedded("app.css");
+    for line in [".chart .run-band.faint { fill-opacity: 0.07; }", ".jump-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }"] {
+        assert!(css.contains(line), "app.css 里没有这一句: {line}");
+    }
+}

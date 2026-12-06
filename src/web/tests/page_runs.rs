@@ -79,15 +79,17 @@ fn runs_to_mark_on_the_map() {
     assert_eq!(found["upOnly"], json!([[0, 3, 5, 3]]), "连跌只有 1 轮: 只标连涨");
 }
 
-/// 地图那几行直接改页面元素, 在这里核对写法: 标出的格子加 on、段首写上几轮、地图加 focus; 选择记住; 每小时一行右边是涨跌数。
+/// 地图那几行直接改页面元素, 在这里核对写法: 标出的格子加 on、段首写上几轮、地图加 focus(段太碎时不写几轮、不加 focus, 加 quiet);
+/// 选择记住; 每小时一行右边是涨跌数。
 #[test]
 fn page_glue_for_runs_is_in_place() {
     let rounds = embedded("js/rounds.js");
     for line in [
-        "var chosen = calc.markedRuns(runs, mode), on = new Set();",
-        "map.classList.toggle('focus', chosen.length > 0);",
+        "var chosen = calc.markedRuns(runs, mode), on = new Set(), quiet = calc.quietRuns(runs, mode, chosen);",
+        "map.classList.toggle('focus', chosen.length > 0 && !quiet);",
+        "map.classList.toggle('quiet', quiet);",
         "cells.forEach(function (cell, start) { cell.classList.toggle('on', on.has(start)); });",
-        "if (first) first.appendChild(h('span', { class: 'run-len', 'aria-hidden': 'true' }, String(run.length)));",
+        "if (first && !quiet) first.appendChild(h('span', { class: 'run-len', 'aria-hidden': 'true' }, String(run.length)));",
         "PB.store.set('round-runs', value);",
         "var stats = dayStats(day), runs = calc.runs(day);",
     ] {

@@ -162,7 +162,7 @@ fn page_glue_for_activity_is_in_place() {
         "js/address.js",
         &[
             "      var activity = drawActivity(address, range, rounds, pickSlot);",
-            "      box.appendChild(activity.card);",
+            "      box.appendChild(targets.activity = activity.card);",
             "    var view = calc.activity(address.toLowerCase(), range.days, rounds);",
             "    if (state.hourDay != null && calc.weekdayIndex(item.date) !== state.hourDay) return false;",
             "        if (!tile.isConnected) return;     // 已经换到别的页面了",

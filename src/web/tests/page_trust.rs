@@ -275,7 +275,7 @@ fn page_glue_for_trust_is_in_place() {
     for line in [
         "        gap: 1, gapText: '这几秒没录到能用的订单簿',      // 每秒一个点: 隔了不止一秒就是中间没录到(或那一边没有挂单), 不连线",
         "        stack.appendChild(lazyBlock(data, 'calibration', '市场定价准不准 · 盘口有多厚', function () {",
-        "        stack.appendChild(lazyBlock(data, 'recorded', '已录的轮次', function () {",
+        "        stack.appendChild(recorded = lazyBlock(data, 'recorded', '已录的轮次', function () {",
         "        return fetch().then(function (reply) { data.blocks[key] = reply; return build(reply); });",
     ] {
         assert!(strategy.lines().any(|candidate| candidate == line), "strategy.js 里少了: {line}");

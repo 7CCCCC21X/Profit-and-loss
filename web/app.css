@@ -217,6 +217,9 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .page-head h1 { font-size: 18px; font-weight: 650; }
 .page-head .sub { color: var(--text-2); font-size: 13px; }
 .page-head > .addr-row { flex-wrap: wrap; max-width: 100%; }      /* 页头右边的一排按钮、输入框: 放不下就换行, 不超出屏幕 */
+/* 页内跳转的一排按钮(策略页顶上的"看规律 · 做回测 · 找回放", 地址页的定位条) */
+.jump-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.jump-bar .lead { color: var(--text-2); font-size: 12px; margin-right: 2px; }
 .stack { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }      /* minmax(0, …): 里面的长地址、输入框不把整页撑宽 */
 .stack.fill-last { display: flex; flex-direction: column; }      /* 最后一块把剩下的高度占满 */
 .stack.fill-last > :last-child { flex: 1; }
@@ -493,6 +496,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .chart .candle, .chart .run-band, .chart .hour-band, .chart .now-line, .chart .now-text, .chart .run-label { pointer-events: none; }
 .chart .run-band.up { fill: var(--up); fill-opacity: 0.12; }
 .chart .run-band.down { fill: var(--down); fill-opacity: 0.12; }
+/* 段太碎时: 只垫一层更淡的底色(不写角标, 别的轮次也不淡下去) */
+.chart .run-band.faint { fill-opacity: 0.07; }
+.daymap.quiet .cell.on { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text) 40%, transparent); }
+.run-note .run-list { display: block; margin-top: 4px; }
 .chart .run-label { font-weight: 600; fill: var(--text); }
 .chart .hour-band { fill: var(--text); fill-opacity: 0.06; }
 .chart .now-line { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 3 3; }
@@ -608,6 +615,13 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .style-also { margin-top: 4px; max-width: 760px; }
 .style-also b { color: var(--text); font-weight: 600; }
 .style-checks { margin-top: 10px; }
+/* 决定这一类的几条里对上了的(判断依据表收起来时外面也看得到); 判断依据表收在"查看全部 N 项判断依据"里 */
+.style-keys { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13px; }
+.style-keys .key { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); }
+.style-keys .key b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.style-details { margin-top: 10px; }
+/* 地址页的定位条: 在大号盈亏下面, 一排小按钮 */
+.page-jumps .btn { color: var(--text-2); }
 .style-checks .tbl { width: auto; min-width: min(100%, 760px); }
 .style-checks .tbl td.rule { white-space: normal; min-width: 150px; color: var(--text-2); }
 .style-checks .mark { display: inline-block; width: 1.3em; color: var(--text-2); }

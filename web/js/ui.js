@@ -239,6 +239,26 @@
   document.addEventListener('click', function (event) { if (card && !card.node.contains(event.target)) hideCard(); });
   ui.hideCard = hideCard;
 
+  // 页内跳转(排行榜的"跳到榜单"、策略页顶上的直达、地址页的定位条): 滚到 node, 上边正好露在顶栏下面(顶栏是停在上面的),
+  // 焦点也放过去(键盘接着 Tab 就是那一块里的东西)
+  ui.jumpTo = function (node) {
+    if (!node || !node.isConnected) return;
+    var bar = document.querySelector('.topbar');
+    window.scrollTo(0, Math.max(0, node.getBoundingClientRect().top + window.scrollY - (bar ? bar.offsetHeight : 0) - 10));
+    if (!node.hasAttribute('tabindex')) node.setAttribute('tabindex', '-1');
+    node.focus({ preventScroll: true });
+  };
+  // 一排页内跳转的按钮: items 是 [{ label, target(节点), title }], 没有 target 的不画
+  ui.jumpBar = function (label, items, attrs) {
+    var bar = h('nav', Object.assign({ class: 'jump-bar', 'aria-label': label }, attrs || {}));
+    items.filter(function (item) { return item.target; }).forEach(function (item) {
+      var button = h('button', { class: 'btn small', type: 'button', title: item.title || null }, item.label);
+      button.addEventListener('click', function () { ui.jumpTo(item.target); });
+      bar.appendChild(button);
+    });
+    return bar;
+  };
+
   // 表单里的一行: 说明文字 + 输入框, 用 for / id 连起来(读屏软件念得出这个框是填什么的, 点说明文字光标也会进框)
   var formRows = 0;
   ui.formRow = function (text, control) {

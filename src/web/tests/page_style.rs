@@ -325,7 +325,7 @@ fn page_glue_for_trader_kinds_is_in_place() {
     expect(
         "js/address.js",
         &[
-            "      box.appendChild(drawStyle(address, row, range));",
+            "      box.appendChild(targets.style = drawStyle(address, row, range));",
             "    var S = calc.STYLE, judged = range.styleOf(row), m = judged.m, verdict = judged.verdict, kind = KINDS[verdict.kind], name = calc.STYLE_NAMES[verdict.kind];",
         ],
     );

@@ -192,7 +192,7 @@ fn page_glue_for_round_patterns_is_in_place() {
     expect(
         "js/strategy.js",
         &[
-            "      var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patternSection());",
+            "      var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patterns);",
             "      return lab('recorder').catch(soft).then(function (recorder) { return { recorder: recorder, end: endDay() }; });",
             "      var stats = calc.patterns(rounds, { fee: calc.TAKER_FEE, stake: STAKE });",
         ],
@@ -280,26 +280,39 @@ fn the_lead_trend_follows_the_numbers() {
           PB.calc.leadTrend([slot(20, 10, 0.64), slot(20, 16, 0.64)]),                // 命中率 50% -> 80%, 价格不变
           PB.calc.leadTrend([slot(20, 13, 0.63)]),                                     // 只有一段
           PB.calc.leadTrend([]),
-          PB.calc.leadTrend([slot(40, 36, 0.60), slot(40, 30, 0.75), slot(40, 20, 0.90)]), // 中间段不算, 只比首尾
+          PB.calc.leadTrend([slot(40, 36, 0.60), slot(40, 30, 0.75), slot(40, 20, 0.90)]), // 一路往下、一路变贵
           PB.calc.leadTrend([slot(100, 50, 0.60), slot(100, 55, 0.62)]),              // 正好 5 个百分点、0.02: 算变了
           PB.calc.leadTrend([slot(100, 50, 0.60), slot(100, 54, 0.619)]),             // 差一点: 不算
-          PB.calc.leadTrend([slot(40, 32, 0.65), slot(40, 30, 0.55)])                  // 准的比例降 5 个点、价格便宜 0.10
+          PB.calc.leadTrend([slot(40, 32, 0.65), slot(40, 30, 0.55)]),                // 准的比例降 5 个点、价格便宜 0.10
+          PB.calc.leadTrend([slot(40, 20, 0.60), slot(40, 36, 0.80), slot(40, 24, 0.65)]), // 50% -> 90% -> 60%: 中段最高(以前说越来越高)
+          PB.calc.leadTrend([slot(40, 24, 0.60), slot(40, 20, 0.60), slot(40, 28, 0.60)]), // 60% -> 50% -> 70%: 中段最低
+          PB.calc.leadTrend([slot(100, 50, 0.6), slot(100, 70, 0.6), slot(100, 62, 0.6), slot(100, 80, 0.6)]), // 有起有落
+          PB.calc.leadTrend([slot(100, 50, 0.6), slot(100, 53, 0.6), slot(100, 56, 0.6), slot(100, 59, 0.6)])  // 每步只差 3 个点, 一路往上
         ]);
     "#;
     let Some(found) = run_node(&page(body), &json!({})) else {
         return;
     };
+    // 变化是 0 的写成整数 0(node 写出来的是 0, 不是 0.0)
+    let trend = |rate: &str, price: &str, rate_change: f64, price_change: f64, rate_at: Value, price_at: Value| {
+        let number = |value: f64| if value == 0.0 { json!(0) } else { json!(value) };
+        json!({"rate": rate, "price": price, "rateChange": number(rate_change), "priceChange": number(price_change), "rateAt": rate_at, "priceAt": price_at})
+    };
     assert_eq!(
         found,
         json!([
-            {"rate": "down", "price": "up"},
-            {"rate": "up", "price": "flat"},
+            trend("down", "up", -0.35, 0.08, Value::Null, Value::Null),
+            trend("up", "flat", 0.3, 0.0, Value::Null, Value::Null),
             {"rate": null, "price": null},
             {"rate": null, "price": null},
-            {"rate": "down", "price": "up"},
-            {"rate": "up", "price": "up"},
-            {"rate": "flat", "price": "flat"},
-            {"rate": "down", "price": "down"}
+            trend("down", "up", -0.4, 0.3, Value::Null, Value::Null),
+            trend("up", "up", 0.05, 0.02, Value::Null, Value::Null),
+            trend("flat", "flat", 0.04, 0.019, Value::Null, Value::Null),
+            trend("down", "down", -0.05, -0.1, Value::Null, Value::Null),
+            trend("peak", "peak", 0.1, 0.05, json!(1), json!(1)),
+            trend("dip", "flat", 0.1, 0.0, json!(1), Value::Null),
+            trend("mixed", "flat", 0.3, 0.0, Value::Null, Value::Null),
+            trend("up", "flat", 0.09, 0.0, Value::Null, Value::Null)
         ])
     );
 }

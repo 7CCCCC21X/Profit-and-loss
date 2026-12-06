@@ -224,14 +224,16 @@
       next.focus();
     });
     function mark(mode) {
-      var chosen = calc.markedRuns(runs, mode), on = new Set();
+      // 段太碎(见 calc.quietRuns): 格子里不写几轮、别的格子也不淡下去, 标出来的格子只描一道边
+      var chosen = calc.markedRuns(runs, mode), on = new Set(), quiet = calc.quietRuns(runs, mode, chosen);
       Array.prototype.slice.call(map.querySelectorAll('.run-len')).forEach(function (node) { node.remove(); });
       chosen.forEach(function (run) {
         for (var at = run.from; at <= run.to; at += interval) on.add(at);
         var first = cells.get(run.from);
-        if (first) first.appendChild(h('span', { class: 'run-len', 'aria-hidden': 'true' }, String(run.length)));
+        if (first && !quiet) first.appendChild(h('span', { class: 'run-len', 'aria-hidden': 'true' }, String(run.length)));
       });
-      map.classList.toggle('focus', chosen.length > 0);
+      map.classList.toggle('focus', chosen.length > 0 && !quiet);
+      map.classList.toggle('quiet', quiet);
       cells.forEach(function (cell, start) { cell.classList.toggle('on', on.has(start)); });
       return chosen;
     }
@@ -335,8 +337,11 @@
     };
     view.reveal = function () { node.scrollIntoView({ block: 'nearest' }); node.focus({ preventScroll: true }); };
     view.mark = function (mode) {
-      var chosen = calc.markedRuns(runs, mode);
-      options.bands = chosen.map(function (run) { return { from: slotOf(run.from), to: slotOf(run.to), cls: run.win === 0 ? 'up' : 'down', label: (run.win === 0 ? '涨 ' : '跌 ') + run.length }; });
+      // 段太碎(见 calc.quietRuns): 只垫淡淡的底色, 不写"涨 2"这样的角标, 别的轮次也不淡下去
+      var chosen = calc.markedRuns(runs, mode), quiet = calc.quietRuns(runs, mode, chosen);
+      options.bands = chosen.map(function (run) {
+        return { from: slotOf(run.from), to: slotOf(run.to), cls: run.win === 0 ? 'up' : 'down', label: quiet ? null : (run.win === 0 ? '涨 ' : '跌 ') + run.length, faint: quiet };
+      });
       redraw();
       return chosen;
     };
@@ -354,11 +359,37 @@
   function drawRunNote(node, day, runs, mode, chosen, onPick, kind) {
     PB.clear(node);
     if (mode === 'none') return;
-    function text(value) { node.appendChild(document.createTextNode(value)); }
+    function text(value, into) { (into || node).appendChild(document.createTextNode(value)); }
     function when(run) {
       var button = h('button', { type: 'button', class: 'link', title: '选中这一段的第一轮' }, runSpan(run, day));
       button.addEventListener('click', function () { onPick(run); });
       return button;
+    }
+    // 段太碎: 先写一共几段, 时间段收起来("展开"再列出来)
+    if (calc.quietRuns(runs, mode, chosen)) {
+      var ups = chosen.filter(function (run) { return run.win === 0; }).length;
+      if (mode === 'longest') {
+        text([0, 1].map(function (win) {
+          var length = win === 0 ? runs.longest.up : runs.longest.down, word = win === 0 ? '涨' : '跌';
+          return length < 2 ? '还没有连' + word + '的' : '最长连' + word + ' ' + length + ' 轮';
+        }).join(' · '));
+      } else text('连续 ' + mode + ' 轮以上的');
+      text(': 共 ' + chosen.length + ' 段(涨 ' + ups + ' · 跌 ' + (chosen.length - ups) + ') ');
+      var list = h('span', { class: 'run-list hidden' });
+      chosen.forEach(function (run, at) {
+        text((at ? '、' : '') + (run.win === 0 ? '涨 ' : '跌 ') + run.length + ' 轮 ', list);
+        list.appendChild(when(run));
+      });
+      var more = h('button', { type: 'button', class: 'link', 'aria-expanded': 'false' }, '展开');
+      more.addEventListener('click', function () {
+        var open = list.classList.toggle('hidden') === false;
+        more.textContent = open ? '收起' : '展开';
+        more.setAttribute('aria-expanded', String(open));
+      });
+      node.appendChild(more);
+      text(kind === 'trend' ? ' · 段太碎, 图上只垫了淡底色' : ' · 段太碎, 格子只描了边');
+      node.appendChild(list);
+      return;
     }
     if (mode === 'longest') {
       [0, 1].forEach(function (win) {

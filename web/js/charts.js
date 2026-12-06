@@ -414,9 +414,10 @@
       if (options.shade) {
         svg.appendChild(s('rect', { class: 'hour-band', x: at(options.shade.from), y: top, width: (options.shade.to - options.shade.from + 1) * slotW, height: bottomY - top }));
       }
-      var bands = options.bands || [], inBand = new Set();
+      // faint: 段太碎时只垫淡淡的底色, 别的轮次也不淡下去(也不写角标, 见 rounds.js)
+      var bands = options.bands || [], inBand = new Set(), faint = bands.some(function (band) { return band.faint; });
       bands.forEach(function (band) {
-        svg.appendChild(s('rect', { class: 'run-band ' + band.cls, x: at(band.from), y: top, width: (band.to - band.from + 1) * slotW, height: priceH }));
+        svg.appendChild(s('rect', { class: 'run-band ' + band.cls + (band.faint ? ' faint' : ''), x: at(band.from), y: top, width: (band.to - band.from + 1) * slotW, height: priceH }));
         for (var i = band.from; i <= band.to; i++) inBand.add(i);
       });
       yTicks.forEach(function (value) {
@@ -435,7 +436,7 @@
       options.items.forEach(function (item, index) {
         if (!item) return;
         var y1 = py(item.open), y2 = py(item.close), y = Math.min(y1, y2), tall = Math.max(1, Math.abs(y2 - y1));
-        var cls = 'candle ' + item.cls + (bands.length && !inBand.has(index) ? ' dim' : '');
+        var cls = 'candle ' + item.cls + (bands.length && !faint && !inBand.has(index) ? ' dim' : '');
         candleAt[index] = svg.appendChild(s('rect', { class: cls, x: (mid(index) - bodyW / 2).toFixed(2), y: y.toFixed(2), width: bodyW.toFixed(2), height: tall.toFixed(2) }));
       });
       // 下面一条: 标记的地址每一轮的盈亏

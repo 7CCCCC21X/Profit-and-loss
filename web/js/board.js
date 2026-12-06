@@ -283,13 +283,7 @@
     var note = h('span', { class: 'sub' });
     // 展开着的时候榜单在三张图下面, 第一屏看不到: 给一个直接跳过去的
     var jump = h('button', { class: 'btn small jump-list', type: 'button', title: '跳过上面的图, 直接看榜单' }, '跳到榜单 ↓');
-    jump.addEventListener('click', function () {
-      var list = document.getElementById('board-list'), bar = document.querySelector('.topbar');
-      if (!list) return;
-      // 顶栏是停在上面的, 滚到榜单的上边正好露在顶栏下面
-      window.scrollTo(0, Math.max(0, list.getBoundingClientRect().top + window.scrollY - (bar ? bar.offsetHeight : 0) - 10));
-      list.focus({ preventScroll: true });
-    });
+    jump.addEventListener('click', function () { ui.jumpTo(document.getElementById('board-list')); });
     function show() {
       toggle.textContent = overviewOpen ? '收起' : '展开';
       toggle.setAttribute('aria-expanded', String(overviewOpen));

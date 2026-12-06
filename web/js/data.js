@@ -1797,6 +1797,14 @@
       return mode !== 'longest' || run.length === (run.win === 0 ? runs.longest.up : runs.longest.down);
     });
   };
+  // "标出连续: 最长"标出来的几段太碎(震荡的一天最长只连 2 轮、却有几十段; 或者一样长的最长段超过 8 段): 图上只垫淡淡的底色,
+  // 不写"涨 2"这样的角标, 下面的时间段先收起来("共 N 段", 点了再展开)。不然几十个角标叠在一起, 看不出什么。
+  // 自己选的"≥4 / ≥5 / ≥6"照常标(那是特意要看的)
+  calc.RUNS_SHOWN = 8;
+  calc.quietRuns = function (runs, mode, chosen) {
+    if (mode !== 'longest' || !chosen || !chosen.length) return false;
+    return chosen.length > calc.RUNS_SHOWN || Math.max(runs.longest.up, runs.longest.down) <= 2;
+  };
 
   // 这几天里还没拉全的日子, 和一共还差多少轮。今天以后的不算; busy(date) 为真的也不算(比如已经在排队的);
   // 给了 fresh(比如昨天)的话, 从这天起只差一两轮(不超过 3 轮)的也不算: 刚结束的轮次看板马上会自动补上。
@@ -2233,6 +2241,16 @@
     list.sort(function (a, b) { return a.start - b.start; });
     return list;
   };
+  // 这几天应有几轮(策略页的覆盖比例用): 一天按 slots 算; 还没过完、还没拉全的那天(complete 不是 true)只算已经结束的轮次
+  // (info(date) 是看板给的这一天的状态, 有 ended); 还在算(pending)、读不出来的日子没有 slots, 不算
+  calc.expectedRounds = function (days, info) {
+    return (days || []).reduce(function (sum, day) {
+      if (!day || !day.slots) return sum;
+      if (day.complete) return sum + day.slots;
+      var known = info ? info(day.date) : null;
+      return sum + (known && known.ended != null ? Math.min(known.ended, day.slots) : day.slots);
+    }, 0);
+  };
   // 一个打法的成绩: n 次、胜率(平局算半次)、平均买入价、每 1 USDT 的平均盈亏和它的标准误、每次投 stake 的合计和最大回撤、赚钱的天数
   function playScore(play, trades, stake) {
     var out = { key: play.key, group: play.group, n: trades.length, wins: 0, price: null, mean: null, err: null, total: 0, drawdown: 0, days: 0, upDays: 0 };
@@ -2257,19 +2275,79 @@
     byDay.forEach(function (value) { if (value > 0) out.upDays++; });
     return out;
   }
-  // "多早能看出结果": 样本够的几段(按时间先后, 每段 { n, wins, price }, price 是领先一边的均价之和)从第一段到最后一段,
-  // 准的比例和领先一边的价格各是变高('up')、变低('down')还是差不多('flat')。准的比例差 5 个百分点以上、价格差 0.02 以上才算变了;
-  // 不到两段就没有趋势(null)
+  // "多早能看出结果": 样本够的几段(按时间先后, 每段 { n, wins, price }, price 是领先一边的均价之和)里, 准的比例和领先一边的价格
+  // 怎么变: 'up' 一路变高、'down' 一路变低、'flat' 差不多、'peak' 中间比两头都高、'dip' 中间比两头都低、'mixed' 有起有落。
+  // 准的比例差 5 个百分点以上、价格差 0.02 以上才算变了; "一路变高"是首尾差够了、中间也没有哪一步明显往回走
+  // (以前只比首尾: 50% → 90% → 60% 会说成越来越高)。另给 rateChange / priceChange(末段减首段)、rateAt / priceAt
+  // (中间最高或最低的是第几段, 不是 peak / dip 时是 null)。不到两段就没有趋势(null)
   calc.LEAD_RATE_STEP = 0.05;
   calc.LEAD_PRICE_STEP = 0.02;
+  function trendShape(values, step) {
+    var eps = 1e-9, first = values[0], last = values[values.length - 1], change = last - first;
+    var rises = true, falls = true, top = -1, bottom = -1;
+    for (var i = 1; i < values.length; i++) {
+      if (values[i] - values[i - 1] <= -step + eps) rises = false;
+      if (values[i] - values[i - 1] >= step - eps) falls = false;
+      if (i < values.length - 1) {
+        if (top < 0 || values[i] > values[top]) top = i;
+        if (bottom < 0 || values[i] < values[bottom]) bottom = i;
+      }
+    }
+    var peak = top > 0 && values[top] - Math.max(first, last) >= step - eps, dip = bottom > 0 && Math.min(first, last) - values[bottom] >= step - eps;
+    var way = peak && dip ? 'mixed' : peak ? 'peak' : dip ? 'dip'
+      : change >= step - eps ? (rises ? 'up' : 'mixed') : change <= -step + eps ? (falls ? 'down' : 'mixed') : 'flat';
+    return { way: way, change: Math.round(change * 1e4) / 1e4, at: way === 'peak' ? top : way === 'dip' ? bottom : null };
+  }
   calc.leadTrend = function (points) {
     if (!points || points.length < 2) return { rate: null, price: null };
-    var first = points[0], last = points[points.length - 1];
-    function way(change, step) { return change >= step - 1e-9 ? 'up' : change <= -step + 1e-9 ? 'down' : 'flat'; }
+    var rate = trendShape(points.map(function (point) { return point.wins / point.n; }), calc.LEAD_RATE_STEP);
+    var price = trendShape(points.map(function (point) { return point.price / point.n; }), calc.LEAD_PRICE_STEP);
+    return { rate: rate.way, price: price.way, rateChange: rate.change, priceChange: price.change, rateAt: rate.at, priceAt: price.at };
+  };
+  // 把 leadTrend 的结果说成话(策略页"多早能看出结果"): { rate: '中段最高(开盘 1:00 时), 末段比首段高 10 个百分点', price: … }。
+  // names[i] 是第 i 段叫什么
+  calc.leadWords = function (trend, names) {
+    var fmt = PB.fmt;
+    function points(change) { return fmt.num(Math.abs(change) * 100, 0) + ' 个百分点'; }
+    function say(way, change, at, words, gap) {
+      var ends = Math.abs(change) < 0.005 ? '末段和首段差不多' : '末段比首段' + (change > 0 ? words.more : words.less) + ' ' + gap;
+      if (way === 'up') return words.rising + '(' + words.more + '了 ' + gap + ')';
+      if (way === 'down') return words.falling + '(' + words.less + '了 ' + gap + ')';
+      if (way === 'flat') return '差不多';
+      if (way === 'peak') return words.top + '(' + names[at] + '), ' + ends;
+      if (way === 'dip') return words.bottom + '(' + names[at] + '), ' + ends;
+      return words.mixed + ', ' + ends;
+    }
     return {
-      rate: way(last.wins / last.n - first.wins / first.n, calc.LEAD_RATE_STEP),
-      price: way(last.price / last.n - first.price / first.n, calc.LEAD_PRICE_STEP)
+      rate: say(trend.rate, trend.rateChange, trend.rateAt, { more: '高', less: '低', rising: '越来越高', falling: '反而越来越低', top: '中段最高', bottom: '中段最低', mixed: '有起有落' },
+        points(trend.rateChange)),
+      price: say(trend.price, trend.priceChange, trend.priceAt, { more: '贵', less: '便宜', rising: '越来越贵', falling: '反而越来越便宜', top: '中段最贵', bottom: '中段最便宜', mixed: '有涨有跌' },
+        fmt.price(Math.abs(trend.priceChange), 2))
     };
+  };
+  // 比例 rate(样本 n)离一半差了两个标准差以上: 不太像运气
+  calc.offHalf = function (rate, n) { return n > 0 && Math.abs(rate - 0.5) >= 2 * Math.sqrt(0.25 / n); };
+  // 次数够多(30 次以上)才拿来说规律
+  calc.STREAK_ENOUGH = 30;
+  // 策略页"连续以后"那一句(streaks 是 calc.patterns 的 streaks; 连着 3 轮的一次都没有就是 null)。看到的结果和能不能当规律分开说:
+  // 次数够、离一半差得多的算规律("明显多"); 一边倒、但次数不到 30 的照实写样本内几次里几次, 注明样本少
+  // (不拿它说规律, 也不说"押反转、押接着都没有优势": 打法的表里它可能正赚得多, 两处对不上)
+  calc.streakNote = function (streaks) {
+    var fmt = PB.fmt, three = streaks && streaks[2], enough = calc.STREAK_ENOUGH;
+    if (!three || !three.n) return null;
+    function after(cell) { return '连着 ' + cell.k + (cell.k === calc.STREAK_MAX ? ' 轮以上' : ' 轮') + '以后'; }
+    var odd = streaks.filter(function (cell) { return cell.n >= enough && calc.offHalf(cell.same / cell.n, cell.n); });
+    var lopsided = streaks.filter(function (cell) { return cell.n >= 5 && cell.n < enough && calc.offHalf(cell.same / cell.n, cell.n); });
+    var said = '连着 3 轮同一边以后, 下一轮接着是这一边的 ' + fmt.pct(three.same / three.n, 0) + '(' + fmt.int(three.n) + ' 次)。';
+    if (odd.length) said += odd.map(function (cell) {
+      var rate = cell.same / cell.n;
+      return after(cell) + (rate > 0.5 ? '接着' : '反过来') + '的明显多(接着的 ' + fmt.pct(rate, 0) + ', ' + fmt.int(cell.n) + ' 次)';
+    }).join('; ') + '。';
+    if (lopsided.length) said += '样本内一边倒的: ' + lopsided.map(function (cell) {
+      return after(cell) + (cell.same * 2 > cell.n ? ' ' + cell.same + '/' + cell.n + ' 次接着' : ' ' + (cell.n - cell.same) + '/' + cell.n + ' 次反转');
+    }).join('; ') + ' —— 次数不到 ' + enough + ', 样本较少, 不能当规律。';
+    if (!odd.length && !lopsided.length) said += '看不出连了几轮以后更容易反转或者接着。';
+    return said;
   };
 
   // 从各轮里找规律。rounds: calc.patternRounds 的结果; options.fee 吃单费率, options.stake 每次投多少(算合计用)。返回:

@@ -779,6 +779,8 @@
   }
 
   // 它像哪类交易者: 结论、像到什么程度、标签, 离门槛近的话也可能是哪一类, 以及每一条依据
+  // "交易类型"卡片的判断依据表默认收着(一共八九行, 以前一直展开着, 把指标和曲线挤出第一屏); 点开了就记着, 页面重画时照旧开着
+  var styleOpen = false;
   function drawStyle(address, row, range) {
     var S = calc.STYLE, judged = range.styleOf(row), m = judged.m, verdict = judged.verdict, kind = KINDS[verdict.kind], name = calc.STYLE_NAMES[verdict.kind];
     var level = verdict.level === 'strong' ? '很像' : verdict.level === 'fair' ? '比较像' : '只有 ' + m.rounds + ' 轮, 仅供参考';
@@ -792,6 +794,12 @@
       })) : null;
     var deciding = DECIDING[verdict.kind];
     var rows = styleRows(m, S).filter(function (item) { return !item.only || verdict.checks[item.only].pass; });
+    // 决定这一类的那几条里对上了的: 收起来的表外面也看得到
+    var keys = rows.filter(function (item) {
+      if (deciding.indexOf(item.keys[0]) < 0) return false;
+      var states = item.keys.map(function (key) { return verdict.checks[key]; });
+      return item.all ? states.every(function (state) { return state.pass; }) : states.some(function (state) { return state.pass; });
+    });
     var table = h('table', { class: 'tbl' },
       h('thead', null, h('tr', null, h('th', { class: 'left' }, '看什么'), h('th', null, '它的数'), h('th', { class: 'left' }, '怎么算'))),
       h('tbody', null, rows.map(function (item) {
@@ -806,14 +814,20 @@
           h('td', { class: 'left rule' }, item.rule));
       })));
     var sub = '按 ' + fmt.int(m.rounds) + ' 轮的成交推断' + (m.days > 1 ? ', 它有成交的 ' + m.days + ' 天' : '');
+    var checks = h('details', { class: 'help style-details' }, h('summary', null, '查看全部 ' + rows.length + ' 项判断依据'),
+      h('div', { class: 'table-wrap style-checks' }, table));
+    checks.open = styleOpen;
+    checks.addEventListener('toggle', function () { styleOpen = checks.open; });
     return ui.card('交易类型', sub,
       h('div', { class: 'style-head' },
         h('span', { class: 'style-name' }, name),
         h('span', { class: 'style-level ' + verdict.level, title: levelTip }, level),
         styleTags(address, m, verdict)),
       h('p', { class: 'style-text' }, kind.text(m, S)),
+      keys.length ? h('p', { class: 'style-keys' }, h('span', { class: 'muted' }, '对上的关键几条: '),
+        keys.map(function (item) { return h('span', { class: 'key' }, item.label + ' ', h('b', null, item.value)); })) : null,
       also,
-      h('div', { class: 'table-wrap style-checks' }, table),
+      checks,
       h('div', { class: 'style-foot' },
         ui.help('十类是怎么分的(从上往下, 第一条对上的就是)', KIND_ORDER.map(function (key) { return [calc.STYLE_NAMES[key], KINDS[key].rule(S)]; })),
         h('p', { class: 'note' }, '按成交行为推断, 不是平台标的身份。门槛是照着真实数据里各类地址的分布定的; 轮数越多越准, 看多天的更稳。')));
@@ -1087,16 +1101,26 @@
         return;
       }
       box.appendChild(drawHero(address, range, row));
+      // 页内定位条: 类型 · 活跃 · 曲线 · 每小时 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
+      var jumps = h('div'), targets = {};
+      box.appendChild(jumps);
+      function placeJumps() {
+        PB.clear(jumps).appendChild(ui.jumpBar('跳到这一页的', [
+          { label: '类型', target: targets.style }, { label: '活跃', target: targets.activity }, { label: '曲线', target: targets.curve },
+          { label: '每小时', target: targets.hourly }, { label: '画像', target: targets.profile }, { label: '逐轮明细', target: targets.rounds }
+        ], { class: 'jump-bar page-jumps' }));
+      }
       var detail = data.detail;
       var rounds = detail && detail.available ? detail.rounds : null;
       var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
-      box.appendChild(drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
+      box.appendChild(targets.style = drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
       box.appendChild(drawKpis(range, row, prof));
       if (!detail) {
         // 明细还在路上: 先把上面这些给人看, 到了整页补上(换了页面就不补了)
         box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
           '正在读每一轮的明细…(读到了就补上累计盈亏、每小时盈亏、账号与活跃和逐轮明细)')));
         data.asking.then(function () { if (box.isConnected) ctx.redraw(); });
+        placeJumps();
         return;
       }
       // 有几天的明细没读出来: 只是那几天缺着, 写明是哪几天, "重试"只重新要明细
@@ -1104,15 +1128,19 @@
         return PB.data.addressRange(data.address, range).then(function (again) { data.detail = again; if (box.isConnected) ctx.redraw(); });
       }));
       var activity = drawActivity(address, range, rounds, pickSlot);
-      box.appendChild(activity.card);
+      box.appendChild(targets.activity = activity.card);
       if (!prof) {
         box.appendChild(h('div', { class: 'card' }, ui.noDetail()));
+        placeJumps();
         return;
       }
-      box.appendChild(drawCurve(range, prof, rounds));
+      box.appendChild(targets.curve = drawCurve(range, prof, rounds));
       var hourly = drawHourly(range, rounds, pickHour, pickCell);
-      box.appendChild(hourly.card);
-      drawProfile(row, prof, rounds).forEach(function (node) { box.appendChild(node); });
+      box.appendChild(targets.hourly = hourly.card);
+      drawProfile(row, prof, rounds).forEach(function (node, index) {
+        box.appendChild(node);
+        if (!index) targets.profile = node;
+      });
 
       var holder = h('div'), title = h('h2', { style: { 'font-size': '14px' } }, '每一轮的明细');
       // 表头一行: 标题、几轮(只看某个钟点时写明是哪个小时、哪一天的, 给一个"看全部")、筛选、导出。
@@ -1178,7 +1206,8 @@
       }
       function pickCell(date, hour) { pickHour(hour, false, date); }
       function pickSlot(day, hour) { pickHour(hour, false, null, day); }
-      box.appendChild(tableCard);
+      box.appendChild(targets.rounds = tableCard);
+      placeJumps();
       drawTableHead();
       drawRounds(holder, range, rounds.slice());
     }
