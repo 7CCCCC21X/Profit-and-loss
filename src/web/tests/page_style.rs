@@ -344,7 +344,7 @@ fn page_glue_for_trader_kinds_is_in_place() {
         &[
             "        value: function (r) { return calc.STYLE_KINDS.indexOf(kindOf(range, r)); }, cell: function (r) { return kindTag(range, r); } },",
             "        if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;",
-            "    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind,",
+            "    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind,",
             "        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];",
             "        tally(groups, function (row) { return byKind[kindOf(range, row)]; });",
             "        onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,",

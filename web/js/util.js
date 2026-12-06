@@ -24,8 +24,16 @@
   };
   // 现在看的市场一轮多长(5 分钟、15 分钟)
   PB.roundSpan = function () { return PB.spanText((PB.meta && PB.meta.interval) || 300); };
-  // 导出文件名里的市场: 第一个市场不写(和以前一样), 别的写上系列名, 几个市场导出的文件不重名
-  PB.fileTag = function () { return PB.market ? PB.market + '-' : ''; };
+  // 一轮多长的短写法: 300 → 5m, 900 → 15m, 3600 → 1h, 45 → 45s
+  PB.shortSpan = function (seconds) { return seconds % 3600 === 0 ? seconds / 3600 + 'h' : seconds % 60 === 0 ? seconds / 60 + 'm' : seconds + 's'; };
+  // 导出文件名里的市场: 看板只管一个市场时不写(和以前一样); 管着几个时每个市场都写上(BTC-5m、BTC-15m、ETH-5m), 几个市场导出的文件
+  // 不会重名, 单独发给别人也知道是哪个市场。快照里只有一个市场: 不是 BTC 5 分钟的也写上
+  PB.fileTag = function () {
+    var meta = PB.meta || {}, market = meta.market;
+    if (!market || !market.symbol || !market.interval) return '';
+    var several = (meta.markets || []).length > 1 || (meta.snapshot && market.series !== 'btc-updown-5m');
+    return several ? market.symbol + '-' + PB.shortSpan(market.interval) + '-' : '';
+  };
 
   // ---------- DOM ----------
   // 文字一律走 textContent / createTextNode: 昵称、备注都是别人能随便填的内容, 不能当成 HTML。
@@ -297,7 +305,10 @@
       ['统计范围', dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '') + '(' + dates.length + ' 天)'],
       ['市场', PB.marketLabel()],
       ['时区', PB.meta.timezone + '(每一天按这个时区划分)'],
-      ['实际计入', (dates.length - failed.length) + ' / ' + dates.length + ' 天']
+      // 知道有数据的是几天(全部地址的导出: 看板只告诉页面几天有数据)就照实写: 没有数据的日子不算"计入"
+      ['实际计入', range.counted != null
+        ? '请求 ' + dates.length + ' 天: 有数据 ' + range.counted + ' 天、没有数据 ' + Math.max(0, dates.length - failed.length - range.counted) + ' 天、读不出来 ' + failed.length + ' 天'
+        : (dates.length - failed.length) + ' / ' + dates.length + ' 天']
     ];
     if (failed.length) notes.push(['没读出来的日子(不在这份数里)', failed.map(function (item) { return item.date + '(' + item.error + ')'; }).join('; ')]);
     if (empty.length) notes.push(['还没有数据的日子', empty.join('、')]);

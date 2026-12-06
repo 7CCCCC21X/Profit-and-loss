@@ -84,7 +84,7 @@
   // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }。
   // path 里带了参数(比如 /strategy/123?at=5)就用它的, 没带就接着用这个页面上次的
   PB.go = function (path, patch) {
-    var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view };
+    var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view, arg: route.arg };
     setRoute(parsed, parsed.query);
     if (patch) applySpan(patch);
     syncHash();
@@ -102,10 +102,17 @@
     drawNav();
   };
   // "返回排行榜"这类按钮: 是从那个页面点进来的, 就像浏览器的后退一样回去(回到原来的那一页、原来滚到的地方);
-  // 不是的话(比如直接打开的地址页), 才新开那个页面
+  // 不是的话(比如直接打开的地址页), 才新开那个页面。中间隔着同一页的子页面(比如从策略页打开一轮回放, 又点了几次"下一轮")
+  // 也一起退回去, 回到那一页本身, 而不是上一轮回放
   PB.back = function (view) {
-    var from = entryKey && came[entryKey];
-    if (from && from.view === view) { window.history.back(); return; }
+    var key = entryKey, steps = 0;
+    while (key && came[key] && steps < 60) {
+      var from = came[key];
+      steps++;
+      if (from.view !== view) break;
+      if (!from.arg) { window.history.go(-steps); return; }
+      key = from.key;
+    }
     PB.go('/' + view);
   };
   PB.backHref = function (view) { return '#/' + view + (paramsQuery(lastParams[view]).length ? '?' + paramsQuery(lastParams[view]).join('&') : ''); };
@@ -203,11 +210,26 @@
   // 换到另一个市场的地址: 留着在看的页面和日期, 地址页、对手方页留着那个地址; 页面自己的参数(某一轮、第几页……)
   // 是这个市场的, 不带过去 —— 排行榜的榜单和筛选除外(哪个市场都一样用)
   function marketUrl(series, first) {
-    var keepArg = route.view === 'address' || route.view === 'versus';
-    var text = '#/' + route.view + (keepArg && route.arg ? '/' + route.arg : ''), query = [];
-    if (span.end) query.push('end=' + span.end);
-    if (span.days !== 1) query.push('days=' + span.days);
-    if (keeps(route.view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));
+    var target = (PB.meta.markets || []).filter(function (item) { return item.series === series; })[0] || {};
+    var view = route.view, arg = view === 'address' || view === 'versus' ? route.arg : '', end = span.end, days = span.days;
+    // 单轮复盘: 一轮一样长的市场(BTC 5 分钟 ↔ ETH 5 分钟)打开同一时刻的那一轮; 不一样长的, 打开那一天的轮次复盘
+    // (以前带着单轮的页面名、丢了是哪一轮, 落在"没有这一轮")
+    if (view === 'round') {
+      var start = parseInt(route.arg, 10);
+      if (start > 0 && target.interval && target.interval === PB.meta.interval) arg = String(start);
+      else {
+        view = 'rounds';
+        if (start > 0) {
+          var date = new Date((start + PB.offsetAt(start, PB.meta.utcOffset || 0)) * 1000).toISOString().slice(0, 10);
+          end = date < PB.today() ? date : null;
+          days = 1;
+        }
+      }
+    }
+    var text = '#/' + view + (arg ? '/' + arg : ''), query = [];
+    if (end) query.push('end=' + end);
+    if (days !== 1) query.push('days=' + days);
+    if (keeps(view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));
     return window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + text + (query.length ? '?' + query.join('&') : '');
   }
 
@@ -581,9 +603,10 @@
     PB.guide.open({ status: flagStatus(), onImport: importFlags, onExport: PB.openAddressExport, addresses: Array.isArray(addresses) ? addresses : null });
   };
   // 导出这些天出现过的全部地址(去重), 还没查过的拿去 predict.fun 查
-  PB.openAddressExport = function () {
+  // page: 从排行榜打开时那一页的日期范围 { end, days }(窗口里默认按它算); 从设置里打开的没有, 默认近 30 天
+  PB.openAddressExport = function (page) {
     if (PB.meta.snapshot) { PB.toast('快照是离线文件, 导不出全部地址。请运行 predict web。'); return; }
-    PB.guide.exportAll({ onImport: importFlags, onGuide: function (list) { PB.openFlagGuide(list); } });
+    PB.guide.exportAll({ page: page || null, onImport: importFlags, onGuide: function (list) { PB.openFlagGuide(list); } });
   };
   function importFlags() {
     var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', spellcheck: 'false' });

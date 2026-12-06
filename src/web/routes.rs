@@ -364,8 +364,12 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 return Err(Fail::bad("另一份离线快照还在生成, 请等它做完再导出"));
             };
             let page = app.snapshot(market, &days, 20, with_watchlist)?;
-            // 第一个市场的文件名和以前一样; 别的市场的写上系列名
-            let file = if std::ptr::eq(market, app.primary()) { format!("predict-board-{end}.html") } else { format!("predict-board-{}-{end}.html", market.series()) };
+            // 只管一个市场时文件名和以前一样; 管着几个时都写上是哪个市场(BTC-5m、ETH-5m……), 同一天的几份不重名
+            let file = if app.markets.len() == 1 {
+                format!("predict-board-{end}.html")
+            } else {
+                format!("predict-board-{}-{end}.html", super::app::market_tag(market.series(), market.engine.interval))
+            };
             let disposition = format!("attachment; filename=\"{file}\"");
             return Ok(Reply { extra: vec![("Content-Disposition", disposition)], ..Reply::new(200, page.into_bytes(), HTML_TYPE) });
         }

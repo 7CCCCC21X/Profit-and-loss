@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{parse_web, Common};
 use crate::error::Error;
-use crate::web::app::{market_label, market_symbol, MarketParts};
+use crate::web::app::{market_label, market_symbol, market_tag, MarketParts};
 use crate::web::engine::Engine;
 use crate::web::lab::Lab;
 use crate::web::run::{make_app, market_list, Options, DEFAULT_MARKETS};
@@ -56,6 +56,10 @@ fn market_names_say_coin_and_round_length() {
     assert_eq!(market_symbol("eth-updown-5m"), "ETH");
     assert_eq!(market_symbol("x"), "x"); // 看不出币种的用整个系列名
     assert_eq!(market_symbol("averyverylongname-updown"), "averyverylongname-updown");
+    assert_eq!(
+        [market_tag("btc-updown-5m", 300), market_tag("btc-updown-15m", 900), market_tag("eth-updown-5m", 300), market_tag("sol-updown-1h", 3600), market_tag("x", 45)],
+        ["BTC-5m", "BTC-15m", "ETH-5m", "SOL-1h", "x-45s"]
+    );
 }
 
 /// --series: 逗号或空格隔开写几个, 去掉重复的, 第一个是页面默认看的; 写错的、太多的不让启动。
@@ -134,15 +138,15 @@ fn a_market_the_board_does_not_manage_is_named() {
     assert_eq!(missing["error"], "看板没有管这个市场: eth-updown-5m");
 }
 
-/// 离线快照只带一个市场: 页面上不给换; 文件名写上市场(第一个市场的照旧)。
+/// 离线快照只带一个市场: 页面上不给换; 管着几个市场时文件名都写上是哪个(只管一个时照旧, 见 snapshot 的测试)。
 #[test]
 fn a_snapshot_carries_one_market() {
     let board = markets_board("markets-snapshot");
     let reply = board.get(&format!("/api/snapshot?end=2026-12-03&series={QUARTER}"));
     assert_eq!(reply.status, 200);
-    assert_eq!(reply.header("Content-Disposition"), Some(format!("attachment; filename=\"predict-board-{QUARTER}-2026-12-03.html\"").as_str()));
+    assert_eq!(reply.header("Content-Disposition"), Some("attachment; filename=\"predict-board-BTC-15m-2026-12-03.html\""));
     let first = board.get("/api/snapshot?end=2026-12-03");
-    assert_eq!(first.header("Content-Disposition"), Some("attachment; filename=\"predict-board-2026-12-03.html\""));
+    assert_eq!(first.header("Content-Disposition"), Some("attachment; filename=\"predict-board-BTC-5m-2026-12-03.html\""));
     let page = board.app.snapshot(&board.app.markets[1], &[day()], 20, false).unwrap();
     let start = page.find("id=\"snapshot-data\">").unwrap() + "id=\"snapshot-data\">".len();
     let data: Value = serde_json::from_str(&page[start..start + page[start..].find("</script>").unwrap()]).unwrap();

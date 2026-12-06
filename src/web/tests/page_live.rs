@@ -77,7 +77,8 @@ fn page_glue_for_exporting_every_address_is_in_place() {
         assert!(guide.contains(line), "guide.js 里没有这一句: {line}");
     }
     let board = embedded("js/board.js");
-    assert!(board.contains("      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport(); });"));
+    // 从排行榜打开: 带上这一页的日期范围(窗口里默认按它算)
+    assert!(board.contains("      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport({ end: range.dates[range.dates.length - 1], days: range.dates.length }); });"));
     assert!(board.contains("columnMenu, everyoneButton, exportButton);"));
     assert!(!guide.contains("innerHTML") && !board.contains("innerHTML"));
 }

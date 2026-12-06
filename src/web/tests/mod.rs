@@ -28,6 +28,7 @@ mod page_state;
 mod page_style;
 mod page_totals;
 mod page_trust;
+mod page_ux;
 mod patterns;
 mod remarks;
 mod site;

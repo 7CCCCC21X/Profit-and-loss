@@ -73,6 +73,16 @@ pub fn market_label(series: &str, interval: i64) -> String {
     format!("{} {span}", market_symbol(series))
 }
 
+/// 文件名里的市场: 币种 + 一轮多长的短写法, 比如 BTC-5m、BTC-15m、ETH-5m(页面导出的文件也是这样写)。
+pub fn market_tag(series: &str, interval: i64) -> String {
+    let span = match interval {
+        seconds if seconds > 0 && seconds % 3600 == 0 => format!("{}h", seconds / 3600),
+        seconds if seconds > 0 && seconds % 60 == 0 => format!("{}m", seconds / 60),
+        seconds => format!("{seconds}s"),
+    };
+    format!("{}-{span}", market_symbol(series))
+}
+
 /// 这个市场押的是哪个币的价格: 系列名开头那一段(btc-updown-5m 是 BTC); 看不出来就用整个系列名。
 pub fn market_symbol(series: &str) -> String {
     match series.split('-').next() {

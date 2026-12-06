@@ -198,7 +198,8 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "function again() { if (token === renderToken && Math.abs(window.scrollY - y) > 1) window.scrollTo(0, y); }",
                 "if (--anchorsOff === 0) document.body.style.overflowAnchor = '';",
                 // "返回排行榜": 是从那里点进来的就像后退一样回去
-                "if (from && from.view === view) { window.history.back(); return; }",
+                // 回到那一页本身: 中间隔着同一页的子页面(连看了几轮回放)也一起退回去
+                "      if (!from.arg) { window.history.go(-steps); return; }",
                 // 记着自己参数的页面(排行榜)从导航进去时接着用上次的
                 "var params = explicit ? parsed.params : (keeps(parsed.view) && lastParams[parsed.view]) || {};",
                 // 查到了昵称、改了备注名: 页面自己能只重画名字那一块就不整页重画

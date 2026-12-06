@@ -25,7 +25,18 @@
     entries: '', top: '', sort: 'pnl'          // 批量比较时: 至少成交几次、显示前几组、按盈亏还是收益率排
   };
 
-  var state = { end: null, days: 7, mode: 'ret' };
+  // 统计范围记在这个标签页里(sessionStorage): 刷新、换市场(会重新打开一页)、从回放退回来都还是这个范围; 关了标签页再开是默认的近 7 天
+  var RANGE_KEY = 'predict-board.strategy-range';
+  function savedRange() {
+    var saved = null;
+    try { saved = JSON.parse(window.sessionStorage.getItem(RANGE_KEY) || 'null'); } catch (error) { saved = null; }
+    saved = saved && typeof saved === 'object' ? saved : {};
+    return { end: PB.dates.valid(saved.end) ? saved.end : null, days: SPANS.indexOf(saved.days) >= 0 ? saved.days : 7 };
+  }
+  function saveRange() {
+    try { window.sessionStorage.setItem(RANGE_KEY, JSON.stringify({ end: state.end, days: state.days })); } catch (error) { /* 记不下来就算了 */ }
+  }
+  var state = Object.assign(savedRange(), { mode: 'ret' });
   var STAKE = 100;               // 常见打法: 每次投多少 USDT(算合计和回撤用)
   var calc = PB.calc;
   var form = Object.assign({}, DEFAULT_FORM, PB.store.get('strategy-form', {}));
@@ -106,15 +117,24 @@
   function rangeBar(ctx) {
     var today = PB.today(), end = endDay();
     var picker = h('input', { class: 'input num', type: 'date', value: end, max: today, 'aria-label': '统计到哪一天' });
+    function pick(date) {
+      state.end = date < today ? date : null;
+      saveRange();
+      ctx.reload();
+    }
     picker.addEventListener('change', function () {
       if (!PB.dates.valid(picker.value) || picker.value > today) return;
-      state.end = picker.value < today ? picker.value : null;
-      ctx.reload();
+      pick(picker.value);
     });
+    // 和别的页面的日期栏一样: 往前、往后一天
+    var earlier = h('button', { class: 'btn icon', type: 'button', title: '往前一天', 'aria-label': '往前一天' }, '‹');
+    earlier.addEventListener('click', function () { pick(PB.dates.add(end, -1)); });
+    var later = h('button', { class: 'btn icon', type: 'button', title: '往后一天', 'aria-label': '往后一天', disabled: end >= today ? true : null }, '›');
+    later.addEventListener('click', function () { if (end < today) pick(PB.dates.add(end, 1)); });
     return h('div', { class: 'toolbar' },
-      h('span', { class: 'note' }, '统计范围: 截止到'), picker,
+      h('span', { class: 'note' }, '统计范围: 截止到'), earlier, picker, later,
       ui.seg(SPANS.map(function (count) { return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天' }; }),
-        state.days, function (count) { state.days = +count; ctx.reload(); }, '统计几天'),
+        state.days, function (count) { state.days = +count; saveRange(); ctx.reload(); }, '统计几天'),
       h('span', { class: 'spacer' }),
       h('span', { class: 'note' }, '下面的规律、定价、盘口和回测都按这个范围算'));
   }

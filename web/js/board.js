@@ -7,7 +7,7 @@
   var saved = PB.store.get('board', {});
   var state = {
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
-    quick: 'all', query: '', minRounds: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
+    quick: 'all', query: '', minRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
     hidden: saved.hidden || ['fees', 'rebates', 'stake', 'perRound', 'last']
   };
   var overviewOpen = saved.overview !== false;        // "市场概况"展开着没有(默认展开, 记在本机)
@@ -21,16 +21,17 @@
     { key: 'profit', label: '盈利榜', sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按净盈亏从高到低' },
     { key: 'loss', label: '亏损榜', sort: 'pnl', dir: 'asc', minRounds: 0, minVolume: 0, tip: '按净盈亏从低到高' },
     { key: 'winrate', label: '胜率榜', sort: 'winRate', dir: 'desc', minRounds: 30, minVolume: 0, tip: '至少参与 30 轮, 按胜率排' },
-    { key: 'direction', label: '方向榜', sort: 'dirRate', dir: 'desc', minRounds: 30, minVolume: 0, tip: '至少参与 30 轮, 按方向胜率排: 找方向判断准的地址' },
+    // 门槛按"有效方向"(押了一边: 买得多的那边)的次数算, 不按参与轮数: 参与 36 轮、只有 1 轮押了方向的, 不该拿 100% 排在前面
+    { key: 'direction', label: '方向榜', sort: 'dirRate', dir: 'desc', minRounds: 0, minDir: 30, minVolume: 0, tip: '至少 30 轮押了方向(买得多的一边), 按方向胜率排: 找方向判断准的地址' },
     { key: 'margin', label: '利润率榜', sort: 'margin', dir: 'desc', minRounds: 10, minVolume: 1000, tip: '至少 10 轮、成交额 1000 以上, 按利润率排' },
     { key: 'volume', label: '成交额榜', sort: 'volume', dir: 'desc', minRounds: 0, minVolume: 0, tip: '按成交额从高到低' },
     { key: 'steady', label: '稳定榜', sort: 'days', dir: 'desc', minRounds: 30, minVolume: 0, multi: true, tip: '看多天时才有: 按盈利的天数排, 找天天都赚的地址(至少 30 轮)' }
   ];
 
   function presetOf(key) { return PRESETS.filter(function (preset) { return preset.key === key; })[0] || null; }
-  var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minVolume: 0 };
+  var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minDir: 0, minVolume: 0 };
   var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];
-  var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000];
+  var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000], DIRS = [0, 10, 30, 50, 100];
   var QUICK_NAMES = { watch: '只看观察列表', win: '只看盈利的', lose: '只看亏损的' };
   var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
@@ -46,6 +47,7 @@
     if (state.preset !== 'profit') out.list = state.preset || '-';
     if (state.sort !== base.sort || state.dir !== base.dir) { out.sort = state.sort; out.dir = state.dir; }
     if (state.minRounds !== base.minRounds) out.rounds = state.minRounds;
+    if (state.minDir !== (base.minDir || 0)) out.dirs = state.minDir;
     if (state.minVolume !== base.minVolume) out.vol = state.minVolume;
     if (state.quick !== 'all') out.show = state.quick;
     if (state.kind !== 'all') out.kind = state.kind;
@@ -59,10 +61,11 @@
   // 网址里的(认不得的值不管, 当没写)
   function readParams(params) {
     var preset = params.list === '-' ? null : presetOf(params.list || 'profit') || presetOf('profit'), base = preset || NO_PRESET;
-    Object.assign(state, { preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, minVolume: base.minVolume,
+    Object.assign(state, { preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, minDir: base.minDir || 0, minVolume: base.minVolume,
       quick: 'all', kind: 'all', role: 'all', band: -1, api: 'all', page: 1 });
     if (/^[a-zA-Z]{1,12}$/.test(params.sort || '')) { state.sort = params.sort; state.dir = params.dir === 'asc' ? 'asc' : 'desc'; }
     if (params.rounds != null && ROUNDS.indexOf(+params.rounds) >= 0) state.minRounds = +params.rounds;
+    if (params.dirs != null && DIRS.indexOf(+params.dirs) >= 0) state.minDir = +params.dirs;
     if (params.vol != null && VOLUMES.indexOf(+params.vol) >= 0) state.minVolume = +params.vol;
     if (QUICKS.indexOf(params.show) >= 0) state.quick = params.show;
     if (calc.STYLE_KINDS.indexOf(params.kind) >= 0) state.kind = params.kind;
@@ -90,7 +93,10 @@
       { key: 'pnl', title: '净盈亏', tip: '所选日期内已结算轮次的盈亏合计, 手续费和返佣都算在内', value: function (r) { return r[R.pnl]; }, cell: function (r) { return ui.pnl(r[R.pnl]); } },
       { key: 'rounds', title: '轮数', tip: '参与并已结算的轮数', value: function (r) { return r[R.rounds]; }, cell: function (r) { return fmt.int(r[R.rounds]); } },
       { key: 'winRate', title: '胜率', tip: '盈利的轮数 ÷ 参与的轮数', value: calc.winRate, cell: function (r) { return fmt.pct(calc.winRate(r)); } },
-      { key: 'dirRate', title: '方向胜率', tip: '净方向押对的轮数 ÷ 有净方向的轮数。只看方向判断准不准, 不管仓位大小', value: calc.dirRate, cell: function (r) { return fmt.pct(calc.dirRate(r)); } },
+      { key: 'dirRate', title: '方向胜率', tip: '净方向押对的轮数 ÷ 有净方向的轮数, 后面写着押中几次 / 有效几次(样本少的别太当真)。只看方向判断准不准, 不管仓位大小', value: calc.dirRate, cell: function (r) {
+        var rate = calc.dirRate(r);
+        return rate == null ? '–' : h('span', null, fmt.pct(rate), h('small', { class: 'muted dir-count' }, ' ' + fmt.int(r[R.dir_wins]) + '/' + fmt.int(r[R.dir_rounds])));
+      } },
       { key: 'pf', title: '盈亏比', tip: '盈利轮次的总盈利 ÷ 亏损轮次的总亏损, 大于 1 才是赚的', value: calc.profitFactor, cell: function (r) { return fmt.ratio(calc.profitFactor(r)); } },
       { key: 'volume', title: '成交额', tip: '买入额 + 卖出额', value: calc.volume, cell: function (r) { return fmt.usd(calc.volume(r)); } },
       { key: 'buy', title: '买入额', tip: '买入花掉的 USDT', value: calc.buy, cell: function (r) { return fmt.usd(calc.buy(r)); } },
@@ -130,17 +136,18 @@
   PB.on('watch', function () { watchSeen++; });
   PB.on('flags', function () { flagsSeen++; });
   function listRows(range, cols) {
-    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minVolume, state.role, state.kind, state.band, state.api,
+    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind, state.band, state.api,
       state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;
-    if (state.quick !== 'all' || query || state.minRounds || minVolume || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
+    if (state.quick !== 'all' || query || state.minRounds || state.minDir || minVolume || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
         if (state.quick === 'win' && !(row[R.pnl] > 0)) return false;
         if (state.quick === 'lose' && !(row[R.pnl] < 0)) return false;
         if (state.minRounds && row[R.rounds] < state.minRounds) return false;
+        if (state.minDir && !(row[R.dir_rounds] >= state.minDir)) return false;
         if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;
         if (state.band >= 0 && calc.bucketOf(row[R.pnl]) !== state.band) return false;
         if (state.api === 'api' && PB.flagOf(row[0]) !== 1) return false;          // 只认已经查明的标记
@@ -181,11 +188,11 @@
   function exportCsv(range, rows) {
     var R = PB.R, usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
-    var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '盈亏比', '成交额', '买入额', '卖出额',
+    var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '有方向的轮数', '方向押中的轮数', '盈亏比', '成交额', '买入额', '卖出额',
       '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型'];
     var body = rows.map(function (row, index) {
       return [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
-        ratio(calc.dirRate(row)), ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
+        ratio(calc.dirRate(row)), row[R.dir_rounds], row[R.dir_wins], ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
         ratio(calc.avgBuy(row)), ratio(calc.margin(row)), ratio(calc.makerShare(row)), usd(row[R.fees]), usd(row[R.rebates]),
         usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];
@@ -557,6 +564,12 @@
     ].concat(visible.map(function (column) {
       return { key: column.key, title: column.title, tip: column.tip, align: column.align, cls: column.cls, sort: !column.fixed, cell: column.cell };
     }));
+    // 手机上: 正在排序的那一列挪到地址后面(比如方向榜的方向胜率), 决定名次的数不用横着滑才看得到
+    if (ui.narrowScreen()) {
+      var sortAt = -1;
+      tableColumns.forEach(function (column, index) { if (index > 1 && column.key === state.sort) sortAt = index; });
+      if (sortAt > 2) tableColumns.splice(2, 0, tableColumns.splice(sortAt, 1)[0]);
+    }
 
     PB.clear(holder);
     if (!rows.length) {
@@ -599,13 +612,14 @@
     if (state.band >= 0) list.push({ text: '盈亏: ' + calc.BUCKETS[state.band].label, clear: { band: -1 } });
     if (state.api !== 'all') list.push({ text: API_NAMES[state.api] + '(已查明的)', clear: { api: 'all' } });
     if (state.minRounds) list.push({ text: '至少 ' + state.minRounds + ' 轮', clear: lift({ minRounds: 0 }, 'minRounds') });
+    if (state.minDir) list.push({ text: '有效方向 ≥ ' + state.minDir + ' 次', clear: lift({ minDir: 0 }, 'minDir') });
     if (state.minVolume) list.push({ text: '成交额 ≥ ' + fmt.int(state.minVolume), clear: lift({ minVolume: 0 }, 'minVolume') });
     return list;
   }
   function clearAll() {
     var preset = presetOf(state.preset);
-    change(Object.assign({ quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all', minRounds: 0, minVolume: 0 },
-      preset && (preset.minRounds || preset.minVolume) ? { preset: '' } : {}));
+    change(Object.assign({ quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all', minRounds: 0, minDir: 0, minVolume: 0 },
+      preset && (preset.minRounds || preset.minDir || preset.minVolume) ? { preset: '' } : {}));
     if (live()) page.controls.search.focus();
   }
   function drawChips() {
@@ -636,6 +650,9 @@
     ui.segSet(controls.preset, state.preset);
     ui.segSet(controls.quick, state.quick);
     controls.rounds.value = String(state.minRounds);
+    controls.dirs.value = String(state.minDir);
+    // "有效方向"的门槛只在按方向胜率排、或者已经设了它的时候摆出来(别的榜用不上, 工具栏不多一个)
+    controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
     controls.volume.value = String(state.minVolume);
     controls.kind.value = state.kind;
     controls.role.value = state.role;
@@ -709,18 +726,21 @@
       exportButton.addEventListener('click', function () { exportCsv(range, listRows(range, all)); });
       // 玩过的全部地址(去重): 看板这些天缓存里出现过的, 不用先把每一天都拉进页面(离线快照里没有这一项)
       var everyoneButton = PB.meta.snapshot ? null : h('button', { class: 'btn', type: 'button', title: '这些天玩过的全部地址, 同一个地址只算一次: 下载、复制, 或者拿去查 API 用户' }, '全部地址(去重)…');
-      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport(); });
+      // 默认按这一页的日期范围算(在 12-03 当天打开的, 导出的就是 12-03 的); 窗口里也能改成近 30 天这样的历史范围
+      if (everyoneButton) everyoneButton.addEventListener('click', function () { PB.openAddressExport({ end: range.dates[range.dates.length - 1], days: range.dates.length }); });
 
       var controls = {
         search: search,
         preset: ui.seg(PRESETS.filter(function (preset) { return !preset.multi || range.multi; }).map(function (preset) { return { value: preset.key, label: preset.label, title: preset.tip }; }), state.preset, function (key) {
           var preset = presetOf(key);
-          change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minVolume: preset.minVolume });
+          change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minDir: preset.minDir || 0, minVolume: preset.minVolume });
         }, '榜单'),
         quick: ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
           state.quick, function (value) { change({ quick: value }); }, '快速筛选'),
         rounds: ui.select(ROUNDS.map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
           state.minRounds, function (value) { change({ minRounds: +value, preset: '' }); }, '最少轮数'),
+        dirs: ui.select(DIRS.map(function (value) { return { value: value, label: value ? '有效方向 ≥ ' + value + ' 次' : '有效方向不限' }; }),
+          state.minDir, function (value) { change({ minDir: +value, preset: '' }); }, '至少押过几次方向(买得多的那一边)'),
         volume: ui.select(VOLUMES.map(function (value) { return { value: value, label: value ? '成交额 ≥ ' + fmt.int(value) : '成交额不限' }; }),
           state.minVolume, function (value) { change({ minVolume: +value, preset: '' }); }, '最低成交额'),
         kind: ui.select([{ value: 'all', label: '全部类型' }].concat(calc.STYLE_KINDS.map(function (kind) { return { value: kind, label: calc.STYLE_NAMES[kind] }; })),
@@ -735,7 +755,8 @@
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
       var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, h('span', { class: 'spacer' }), columnMenu, everyoneButton, exportButton);
       var filters = h('div', { class: 'toolbar filters', role: 'group', 'aria-label': '筛选条件' },
-        controls.quick, controls.rounds, controls.volume, controls.kind, controls.role, controls.api);
+        controls.quick, controls.rounds, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
+      controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
       var chips = h('div', { class: 'filter-chips hidden' });
       root.appendChild(h('section', { class: 'card flush board-list', style: { 'margin-top': '14px' } }, toolbar, filters, chips, holder));
       page = { range: range, all: all, holder: holder, chips: chips, controls: controls };

@@ -228,12 +228,30 @@
   };
   PB.uncheckedDays = function () { return exportState.days; };
 
+  // 这一份地址覆盖了哪些日子: 请求几天、有数据几天、没有数据几天、读不出来几天(窗口和导出的文件说的是同一套数)
+  function coverage(reply) {
+    var failed = (reply.failed || []).length, counted = reply.counted || 0, empty = Math.max(0, reply.days - counted - failed);
+    var first = PB.dates.add(reply.end, 1 - reply.days);
+    return (reply.days === 1 ? reply.end + ' 当天' : first + ' ~ ' + reply.end + ' 请求 ' + reply.days + ' 天') + ': 有数据 ' + counted + ' 天'
+      + (empty ? ', 没有数据 ' + empty + ' 天(还没有已结算的轮次)' : '')
+      + (failed ? ', 读不出来 ' + failed + ' 天(没算进来, 详情见看板的运行窗口)' : '');
+  }
   function exportAll(options) {
     options = options || {};
-    var asked = 0, current = null;
-    var rangeSeg = ui.seg(RANGES.map(function (days) {
-      return { value: days, label: days === RANGES[RANGES.length - 1] ? '全部' : '近 ' + days + ' 天', title: days === RANGES[RANGES.length - 1] ? '看板最多往前数 ' + days + ' 天' : null };
-    }), exportState.days, function (value) { exportState.days = +value; load(); }, '算哪几天');
+    var asked = 0, current = null, page = options.page && PB.dates.valid(options.page.end) && options.page.days > 0 ? options.page : null;
+    // 从排行榜打开的: 默认按那一页的日期范围算(和页面说的是同一件事); 也能换成到今天为止的历史范围
+    var choice = page ? 'page' : exportState.days;
+    function pageLabel() {
+      var first = PB.dates.add(page.end, 1 - page.days);
+      return '这一页(' + (page.days === 1 ? PB.dates.short(page.end) + (page.end === PB.today() ? ' 今天' : ' 当天') : PB.dates.short(first) + ' ~ ' + PB.dates.short(page.end)) + ')';
+    }
+    var rangeSeg = ui.seg((page ? [{ value: 'page', label: pageLabel(), title: '和排行榜这一页的日期范围一样' }] : []).concat(RANGES.map(function (days) {
+      return { value: days, label: days === RANGES[RANGES.length - 1] ? '全部' : '近 ' + days + ' 天', title: days === RANGES[RANGES.length - 1] ? '到今天为止, 看板最多往前数 ' + days + ' 天' : '到今天为止的 ' + days + ' 天' };
+    })), choice, function (value) {
+      choice = value === 'page' ? 'page' : +value;
+      if (choice !== 'page') exportState.days = choice;
+      load();
+    }, '算哪几天');
     var status = h('p', { class: 'note', role: 'status' });
     var kpis = h('div', { class: 'kpis export-kpis' });
     var batchBox = h('div', { class: 'row' });
@@ -296,9 +314,7 @@
       var reply = current.reply, rows = current.rows, waiting = current.unchecked.length, counts = { 1: 0, 0: 0, 2: 0 };
       rows.forEach(function (row) { if (row.flag != null) counts[row.flag] = (counts[row.flag] || 0) + 1; });
       var share = function (count) { return rows.length ? fmt.pct(count / rows.length) : ''; };
-      var failed = (reply.failed || []).length;
-      status.textContent = '到 ' + reply.end + ' 为止的 ' + reply.days + ' 天里, 有数据的 ' + reply.counted + ' 天都算进来了'
-        + (failed ? '(另有 ' + failed + ' 天的数据读不出来, 没算进来, 详情见看板的运行窗口)' : '') + '。';
+      status.textContent = coverage(reply) + '。';
       PB.clear(kpis);
       kpis.appendChild(ui.kpi('去重后的地址', fmt.int(rows.length), '同一个地址只算一次'));
       kpis.appendChild(ui.kpi('API 用户', fmt.int(counts[1]), share(counts[1])));
@@ -318,8 +334,9 @@
       PB.clear(kpis);
       PB.clear(batchBox);
       takeNote.textContent = '';
-      status.textContent = '正在数这 ' + exportState.days + ' 天出现过的地址…(天数多的话要等几秒到几十秒)';
-      PB.source.allAddresses(null, exportState.days).then(function (reply) {
+      var end = choice === 'page' ? page.end : null, days = choice === 'page' ? page.days : exportState.days;
+      status.textContent = '正在数这 ' + days + ' 天出现过的地址…(天数多的话要等几秒到几十秒)';
+      PB.source.allAddresses(end, days).then(function (reply) {
         if (mine !== asked || !body.isConnected) return;
         var parts = PB.data.addressExport(reply);
         current = { reply: reply, rows: parts.rows, unchecked: parts.unchecked };
@@ -358,7 +375,7 @@
       var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
       var reply = current.reply, mine = withRemarks.checked;
       // 文件开头写明统计范围、实际计入几天、哪几天没读出来; 有日子没读出来, 文件名加 -partial
-      var info = PB.rangeNotes({ dates: PB.dates.list(reply.end, reply.days), failed: reply.failed || [], days: [] }, [
+      var info = PB.rangeNotes({ dates: PB.dates.list(reply.end, reply.days), failed: reply.failed || [], days: [], counted: reply.counted }, [
         ['地址数', current.rows.length + ' 个(同一个地址只算一次)'],
         ['API用户标记', '是 = API 用户; 否 = 不是; 查不到账户 = 平台上没有这个账户; 未查 = 还没查过。这份文件可以原样导回看板'],
         mine ? ['注意', '带着你的备注名(私人的), 发给别人之前先看一眼'] : null

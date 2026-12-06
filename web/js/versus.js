@@ -481,7 +481,8 @@
     PB.clear(holder);
     var self = { current: current, holder: holder, merged: null };
     var kpis = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
-    function redrawTable() { if (self.merged && table.isConnected) drawTable(table, current, self.merged, range, ctx); }
+    // 不看表格挂没挂到页面上: 按返回键回来时数据是现成的, 表格是在页面挂上去之前画的(以前这里一跳过, 就只剩"共 N 个"、表格空着)
+    function redrawTable() { if (self.merged) drawTable(table, current, self.merged, range, ctx); }
     var later = PB.debounce(redrawTable, 180);
     var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '筛选地址、昵称或备注名', value: state.query, 'aria-label': '筛选对手方', 'data-keep': 'search' });
     search.addEventListener('input', function () { state.query = search.value; state.page = 1; later(); });
