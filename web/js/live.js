@@ -15,10 +15,7 @@
   var bookLook = PB.calc.bookWatch();   // 这份盘口还能不能当实时的看(它记着两边的钟差, 所以整个页面只建一个)
   var BOOK_NEAR = 0.05;       // "盘口附近": 中间价上下这么多以内
 
-  function moment(seconds) {     // 距开盘的秒数 -> "2:31" / "盘前"
-    if (seconds < 0) return '盘前';
-    return Math.floor(seconds / 60) + ':' + PB.pad(Math.floor(seconds % 60));
-  }
+  function moment(seconds) { return fmt.sinceOpen(seconds); }    // 距开盘的秒数 -> "2:31" / "开盘前 2.4 秒"
   function groupChip(group, big) {
     if (group === 'watch') return h('span', { class: 'chip ok', title: '在观察列表里' }, '观察');
     if (group === 'smart') return h('span', { class: 'chip busy', title: '昨天和今天合计盈利最多的地址之一' }, '聪明钱');
@@ -198,7 +195,9 @@
     fills.forEach(function (fill) {
       var name = PB.nameOf(fill.address) || fmt.short(fill.address);
       list.appendChild(h('div', { class: 'fill-row', 'data-seq': String(fill.seq) },
-        h('span', { class: 'num muted' }, moment(fill.t)),
+        // 开盘前的成交(这一轮的市场开盘以前就能下单): 分两行写"开盘前 / 2.4 秒", 鼠标停上去看几点几分几秒
+        fill.t < 0 ? h('span', { class: 'num muted early', title: moment(fill.t) + '(' + fmt.clockSeconds(round.start + fill.t, PB.meta.utcOffset || 0) + ')' },
+          h('span', null, '开盘前'), h('span', null, fmt.beforeOpen(-fill.t))) : h('span', { class: 'num muted' }, moment(fill.t)),
         h('div', { class: 'body' },
           h('div', { class: 'what' },
             groupChip(fill.group, fill.usd >= big), ' ',
@@ -282,7 +281,7 @@
     drawTabs();
     ui.modal('对手方(实时)', h('div', null,
       h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs),
-      head, holder), [copy, open, close], true);
+      head, holder), [copy, open, close], 'table');
     // fresh: 换了地址或者换了哪一轮, 马上重问(之前问着的回答不要了)
     function ask(fresh) {
       clearTimeout(view.timer);
@@ -387,12 +386,17 @@
         { key: 'taker', title: '它吃单占比', sort: true, tip: '它主动去吃对方挂的单的那部分(其余是对方来吃它挂的单)', cell: function (row) { return fmt.pct(row.usd ? row.taker / row.usd : null, 0); } },
         { key: 'buy', title: '它买入', sort: true, cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
         { key: 'sell', title: '它卖出', sort: true, cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
-        { key: 'time', title: '成交时间', sort: true, align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交在开盘后多久("盘前"是这一轮开盘以前就成交了的, 也算这一轮)', cell: function (row) {
-          return row.first === row.last ? moment(row.first) : moment(row.first) + ' – ' + moment(row.last);
+        { key: 'time', title: '成交时间', sort: true, align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交, 距这一轮开盘多久("开盘前 N 秒"是这一轮开盘以前就成交了的, 也算这一轮; 鼠标停上去看几点几分几秒)', cell: function (row) {
+          return h('span', { title: fmt.openSpan(row.first, row.last, clock) }, fmt.openSpan(row.first, row.last));
         } });
+      function clock(seconds) { return fmt.clockSeconds(round.start + seconds, offset); }
       var tableBox = h('div'), more = h('p', { class: 'note' });
       holder.appendChild(tableBox);
       holder.appendChild(more);
+      // "开盘前"的成交也是这一轮的: 这一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了
+      if (rows.some(function (row) { return row.first < 0; })) {
+        holder.appendChild(h('p', { class: 'note' }, '成交时间按这一轮开盘(' + fmt.clock(round.start, offset) + ')算; 写着"开盘前"的, 是这一轮的市场开盘以前就成交了的(早早挂着的单被吃了), 也算在这一轮里。'));
+      }
       holder.appendChild(h('p', { class: 'note' }, win == null ? '用看板已经拉下来的实时成交算, 每 ' + PEERS_EVERY / 1000 + ' 秒更新一次。' : '这一轮已经结算。'));
       // 排序: 默认份额从多到少, 点表头换一列、再点倒过来; 结算前后"若涨 / 若跌"和"它的输赢"互相换着用
       function drawTable() {

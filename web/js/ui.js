@@ -728,7 +728,7 @@
     // 一个弹窗换成另一个时, 关掉以后焦点还是回到最初打开弹窗的地方
     var opener = openModal ? returnFocus : document.activeElement;
     ui.closeModal();
-    var box = h('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    var box = h('div', { class: 'modal' + (wide ? ' wide' : '') + (wide === 'table' ? ' wide-table' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('h2', null, title), body, h('div', { class: 'actions' }, actions));
     openModal = h('div', { class: 'modal-back' }, box);
     openModal.addEventListener('click', function (event) { if (event.target === openModal) ui.closeModal(); });

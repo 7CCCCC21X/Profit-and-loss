@@ -112,6 +112,17 @@
     return known;
   };
 
+  // 开盘前多久(秒数, 正的): 不到 10 秒、带小数的写到 0.1 秒("2.4 秒", 实时成交精确到 0.1 秒), 不到 90 秒写秒("12 秒"),
+  // 不到 90 分写分("3 分"), 再早写小时(到 0.1 小时: "1.5 小时", 整的不写小数: "2 小时")
+  function beforeOpen(seconds) {
+    if (seconds < 0.05) return '不到 0.1 秒';
+    var tenths = Math.round(seconds * 10);
+    if (tenths < 100 && tenths % 10) return (tenths / 10).toFixed(1) + ' 秒';
+    if (seconds < 89.5) return Math.round(seconds) + ' 秒';
+    if (seconds < 5400) return Math.round(seconds / 60) + ' 分';
+    var hours = Math.round(seconds / 360);
+    return (hours % 10 ? (hours / 10).toFixed(1) : String(hours / 10)) + ' 小时';
+  }
   var fmt = PB.fmt = {
     num: num,
     int: function (value) { return value == null ? '–' : group(String(Math.round(value))); },
@@ -170,10 +181,29 @@
     },
     dateTime: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clock(seconds, offset); },
     // 距开盘的秒数 -> "第 42 秒" / "开盘前 3 分"
+    // 距这一轮开盘的秒数: 开盘前的写"开盘前 2.4 秒 / 12 秒 / 3 分 / 2 小时", 开盘后的写"第 N 秒"(地址页、轮次复盘)
     offset: function (seconds) {
       if (seconds == null) return '–';
-      if (seconds < 0) return seconds > -90 ? '开盘前 ' + (-seconds) + ' 秒' : '开盘前 ' + Math.round(-seconds / 60) + ' 分';
+      if (seconds < 0) return '开盘前 ' + beforeOpen(-seconds);
       return '第 ' + seconds + ' 秒';
+    },
+    // 同上, 开盘后的写成"2:31"(实时监控、对手方页)
+    sinceOpen: function (seconds) {
+      if (seconds == null) return '–';
+      if (seconds < 0) return '开盘前 ' + beforeOpen(-seconds);
+      return Math.floor(seconds / 60) + ':' + pad(Math.floor(seconds % 60));
+    },
+    beforeOpen: beforeOpen,
+    // 第一笔到最后一笔(one: 一个时刻怎么写, 默认 sinceOpen; 也可以是几点几分几秒): 两头都写成"开盘前 …"的只写一次
+    // "开盘前", 单位一样的再省一个单位("开盘前 4.6–2.4 秒"; 不一样的 "开盘前 3 分 – 12 秒"), 写出来一样的只写一个
+    openSpan: function (first, last, one) {
+      one = one || fmt.sinceOpen;
+      if (first == null) return '–';
+      var a = one(first), b = last == null ? a : one(last), early = /^开盘前 ([\d.]+) (秒|分|小时)$/;
+      if (a === b) return a;
+      var x = early.exec(a), y = early.exec(b);
+      if (x && y) return x[2] === y[2] ? '开盘前 ' + x[1] + '–' + y[1] + ' ' + x[2] : a + ' – ' + y[1] + ' ' + y[2];
+      return a + ' – ' + b;
     },
     ago: function (seconds) {
       if (seconds == null || !isFinite(seconds)) return '–';

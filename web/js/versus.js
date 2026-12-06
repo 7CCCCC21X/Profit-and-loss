@@ -25,9 +25,6 @@
     PB.store.set('versus-recent', list.slice(0, 8));
   }
   function label(address) { return PB.nameOf(address) || fmt.short(address); }
-  function span(seconds) {       // 距开盘的秒数 -> "1:05" / "盘前"
-    return seconds < 0 ? '盘前' : Math.floor(seconds / 60) + ':' + PB.pad(Math.floor(seconds % 60));
-  }
 
   // ---------- 取数: 一天一天地问, 每天问到拉完为止; 拉完一天就先按拉完的这几天把结果画出来 ----------
   function announce(current, part) { if (current === job && painter) painter(part); }
@@ -632,7 +629,10 @@
           { key: 'buy', title: '它买入', cell: function (m) { return m.buy ? fmt.usd(m.buy) : h('span', { class: 'muted' }, '–'); } },
           { key: 'sell', title: '它卖出', cell: function (m) { var sell = m.taker + m.maker - m.buy; return sell ? fmt.usd(sell) : h('span', { class: 'muted' }, '–'); } },
           { key: 'edge', title: '输赢', cell: function (m) { return ui.pnl(m.edge); } },
-          { key: 'time', title: '成交时间', tip: '第一笔到最后一笔, 距开盘多久', cell: function (m) { return m.first === m.last ? span(m.first) : span(m.first) + ' – ' + span(m.last); } }
+          { key: 'time', title: '成交时间', tip: '第一笔到最后一笔, 距这一轮开盘多久("开盘前 N 秒"是开盘以前就成交了的; 鼠标停上去看几点几分几秒)', cell: function (m) {
+            var offset = range.offsetFor(m.start);
+            return h('span', { title: fmt.openSpan(m.first, m.last, function (seconds) { return fmt.clockSeconds(m.start + seconds, offset); }) }, fmt.openSpan(m.first, m.last));
+          } }
         ],
         rows: shown
       }));

@@ -1143,7 +1143,7 @@
         ui.address(address, { star: false }), h('span', { class: 'muted' }, when), h('span', null, '结果 ', ui.side(item.win, item.win == null ? '未结算' : null)),
         h('span', null, '它这一轮净盈亏 ', ui.pnl(item.pnl)),
         PB.link('/round/' + item.start, { class: 'link', title: '这一轮全部地址的盈亏' }, '打开这一轮 →')),
-      holder), [copy, day, close], true);
+      holder), [copy, day, close], 'table');
     var tries = 0;
     function ask() {
       if (!holder.isConnected) return;
@@ -1230,8 +1230,7 @@
             { key: 'buy', title: '它买入', sort: true, cell: function (row) { return row.buy ? fmt.usd(row.buy) : h('span', { class: 'muted' }, '–'); } },
             { key: 'sell', title: '它卖出', sort: true, cell: function (row) { return row.sell ? fmt.usd(row.sell) : h('span', { class: 'muted' }, '–'); } },
             { key: 'time', title: '成交时间', sort: true, align: 'left', cls: 'left nowrap', tip: '它俩第一笔到最后一笔成交, 距这一轮开盘多久(鼠标停上去看几点几分几秒)', cell: function (row) {
-              return h('span', { title: row.first === row.last ? clock(row.first) : clock(row.first) + ' – ' + clock(row.last) },
-                row.first === row.last ? fmt.offset(row.first) : fmt.offset(row.first) + ' – ' + fmt.offset(row.last));
+              return h('span', { title: fmt.openSpan(row.first, row.last, clock) }, fmt.openSpan(row.first, row.last, fmt.offset));
             } }
           ],
           rows: sorted,

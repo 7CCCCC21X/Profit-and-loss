@@ -446,3 +446,67 @@ fn chart_axes_mark_both_sides_of_zero() {
     assert_eq!(found["positive"], json!([0, 100, 200]));
     assert_eq!(found["already"], json!([-50, 0, 50]));
 }
+
+/// 开盘前的成交写明早了多久(以前实时对手方、实时成交、聪明钱"最近一笔"、对手方页只写"盘前"): 不到 10 秒、带小数的写到 0.1 秒,
+/// 不到 90 秒写秒, 不到 90 分写分, 再早写小时(到 0.1 小时); 开盘后照旧("2:31" / "第 N 秒")。第一笔到最后一笔两头都在开盘前的只写一次"开盘前",
+/// 单位一样的再省一个单位("开盘前 4.6–2.4 秒"), 写出来一样的只写一个; 换成几点几分几秒(鼠标停留的提示)时不省略。
+#[test]
+fn pre_open_trades_say_how_early() {
+    let body = r#"
+        const fmt = PB.fmt, clock = (seconds) => 'T' + seconds;
+        output({
+          sinceOpen: [-2.4, -0.4, -3, -9.9, -12.3, -59, -89.4, -90, -754, -5399, -5400, -7300, -0.04, 0, 79.6, 125].map(fmt.sinceOpen),
+          offset: [-2, -45, -600, 30, null].map(fmt.offset),
+          spans: [
+            fmt.openSpan(-4.6, -2.4), fmt.openSpan(-754, 50), fmt.openSpan(10, 120), fmt.openSpan(-12.3, -12.1), fmt.openSpan(-600, -3),
+            fmt.openSpan(-20, 200, fmt.offset), fmt.openSpan(-45, -5, fmt.offset), fmt.openSpan(-4.6, -2.4, clock), fmt.openSpan(7, 7), fmt.openSpan(null, null)
+          ]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(
+        found["sinceOpen"],
+        json!([
+            "开盘前 2.4 秒", "开盘前 0.4 秒", "开盘前 3 秒", "开盘前 9.9 秒", "开盘前 12 秒", "开盘前 59 秒", "开盘前 89 秒", "开盘前 2 分",
+            "开盘前 13 分", "开盘前 90 分", "开盘前 1.5 小时", "开盘前 2 小时", "开盘前 不到 0.1 秒", "0:00", "1:19", "2:05"
+        ])
+    );
+    assert_eq!(found["offset"], json!(["开盘前 2 秒", "开盘前 45 秒", "开盘前 10 分", "第 30 秒", "–"]));
+    assert_eq!(
+        found["spans"],
+        json!([
+            "开盘前 4.6–2.4 秒", "开盘前 13 分 – 0:50", "0:10 – 2:00", "开盘前 12 秒", "开盘前 10 分 – 3 秒",
+            "开盘前 20 秒 – 第 200 秒", "开盘前 45–5 秒", "T-4.6 – T-2.4", "0:07", "–"
+        ])
+    );
+}
+
+/// 这几处开盘前的成交改用上面的写法, 鼠标停上去看几点几分几秒(界面另用无头浏览器实际走过)。
+#[test]
+fn page_glue_for_pre_open_times_is_in_place() {
+    let live = embedded("js/live.js");
+    for line in [
+        "  function moment(seconds) { return fmt.sinceOpen(seconds); }    // 距开盘的秒数 -> \"2:31\" / \"开盘前 2.4 秒\"",
+        "          h('span', null, '开盘前'), h('span', null, fmt.beforeOpen(-fill.t))) : h('span', { class: 'num muted' }, moment(fill.t)),",
+        "          return h('span', { title: fmt.openSpan(row.first, row.last, clock) }, fmt.openSpan(row.first, row.last));",
+        "      function clock(seconds) { return fmt.clockSeconds(round.start + seconds, offset); }",
+    ] {
+        assert!(live.contains(line), "live.js 里没有这一句: {line}");
+    }
+    assert!(!live.contains("'盘前'"), "实时监控里不再只写\"盘前\"");
+    let versus = embedded("js/versus.js");
+    assert!(versus.contains(
+        "            return h('span', { title: fmt.openSpan(m.first, m.last, function (seconds) { return fmt.clockSeconds(m.start + seconds, offset); }) }, fmt.openSpan(m.first, m.last));"
+    ));
+    assert!(!versus.contains("'盘前'"), "对手方页里不再只写\"盘前\"");
+    let address = embedded("js/address.js");
+    assert!(address.contains("              return h('span', { title: fmt.openSpan(row.first, row.last, clock) }, fmt.openSpan(row.first, row.last, fmt.offset));"));
+    assert!(embedded("app.css").contains(".fill-row .early { display: grid; line-height: 1.25; font-size: 12px; }"));
+    // 对手方这两个弹窗更宽(十来列的表, 宽屏上不用横着滑就看得到成交时间)
+    assert!(live.contains("      head, holder), [copy, open, close], 'table');"));
+    assert!(address.contains("      holder), [copy, day, close], 'table');"));
+    assert!(embedded("js/ui.js").contains("(wide === 'table' ? ' wide-table' : '')"));
+    assert!(embedded("app.css").contains(".modal.wide-table { width: min(1200px, 100%); }"));
+}

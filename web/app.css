@@ -567,6 +567,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 label.check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .fill-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 10px; padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; align-items: center; }
 .fill-row:first-child { border-top: 0; }
+.fill-row .early { display: grid; line-height: 1.25; font-size: 12px; }
 .fill-row .body { min-width: 0; }
 .fill-row .what { overflow-wrap: anywhere; }
 .fill-row .what .tag { margin-left: 4px; vertical-align: 1px; }
@@ -712,6 +713,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .modal-back { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 80; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; overflow: auto; }
 .modal { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); width: min(560px, 100%); padding: 18px; }
 .modal.wide { width: min(900px, 100%); }
+.modal.wide-table { width: min(1200px, 100%); }   /* 对手方这类十来列的表: 宽屏上不用横着滑就看得到最后一列(成交时间) */
 .modal h2 { font-size: 16px; margin-bottom: 10px; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .form-row { display: grid; gap: 4px; margin-bottom: 10px; }
