@@ -55,6 +55,11 @@
       round: function (start) { return request('/api/round?start=' + start); },
       // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天, 从早到晚; 看板还没算完的日子带着 pending
       totals: function (end, days) { return request('/api/totals?end=' + end + '&days=' + days); },
+      // 全部市场合起来(汇总页): 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址(和它排第几)。
+      // 看板还没算完的市场带着 pending(过一会儿再要)
+      overall: function (end, days, address) {
+        return request('/api/overall?end=' + end + '&days=' + days + (address ? '&address=' + encodeURIComponent(address) : ''));
+      },
       // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
       rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },
       // 到 end(不给就是今天)为止 days 天里出现过的全部地址, 同一个地址只算一次, 带着 API 用户标记(导出、拿去查用)
@@ -209,6 +214,7 @@
       livePeers: function () { return ok({ enabled: false, round: null }); },
       book: function () { return ok({ enabled: false, book: null }); },
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
+      overall: function () { return Promise.reject(new Error('快照是离线文件, 只带着一个市场, 没有全部市场的汇总。请运行 predict web 查看。')); },
       versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
@@ -376,6 +382,30 @@
     return null;
   };
   PB.today = function () { return PB.status.today || PB.meta.today; };
+
+  // ---------- 几个市场 ----------
+  // 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟; 看板那边后台同步也先顾着它们)
+  PB.MAIN_MARKETS = 3;
+  var MARKET_GROUPS = [{ key: 'crypto', label: '加密' }, { key: 'commodity', label: '黄金 · 原油' }, { key: 'asia', label: '亚洲个股' },
+    { key: 'us', label: '美股 · ETF' }, { key: 'other', label: '其他' }];
+  // 市场下拉框怎么分组: 看板管的市场多(5 个以上)时, 前面三个是"常用", 别的按标的分组(加密、黄金和原油、亚洲个股、美股和 ETF);
+  // 少的时候不分组(和以前一样排一排)。每组 { key, label(不分组时是 null), items }
+  PB.marketGroups = function (markets) {
+    var list = (markets || []).filter(function (item) { return item && item.series; });
+    if (list.length <= 4) return list.length ? [{ key: 'all', label: null, items: list }] : [];
+    var groups = [{ key: 'main', label: '常用', items: list.slice(0, PB.MAIN_MARKETS) }], rest = list.slice(PB.MAIN_MARKETS);
+    var known = MARKET_GROUPS.map(function (group) { return group.key; });
+    MARKET_GROUPS.forEach(function (group) {
+      var items = rest.filter(function (item) { return (known.indexOf(item.group) >= 0 ? item.group : 'other') === group.key; });
+      if (items.length) groups.push({ key: group.key, label: group.label, items: items });
+    });
+    return groups;
+  };
+  // 在另一个市场里打开某一页(要重新载入页面): hash 是 # 后面那一段, 比如 '/address/0x…?end=2026-12-06'
+  PB.marketHref = function (series, hash) {
+    var markets = (PB.meta && PB.meta.markets) || [], first = markets.length ? markets[0].series : '';
+    return window.location.pathname + (!series || series === first ? '' : '?market=' + encodeURIComponent(series)) + '#' + hash;
+  };
 
   // ---------- 一天的数据 ----------
   function indexDay(raw) {
@@ -2540,6 +2570,40 @@
       return b.price - a.price || (a.buy === b.buy ? 0 : a.buy ? -1 : 1) || (a.side || 0) - (b.side || 0);
     });
   };
+  // 汇总页(/api/overall)的回答: 每个地址一行换成对象 { address, pnl, volume, rounds, wins, losses, fees, rebates, fills,
+  // markets: [{ index, series, label, name, interval, pnl, volume, rounds, wins, losses, fees, rebates, fills }] }(各市场盈亏绝对值大的在前)。
+  // 金额照旧是百万分之一
+  var OVERALL_SUMS = ['pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills'];
+  calc.overallRows = function (reply) {
+    var at = {}, own = {}, markets = (reply && reply.markets) || [];
+    ((reply && reply.fields) || []).forEach(function (name, index) { at[name] = index; });
+    ((reply && reply.marketFields) || []).forEach(function (name, index) { own[name] = index; });
+    if (at.address == null) return [];
+    return ((reply && reply.rows) || []).map(function (line) {
+      var row = { address: line[at.address], markets: [] };
+      OVERALL_SUMS.forEach(function (name) { row[name] = line[at[name]] || 0; });
+      row.markets = (line[at.markets] || []).map(function (cells) {
+        var index = cells[own.market], info = markets[index] || {};
+        var item = { index: index, series: info.series || '', label: info.label || '?', name: info.name || info.label || '?', interval: info.interval || 0 };
+        OVERALL_SUMS.forEach(function (name) { item[name] = cells[own[name]] || 0; });
+        return item;
+      });
+      return row;
+    });
+  };
+  // 汇总页的排序: 总盈亏、成交额、轮数、胜率、玩了几个市场; 一样的按总盈亏、再按地址
+  calc.overallSorters = {
+    pnl: function (row) { return row.pnl; }, volume: function (row) { return row.volume; }, rounds: function (row) { return row.rounds; },
+    rate: function (row) { return row.rounds ? row.wins / row.rounds : -1; }, markets: function (row) { return row.markets.length; },
+    fees: function (row) { return row.fees - row.rebates; }
+  };
+  calc.sortOverall = function (rows, key, dir) {
+    var pick = calc.overallSorters[key] || calc.overallSorters.pnl, sign = dir === 'asc' ? 1 : -1;
+    return rows.slice().sort(function (a, b) {
+      return sign * (pick(a) - pick(b)) || b.pnl - a.pnl || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+    });
+  };
+
   // 价位写成 0.49(整分的写两位, 不是整分的写三位: 0.485)
   calc.levelPrice = function (price) {
     var milli = Math.round(price * 1000);

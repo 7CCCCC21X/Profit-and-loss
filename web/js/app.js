@@ -6,6 +6,7 @@
 
   var NAV = [
     { view: 'board', label: '排行榜' },
+    { view: 'all', label: '全部市场' },
     { view: 'watch', label: '观察列表' },
     { view: 'rounds', label: '轮次复盘' },
     { view: 'versus', label: '对手方' },
@@ -199,15 +200,29 @@
       return PB.link('/board', { class: 'brand' }, h('span', { class: 'brand-mark' }), PB.marketLabel(), h('small', null, '盈亏看板'), tag);
     }
     var current = PB.meta.series;
-    var pick = ui.select(markets.map(function (item) { return { value: item.series, label: item.label }; }), current, function (value) {
+    var pick = marketSelect(markets, current, function (value) {
       if (value === current) return;
       pick.disabled = true;
       window.location.assign(marketUrl(value, markets[0].series));
-    }, '换一个市场看');
-    pick.classList.add('market-pick');
+    });
     return h('div', { class: 'brand' },
       PB.link('/board', { class: 'brand-home', title: '回到排行榜', 'aria-label': PB.marketLabel() + ' 排行榜' }, h('span', { class: 'brand-mark' })),
       pick, h('small', null, '盈亏看板'), tag);
+  }
+  // 市场下拉框: 市场多的时候分组(常用 / 加密 / 黄金 · 原油 / 亚洲个股 / 美股 · ETF, 见 PB.marketGroups), 少的时候排一排
+  function marketSelect(markets, current, onChange) {
+    var select = h('select', { class: 'input market-pick', 'aria-label': '换一个市场看', title: '换一个市场看' });
+    PB.marketGroups(markets).forEach(function (group) {
+      var holder = group.label ? h('optgroup', { label: group.label }) : select;
+      group.items.forEach(function (item) {
+        var option = h('option', { value: item.series }, item.label);
+        if (item.series === current) option.selected = true;
+        holder.appendChild(option);
+      });
+      if (holder !== select) select.appendChild(holder);
+    });
+    select.addEventListener('change', function () { onChange(select.value); });
+    return select;
   }
   // 换到另一个市场的地址: 留着在看的页面和日期, 地址页、对手方页留着那个地址; 页面自己的参数(某一轮、第几页……)
   // 是这个市场的, 不带过去 —— 排行榜的榜单和筛选除外(哪个市场都一样用)
@@ -253,6 +268,8 @@
     PB.clear(nodes.nav);
     NAV.forEach(function (item) {
       if (item.view === 'live' && !PB.meta.online) return;
+      // 全部市场的汇总: 看板只管一个市场、离线快照(只带一个市场)里不要
+      if (item.view === 'all' && (PB.meta.snapshot || (PB.meta.markets || []).length < 2)) return;
       if ((item.view === 'versus' || item.view === 'strategy') && PB.meta.snapshot) return;
       var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
       var query = paramsQuery(lastParams[item.view]);
@@ -336,6 +353,8 @@
       }), span.days, function (count) { PB.setSpan({ days: +count }); }, '统计几天'));
     }
     bar.appendChild(h('span', { class: 'spacer' }));
+    // 全部市场的汇总: 下面"已结算几轮""拉取数据"说的是正在看的那一个市场, 放在这里会看错(各市场的进度在页面里)
+    if (view && view.allMarkets) return;
 
     // 数据状态
     var dates = PB.dates.list(end, single ? 1 : span.days), active = [], settled = 0, total = 0;

@@ -14,7 +14,7 @@ use crate::{clock, rank};
 
 use super::account::Accounts;
 use super::assets::Assets;
-use super::engine::{DayRounds, DayTotals, Engine, Seen, PATTERN_FIELDS};
+use super::engine::{DayPeople, DayRounds, DayTotals, Engine, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
@@ -63,19 +63,56 @@ pub struct Parts {
     pub more: Vec<MarketParts>,
 }
 
-/// 页面上市场的名字: 币种 + 一轮多长, 比如 btc-updown-5m(一轮 300 秒)是"BTC 5 分钟"。
+/// 认得的标的: 系列名开头那一段 -> (页面上的名字, 分组)。币种照写, 别的写中文(和 huice 的预挂卡片一样)。
+/// 分组是页面上市场下拉框里的: crypto 加密、commodity 黄金和原油、asia 亚洲个股、us 美股和 ETF; 不认得的是 other。
+const ASSETS: [(&str, &str, &str); 20] = [
+    ("btc", "BTC", "crypto"),
+    ("eth", "ETH", "crypto"),
+    ("bnb", "BNB", "crypto"),
+    ("xau", "黄金", "commodity"),
+    ("cl", "原油", "commodity"),
+    ("unitree", "宇树", "asia"),
+    ("skhynix", "SK海力士", "asia"),
+    ("zhipu", "智谱", "asia"),
+    ("nvda", "英伟达", "us"),
+    ("msft", "微软", "us"),
+    ("googl", "谷歌", "us"),
+    ("meta", "Meta", "us"),
+    ("amzn", "亚马逊", "us"),
+    ("avgo", "博通", "us"),
+    ("mu", "美光", "us"),
+    ("sndk", "闪迪", "us"),
+    ("tsm", "台积电", "us"),
+    ("spcx", "SPCX", "us"),
+    ("qqq", "纳指ETF", "us"),
+    ("spy", "标普ETF", "us"),
+];
+
+/// 这个市场押的标的在页面上叫什么、归哪一组(见 [`ASSETS`]); 不认得的用系列名开头那一段的大写(见 [`market_symbol`])。
+pub fn market_asset(series: &str) -> (String, &'static str) {
+    let head = series.split('-').next().unwrap_or("");
+    match ASSETS.iter().find(|(key, _, _)| *key == head) {
+        Some((_, name, group)) => ((*name).to_string(), group),
+        None => (market_symbol(series), "other"),
+    }
+}
+
+/// 页面上市场的名字: 标的 + 一轮多长, 比如 btc-updown-5m(一轮 300 秒)是"BTC 5 分钟", xau-updown-15m 是"黄金 15 分钟",
+/// 一天一轮的是"日涨跌"(btc-updown-1d 是"BTC 日涨跌")。
 pub fn market_label(series: &str, interval: i64) -> String {
     let span = match interval {
+        86400 => "日涨跌".to_string(),
         seconds if seconds > 0 && seconds % 3600 == 0 => format!("{} 小时", seconds / 3600),
         seconds if seconds > 0 && seconds % 60 == 0 => format!("{} 分钟", seconds / 60),
         seconds => format!("{seconds} 秒"),
     };
-    format!("{} {span}", market_symbol(series))
+    format!("{} {span}", market_asset(series).0)
 }
 
-/// 文件名里的市场: 币种 + 一轮多长的短写法, 比如 BTC-5m、BTC-15m、ETH-5m(页面导出的文件也是这样写)。
+/// 文件名里的市场: 币种 + 一轮多长的短写法, 比如 BTC-5m、BTC-15m、ETH-5m、BTC-1d(页面导出的文件也是这样写)。
 pub fn market_tag(series: &str, interval: i64) -> String {
     let span = match interval {
+        86400 => "1d".to_string(),
         seconds if seconds > 0 && seconds % 3600 == 0 => format!("{}h", seconds / 3600),
         seconds if seconds > 0 && seconds % 60 == 0 => format!("{}m", seconds / 60),
         seconds => format!("{seconds}s"),
@@ -88,6 +125,34 @@ pub fn market_symbol(series: &str) -> String {
     match series.split('-').next() {
         Some(head) if (2..=8).contains(&head.len()) && head.bytes().all(|byte| byte.is_ascii_alphanumeric()) => head.to_ascii_uppercase(),
         _ => series.to_string(),
+    }
+}
+
+/// 汇总页每个地址一行的各列(最后一格是它在各个市场的, 见 OVERALL_MARKET_FIELDS)
+pub const OVERALL_FIELDS: [&str; 10] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"];
+/// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数)
+pub const OVERALL_MARKET_FIELDS: [&str; 9] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills"];
+
+/// 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 后台同步照常拉; 后面的可以让一让(见 [`Market::new`])
+pub const MAIN_MARKETS: usize = 3;
+/// 后面那些市场的后台同步同时拉几轮
+pub const BACKGROUND_WORKERS: usize = 2;
+
+/// 后面那些市场的后台同步用的接口: 请求照常发, 只是标成"可以让一让"(见 [`client::yielding`](crate::client::yielding))。
+struct Yielding(SharedApi);
+
+impl crate::client::Api for Yielding {
+    fn get(&self, path: &str, query: &crate::client::Query) -> Result<Value, crate::api::ApiError> {
+        crate::client::yielding(|| self.0.get(path, query))
+    }
+
+    fn get_page(&self, path: &str, query: &crate::client::Query) -> Result<crate::client::Page, crate::api::ApiError> {
+        crate::client::yielding(|| self.0.get_page(path, query))
+    }
+
+    #[cfg(test)]
+    fn requests(&self) -> u64 {
+        self.0.requests()
     }
 }
 
@@ -116,12 +181,17 @@ pub struct Market {
 }
 
 impl Market {
-    fn new(parts: MarketParts, api: &Option<SharedApi>, settings: &Settings, log: Log) -> Market {
+    /// `main`: 排在前面的常用市场(见 [`MAIN_MARKETS`])。别的市场的后台同步可以让一让: 限流额度剩得不多时等下一个窗口
+    /// (见 [`client::yielding`](crate::client::yielding)), 同时只拉 [`BACKGROUND_WORKERS`] 轮 —— 十几个市场一起补拉时,
+    /// 常用的那几个照样一收盘就有结果。页面上点的(实时监控、对手方、拉取某一天)照常发。
+    fn new(parts: MarketParts, api: &Option<SharedApi>, settings: &Settings, log: Log, main: bool) -> Market {
         let MarketParts { engine, lab, rebate_rate } = parts;
         let label = market_label(&engine.series, engine.interval);
         let syncer = api.as_ref().map(|api| {
-            let settings = Settings { rebate_rate: rebate_rate.clone(), ..settings.clone() };
-            Arc::new(Syncer::new(engine.clone(), api.clone(), settings, log.clone()))
+            let workers = if main { settings.workers } else { settings.workers.min(BACKGROUND_WORKERS) };
+            let settings = Settings { rebate_rate: rebate_rate.clone(), workers, ..settings.clone() };
+            let api: SharedApi = if main { api.clone() } else { Arc::new(Yielding(api.clone())) };
+            Arc::new(Syncer::new(engine.clone(), api, settings, log.clone()))
         });
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
@@ -133,9 +203,11 @@ impl Market {
         &self.engine.series
     }
 
-    /// 页面上介绍这个市场用的: 系列名、名字、币种、一轮多长。
+    /// 页面上介绍这个市场用的: 系列名、名字、币种、一轮多长, 标的的名字和分组(下拉框按它分组)。
     pub fn json(&self) -> Value {
-        json!({"series": self.engine.series, "label": self.label, "symbol": market_symbol(&self.engine.series), "interval": self.engine.interval})
+        let (name, group) = market_asset(&self.engine.series);
+        json!({"series": self.engine.series, "label": self.label, "symbol": market_symbol(&self.engine.series), "interval": self.engine.interval,
+               "name": name, "group": group})
     }
 
     fn stop(&self) {
@@ -352,11 +424,11 @@ impl App {
         let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
         let several = !more.is_empty();
         let mut markets = Vec::with_capacity(1 + more.len());
-        for parts in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more) {
+        for (index, parts) in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more).enumerate() {
             // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
             let label = market_label(&parts.engine.series, parts.engine.interval);
             let market_log = if several { tagged(&log, &label) } else { log.clone() };
-            markets.push(Market::new(parts, &api, &settings, market_log));
+            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS));
         }
         let accounts = Accounts::new(engine.clone(), api.clone());
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
@@ -387,6 +459,115 @@ impl App {
     /// 第一个(默认的)市场。
     pub fn primary(&self) -> &Market {
         &self.markets[0]
+    }
+
+    /// 汇总页: 到 `end` 为止 `count` 天, 全部市场合起来每个地址一行 —— 总盈亏、成交额、轮数、胜负、手续费、返佣、笔数,
+    /// 和它在每个市场里各是多少(玩过哪几个市场)。`address` 给了就只要这一个地址(连同它按总盈亏排第几)。
+    ///
+    /// 回答: `{"end", "days", "dates", "pending", "markets": [...], "fields", "marketFields", "rows", "count"}`。
+    /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
+    /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed"}`(几天加起来; 还没算出来的天数、读不出来的天数);
+    /// rows 每行的最后一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数], ...]`(各列见 marketFields)。
+    /// 总盈亏多的在前。和每天的合计一样: 要现算的(还没算过那一天的汇总)这次时间不够就先记成 pending, 页面过一会儿再来要。
+    pub fn overall(&self, end: Date, count: usize, address: Option<&str>, wait: f64) -> Out<Value> {
+        struct Person {
+            address: String,
+            total: [i64; 8],
+            markets: Vec<(usize, [i64; 8])>,
+        }
+        let began = Instant::now();
+        let mut computed = false;
+        let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
+        let wanted = address.map(str::to_ascii_lowercase);
+        let mut people: IndexMap<String, Person> = IndexMap::new();
+        let (mut pending, mut broken) = (0usize, Vec::<String>::new());
+        let mut summaries = Vec::with_capacity(self.markets.len());
+        for (index, market) in self.markets.iter().enumerate() {
+            let engine = &market.engine;
+            let mut sums = [0i64; 8];
+            let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for &day in &dates {
+                let mut attempt = || -> Out<Option<DayPeople>> {
+                    let found = engine.day_people(day, false)?;
+                    if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
+                        return Ok(found);
+                    }
+                    computed = true;
+                    engine.day_people(day, true)
+                };
+                let found = match attempt() {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        waiting += 1;
+                        continue;
+                    }
+                    Err(fail) => {
+                        failed += 1;
+                        broken.push(format!("{} {day}: {fail}", market.label));
+                        continue;
+                    }
+                };
+                settled += found.info.settled;
+                total += found.info.total;
+                ended += found.info.ended;
+                missing += found.info.missing;
+                for row in found.rows.iter() {
+                    // 只要一个地址的时候别的地址也得加: 排第几要按全部地址的总盈亏排
+                    let key = row.address.to_ascii_lowercase();
+                    let cells = [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills];
+                    for (sum, cell) in sums.iter_mut().zip(cells) {
+                        *sum += cell;
+                    }
+                    seen.insert(key.clone());
+                    let person = people.entry(key).or_insert_with(|| Person { address: row.address.clone(), total: [0; 8], markets: Vec::new() });
+                    for (sum, cell) in person.total.iter_mut().zip(cells) {
+                        *sum += cell;
+                    }
+                    match person.markets.iter_mut().find(|(at, _)| *at == index) {
+                        Some((_, own)) => own.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell),
+                        None => person.markets.push((index, cells)),
+                    }
+                }
+            }
+            pending += waiting;
+            let (name, group) = market_asset(engine.series.as_str());
+            summaries.push(json!({
+                "series": engine.series, "label": market.label, "name": name, "group": group, "interval": engine.interval,
+                "settled": settled, "total": total, "ended": ended, "missing": missing, "addresses": seen.len(),
+                "pnl": sums[0], "volume": sums[1], "fees": sums[5], "rebates": sums[6], "pending": waiting, "failed": failed,
+            }));
+        }
+        if let Some(first) = broken.first() {
+            (self.log)(&format!("[注意] 汇总页有 {} 个市场的日子读不出来, 比如 {first}", broken.len()));
+        }
+        let count_all = people.len();
+        let mut order: Vec<&Person> = people.values().collect();
+        // 总盈亏多的在前; 一样的成交额大的在前, 再按地址
+        order.sort_by(|a, b| b.total[0].cmp(&a.total[0]).then(b.total[1].cmp(&a.total[1])).then_with(|| a.address.cmp(&b.address)));
+        let line = |person: &Person| {
+            let mut cells: Vec<Value> = vec![Value::from(person.address.clone())];
+            cells.extend(person.total.iter().map(|cell| Value::from(*cell)));
+            let mut markets = person.markets.clone();
+            markets.sort_by(|a, b| b.1[0].abs().cmp(&a.1[0].abs()).then(a.0.cmp(&b.0)));
+            cells.push(Value::from(
+                markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            ));
+            Value::from(cells)
+        };
+        let mut reply = json!({
+            "end": end.to_string(), "days": count, "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>(), "pending": pending,
+            "markets": summaries, "fields": OVERALL_FIELDS, "marketFields": OVERALL_MARKET_FIELDS, "count": count_all,
+        });
+        match wanted {
+            Some(wanted) => {
+                let rank = order.iter().position(|person| person.address.to_ascii_lowercase() == wanted);
+                reply["rows"] = Value::from(rank.map(|at| vec![line(order[at])]).unwrap_or_default());
+                reply["rank"] = rank.map_or(Value::Null, |at| Value::from(at + 1));
+            }
+            None => reply["rows"] = Value::from(order.iter().map(|person| line(person)).collect::<Vec<_>>()),
+        }
+        Ok(reply)
     }
 
     /// 页面要看的市场: `series` 是系列名, 空的是第一个(默认的)市场; 看板没管这个市场的不认。

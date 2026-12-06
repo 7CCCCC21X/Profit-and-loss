@@ -130,10 +130,42 @@ pub const REMARKS_FILE: &str = "remarks.json";
 
 /// 没写 --series 时看板也可以从这个环境变量读管哪几个市场(容器里改启动命令不方便)
 pub const SERIES_ENV: &str = "PREDICT_SERIES";
-/// 没写 --series、也没设 PREDICT_SERIES 时看板管的市场: BTC 5 分钟(页面默认看的)、BTC 15 分钟、ETH 5 分钟
-pub const DEFAULT_MARKETS: [&str; 3] = ["btc-updown-5m", "btc-updown-15m", "eth-updown-5m"];
-/// 一个看板最多管几个市场(每个市场都有自己的后台同步, 要占接口额度)
-pub const MAX_MARKETS: usize = 6;
+/// 没写 --series、也没设 PREDICT_SERIES 时看板管的市场: Predict 上能开盘前预挂的全部市场(和 huice 的预挂卡片一样)。
+/// 常用的 BTC 5 分钟(页面默认看的)、BTC 15 分钟、ETH 5 分钟排在前面(后台同步优先, 见 app::MAIN_MARKETS), 然后是
+/// 别的加密货币(15 分钟、5 分钟、1 小时、日涨跌), 黄金和原油, 亚洲个股, 美股和 ETF(这些只在开市的时候有轮次)。
+pub const DEFAULT_MARKETS: [&str; 29] = [
+    "btc-updown-5m",
+    "btc-updown-15m",
+    "eth-updown-5m",
+    "eth-updown-15m",
+    "bnb-updown-5m",
+    "bnb-updown-15m",
+    "btc-updown-1h",
+    "eth-updown-1h",
+    "bnb-updown-1h",
+    "btc-updown-1d",
+    "eth-updown-1d",
+    "bnb-updown-1d",
+    "xau-updown-15m",
+    "cl-updown-15m",
+    "unitree-updown-15m",
+    "skhynix-updown-15m",
+    "zhipu-updown-15m",
+    "nvda-updown-15m",
+    "msft-updown-15m",
+    "googl-updown-15m",
+    "meta-updown-15m",
+    "amzn-updown-15m",
+    "avgo-updown-15m",
+    "mu-updown-15m",
+    "sndk-updown-15m",
+    "tsm-updown-15m",
+    "spcx-updown-15m",
+    "qqq-updown-15m",
+    "spy-updown-15m",
+];
+/// 一个看板最多管几个市场(每个市场都有自己的后台同步, 要占接口额度; 排在前面三个以外的会让一让, 见 app::MAIN_MARKETS)
+pub const MAX_MARKETS: usize = 40;
 
 /// --series 里写的市场: 逗号或空格隔开, 去掉重复的, 先后照写的(第一个是页面默认看的)。
 pub fn market_list(text: &str) -> Res<Vec<String>> {

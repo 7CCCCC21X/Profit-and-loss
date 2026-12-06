@@ -747,6 +747,63 @@
     return card;
   }
 
+  // ---------- 各市场盈亏 ----------
+  // 看板管着几个市场时: 这个地址所选日期在各个市场各赚亏多少(看板合起来算, 一个请求); 点市场名换到那个市场看它。
+  // 在正在看的市场里没有成交时也放: 一眼看出它在别的市场有没有成交
+  var MARKET_TRIES = 60;
+  function severalMarkets() { return !PB.meta.snapshot && (PB.meta.markets || []).length > 1; }
+  function drawMarkets(address, range) {
+    var markets = PB.meta.markets || [];
+    var body = h('div', { class: 'markets-body' }, h('p', { class: 'note', role: 'status' }, '正在看它在别的市场…'));
+    var card = ui.card('各市场盈亏', range.label() + ' · 看板管的 ' + markets.length + ' 个市场', body);
+    card.classList.add('markets-card');
+    var tries = 0, end = range.dates[range.dates.length - 1];
+    function query() {
+      var parts = [];
+      if (end !== PB.today()) parts.push('end=' + end);
+      if (range.dates.length !== 1) parts.push('days=' + range.dates.length);
+      return parts.length ? '?' + parts.join('&') : '';
+    }
+    function ask() {
+      PB.source.overall(end, range.dates.length, address).then(function (reply) {
+        if (!card.isConnected) return;
+        paint(reply);
+        if (reply.pending && tries++ < MARKET_TRIES) setTimeout(function () { if (card.isConnected) ask(); }, 1000);
+      }, function (error) {
+        if (card.isConnected) PB.clear(body).appendChild(h('p', { class: 'note' }, '没读出来: ' + error.message));
+      });
+    }
+    function paint(reply) {
+      var person = calc.overallRows(reply)[0], waiting = (reply.markets || []).filter(function (item) { return item.pending > 0; }).length;
+      PB.clear(body);
+      var more = PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看');
+      if (!person) {
+        body.appendChild(h('p', { class: 'note' }, '所选日期它在这 ' + markets.length + ' 个市场都没有已结算的成交' + (waiting ? '(还有 ' + waiting + ' 个市场在整理…)' : '') + '。'));
+        return;
+      }
+      body.appendChild(h('p', { class: 'note markets-line' }, '合计 ', ui.pnl(person.pnl), ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
+        (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里排第 ' + fmt.int(reply.rank) : '') + (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
+      var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
+      body.appendChild(ui.table({
+        columns: [
+          { key: 'market', title: '市场', align: 'left', cls: 'left', cell: function (item) {
+            if (item.series === PB.meta.series) return h('span', null, item.label, ' ', h('span', { class: 'chip ok' }, '正在看'));
+            return h('a', { class: 'link', href: PB.marketHref(item.series, '/address/' + address + query()), title: '换到' + item.label + '看它' }, item.label);
+          } },
+          { key: 'pnl', title: '盈亏', cell: function (item) {
+            return h('span', { class: 'nowrap' }, ui.mini(Math.abs(item.pnl) / top, item.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(item.pnl));
+          } },
+          { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume, 0); } },
+          { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
+          { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(item.rounds ? item.wins / item.rounds : null, 0); } }
+        ],
+        rows: person.markets
+      }));
+    }
+    ask();
+    return card;
+  }
+
   // ---------- 账号与活跃 ----------
   // 首次交易: Predict 的接口不给注册日期, 用它在 Predict 上(所有市场)的第一笔成交当"注册了多久"的近似;
   // 看板服务没查过的当场去查(十几个很小的请求, 一般几秒), 查到的存着。正在查、同时查的太多时, 过一两秒再问
@@ -1371,11 +1428,14 @@
       root.appendChild(box);
       if (!row) {
         box.appendChild(h('div', { class: 'card' }, ui.empty(range.label() + ' 没有它的成交',
-          range.rows.length ? '这个地址在所选日期里没有已结算的成交。把日期范围放宽(比如近 7 天)再看看。' : '所选日期还没有已结算的数据。')));
+          range.rows.length ? '这个地址在' + PB.marketLabel() + '所选日期里没有已结算的成交。把日期范围放宽(比如近 7 天)再看看' +
+            (severalMarkets() ? ', 或者看下面它在别的市场的。' : '。') : '所选日期还没有已结算的数据。')));
+        if (severalMarkets()) box.appendChild(drawMarkets(address, range));
         box.appendChild(drawActivity(address, range, null, function () {}).card);     // 它在 Predict 上的第一笔成交照样查得到
         return;
       }
       box.appendChild(drawHero(address, range, row));
+      if (severalMarkets()) box.appendChild(drawMarkets(address, range));
       // 页内定位条: 类型 · 活跃 · 曲线 · 每小时 · 价位 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
       var jumps = h('div'), targets = {};
       box.appendChild(jumps);

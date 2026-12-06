@@ -433,7 +433,7 @@ impl Recorder {
         let now_s = now_ms / 1000;
         if self.interval > 0 && !found.iter().any(|round| round.start <= now_s && now_s < round.end) {
             let start = now_s - now_s.rem_euclid(self.interval);
-            let slug = format!("{series}-{start}");
+            let slug = crate::clock::round_slug(&series, start);
             if let Ok(Some(round)) = api::fetch_round(self.transport.as_ref(), &slug, self.interval, LOOKUP_TIMEOUT) {
                 found.push(round);
             }
@@ -611,7 +611,7 @@ impl Recorder {
 
     /// 按轮次单独问一轮: 有结果了才算数。
     fn lookup(&self, series: &str, start: i64) -> Option<RoundInfo> {
-        let slug = format!("{series}-{start}");
+        let slug = crate::clock::round_slug(series, start);
         let found = api::fetch_round(self.transport.as_ref(), &slug, self.interval, LOOKUP_TIMEOUT);
         found.ok().flatten().filter(|info| info.start == start && info.result.is_some())
     }

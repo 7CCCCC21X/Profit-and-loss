@@ -969,3 +969,21 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .topbar, .rangebar, .toolbar, .pager, .toasts { display: none !important; }
   body { background: #fff; }
 }
+
+/* 全部市场(汇总) */
+.market-chip { display: inline-flex; align-items: center; gap: 4px; margin: 1px 4px 1px 0; white-space: nowrap; }
+.market-chip b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.market-count { display: inline-block; min-width: 18px; margin-right: 6px; text-align: right; font-variant-numeric: tabular-nums; }
+.person-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.person-total { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.finder { gap: 8px; flex-wrap: wrap; }
+.markets-card .markets-line { margin: 0 0 8px; line-height: 1.8; }
+.pnl-stack { display: inline-grid; justify-items: end; gap: 1px; }
+.pnl-stack small { font-size: 11px; white-space: nowrap; }
+@media (max-width: 480px) {
+  /* 手机上全部市场的榜单只有 名次 / 地址 / 总盈亏 三列: 格子窄一点、名字太长的截短, 一行放得下不用横着滑 */
+  .all-board .tbl th, .all-board .tbl td { padding-left: 5px; padding-right: 5px; }
+  .all-board .addr .name { max-width: 8.5em; }
+}
+

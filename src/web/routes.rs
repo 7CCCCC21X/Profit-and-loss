@@ -12,7 +12,7 @@ use super::lab::{book_request, BOOK_TIMEOUT};
 use super::watch::Saved;
 use super::{
     clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS,
-    MAX_TOTAL_DAYS, TOTALS_WAIT,
+    MAX_OVERALL_DAYS, MAX_TOTAL_DAYS, TOTALS_WAIT,
 };
 
 fn json_reply(data: &Value) -> Reply {
@@ -257,6 +257,21 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .filter(|count| (1..=MAX_TOTAL_DAYS as i64).contains(count))
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
             market()?.totals(end, count as usize, TOTALS_WAIT)?
+        }
+        // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址
+        "overall" => {
+            let end = parse_iso_day(given(query, "end"))?;
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = py::parse_int(given(query, "days"))
+                .filter(|count| (1..=MAX_OVERALL_DAYS as i64).contains(count))
+                .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?;
+            let address = match given(query, "address") {
+                "" => None,
+                text => Some(clean_addresses(&json!([text]), 1)?.into_iter().next().ok_or_else(|| Fail::bad(WRONG_ADDRESS))?),
+            };
+            app.overall(end, count as usize, address.as_deref(), TOTALS_WAIT)?
         }
         // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
         "rounds" => {

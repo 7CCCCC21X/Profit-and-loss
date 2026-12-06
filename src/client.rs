@@ -169,10 +169,34 @@ type Clock = Box<dyn Fn() -> f64 + Send + Sync>;
 pub struct Throttle {
     /// 留出的余量, 应不小于同时在途的请求数
     reserve: f64,
+    /// "可以让一让"的请求(见 [`yielding`])在额度剩到这么多以下时, 等到下一个窗口再发
+    yield_below: f64,
     clock: Clock,
     sleep: Sleep,
     /// 两份额度各自要等到什么时候: [成交接口, 其他接口]
     resume: Mutex<[f64; 2]>,
+    /// 两份额度最近一次看到的 (还剩多少, 什么时候重新计数)
+    seen: Mutex<[(f64, f64); 2]>,
+}
+
+/// 额度(每分钟 1000 次)剩到这么多以下时, "可以让一让"的请求先等下一个窗口: 留给常用的市场和页面上的操作
+pub const YIELD_BELOW: f64 = 300.0;
+
+thread_local! {
+    static YIELDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在 `work` 里发的请求是"可以让一让"的(排在后面的那些市场的后台补拉): 限流额度剩得不多时等到下一个窗口再发,
+/// 把额度留给常用的市场和页面上的操作。请求照样是同一个线程发的, 所以记在线程上; 出来时恢复原样。
+pub fn yielding<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            YIELDING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(YIELDING.with(|flag| flag.replace(true)));
+    work()
 }
 
 /// 进程启动以来过了多少秒(只用来算间隔)。
@@ -189,7 +213,14 @@ fn real_sleep(seconds: f64) {
 
 impl Throttle {
     pub fn new(reserve: i64) -> Throttle {
-        Throttle { reserve: reserve as f64, clock: Box::new(monotonic), sleep: Box::new(real_sleep), resume: Mutex::new([0.0; 2]) }
+        Throttle {
+            reserve: reserve as f64,
+            yield_below: YIELD_BELOW,
+            clock: Box::new(monotonic),
+            sleep: Box::new(real_sleep),
+            resume: Mutex::new([0.0; 2]),
+            seen: Mutex::new([(f64::INFINITY, 0.0); 2]),
+        }
     }
 
     /// 换掉时钟和"等待"的做法(测试用)。
@@ -209,11 +240,19 @@ impl Throttle {
         usize::from(!url.contains("/v1/orders"))
     }
 
-    /// 发请求之前: 这份额度还在等下一个窗口的话, 先等。
+    /// 发请求之前: 这份额度还在等下一个窗口的话, 先等。"可以让一让"的请求(见 [`yielding`])在额度剩得不多时也等到下一个窗口。
     pub fn before(&self, url: &str) {
         let bucket = Throttle::bucket(url);
+        let yields = YIELDING.with(std::cell::Cell::get);
         loop {
-            let delay = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket] - (self.clock)();
+            let now = (self.clock)();
+            let mut delay = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket] - now;
+            if yields {
+                let (left, reset_at) = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket];
+                if left < self.yield_below && reset_at > now && reset_at - now > delay {
+                    delay = reset_at - now;
+                }
+            }
             if delay <= 0.0 || delay.is_nan() {
                 return;
             }
@@ -228,10 +267,18 @@ impl Throttle {
         let larger = |a: f64, b: f64| if b > a { b } else { a };
         let smaller = |a: f64, b: f64| if b < a { b } else { a };
         let remaining = number("ratelimit-remaining");
+        // 还剩多少、多久以后重新计数: 重新计数的秒数在 RateLimit-Reset 里, 或者 RateLimit 头里的 t=(比如 "rpm";r=999;t=18)
+        let reset = number("ratelimit-reset").or_else(|| {
+            reply.header("ratelimit")?.split(';').find_map(|part| part.trim().strip_prefix("t=")).and_then(parse_float)
+        });
+        if let Some(left) = remaining {
+            let until = (self.clock)() + smaller(larger(reset.unwrap_or(60.0), 0.0), 60.0) + 0.5;
+            self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[Throttle::bucket(url)] = (left, until);
+        }
         if reply.status != 429 && remaining.is_none_or(|remaining| remaining > self.reserve) {
             return;
         }
-        let wait = smaller(larger(number("ratelimit-reset").unwrap_or(5.0), 0.0), 60.0) + 0.5;
+        let wait = smaller(larger(reset.unwrap_or(5.0), 0.0), 60.0) + 0.5;
         let bucket = Throttle::bucket(url);
         let mut resume = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         resume[bucket] = larger(resume[bucket], (self.clock)() + wait);

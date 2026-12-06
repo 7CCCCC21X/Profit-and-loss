@@ -349,6 +349,29 @@ fn throttle_waits_for_the_next_window_when_budget_is_low() {
     assert_eq!(*sleeps.lock().unwrap(), vec![30.5]);
 }
 
+/// 排在后面的市场的后台补拉(yielding 里发的请求): 额度剩到 300 以下时等到下一个窗口(重新计数的秒数从 RateLimit 头的 t= 读),
+/// 别的请求照常发; 额度的两份各算各的; 过了重新计数的时刻就不等了; 出了 yielding 恢复成照常发。
+#[test]
+fn background_requests_yield_when_the_budget_runs_low() {
+    let (throttle, sleeps) = fake_throttle(5);
+    throttle.after(ORDERS_URL, &limits(200, &[("ratelimit-remaining", "250"), ("ratelimit", "\"rpm\";r=250;t=18")]));
+    throttle.before(ORDERS_URL); // 常用的市场、页面上的操作: 照常发
+    assert!(sleeps.lock().unwrap().is_empty());
+    crate::client::yielding(|| throttle.before(OTHER_URL)); // 其他接口的额度还没见过: 照常发
+    assert!(sleeps.lock().unwrap().is_empty());
+    crate::client::yielding(|| throttle.before(ORDERS_URL));
+    assert_eq!(*sleeps.lock().unwrap(), vec![18.5], "剩 250 次, 等 18 秒以后重新计数");
+    crate::client::yielding(|| throttle.before(ORDERS_URL)); // 已经过了重新计数的时刻
+    assert_eq!(*sleeps.lock().unwrap(), vec![18.5]);
+    throttle.after(ORDERS_URL, &limits(200, &[("ratelimit-remaining", "800"), ("ratelimit-reset", "40")]));
+    crate::client::yielding(|| throttle.before(ORDERS_URL)); // 剩得多: 不用让
+    assert_eq!(*sleeps.lock().unwrap(), vec![18.5]);
+    throttle.after(ORDERS_URL, &limits(200, &[("ratelimit-remaining", "100"), ("ratelimit-reset", "40")]));
+    throttle.before(ORDERS_URL); // 出了 yielding: 照常发
+    assert_eq!(*sleeps.lock().unwrap(), vec![18.5]);
+    assert_eq!(crate::client::yielding(|| 7), 7);
+}
+
 #[test]
 fn throttle_handles_429_and_missing_headers() {
     let (throttle, sleeps) = fake_throttle(5);

@@ -222,6 +222,100 @@ pub fn slug_start(slug: &str) -> Option<i64> {
     digits.parse::<i64>().ok().filter(|stamp| (1_500_000_000..4_102_444_800).contains(stamp))
 }
 
+// --------------------------------------------------------------------------- //
+// 一轮的链接(categorySlug)
+// --------------------------------------------------------------------------- //
+/// 一轮的链接。大多数系列是"系列名-开始的 Unix 秒"(btc-updown-5m-1796263800); 1 小时、日涨跌这几个系列按美东时间的
+/// 日期(和钟点)起名(见 [`dated_series`]): btc-updown-1h 的 02:00–03:00 ET 是 bitcoin-up-or-down-december-6-2026-2am-et,
+/// btc-updown-1d 到 12-05 12:00 ET 为止的那一天(从 12-04 12:00 ET 开始)是 bitcoin-up-or-down-on-december-5-2026。
+pub fn round_slug(series: &str, start: i64) -> String {
+    let plain = || format!("{series}-{start}");
+    let Some((stem, daily)) = dated_series(series) else {
+        return plain();
+    };
+    // 日涨跌: 链接上是结束那天的日期。一天一轮的格子按某一刻(开始的 Unix 秒对 86400 取余)排, 冬令时、夏令时会差一个小时
+    // (美东 11:00 ~ 13:00 开始都有可能), 所以往后数 18 个小时再看是美东的哪一天, 差一个小时也落在同一天
+    let at = if daily { start.saturating_add(18 * 3600) } else { start };
+    let Some(local) = eastern_clock(at) else {
+        return plain();
+    };
+    let month = MONTHS[(local.month() - 1) as usize];
+    if daily {
+        return format!("{stem}-up-or-down-on-{month}-{}-{}", local.day(), local.year());
+    }
+    let hour = local.hour();
+    let twelve = if hour % 12 == 0 { 12 } else { hour % 12 };
+    format!("{stem}-up-or-down-{month}-{}-{}-{twelve}{}-et", local.day(), local.year(), if hour < 12 { "am" } else { "pm" })
+}
+
+/// 按美东日期起名的系列: 系列名 -> (链接里币的名字, 是不是一天一轮)。只认 BTC / ETH / BNB 的 1 小时和日涨跌。
+pub fn dated_series(series: &str) -> Option<(&'static str, bool)> {
+    let (coin, span) = series.rsplit_once("-updown-")?;
+    let stem = match coin {
+        "btc" => "bitcoin",
+        "eth" => "ethereum",
+        "bnb" => "bnb",
+        _ => return None,
+    };
+    match span {
+        "1h" => Some((stem, false)),
+        "1d" => Some((stem, true)),
+        _ => None,
+    }
+}
+
+const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+/// 美东时间(纽约, 带夏令时)。
+fn eastern() -> &'static TimeZone {
+    static EASTERN: std::sync::LazyLock<TimeZone> = std::sync::LazyLock::new(|| TimeZone::get("America/New_York").unwrap_or(TimeZone::UTC));
+    &EASTERN
+}
+
+/// 某一刻(Unix 秒)在美东的钟面时间。
+fn eastern_clock(seconds: i64) -> Option<DateTime> {
+    let at = Timestamp::from_second(seconds).ok()?;
+    Some(eastern().to_datetime(at))
+}
+
+/// 一轮的链接里读出它开始的 Unix 秒: "系列名-开始的 Unix 秒"的直接读; 按美东日期起名的(1 小时、日涨跌)换算 ——
+/// 1 小时的是那个钟点, 日涨跌的是链接上那一天的前一天 12:00 ET。都不是就是 None。
+pub fn round_start_of(slug: &str) -> Option<i64> {
+    if let Some(start) = slug_start(slug) {
+        return Some(start);
+    }
+    let (_, rest) = slug.split_once("-up-or-down-")?;
+    let daily = rest.strip_prefix("on-");
+    let parts: Vec<&str> = daily.unwrap_or(rest).split('-').collect();
+    let month = MONTHS.iter().position(|name| Some(name) == parts.first())? as i8 + 1;
+    let number = |text: &str, sizes: std::ops::RangeInclusive<usize>| -> Option<i16> {
+        if sizes.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit()) { text.parse().ok() } else { None }
+    };
+    let day = number(parts.get(1)?, 1..=2)?;
+    let year = number(parts.get(2)?, 4..=4)?;
+    let date = Date::new(year, month, i8::try_from(day).ok()?).ok()?;
+    let local = if daily.is_some() {
+        if parts.len() != 3 {
+            return None;
+        }
+        date.yesterday().ok()?.at(12, 0, 0, 0)
+    } else {
+        let (Some(clock), Some(&"et"), 5) = (parts.get(3), parts.get(4), parts.len()) else {
+            return None;
+        };
+        let (digits, half) = clock.split_at(clock.len().checked_sub(2)?);
+        let twelve = number(digits, 1..=2).filter(|hour| (1..=12).contains(hour))?;
+        let hour = match half {
+            "am" => twelve % 12,
+            "pm" => twelve % 12 + 12,
+            _ => return None,
+        };
+        date.at(hour as i8, 0, 0, 0)
+    };
+    let zoned = eastern().to_ambiguous_zoned_datetime(local).compatible().ok()?;
+    Some(zoned.timestamp().as_second())
+}
+
 /// 时刻 -> 毫秒时间戳。先换成秒(浮点数)再乘 1000 取整, 和原先的算法一致。
 pub fn to_ms(micros: i64) -> i64 {
     ((micros as f64 / 1e6) * 1000.0) as i64
@@ -285,6 +379,50 @@ pub fn shift_date(day: Date, days: i64) -> Option<Date> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn dated_round_slugs_follow_eastern_time() {
+        // 2026-12-06 07:00 UTC = 02:00 EST: btc-updown-1h 的那一轮
+        let winter = 1_796_540_400;
+        assert_eq!(round_slug("btc-updown-1h", winter), "bitcoin-up-or-down-december-6-2026-2am-et");
+        assert_eq!(round_slug("eth-updown-1h", winter + 10 * 3600), "ethereum-up-or-down-december-6-2026-12pm-et");
+        assert_eq!(round_slug("bnb-updown-1h", winter - 2 * 3600), "bnb-up-or-down-december-6-2026-12am-et");
+        assert_eq!(round_start_of("bitcoin-up-or-down-december-6-2026-2am-et"), Some(winter));
+        assert_eq!(round_start_of("ethereum-up-or-down-december-6-2026-12pm-et"), Some(winter + 10 * 3600));
+        assert_eq!(round_start_of("bnb-up-or-down-december-6-2026-12am-et"), Some(winter - 2 * 3600));
+        // 夏令时(2026-07-04 06:00 UTC = 02:00 EDT)
+        let summer = 1_783_144_800;
+        assert_eq!(round_slug("btc-updown-1h", summer), "bitcoin-up-or-down-july-4-2026-2am-et");
+        assert_eq!(round_start_of("bitcoin-up-or-down-july-4-2026-2am-et"), Some(summer));
+        // 日涨跌: 12-04 12:00 EST(17:00 UTC)开始, 到 12-05 12:00 EST, 链接写结束那天
+        let day = 1_796_403_600;
+        assert_eq!(round_slug("btc-updown-1d", day), "bitcoin-up-or-down-on-december-5-2026");
+        assert_eq!(round_start_of("bitcoin-up-or-down-on-december-5-2026"), Some(day));
+        // 格子差一个小时(夏令时排的 16:00 UTC 到了冬令时是 11:00 EST)也还是同一天
+        assert_eq!(round_slug("btc-updown-1d", day - 3600), "bitcoin-up-or-down-on-december-5-2026");
+        // 夏令时: 07-03 12:00 EDT(16:00 UTC)开始; 冬令时排的 17:00 UTC 也是这一天
+        let july = 1_783_094_400;
+        assert_eq!(round_slug("eth-updown-1d", july), "ethereum-up-or-down-on-july-4-2026");
+        assert_eq!(round_slug("eth-updown-1d", july + 3600), "ethereum-up-or-down-on-july-4-2026");
+        assert_eq!(round_start_of("ethereum-up-or-down-on-july-4-2026"), Some(july));
+        // 别的系列照旧是"系列名-开始的 Unix 秒"; 认不出来的链接是 None
+        assert_eq!(round_slug("btc-updown-5m", 1_796_263_800), "btc-updown-5m-1796263800");
+        assert_eq!(round_slug("xau-updown-15m", 1_796_263_800), "xau-updown-15m-1796263800");
+        assert_eq!(round_slug("ant-updown-1h", 1_796_263_800), "ant-updown-1h-1796263800");
+        assert_eq!(dated_series("btc-updown-1d"), Some(("bitcoin", true)));
+        assert_eq!(dated_series("btc-updown-15m"), None);
+        for wrong in [
+            "bitcoin-up-or-down-december-6-2026-13pm-et",
+            "bitcoin-up-or-down-december-32-2026-2am-et",
+            "bitcoin-up-or-down-smarch-6-2026-2am-et",
+            "bitcoin-up-or-down-december-6-2026-2am",
+            "bitcoin-up-or-down-on-december-5-2026-2am-et",
+            "bitcoin-up-or-down-on-december-5",
+            "hello",
+        ] {
+            assert_eq!(round_start_of(wrong), None, "{wrong}");
+        }
+    }
+
     const MIDNIGHT: i64 = 1_796_227_200; // 2026-12-02 16:00 UTC = 上海 12 月 3 日零点
 
     #[test]
@@ -309,6 +447,7 @@ mod tests {
     #[test]
     fn round_starts_come_from_the_slug() {
         assert_eq!(slug_start("btc-updown-5m-1796263800"), Some(1_796_263_800));
+        assert_eq!(round_start_of("btc-updown-5m-1796263800"), Some(1_796_263_800));
         assert_eq!(slug_start("btc-updown-5m"), None);
         assert_eq!(slug_start("1796263800"), None, "前面得有连字符");
         assert_eq!(slug_start("x-123"), None);

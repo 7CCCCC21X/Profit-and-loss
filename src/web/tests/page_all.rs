@@ -1,0 +1,133 @@
+//! 全部市场(汇总页)和地址页的"各市场盈亏": 市场下拉框分组、在别的市场里打开、汇总的回答换成对象、排序; 这几处的页面写法。
+//! 界面另用无头浏览器实际走过(造的数据)。
+
+use serde_json::json;
+
+use super::page::{embedded, page, run_node};
+
+/// 市场下拉框: 市场少(4 个以下)不分组; 多的时候前面三个是"常用", 别的按标的分组, 认不出的组归"其他"。
+/// 在另一个市场里打开: 第一个市场不写 ?market=, 别的写上。
+#[test]
+fn markets_are_grouped_and_linked() {
+    let body = r#"
+        global.location = { pathname: '/board/', search: '' };
+        const item = (series, group) => ({ series, label: series, group });
+        const few = [item('btc-updown-5m', 'crypto'), item('btc-updown-15m', 'crypto'), item('eth-updown-5m', 'crypto')];
+        const many = few.concat([item('bnb-updown-5m', 'crypto'), item('xau-updown-15m', 'commodity'), item('unitree-updown-15m', 'asia'),
+          item('nvda-updown-15m', 'us'), item('cl-updown-15m', 'commodity'), item('sol-updown-1h', 'other'), item('odd-updown-1h', 'mystery')]);
+        const shape = (groups) => groups.map((group) => [group.label, group.items.map((one) => one.series)]);
+        PB.meta = { markets: many };
+        output({
+          few: shape(PB.marketGroups(few)),
+          none: PB.marketGroups([]),
+          many: shape(PB.marketGroups(many)),
+          first: PB.marketHref('btc-updown-5m', '/address/0xabc?end=2026-12-05'),
+          other: PB.marketHref('xau-updown-15m', '/board'),
+          blank: PB.marketHref('', '/all')
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["few"], json!([[null, ["btc-updown-5m", "btc-updown-15m", "eth-updown-5m"]]]));
+    assert_eq!(found["none"], json!([]));
+    assert_eq!(
+        found["many"],
+        json!([
+            ["常用", ["btc-updown-5m", "btc-updown-15m", "eth-updown-5m"]],
+            ["加密", ["bnb-updown-5m"]],
+            ["黄金 · 原油", ["xau-updown-15m", "cl-updown-15m"]],
+            ["亚洲个股", ["unitree-updown-15m"]],
+            ["美股 · ETF", ["nvda-updown-15m"]],
+            ["其他", ["sol-updown-1h", "odd-updown-1h"]]
+        ])
+    );
+    assert_eq!(found["first"], "/board/#/address/0xabc?end=2026-12-05");
+    assert_eq!(found["other"], "/board/?market=xau-updown-15m#/board");
+    assert_eq!(found["blank"], "/board/#/all");
+}
+
+/// 汇总的回答换成对象: 每个地址的合计, 它在各个市场的(带着市场的名字、一轮多长); 排序(总盈亏、成交额、胜率、玩了几个市场),
+/// 一样的按总盈亏、再按地址。认不出的回答是空的。
+#[test]
+fn overall_rows_turn_into_objects_and_sort() {
+    let body = r#"
+        const M = 1e6;
+        const reply = {
+          fields: ['address', 'pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills', 'markets'],
+          marketFields: ['market', 'pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills'],
+          markets: [{ series: 'btc-updown-5m', label: 'BTC 5 分钟', name: 'BTC', interval: 300 }, { series: 'xau-updown-15m', label: '黄金 15 分钟', name: '黄金', interval: 900 }],
+          rows: [
+            ['0xA', 30 * M, 500 * M, 10, 6, 4, 2 * M, 1 * M, 20, [[0, 40 * M, 400 * M, 8, 5, 3, 2 * M, 1 * M, 16], [1, -10 * M, 100 * M, 2, 1, 1, 0, 0, 4]]],
+            ['0xB', 30 * M, 900 * M, 4, 1, 3, 1 * M, 0, 4, [[1, 30 * M, 900 * M, 4, 1, 3, 1 * M, 0, 4]]],
+            ['0xC', -5 * M, 50 * M, 0, 0, 0, 0, 0, 1, [[0, -5 * M, 50 * M, 0, 0, 0, 0, 0, 1]]]
+          ]
+        };
+        const rows = PB.calc.overallRows(reply);
+        const order = (key, dir) => PB.calc.sortOverall(rows, key, dir).map((row) => row.address);
+        output({
+          first: rows[0],
+          volume: order('volume', 'desc'),
+          pnl: order('pnl', 'desc'),
+          pnlUp: order('pnl', 'asc'),
+          rate: order('rate', 'desc'),
+          markets: order('markets', 'desc'),
+          odd: [PB.calc.overallRows({}), PB.calc.overallRows(null)]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    let m = 1_000_000;
+    assert_eq!(
+        found["first"],
+        json!({"address": "0xA", "pnl": 30 * m, "volume": 500 * m, "rounds": 10, "wins": 6, "losses": 4, "fees": 2 * m, "rebates": m, "fills": 20,
+               "markets": [
+                   {"index": 0, "series": "btc-updown-5m", "label": "BTC 5 分钟", "name": "BTC", "interval": 300, "pnl": 40 * m, "volume": 400 * m, "rounds": 8, "wins": 5, "losses": 3, "fees": 2 * m, "rebates": m, "fills": 16},
+                   {"index": 1, "series": "xau-updown-15m", "label": "黄金 15 分钟", "name": "黄金", "interval": 900, "pnl": -10 * m, "volume": 100 * m, "rounds": 2, "wins": 1, "losses": 1, "fees": 0, "rebates": 0, "fills": 4}
+               ]})
+    );
+    assert_eq!(found["volume"], json!(["0xB", "0xA", "0xC"]));
+    assert_eq!(found["pnl"], json!(["0xA", "0xB", "0xC"]), "总盈亏一样的(0xA、0xB)按地址");
+    assert_eq!(found["pnlUp"], json!(["0xC", "0xA", "0xB"]));
+    assert_eq!(found["rate"], json!(["0xA", "0xB", "0xC"]), "没有轮数的排最后");
+    assert_eq!(found["markets"], json!(["0xA", "0xB", "0xC"]));
+    assert_eq!(found["odd"], json!([[], []]));
+}
+
+/// 这几处的写法: 导航里有"全部市场"(只管一个市场、离线快照里不放), 市场多的时候下拉框分组, 汇总页的数据、日期条右边不放
+/// 一个市场的进度; 地址页的"各市场盈亏"; 打进程序里的页面文件。
+#[test]
+fn page_glue_for_all_markets_is_in_place() {
+    let app = embedded("js/app.js");
+    for line in [
+        "    { view: 'all', label: '全部市场' },",
+        "      if (item.view === 'all' && (PB.meta.snapshot || (PB.meta.markets || []).length < 2)) return;",
+        "      var holder = group.label ? h('optgroup', { label: group.label }) : select;",
+        "    if (view && view.allMarkets) return;",
+    ] {
+        assert!(app.contains(line), "app.js 里没有这一句: {line}");
+    }
+    let all = embedded("js/all.js");
+    for line in [
+        "      return PB.source.overall(ctx.end, ctx.days).then(function (reply) { return { reply: reply, tries: 0 }; });",
+        "    allMarkets: true,          // 日期条右边不放\"已结算几轮\"(那是正在看的一个市场的), 各市场的进度在页面里",
+        "        onRow: function (row) { PB.go('/all/' + row.address + spanQuery(ctx)); }",
+        "  function addressHref(series, address, ctx) { return PB.marketHref(series, '/address/' + address + spanQuery(ctx)); }",
+    ] {
+        assert!(all.contains(line), "all.js 里没有这一句: {line}");
+    }
+    assert!(!all.contains("innerHTML"));
+    let address = embedded("js/address.js");
+    for line in [
+        "      PB.source.overall(end, range.dates.length, address).then(function (reply) {",
+        "      if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
+        "        if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    let data = embedded("js/data.js");
+    assert!(data.contains("        return request('/api/overall?end=' + end + '&days=' + days + (address ? '&address=' + encodeURIComponent(address) : ''));"));
+    assert!(embedded("index.html").contains("<script src=\"js/all.js\"></script>\n<script src=\"js/guide.js\"></script>"));
+    assert!(embedded("app.css").contains(".market-chip { display: inline-flex;"));
+}

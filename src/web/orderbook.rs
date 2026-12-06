@@ -90,7 +90,7 @@ impl BookTracker {
                 return Ok(market.clone());
             }
         }
-        let category = match self.api.get(&format!("/categories/{}-{start}", self.engine.series), &Query::new()) {
+        let category = match self.api.get(&format!("/categories/{}", crate::clock::round_slug(&self.engine.series, start)), &Query::new()) {
             Ok(mut payload) => payload["data"].take(),
             Err(err) if err.status == 404 => Value::Null,
             Err(err) => return Err(err),

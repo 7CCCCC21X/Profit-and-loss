@@ -431,7 +431,7 @@ pub fn load_series_info(api: &dyn Api, series: &str) -> Res<(i64, i64, i64)> {
         let query = Query::new().with("status", status).with("first", 1);
         let payload = api.get(&format!("/series/{series}/rounds"), &query)?;
         if let Some(first) = payload["data"].as_array().and_then(|rounds| rounds.first()) {
-            if let Some(started) = first["slug"].as_str().and_then(clock::slug_start) {
+            if let Some(started) = first["slug"].as_str().and_then(clock::round_start_of) {
                 offset = started.rem_euclid(interval);
             }
             rebate_bps = client::round_rebate_bps(first);

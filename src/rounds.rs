@@ -244,7 +244,7 @@ impl RoundResult {
 
     #[cfg(test)]
     pub fn slug(&self) -> String {
-        format!("{}-{}", self.series, self.start)
+        crate::clock::round_slug(&self.series, self.start)
     }
 
     /// 这一轮的结果: 0 = 方向 a 胜, 1 = 方向 b 胜; 平局或不知道时是 `None`。
@@ -577,7 +577,7 @@ pub fn fetch_round(
     stop: Option<&AtomicBool>,
     interval: i64,
 ) -> Res<RoundResult> {
-    let slug = format!("{series}-{start}");
+    let slug = crate::clock::round_slug(series, start);
     let mut book = RoundBook::new(start, rebate_rate.clone(), interval);
     for event in paginate(api, "/orders/matches", Query::new().with("categoryId", &slug), PAGE_SIZE) {
         let event = event?;
@@ -687,7 +687,7 @@ impl Peek {
 /// 看板在一轮刚收盘时用它: 还没结算就先不拉全(结算前算不出盈亏, 拉了也是白下载几千笔成交), 过几秒再问;
 /// 拉全以后过一会儿再问一次, 最新那笔变了(收盘后又冒出来成交)就重拉。
 pub fn peek_round(api: &dyn Api, series: &str, start: i64) -> Res<Peek> {
-    let query = Query::new().with("categoryId", format!("{series}-{start}")).with("first", PEEK_SIZE);
+    let query = Query::new().with("categoryId", crate::clock::round_slug(series, start)).with("first", PEEK_SIZE);
     let payload = api.get("/orders/matches", &query)?;
     let events = payload["data"].as_array().map(Vec::as_slice).unwrap_or_default();
     let Some(newest) = events.first() else {
@@ -990,7 +990,7 @@ pub fn fetch_pairs(
     interval: i64,
     stop: Option<&AtomicBool>,
 ) -> Res<PairResult> {
-    let slug = format!("{series}-{start}");
+    let slug = crate::clock::round_slug(series, start);
     let mut pairs = PairBook::new(address, start);
     let mut book = RoundBook::new(start, Dec::zero(), interval);
     let query = Query::new().with("categoryId", &slug).with("signerAddress", address);

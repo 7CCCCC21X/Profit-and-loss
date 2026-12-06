@@ -238,6 +238,98 @@ impl<'de> Deserialize<'de> for SlimRow {
     }
 }
 
+/// 汇总页(全部市场合起来)要的几格, 下标是排行榜一行里的(第 0 格是地址, 所以 SUM_FIELDS 里的要再加 1)。
+const PEOPLE_CELLS: [usize; 11] = [
+    1 + s::PNL,
+    1 + s::ROUNDS,
+    1 + s::WINS,
+    1 + s::LOSSES,
+    1 + s::FEES,
+    1 + s::REBATES,
+    1 + s::FILLS,
+    1 + s::BUY_A,
+    1 + s::SELL_A,
+    1 + s::BUY_B,
+    1 + s::SELL_B,
+];
+
+/// 排行榜的一行里只取地址和 PEOPLE_CELLS 那几格, 别的格子跳过不读。
+struct PeopleRow {
+    address: Option<String>,
+    cells: [i64; PEOPLE_CELLS.len()],
+}
+
+impl<'de> Deserialize<'de> for PeopleRow {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Cells;
+        impl<'de> Visitor<'de> for Cells {
+            type Value = PeopleRow;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("排行榜的一行")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<PeopleRow, A::Error> {
+                let mut row = PeopleRow { address: None, cells: [0; PEOPLE_CELLS.len()] };
+                let last = PEOPLE_CELLS.iter().copied().max().unwrap_or(0);
+                let mut index = 0;
+                loop {
+                    let wanted = PEOPLE_CELLS.iter().position(|cell| *cell == index);
+                    if index == 0 || wanted.is_some() {
+                        let Some(cell) = cells.next_element::<Value>()? else {
+                            break;
+                        };
+                        match (wanted, cell) {
+                            (None, Value::String(address)) => row.address = Some(address),
+                            (None, _) => {}
+                            (Some(at), cell) => row.cells[at] = cell.as_i64().unwrap_or(0),
+                        }
+                    } else if cells.next_element::<IgnoredAny>()?.is_none() {
+                        break;
+                    }
+                    if index > last {
+                        // 要的都读到了: 剩下的格子跳过
+                        while cells.next_element::<IgnoredAny>()?.is_some() {}
+                        break;
+                    }
+                    index += 1;
+                }
+                Ok(row)
+            }
+        }
+        deserializer.deserialize_seq(Cells)
+    }
+}
+
+#[derive(Deserialize)]
+struct PeopleDay {
+    #[serde(default)]
+    rows: Vec<PeopleRow>,
+}
+
+/// 一个地址在一个市场一天里的合计(汇总页用; 金额都是百万分之一 USDT)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonDay {
+    /// 地址(大小写照排行榜里的)
+    pub address: String,
+    pub pnl: i64,
+    pub rounds: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub fees: i64,
+    pub rebates: i64,
+    pub fills: i64,
+    /// 成交额: 两个方向买入、卖出的金额加起来(和页面上"成交额"一样算)
+    pub volume: i64,
+}
+
+/// 一个市场一天里每个地址一行(见 [`Engine::day_people`]), 连同这一天的概况和算的时候的数据签名。
+#[derive(Clone, Debug)]
+pub struct DayPeople {
+    pub info: DayInfo,
+    pub rows: Arc<Vec<PersonDay>>,
+}
+
 /// 几天里出现过的一个地址(见 [`Engine::seen_addresses`])。
 pub struct Seen {
     /// 头一回见到时的写法(大小写照原样; 拿去 predict.fun 查时用)
@@ -680,6 +772,8 @@ pub struct Engine {
     totals_cache: Mutex<HashMap<Date, DayTotals>>,
     /// 每天各轮的概况(策略页用, 连同算的时候的数据签名)
     rounds_cache: Mutex<HashMap<Date, DayRounds>>,
+    /// 每天每个地址一行(汇总页用, 连同这一天的概况)
+    people_cache: Mutex<HashMap<Date, DayPeople>>,
 }
 
 impl Engine {
@@ -698,6 +792,7 @@ impl Engine {
             top_cache: Mutex::default(),
             totals_cache: Mutex::default(),
             rounds_cache: Mutex::default(),
+            people_cache: Mutex::default(),
         }
     }
 
@@ -939,6 +1034,40 @@ impl Engine {
         }
         cache.insert(day, rounds.clone());
         Ok(Some(rounds))
+    }
+
+    /// 某一天每个地址一行(汇总页把各个市场的合起来), 和 day_totals 一样: 一轮都还没结算的日子直接是空的; 算过而且数据没变的
+    /// 直接拿; 要现算的(得先有这一天的汇总), `may_compute` 为 false 时返回 None。
+    pub fn day_people(&self, day: Date, may_compute: bool) -> Out<Option<DayPeople>> {
+        let info = self.day_info(day)?;
+        if info.settled == 0 {
+            return Ok(Some(DayPeople { info, rows: Arc::default() }));
+        }
+        if let Some(known) = locked(&self.people_cache).get(&day).filter(|known| known.info.signature == info.signature) {
+            return Ok(Some(DayPeople { info, rows: known.rows.clone() }));
+        }
+        if !may_compute {
+            return Ok(None);
+        }
+        let (_, payload) = self.day_payload(day)?;
+        let raw = gunzip(&payload).map_err(Fail::internal)?;
+        let parsed: PeopleDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        let rows: Vec<PersonDay> = parsed
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                let address = row.address?;
+                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b] = row.cells;
+                Some(PersonDay { address, pnl, rounds, wins, losses, fees, rebates, fills, volume: buy_a + sell_a + buy_b + sell_b })
+            })
+            .collect();
+        let found = DayPeople { info, rows: Arc::new(rows) };
+        let mut cache = locked(&self.people_cache);
+        if cache.len() > 40 {
+            cache.clear();
+        }
+        cache.insert(day, found.clone());
+        Ok(Some(found))
     }
 
     pub fn day_data(&self, day: Date) -> Out<Value> {

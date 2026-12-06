@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::cli::{parse_web, Common};
 use crate::error::Error;
-use crate::web::app::{market_label, market_symbol, market_tag, MarketParts};
+use crate::web::app::{market_asset, market_label, market_symbol, market_tag, MarketParts, OVERALL_FIELDS, OVERALL_MARKET_FIELDS};
 use crate::web::engine::Engine;
 use crate::web::lab::Lab;
 use crate::web::run::{make_app, market_list, Options, DEFAULT_MARKETS};
@@ -53,6 +53,19 @@ fn market_names_say_coin_and_round_length() {
     assert_eq!(market_label("eth-updown-5m", 300), "ETH 5 分钟");
     assert_eq!(market_label("sol-updown-1h", 3600), "SOL 1 小时");
     assert_eq!(market_label("btc-updown-45s", 45), "BTC 45 秒");
+    // 预挂的那些市场: 一天一轮的写"日涨跌", 别的标的写中文(分组给页面的下拉框用)
+    assert_eq!(market_label("btc-updown-1d", 86400), "BTC 日涨跌");
+    assert_eq!(market_label("eth-updown-1h", 3600), "ETH 1 小时");
+    assert_eq!(market_label("xau-updown-15m", 900), "黄金 15 分钟");
+    assert_eq!(market_label("nvda-updown-15m", 900), "英伟达 15 分钟");
+    assert_eq!(market_label("skhynix-updown-15m", 900), "SK海力士 15 分钟");
+    assert_eq!(market_asset("qqq-updown-15m"), ("纳指ETF".to_string(), "us"));
+    assert_eq!(market_asset("cl-updown-15m"), ("原油".to_string(), "commodity"));
+    assert_eq!(market_asset("zhipu-updown-15m"), ("智谱".to_string(), "asia"));
+    assert_eq!(market_asset("bnb-updown-5m"), ("BNB".to_string(), "crypto"));
+    assert_eq!(market_asset("sol-updown-1h"), ("SOL".to_string(), "other"));
+    assert_eq!(market_tag("btc-updown-1d", 86400), "BTC-1d");
+    assert_eq!(market_tag("xau-updown-15m", 900), "XAU-15m");
     assert_eq!(market_symbol("eth-updown-5m"), "ETH");
     assert_eq!(market_symbol("x"), "x"); // 看不出币种的用整个系列名
     assert_eq!(market_symbol("averyverylongname-updown"), "averyverylongname-updown");
@@ -76,10 +89,17 @@ fn the_market_list_comes_from_series_or_the_defaults() {
     assert!(refused("BTC-UPDOWN-5M").contains("不像系列名"));
     assert!(refused("btc-updown-5m;eth").contains("不像系列名"));
     assert!(refused("-x").contains("不像系列名"));
-    assert!(refused("a,b,c,d,e,f,g").contains("最多写 6 个市场"));
+    let many: Vec<String> = (0..41).map(|index| format!("m{index}")).collect();
+    assert!(refused(&many.join(",")).contains("最多写 40 个市场"));
 
+    // 默认: Predict 上能开盘前预挂的全部 29 个市场(huice 的预挂卡片), BTC 5 分钟、BTC 15 分钟、ETH 5 分钟排在前面
     let defaults = DEFAULT_MARKETS.join(",");
-    assert_eq!(defaults, "btc-updown-5m,btc-updown-15m,eth-updown-5m");
+    assert_eq!(DEFAULT_MARKETS.len(), 29);
+    assert_eq!(DEFAULT_MARKETS[..3], ["btc-updown-5m", "btc-updown-15m", "eth-updown-5m"]);
+    assert_eq!(market_list(&defaults).unwrap().len(), 29, "没有重复的");
+    for wanted in ["bnb-updown-5m", "btc-updown-1h", "btc-updown-1d", "xau-updown-15m", "unitree-updown-15m", "spy-updown-15m"] {
+        assert!(DEFAULT_MARKETS.contains(&wanted), "{wanted}");
+    }
     assert_eq!(parse_web(&[], &[]).unwrap().series, defaults);
     assert_eq!(parse_web(&[], &[("PREDICT_SERIES", " eth-updown-5m ")]).unwrap().series, "eth-updown-5m");
     assert_eq!(parse_web(&[], &[("PREDICT_SERIES", "  ")]).unwrap().series, defaults);
@@ -94,7 +114,7 @@ fn each_market_answers_with_its_own_data() {
     let board = markets_board("markets-data");
     let meta = board.get_json("/api/meta");
     assert_eq!(pick(&meta, &["series", "interval"]), json!([SERIES, 300]));
-    assert_eq!(meta["market"], json!({"series": SERIES, "label": "BTC 5 分钟", "symbol": "BTC", "interval": 300}));
+    assert_eq!(meta["market"], json!({"series": SERIES, "label": "BTC 5 分钟", "symbol": "BTC", "interval": 300, "name": "BTC", "group": "crypto"}));
     assert_eq!(each(&meta["markets"], |item| pick(item, &["series", "label", "interval"])), json!([[SERIES, "BTC 5 分钟", 300], [QUARTER, "BTC 15 分钟", 900]]));
     assert_eq!(meta.get("seriesMissing"), None);
     let quarter = board.get_json(&format!("/api/meta?series={QUARTER}"));
@@ -180,4 +200,75 @@ fn markets_without_settings_are_skipped_at_start() {
     assert!(app.markets.iter().all(|market| !market.lab.record)); // 离线时谁都不录
     assert_eq!(app.market("eth-updown-5m").unwrap().engine.interval, 300);
     assert_eq!(app.market("").unwrap().series(), SERIES);
+}
+
+/// 汇总页(全部市场合起来): 每个地址一行, 等于各个市场当天的排行榜按地址加起来 —— 总盈亏、成交额、轮数、胜负、手续费、返佣、
+/// 笔数, 最后一格是它在每个市场各是多少(玩过哪几个市场); 总盈亏多的在前。每个市场的概况(结算了几轮、多少地址、成交额)。
+/// 给了 address 只回这一个地址和它排第几; 写错的地址、天数不对的不收。
+#[test]
+fn the_overall_board_adds_every_market_up_by_address() {
+    let board = markets_board("markets-overall");
+    let overall = board.get_json("/api/overall?end=2026-12-03&days=1");
+    assert_eq!(overall["fields"], json!(OVERALL_FIELDS));
+    assert_eq!(overall["marketFields"], json!(OVERALL_MARKET_FIELDS));
+    assert_eq!((overall["dates"].clone(), overall["pending"].clone()), (json!(["2026-12-03"]), json!(0)));
+    assert_eq!(
+        each(&overall["markets"], |item| pick(item, &["series", "label", "group", "settled", "total", "pending"])),
+        json!([[SERIES, "BTC 5 分钟", "crypto", 2, 288, 0], [QUARTER, "BTC 15 分钟", "crypto", 1, 96, 0]])
+    );
+    // 照两个市场各自的排行榜算一遍
+    let volume = |row: &Value, at: &dyn Fn(&str) -> usize| ["buy_a", "sell_a", "buy_b", "sell_b"].iter().map(|name| row[at(name)].as_i64().unwrap()).sum::<i64>();
+    // 小写地址 -> (总盈亏, 成交额, 轮数, [(第几个市场, 盈亏)])
+    type Sums = (i64, i64, i64, Vec<(usize, i64)>);
+    let mut expected: std::collections::BTreeMap<String, Sums> = std::collections::BTreeMap::new();
+    for (index, series) in [SERIES, QUARTER].iter().enumerate() {
+        let day = board.get_json(&format!("/api/day?date=2026-12-03&series={series}"));
+        let fields: Vec<String> = day["fields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_string()).collect();
+        let at = |name: &str| fields.iter().position(|field| field == name).unwrap();
+        for row in day["rows"].as_array().unwrap() {
+            let key = row[0].as_str().unwrap().to_lowercase();
+            let pnl = row[at("pnl")].as_i64().unwrap();
+            let entry = expected.entry(key).or_default();
+            entry.0 += pnl;
+            entry.1 += volume(row, &at);
+            entry.2 += row[at("rounds")].as_i64().unwrap();
+            entry.3.push((index, pnl));
+        }
+    }
+    let rows = overall["rows"].as_array().unwrap();
+    assert_eq!(overall["count"], json!(expected.len()));
+    assert_eq!(rows.len(), expected.len());
+    assert!(rows.iter().any(|row| row[9].as_array().unwrap().len() == 2), "有两个市场都玩过的地址");
+    for row in rows {
+        let (pnl, volume, rounds, markets) = &expected[&row[0].as_str().unwrap().to_lowercase()];
+        assert_eq!((row[1].as_i64().unwrap(), row[2].as_i64().unwrap(), row[3].as_i64().unwrap()), (*pnl, *volume, *rounds), "{row}");
+        let mut own: Vec<(usize, i64)> = row[9].as_array().unwrap().iter().map(|item| (item[0].as_u64().unwrap() as usize, item[1].as_i64().unwrap())).collect();
+        own.sort_unstable();
+        assert_eq!(&own, markets, "{row}");
+        let sum: i64 = row[9].as_array().unwrap().iter().map(|item| item[1].as_i64().unwrap()).sum();
+        assert_eq!(sum, *pnl, "各市场加起来就是总盈亏");
+    }
+    let pnls: Vec<i64> = rows.iter().map(|row| row[1].as_i64().unwrap()).collect();
+    assert!(pnls.windows(2).all(|pair| pair[0] >= pair[1]), "总盈亏多的在前: {pnls:?}");
+    // 每个市场: 多少个地址、合计的成交额
+    let first_market = &overall["markets"][0];
+    assert_eq!(first_market["addresses"], json!(rows.iter().filter(|row| row[9].as_array().unwrap().iter().any(|item| item[0] == 0)).count()));
+
+    // 只要一个地址: 一行, 排第几
+    let mine = board.get_json(&format!("/api/overall?end=2026-12-03&days=1&address={}", ME.to_uppercase().replace("0X", "0x")));
+    let place = rows.iter().position(|row| row[0].as_str().unwrap().eq_ignore_ascii_case(ME)).unwrap();
+    assert_eq!(mine["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(mine["rows"][0], rows[place]);
+    assert_eq!((mine["rank"].clone(), mine["count"].clone()), (json!(place + 1), json!(rows.len())));
+    let nobody = board.get_json(&format!("/api/overall?end=2026-12-03&days=1&address=0x{}", "9".repeat(40)));
+    assert_eq!((nobody["rows"].clone(), nobody["rank"].clone()), (json!([]), Value::Null));
+    // 几天合起来: 别的日子没有数据, 合计照旧
+    let three = board.get_json("/api/overall?end=2026-12-04&days=3");
+    assert_eq!(three["dates"], json!(["2026-12-02", "2026-12-03", "2026-12-04"]));
+    assert_eq!(three["rows"], overall["rows"]);
+    // 不收的
+    assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=0").expect(400)["error"].as_str().unwrap().contains("days"));
+    assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=31").expect(400)["error"].as_str().unwrap().contains("days"));
+    assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=1&address=0x12").expect(400)["error"].as_str().unwrap().contains("不是合法的地址"));
+    assert!(board.ask("GET", "/api/overall?days=1").expect(400)["error"].is_string());
 }

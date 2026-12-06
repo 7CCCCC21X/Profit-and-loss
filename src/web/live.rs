@@ -387,7 +387,7 @@ impl LiveTracker {
         let Some((start, primed, last_ms)) = locked(&self.tracks).slot(slot).map(|target| (target.start, target.primed, target.resume_ms())) else {
             return Ok(());
         };
-        let mut query = Query::new().with("categoryId", format!("{}-{start}", self.engine.series));
+        let mut query = Query::new().with("categoryId", crate::clock::round_slug(&self.engine.series, start));
         if primed && last_ms != 0 {
             query.set("executedAfter", last_ms - 2000); // 往回多要两秒, 重复的会被去掉
         }
