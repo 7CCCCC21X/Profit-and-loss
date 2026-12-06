@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use super::support::*;
 use crate::rounds::p;
-use crate::web::versus::Versus;
-use crate::web::{meeting_fields, round_peer_fields, versus_fields, SharedApi, VERSUS_RETRY};
+use crate::web::versus::{Versus, Want};
+use crate::web::{level_fields, meeting_fields, round_peer_fields, versus_fields, SharedApi, VERSUS_RETRY};
 
 /// ME 在第一轮(7 号市场)的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。
 fn pair_events(winner: Option<&'static str>) -> Vec<Value> {
@@ -112,7 +112,7 @@ struct Board {
 impl Board {
     /// 这个地址在某一天的对手方。
     fn on(&self, date: Date, address: &str) -> Value {
-        self.versus.day(date, address, None, false).unwrap()
+        self.versus.day(date, address, None, false, Default::default()).unwrap()
     }
 
     /// 这个地址在 12 月 3 日的对手方。
@@ -122,17 +122,22 @@ impl Board {
 
     /// 同上, 但页面只是来看进度的。
     fn brief(&self, address: &str) -> Value {
-        self.versus.day(day(), address, None, true).unwrap()
+        self.versus.day(day(), address, None, true, Default::default()).unwrap()
     }
 
     /// 这个地址在 12 月 3 日和某一个对手逐轮的往来。
     fn peer(&self, address: &str, peer: &str) -> Value {
-        self.versus.day(day(), address, Some(peer), false).unwrap()
+        self.versus.day(day(), address, Some(peer), false, Default::default()).unwrap()
     }
 
     /// 这个地址在某一轮里的对手方。
     fn round(&self, start: i64, address: &str) -> Value {
         self.versus.round(start, address).unwrap()
+    }
+
+    /// 这个地址在 12 月 3 日按价位的账(地址页的"按价位的盈亏"); peek: 只看缓存里有的。
+    fn levels(&self, address: &str, peek: bool) -> Value {
+        self.versus.day(day(), address, None, true, Want { levels: true, levels_only: true, peek }).unwrap()
     }
 }
 
@@ -448,4 +453,70 @@ fn legacy_counterparty_rows_are_checked_by_volume_and_shares() {
     record[f::BUY_A] -= 20_000_000;
     record[f::BUY_SHARES_A] += 40_000_000;
     assert!(!crate::web::versus::legacy_matches(&pairs, &record));
+}
+
+/// 按价位的账: 一轮里 ME 在每个价位、每个方向买卖了多少, 拿到结算值多少(和对手方是同一次拉下来的, 不多请求)。
+/// 吃单买: 吃到同方向的卖单按卖单的价, 吃到互补方向的买单按 1 − 它的价; 一笔吃到两个价位的各算各的; 挂单被吃到的按挂单价。
+#[test]
+fn price_levels_of_a_round_and_a_day() {
+    let desk = Desk::new("versus-levels");
+    let board = desk.versus();
+    let info = board.round(MIDNIGHT, ME);
+    assert_eq!(info["levelFields"], json!(level_fields()));
+    assert_eq!(info["levelsDone"], json!(1));
+    // 价位(千分之一), 方向(0 Up / 1 Down), 买(1)卖(0), 轮数, 笔数, 份数, 金额, 结算时值多少, 其中吃单的份数; 价高的在前。Up 赢
+    assert_eq!(
+        info["levels"],
+        json!([
+            [720, 0, 0, 1, 1, usd("10"), usd("7.2"), usd("10"), usd("10")],
+            [690, 0, 0, 1, 1, usd("20"), usd("13.8"), usd("20"), usd("20")],
+            [600, 0, 1, 1, 1, usd("100"), usd("60"), usd("100"), usd("100")],
+            [500, 0, 1, 1, 1, usd("100"), usd("50"), usd("100"), usd("100")],
+            [250, 1, 0, 1, 1, usd("40"), usd("10"), 0, 0],
+        ])
+    );
+    // 各价位的输赢(买: 值多少 − 花了多少; 卖: 收了多少 − 值多少)加起来, 和对各个对手的输赢合计一样
+    let edge = |rows: &Value, buy: usize, usd_at: usize, worth: usize| -> i64 {
+        rows.as_array().unwrap().iter().map(|line| {
+            let (usd, worth) = (line[usd_at].as_i64().unwrap(), line[worth].as_i64().unwrap());
+            if line[buy] == json!(1) { worth - usd } else { usd - worth }
+        }).sum()
+    };
+    let at = round_peer_fields().iter().position(|field| *field == "edge").unwrap();
+    let peers: i64 = rows(&info).iter().map(|line| line[at].as_i64().unwrap()).sum();
+    assert_eq!(edge(&info["levels"], 2, 6, 7), peers);
+    assert_eq!(peers, usd("91"));
+    assert_eq!(desk.count("/orders/matches"), 1);
+
+    // 一整天(两轮, 第二轮又在 0.50 买了 100 份 Up, 结果 Down 赢): 一样的价位合成一行, 写着在几轮里有
+    let day = board.levels(ME, false);
+    assert_eq!(json!([day["rounds"], day["levelsDone"], day["pending"], day["rows"]]), json!([2, 2, 0, null]), "只要按价位的账: 不带每个对手的明细");
+    assert_eq!(day["levels"][3], json!([500, 0, 1, 2, 2, usd("200"), usd("100"), usd("100"), usd("200")]));
+    // 不分方向时的轮数: [价位, 买卖, 轮数]
+    assert_eq!(day["levelRounds"], json!([[720, 0, 1], [690, 0, 1], [600, 1, 1], [500, 1, 2], [250, 0, 1]]));
+    assert_eq!(day["levels"].as_array().unwrap().len(), 5);
+    // 这几轮它自己的合计(页面拿净盈亏减各价位的输赢, 写成"手续费、返佣的影响": 有的手续费按份额收, 不能直接拿手续费那一项去减)
+    assert_eq!(edge(&day["levels"], 2, 6, 7), usd("91") - usd("50"));
+    assert_eq!(day["levelsCovered"], board.day(ME)["covered"], "和对手方那边算的是同一批轮次");
+    assert_eq!(desk.count("/orders/matches"), 2);
+}
+
+/// 以前的版本拉过的对手方数据没有按价位的账: 问价位时重新拉一次(以后就有了); 只看缓存(peek)的不拉; 只问对手方的照旧不拉。
+#[test]
+fn older_counterparty_data_gets_price_levels_on_demand() {
+    let desk = Desk::new("versus-levels-old");
+    let board = desk.versus();
+    assert_eq!(board.day(ME)["done"], json!(2));
+    assert_eq!(desk.count("/orders/matches"), 2);
+    desk.bench.cache.drop_levels(SERIES, ME);
+    assert_eq!(board.day(ME)["done"], json!(2), "只问对手方: 不为了价位去拉");
+    let peek = board.levels(ME, true);
+    assert_eq!(json!([peek["levelsDone"], peek["pending"], peek["levels"]]), json!([0, 0, []]), "只看缓存: 没有就是没有, 也不算在拉");
+    assert_eq!(desk.count("/orders/matches"), 2);
+    let fetched = board.levels(ME, false);
+    assert_eq!(json!([fetched["levelsDone"], fetched["pending"]]), json!([2, 0]));
+    assert_eq!(desk.count("/orders/matches"), 4, "两轮各重新拉了一次");
+    assert_eq!(board.levels(ME, true)["levelsDone"], json!(2), "拉过就存下了");
+    assert_eq!(desk.offline().levels(ME, false)["levelsDone"], json!(2), "没联网也读得到");
+    assert_eq!(desk.count("/orders/matches"), 4);
 }

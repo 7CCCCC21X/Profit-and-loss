@@ -736,6 +736,41 @@ pub mod p {
     pub const T_LAST: usize = 7;
 }
 
+/// 一个地址在一轮里按成交价位的账(和对手方数据同一次拉下来): 每个(价位, 方向, 买卖)一行。
+/// 看它在 0.49、0.48、0.45 这些价位各买(卖)了多少、拿到结算是赚是亏 —— 盘前预挂的地址就是在几个价位上挂着等人来吃。
+pub const LEVEL_FIELDS: [&str; 8] = [
+    "price",  // 成交价 × 1000(0.49 是 490)
+    "side",   // 0 = 方向 a(涨跌市场里是 Up), 1 = 方向 b(Down)
+    "buy",    // 1 是买入, 0 是卖出
+    "fills",  // 笔数: 吃单的一笔吃到几笔挂单, 各算一笔(和对手方的笔数一样)
+    "shares", // 份数(百万分之一)
+    "usd",    // 金额(百万分之一)
+    "worth",  // 这些份额结算时值多少(百万分之一; 还没结算是 0): 买入的盈亏是 worth − usd, 卖出的是 usd − worth
+    "taker",  // 其中吃单成交的份数(百万分之一), 其余是挂单被吃到的
+];
+
+/// [`LEVEL_FIELDS`] 里各项的位置(整张表都列在这儿, 不是每一项都单独用得上)。
+#[allow(dead_code)]
+pub mod l {
+    pub const PRICE: usize = 0;
+    pub const SIDE: usize = 1;
+    pub const BUY: usize = 2;
+    pub const FILLS: usize = 3;
+    pub const SHARES: usize = 4;
+    pub const USD: usize = 5;
+    pub const WORTH: usize = 6;
+    pub const TAKER: usize = 7;
+}
+
+/// 一个价位上的账(还没换算成整数)。
+#[derive(Clone, Debug, Default)]
+struct Level {
+    fills: i64,
+    shares: Dec,
+    usd: Dec,
+    taker: Dec,
+}
+
 /// 和某个对手的往来里, 跟结算无关的那几项: 笔数、吃单金额、挂单金额、首末成交时间。
 #[derive(Clone, Debug)]
 struct Note {
@@ -765,6 +800,8 @@ pub struct PairBook {
     /// 对手 -> (方向, 是否买入) -> (份额, 金额)
     cells: IndexMap<String, IndexMap<(i64, bool), (Dec, Dec)>>,
     notes: HashMap<String, Note>,
+    /// (方向, 是否买入, 成交价 × 1000) -> 这个价位上的账
+    levels: IndexMap<(i64, bool, i64), Level>,
 }
 
 impl PairBook {
@@ -776,6 +813,7 @@ impl PairBook {
             spelling: HashMap::new(),
             cells: IndexMap::new(),
             notes: HashMap::new(),
+            levels: IndexMap::new(),
         }
     }
 
@@ -824,6 +862,17 @@ impl PairBook {
         let cell = self.cells.entry(key.clone()).or_default().entry((index, is_bid(leg))).or_default();
         cell.0 += &shares;
         cell.1 += &usd;
+        // 按价位: 这一笔自己的成交价(吃单时按吃到的那笔挂单折成自己这一边的价格), 修约到千分之一
+        if let Some(price) = usd.checked_div(&shares) {
+            let milli = (price * Dec::from(1000)).to_integral(Rounding::HalfEven).to_i64().unwrap_or(0);
+            let level = self.levels.entry((index, is_bid(leg), milli)).or_default();
+            level.fills += 1;
+            level.shares += &shares;
+            level.usd += &usd;
+            if as_taker {
+                level.taker += &shares;
+            }
+        }
         let note = self.notes.entry(key).or_insert_with(|| Note {
             fills: 0,
             taker_usd: Dec::zero(),
@@ -884,6 +933,36 @@ impl PairBook {
     }
 }
 
+impl PairBook {
+    /// 按价位的账 -> LEVEL_FIELDS 对应的数值, 价高的在前(一样的价位 Up 在前、买入在前)。
+    /// `payouts` 同 [`PairBook::rows`]; `sides` 是两个方向的 indexSet(方向 a 在前, 见 [`RoundBook::sides`])。
+    pub fn level_rows(&self, payouts: Option<&[(i64, Dec)]>, sides: (i64, i64)) -> Res<Vec<Vec<i64>>> {
+        let mut out = Vec::with_capacity(self.levels.len());
+        for ((index, buying, price), level) in &self.levels {
+            let side = if *index == sides.0 {
+                0
+            } else if *index == sides.1 {
+                1
+            } else {
+                continue;
+            };
+            let each = payouts.and_then(|payouts| payouts.iter().find(|(known, _)| known == index).map(|(_, value)| value.clone())).unwrap_or_default();
+            out.push(vec![
+                *price,
+                side,
+                i64::from(*buying),
+                level.fills,
+                micro(&level.shares)?,
+                micro(&level.usd)?,
+                micro(&(&level.shares * &each))?,
+                micro(&level.taker)?,
+            ]);
+        }
+        out.sort_by_key(|row| (std::cmp::Reverse(row[l::PRICE]), row[l::SIDE], std::cmp::Reverse(row[l::BUY])));
+        Ok(out)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairResult {
     pub start: i64,
@@ -896,6 +975,8 @@ pub struct PairResult {
     pub record: Option<Vec<i64>>,
     /// 市场是否已经结算(没结算时 pairs 里的输赢都是 0)
     pub settled: bool,
+    /// 按成交价位的账(LEVEL_FIELDS); 认不出两个方向时是空的
+    pub levels: Vec<Vec<i64>>,
 }
 
 /// 拉取某个地址在一轮里参与的全部成交, 算出它和每个对手的往来。
@@ -927,6 +1008,10 @@ pub fn fetch_pairs(
         true => book.sides().and_then(|sides| book.record(&pairs.me, sides)).ok(),
         false => None,
     };
+    let levels = match book.sides() {
+        Ok(sides) => pairs.level_rows(payouts.as_deref(), sides)?,
+        Err(_) => Vec::new(),
+    };
     Ok(PairResult {
         start,
         address: address.to_string(),
@@ -934,6 +1019,7 @@ pub fn fetch_pairs(
         events: book.count(),
         record,
         settled: payouts.is_some(),
+        levels,
     })
 }
 

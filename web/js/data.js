@@ -75,10 +75,12 @@
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
-      // 某个地址某一天的对手方; options.peer: 只看和这个对手逐轮的往来; options.brief: 没拉完就先不带明细
+      // 某个地址某一天的对手方; options.peer: 只看和这个对手逐轮的往来; options.brief: 没拉完就先不带明细;
+      // options.levels: 'only' 只要按价位的账(不带对手明细); options.peek: 只看缓存里有的, 不去拉
       versus: function (date, address, options) {
         options = options || {};
-        return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : ''));
+        return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : '') +
+          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));
       },
       // 某个地址在某一轮里的对手方(每个对手一行, 赢得多的在前); 第一次查要把这一轮它自己的成交拉下来, 没拉完时带着 pending
       versusRound: function (start, address) { return request('/api/versus?address=' + address + '&start=' + start); },
@@ -2491,6 +2493,59 @@
       summary: newest.length ? text(newest[0]) + (newest.length > 1 ? ' · 这次一共 ' + newest.length + ' 笔' : '') : ''
     };
   };
+  // 按价位的账(/api/versus 回答里的 levelFields + levels): 每个(价位, 方向, 买卖)一行 ->
+  // [{ price(0.49), side(0 Up / 1 Down), buy, rounds, fills, shares, usd, worth, taker, edge }](份数、金额照旧是百万分之一, 和别处一样交给 fmt)。
+  // edge 是拿到结算的输赢: 买入的 = 结算时值多少 − 花了多少, 卖出的 = 收了多少 − 结算时值多少(不含手续费和返佣)
+  calc.levelRows = function (reply) {
+    var at = {};
+    ((reply && reply.levelFields) || []).forEach(function (name, index) { at[name] = index; });
+    if (at.price == null) return [];
+    return ((reply && reply.levels) || []).map(function (line) {
+      var usd = line[at.usd], worth = line[at.worth], buy = line[at.buy] === 1;
+      return { price: line[at.price] / 1000, side: line[at.side], buy: buy, rounds: line[at.rounds] || 0, fills: line[at.fills], shares: line[at.shares],
+        usd: usd, worth: worth, taker: line[at.taker], edge: buy ? worth - usd : usd - worth };
+    });
+  };
+  // 不分方向时每个(价位, 买卖)出现过的轮数(回答里的 levelRounds): "价位千分之一:买卖" -> 轮数
+  calc.levelRounds = function (reply) {
+    var out = new Map();
+    ((reply && reply.levelRounds) || []).forEach(function (line) { out.set(line[0] + ':' + line[1], line[2]); });
+    return out;
+  };
+  // 几份(几天的)按价位的账合在一起: 同一个价位、方向、买卖的加起来(轮数也加: 每天的轮次不重复)。
+  // merge: 不分方向 —— 同一个价位、同是买(或卖)的 Up 和 Down 合成一行(side 是 null, 另记 up / down 各多少份);
+  // 这时的轮数用 roundLists(和 lists 一一对应的 calc.levelRounds): 同一轮两边都在这个价位成交的只算一轮。
+  // 价高的在前, 一样的价位买入在前、Up 在前
+  calc.mergeLevels = function (lists, merge, roundLists) {
+    var rows = new Map();
+    (lists || []).forEach(function (list) {
+      (list || []).forEach(function (item) {
+        var key = Math.round(item.price * 1000) + ':' + (item.buy ? 1 : 0) + ':' + (merge ? '*' : item.side);
+        var row = rows.get(key);
+        if (!row) {
+          row = { price: item.price, side: merge ? null : item.side, buy: item.buy, rounds: 0, fills: 0, shares: 0, usd: 0, worth: 0, taker: 0, edge: 0, up: 0, down: 0 };
+          rows.set(key, row);
+        }
+        ['rounds', 'fills', 'shares', 'usd', 'worth', 'taker', 'edge'].forEach(function (name) { row[name] += item[name]; });
+        if (item.side === 0) row.up += item.shares; else row.down += item.shares;
+      });
+    });
+    if (merge && roundLists) {
+      rows.forEach(function (row) {
+        var key = Math.round(row.price * 1000) + ':' + (row.buy ? 1 : 0);
+        row.rounds = roundLists.reduce(function (sum, known) { return sum + ((known && known.get(key)) || 0); }, 0);
+      });
+    }
+    return Array.from(rows.values()).sort(function (a, b) {
+      return b.price - a.price || (a.buy === b.buy ? 0 : a.buy ? -1 : 1) || (a.side || 0) - (b.side || 0);
+    });
+  };
+  // 价位写成 0.49(整分的写两位, 不是整分的写三位: 0.485)
+  calc.levelPrice = function (price) {
+    var milli = Math.round(price * 1000);
+    return milli % 10 === 0 ? (milli / 1000).toFixed(2) : (milli / 1000).toFixed(3);
+  };
+
   // 用户填的一串数: 中文逗号、顿号、空格都认; "无 / 不设 / 不限"当作 none
   calc.tidyList = function (text) {
     return String(text == null ? '' : text).replace(/，|、/g, ',').replace(/无|不设|不限/g, 'none').replace(/\s+/g, '')

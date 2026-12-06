@@ -369,6 +369,7 @@ fn old_rounds_can_be_pruned_a_batch_at_a_time() {
             cache.save_round(&settled(SERIES, start, 7, "Up", 1, &[(ME, rec(1, &[]))], json!({})), when as f64).unwrap();
             for address in [ME, OTHER] {
                 cache.save_pairs(SERIES, address, start, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, when as f64, "1").unwrap();
+                cache.save_levels(SERIES, address, start, "1", &[vec![490, 0, 1, 1, 1_000_000, 490_000, 1_000_000, 0]]).unwrap();
             }
         }
     }
@@ -399,6 +400,11 @@ fn old_rounds_can_be_pruned_a_batch_at_a_time() {
     assert_eq!(left(SERIES), expected);
     assert!(expected.iter().all(|start| fetched.contains_key(start)));
     assert_eq!(pairs_left(), 2 * 11);
+    // 按价位的账跟着对手方数据走: 对手方数据删了的一起删
+    let levels_left: i64 = cache.db().query_row("SELECT COUNT(*) FROM pair_levels", [], |row| row.get(0)).unwrap();
+    assert_eq!(levels_left, 2 * 11);
+    assert_eq!(cache.get_levels(SERIES, ME, &[first_kept]).unwrap()[&first_kept].1, vec![vec![490, 0, 1, 1, 1_000_000, 490_000, 1_000_000, 0]]);
+    assert!(cache.get_levels(SERIES, ME, &[first_day]).unwrap().is_empty());
     // 那一天还有一轮在, 整天的汇总先留着; 它也过期以后, 汇总一起删
     assert!(cache.get_day(SERIES, first_day, first_day + 4 * 300).unwrap().is_some());
     assert_eq!(cache.prune_before(SERIES, first_kept, now + 1, 10).unwrap(), Pruned { rounds: 1, pairs: 2, days: 1, more: false });

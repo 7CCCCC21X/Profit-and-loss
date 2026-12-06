@@ -1291,11 +1291,17 @@ fn order_book_and_counterparties_without_a_connection() {
     assert_eq!(versus["fields"], json!(versus_fields()));
     let meetings = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&peer={OTHER}&brief=1"));
     assert_eq!(pick(&meetings, &["peer", "fields", "rows"]), json!([OTHER, meeting_fields(), []]));
-    // 只看某一轮: 给 start 就行, 不用给日期
+    // 只看某一轮: 给 start 就行, 不用给日期; 另外带着这一轮按价位的账
     let round = board.get_json(&format!("/api/versus?address={ME}&start={MIDNIGHT}"));
     assert_eq!(pick(&round, &["date", "start", "rounds", "failed", "fields", "rows"]), json!(["2026-12-03", MIDNIGHT, 1, 1, round_peer_fields(), []]));
+    assert_eq!(pick(&round, &["levelFields", "levels", "levelsDone"]), json!([crate::web::level_fields(), [], 0]));
+    // 按价位的账(地址页): levels=only 不带对手明细; peek=1 只看缓存
+    let levels = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&levels=only&peek=1&brief=1"));
+    assert_eq!(pick(&levels, &["rounds", "levelsDone", "pending", "levels", "rows"]), json!([2, 0, 0, [], null]));
+    assert_eq!(board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}"))["levels"], Value::Null, "不要价位的照旧不带");
     for (path, message) in [
         (format!("/api/versus?address={ME}&start={MIDNIGHT}&peer={OTHER}"), "只看某一轮时不能再给 peer"),
+        (format!("/api/versus?date=2026-12-03&address={ME}&peer={OTHER}&levels=only"), "只要按价位的账时不能再给 peer"),
         (format!("/api/versus?address={ME}&start=abc"), "start 应当是这一轮开始的 Unix 秒"),
         (format!("/api/versus?address={ME}&start=-300"), "start 应当是这一轮开始的 Unix 秒"),
         (format!("/api/versus?address={ME}&start={}", MIDNIGHT + 3 * 86400), "这一天还没到"),

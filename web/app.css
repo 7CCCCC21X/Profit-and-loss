@@ -615,6 +615,10 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .style-also { margin-top: 4px; max-width: 760px; }
 .style-also b { color: var(--text); font-weight: 600; }
 .style-checks { margin-top: 10px; }
+/* 按成交价位的盈亏(地址页卡片、一轮的对手方弹窗里"按价位") */
+.levels-card .toolbar { padding: 6px 0 4px; }
+.round-part { padding: 8px 0 4px; }
+.round-levels .note { margin: 6px 0; }
 /* 决定这一类的几条里对上了的(判断依据表收起来时外面也看得到); 判断依据表收在"查看全部 N 项判断依据"里 */
 .style-keys { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13px; }
 .style-keys .key { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); }

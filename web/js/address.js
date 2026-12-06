@@ -577,6 +577,126 @@
     return { card: card, show: show };
   }
 
+  // ---------- 按成交价位的盈亏 ----------
+  // 它在 0.49、0.48、0.45 这些价位各买(卖)了多少、拿到结算是赚是亏(盘前预挂的地址就是在几个价位上挂着等人来吃)。
+  // 用的是它在每一轮里的逐笔成交(和对手方同一份): 看板拉过的直接用; 没拉过的要人点"拉取"才去拉(一轮一次请求, 和对手方页一样)。
+  // 不分方向 / 分 Up、Down 和排序记着(换了地址、日期照旧)
+  var levelView = { merge: true, sort: 'price', dir: 'desc' };
+  var LEVEL_TRIES = 80;          // 拉取时最多问几次(一次最多等两三秒), 还没拉完就停下, 写明还差几轮
+  function levelSorted(rows) {
+    var key = levelView.sort, sign = levelView.dir === 'asc' ? 1 : -1;
+    var value = function (row) {
+      if (key === 'rate') return row.usd ? row.edge / row.usd : null;
+      return row[key];
+    };
+    return rows.slice().sort(function (a, b) {
+      var x = value(a), y = value(b);
+      if (x == null) return y == null ? 0 : 1;
+      if (y == null) return -1;
+      return x === y ? b.price - a.price : (x < y ? -sign : sign);
+    });
+  }
+  function levelTable(rows, merge, onSort) {
+    var top = rows.reduce(function (most, row) { return Math.max(most, Math.abs(row.edge)); }, 0);
+    var columns = [
+      { key: 'price', title: '价位', sort: !!onSort, align: 'left', cls: 'left num', tip: '它这一笔成交的价格(吃单时按吃到的那笔挂单折成它自己这一边的价格)', cell: function (row) { return calc.levelPrice(row.price); } }
+    ];
+    if (!merge) columns.push({ key: 'side', title: '方向', align: 'left', cls: 'left', cell: function (row) { return ui.side(row.side); } });
+    columns.push(
+      { key: 'buy', title: '买卖', align: 'left', cls: 'left', cell: function (row) { return row.buy ? '买入' : h('span', { class: 'muted' }, '卖出'); } },
+      { key: 'shares', title: '份数', sort: !!onSort, cell: function (row) {
+        return merge && row.up && row.down ? h('span', { title: 'Up ' + fmt.usd(row.up, 0) + ' 份 · Down ' + fmt.usd(row.down, 0) + ' 份' }, fmt.usd(row.shares, 0)) : fmt.usd(row.shares, 0);
+      } },
+      { key: 'usd', title: '金额', sort: !!onSort, tip: '买入花了 / 卖出收了多少 USDT', cell: function (row) { return fmt.usd(row.usd); } },
+      { key: 'worth', title: '结算时值', tip: '这些份额结算时值多少: 押对的一份 1 USDT, 押错的 0', cell: function (row) { return fmt.usd(row.worth); } },
+      { key: 'edge', title: '盈亏', sort: !!onSort, tip: '拿到结算的输赢: 买入的 = 结算时值 − 花了多少, 卖出的 = 收了多少 − 结算时值; 不含手续费和返佣', cell: function (row) {
+        return h('span', { class: 'nowrap' }, ui.mini(top ? Math.abs(row.edge) / top : 0, row.edge >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(row.edge));
+      } },
+      { key: 'rate', title: '收益率', sort: !!onSort, tip: '盈亏 ÷ 金额', cell: function (row) { return fmt.pct(row.usd ? row.edge / row.usd : null, 1); } },
+      { key: 'won', title: '押对的份额', tip: '买入的这些份额里结算时值钱的占多少(卖出的不算)', cell: function (row) {
+        return row.buy ? fmt.pct(row.shares ? row.worth / row.shares : null, 0) : h('span', { class: 'muted' }, '–');
+      } },
+      { key: 'rounds', title: '轮数', sort: !!onSort, tip: merge ? '在几轮里在这个价位成交过(同一轮 Up、Down 都有的算一轮)' : '在几轮里在这个价位、这个方向成交过', cell: function (row) { return fmt.int(row.rounds); } },
+      { key: 'maker', title: '挂单占比', tip: '这些份额里是它挂着的单被人吃到的占多少(其余是它主动吃单)', cell: function (row) { return fmt.pct(row.shares ? 1 - row.taker / row.shares : null, 0); } }
+    );
+    return ui.table({ columns: columns, rows: rows, sort: onSort ? { key: levelView.sort, dir: levelView.dir } : null, onSort: onSort || null });
+  }
+  function drawLevels(address, range) {
+    var body = h('div', { class: 'levels-body' }, h('p', { class: 'note', role: 'status' }, '正在看看拉过多少…'));
+    var card = ui.card('按成交价位的盈亏', '它在每个价位买到(卖出)多少、拿到结算是赚是亏 · 不含手续费和返佣', body);
+    card.classList.add('levels-card');
+    var replies = {}, pulling = false, tries = 0;
+    function missing(reply) { return reply && !reply.failedRequest ? Math.max(0, (reply.rounds || 0) - (reply.levelsDone || 0)) : 0; }
+    // peek: 只看缓存里有的(打开页面时); 不然去拉还没有的(点了"拉取"以后, 拉全了的日子不再问)
+    function ask(peek) {
+      return Promise.all(range.dates.map(function (date) {
+        var known = replies[date];
+        if (!peek && known && !known.failedRequest && !missing(known)) return Promise.resolve(known);
+        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {
+          replies[date] = { failedRequest: true, error: (error && error.message) || String(error) };
+        });
+      }));
+    }
+    function pull() {
+      if (!card.isConnected) return;
+      pulling = true;
+      ask(false).then(function () {
+        if (!card.isConnected) return;
+        var waiting = range.dates.some(function (date) { return replies[date] && replies[date].pending > 0; });
+        if (waiting && tries++ < LEVEL_TRIES) { paint(); setTimeout(pull, 500); return; }
+        pulling = false;
+        paint();
+      });
+    }
+    function paint() {
+      if (!card.isConnected && body.parentNode) return;
+      var list = range.dates.map(function (date) { return replies[date]; }).filter(Boolean);
+      var rounds = PB.sum(list, function (reply) { return reply.rounds || 0; }), done = PB.sum(list, function (reply) { return reply.levelsDone || 0; });
+      var left = PB.sum(list, missing), online = list.some(function (reply) { return reply.online; });
+      var broken = list.filter(function (reply) { return reply.failedRequest; });
+      var problem = list.map(function (reply) { return reply.error; }).filter(Boolean)[0];
+      var rows = levelSorted(calc.mergeLevels(list.map(calc.levelRows), levelView.merge, list.map(calc.levelRounds)));
+      var edges = PB.sum(rows, function (row) { return row.edge; });
+      var pnl = PB.sum(list, function (reply) { return reply.levelsCovered ? reply.levelsCovered.pnl : 0; });
+      PB.clear(body);
+      // 进度: 按几轮算的、还差几轮; 能拉的给"拉取"
+      var status = h('p', { class: 'note', role: 'status' });
+      if (!rounds) status.textContent = broken.length ? '没读出来: ' + problem : '所选日期里它没有已结算的成交。';
+      else {
+        status.appendChild(document.createTextNode('按 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮算' + (left ? '; 还有 ' + fmt.int(left) + ' 轮没拉(要拉它在这几轮里的每一笔成交, 一轮一次请求)' : '') +
+          (pulling ? ' · 正在拉…' : '') + (problem && left && !pulling ? ' · ' + problem : '') + (left && !online && !pulling ? ' · 看板没联网, 拉不了' : '')));
+        if (left && online && !pulling) {
+          var go = h('button', { class: 'btn small', type: 'button', title: '去拉它在这 ' + left + ' 轮里的每一笔成交(和对手方页同一份, 拉过的以后直接用)' }, '拉取这 ' + fmt.int(left) + ' 轮');
+          go.addEventListener('click', function () { tries = 0; pull(); });
+          status.appendChild(document.createTextNode(' '));
+          status.appendChild(go);
+        }
+      }
+      body.appendChild(status);
+      if (!rows.length) {
+        if (rounds && !left) body.appendChild(ui.empty('没有按价位的账', '这几轮的成交里认不出两个方向。'));
+        else if (rounds) body.appendChild(ui.empty('还没有算出来的价位', '点上面的"拉取"; 对手方页、逐轮明细里看过对手方的轮次会直接算进来。'));
+        return;
+      }
+      var mode = ui.seg([{ value: 'merge', label: '不分方向' }, { value: 'split', label: '分 Up / Down' }], levelView.merge ? 'merge' : 'split', function (value) {
+        levelView.merge = value === 'merge';
+        paint();
+      }, '方向分不分开');
+      body.appendChild(h('div', { class: 'toolbar' }, mode, h('span', { class: 'spacer' }),
+        h('span', { class: 'note' }, '价位是它成交的价格; 买入的盈亏 = 结算时值 − 花了多少')));
+      body.appendChild(levelTable(rows, levelView.merge, function (key) {
+        if (levelView.sort === key) levelView.dir = levelView.dir === 'desc' ? 'asc' : 'desc';
+        else { levelView.sort = key; levelView.dir = 'desc'; }
+        ui.keepFocus(body, paint);
+      }));
+      // 对账: 各价位的输赢加起来, 和这几轮的净盈亏差的是手续费和返佣
+      body.appendChild(h('p', { class: 'note' }, '各价位的输赢合计 ', ui.pnl(edges), ' · 这 ' + fmt.int(done) + ' 轮的净盈亏 ', ui.pnl(pnl),
+        ' · 差的 ', ui.pnl(pnl - edges), ' 是手续费和返佣(有的手续费按份额收, 按结算时的价值算)。'));
+    }
+    ask(true).then(paint);
+    return card;
+  }
+
   // ---------- 账号与活跃 ----------
   // 首次交易: Predict 的接口不给注册日期, 用它在 Predict 上(所有市场)的第一笔成交当"注册了多久"的近似;
   // 看板服务没查过的当场去查(十几个很小的请求, 一般几秒), 查到的存着。正在查、同时查的太多时, 过一两秒再问
@@ -955,6 +1075,7 @@
   // 逐轮明细里点"对手方": 这一轮它和每个对手成交了多少、是赢是输(按结算价算, 不含手续费和返佣), 赢得多的在前。
   // 第一次查要把这一轮它自己的成交拉下来(一般几秒钟), 拉好的存在看板里, 以后直接读; 弹窗关了就不再往下问
   var ROUND_PEER_TRIES = 40;
+  var roundPart = 'peers';       // 一轮的对手方弹窗里看的是"按对手"还是"按价位"(记着, 下一轮打开还是它)
   function openRoundPeers(address, item, range) {
     var interval = PB.meta.interval || 300, offset = item.offset;
     var when = (range.multi ? item.date + ' ' : '') + fmt.clock(item.start, offset) + '–' + fmt.clock(item.start + interval, offset);
@@ -1012,13 +1133,32 @@
       holder.appendChild(h('p', { class: 'note' }, fmt.int(others) + ' 个对手: 它赢了 ' + won + ' 个、输给 ' + lost + ' 个 · 对各个对手的输赢合计 ', ui.pnl(edges),
         '(按结算价算, 不含手续费和返佣; 再扣掉手续费、加上返佣, 就是这一轮的净盈亏 ', ui.pnl(item.pnl), ')'));
       if (reply.mismatch > 0) holder.appendChild(h('p', { class: 'note loss' }, '拉回来的成交和排行榜里这一轮的记录对不上(多半是后来又有成交补进来了), 下面的数仅供参考。'));
+      // 按对手 / 按价位换着看: 按价位是它这一轮在哪几个价位买卖了多少、拿到结算的输赢(加起来和对各个对手的输赢合计一样)
+      var levels = calc.mergeLevels([calc.levelRows(reply)], false), levelBox = h('div', { class: 'round-levels' });
+      if (levels.length) {
+        levelBox.appendChild(h('p', { class: 'note' }, '它这一轮在 ' + levels.length + ' 个价位上成交; 各价位的输赢合计 ', ui.pnl(PB.sum(levels, function (row) { return row.edge; })),
+          '(和上面对各个对手的输赢合计一样, 不含手续费和返佣)。'));
+        levelBox.appendChild(levelTable(levels, false, null));
+      } else {
+        levelBox.appendChild(h('p', { class: 'note' }, reply.online === false ? '看板没联网, 以前拉的对手方数据里没有按价位的账。' : '这一轮按价位的账还没拉下来, 过一会儿再点一次。'));
+      }
       // "开盘前"的成交也是这一轮的: 这一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了
       if (rows.some(function (row) { return row.first < 0; })) {
         holder.appendChild(h('p', { class: 'note' }, '成交时间按这一轮开盘(' + fmt.clock(item.start, offset) + ')算; 写着"开盘前"的, 是这一轮的市场开盘以前就成交了的(早早挂着的单被吃了), 也算在这一轮里。'));
       }
       // 默认按份额从多到少; 点表头换一列排, 再点一次倒过来
       var sort = { key: 'shares', dir: 'desc' }, tableBox = h('div');
+      function showPart() {
+        tableBox.classList.toggle('hidden', roundPart !== 'peers');
+        levelBox.classList.toggle('hidden', roundPart !== 'levels');
+      }
+      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' }], roundPart, function (value) {
+        roundPart = value;
+        showPart();
+      }, '按对手还是按价位看')));
       holder.appendChild(tableBox);
+      holder.appendChild(levelBox);
+      showPart();
       function clock(seconds) { return fmt.clockSeconds(item.start + seconds, offset); }
       function drawTable() {
         var sorted = calc.sortPeers(rows, sort.key, sort.dir);
@@ -1187,13 +1327,13 @@
         return;
       }
       box.appendChild(drawHero(address, range, row));
-      // 页内定位条: 类型 · 活跃 · 曲线 · 每小时 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
+      // 页内定位条: 类型 · 活跃 · 曲线 · 每小时 · 价位 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
       var jumps = h('div'), targets = {};
       box.appendChild(jumps);
       function placeJumps() {
         PB.clear(jumps).appendChild(ui.jumpBar('跳到这一页的', [
           { label: '类型', target: targets.style }, { label: '活跃', target: targets.activity }, { label: '曲线', target: targets.curve },
-          { label: '每小时', target: targets.hourly }, { label: '画像', target: targets.profile }, { label: '逐轮明细', target: targets.rounds }
+          { label: '每小时', target: targets.hourly }, { label: '价位', target: targets.levels }, { label: '画像', target: targets.profile }, { label: '逐轮明细', target: targets.rounds }
         ], { class: 'jump-bar page-jumps' }));
       }
       var detail = data.detail;
@@ -1223,6 +1363,8 @@
       box.appendChild(targets.curve = drawCurve(range, prof, rounds));
       var hourly = drawHourly(range, rounds, pickHour, pickCell);
       box.appendChild(targets.hourly = hourly.card);
+      // 离线快照里没有逐笔成交, 不放
+      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));
       drawProfile(row, prof, rounds).forEach(function (node, index) {
         box.appendChild(node);
         if (!index) targets.profile = node;

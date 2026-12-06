@@ -335,7 +335,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }
-            market.versus.day(day, address, peer, given(query, "brief") == "1")?
+            // levels=1: 另外带上按价位的账; levels=only: 只要按价位的账; peek=1: 只看缓存里有的, 不去拉
+            let want = super::versus::Want {
+                levels: matches!(given(query, "levels"), "1" | "only"),
+                levels_only: given(query, "levels") == "only",
+                peek: given(query, "peek") == "1",
+            };
+            if want.levels_only && peer.is_some() {
+                return Err(Fail::bad("只要按价位的账时不能再给 peer"));
+            }
+            market.versus.day(day, address, peer, given(query, "brief") == "1", want)?
         }
         "flags" => app.flags.summary()?,
         "recorder" => market()?.lab.status(),

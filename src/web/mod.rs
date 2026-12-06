@@ -200,6 +200,14 @@ pub fn round_peer_fields() -> Vec<&'static str> {
     fields
 }
 
+/// 按价位的账(几轮合起来): 价位、方向、买卖、有这个价位的轮数, 后面是 LEVEL_FIELDS 里可以相加的几项
+pub fn level_fields() -> Vec<&'static str> {
+    let mut fields = crate::rounds::LEVEL_FIELDS[..crate::rounds::l::FILLS].to_vec();
+    fields.push("rounds");
+    fields.extend(&crate::rounds::LEVEL_FIELDS[crate::rounds::l::FILLS..]);
+    fields
+}
+
 /// 网址里 `?` 后面的参数: 名字 -> 值(同一个名字给了几次的话, 取最后一次)。
 pub type Params = std::collections::HashMap<String, String>;
 

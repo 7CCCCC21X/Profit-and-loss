@@ -16,12 +16,26 @@ use serde_json::{json, Value};
 
 use crate::api::ApiError;
 use crate::error::{Error, Res};
-use crate::rounds::{f, fetch_pairs, p, record_volume, same_trades, Stats};
+use crate::rounds::{f, fetch_pairs, l, p, record_volume, same_trades, Stats};
 
 use super::engine::Engine;
-use super::{guarded, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
+use super::{guarded, level_fields, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
+
+/// 问对手方时另外要什么: 按价位的账(地址页"按价位的盈亏"、一轮的价位明细)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Want {
+    /// 要按价位的账: 只拉过对手方、还没有这份账的轮次(以前的版本拉的)也重新拉一次
+    pub levels: bool,
+    /// 只要按价位的账, 不要每个对手的明细
+    pub levels_only: bool,
+    /// 只看缓存里已经有的, 不去拉(地址页先看看现成的有多少, 要拉由人来点)
+    pub peek: bool,
+}
 
 type Slot = (String, i64);
+/// 按价位的账合起来时的一格: (价位, 方向, 买卖) -> (有这个价位的轮数, 笔数 / 份数 / 金额 / 结算时值 / 吃单份数)
+type LevelKey = (Reverse<i64>, i64, Reverse<i64>);
+type LevelSums = BTreeMap<LevelKey, (i64, [i64; 5])>;
 
 /// 一份排行记录(这个地址在一轮里的, 不带开始时间)写成一行字: 对手方数据存的时候带着它, 读的时候和现在的记录比 ——
 /// 这一轮后来重拉过(收盘后又冒出来成交)、记录变了, 存着的对手方数据就是照着旧的那份拉的, 不能再用。
@@ -97,7 +111,9 @@ impl Inner {
             let ok = same_trades(result.record.as_deref(), Some(&task.cached));
             // 带上拉的时候照着的那份记录: 这一轮在这之间被重拉了的话, 读的时候对不上, 这一份就当没有, 重新拉
             let basis = record_basis(&task.cached);
-            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis)
+            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis)?;
+            // 按价位的账是同一批成交算出来的, 一起存(不用另外再拉)
+            engine.cache.save_levels(&engine.series, &task.address, task.start, &basis, &result.levels)
         };
         // 拉的过程中代码意外中断了也算没拉成: 不然这一轮会一直算"正在拉", 这个线程也就没了
         let outcome = guarded(attempt).unwrap_or_else(|detail| Err(Error::Usage(detail)));
@@ -188,22 +204,23 @@ impl Versus {
     /// 某个地址在某一天的对手方。
     ///
     /// peer 给了的话, 改为返回它和这一个对手逐轮的往来。brief 为真时, 还没拉完就先不带明细(页面只要进度)。
-    pub fn day(&self, day: Date, address: &str, peer: Option<&str>, brief: bool) -> Out<Value> {
-        self.collect(day, address, peer, brief, None)
+    /// want: 另外要不要按价位的账(见 [`Want`])。
+    pub fn day(&self, day: Date, address: &str, peer: Option<&str>, brief: bool, want: Want) -> Out<Value> {
+        self.collect(day, address, peer, brief, None, want)
     }
 
     /// 某个地址在某一轮(start 开始的那一轮)里的对手方: 每个对手一行, 这一轮的各项原样给(连首末成交时间, 列见
     /// round_peer_fields), 它赢得多的在前、输得多的在后。进度那几项(rounds、done、pending……)只算这一轮;
-    /// 它这一轮没有成交、或者这一轮还没结算, rounds 是 0、rows 是空的。
+    /// 它这一轮没有成交、或者这一轮还没结算, rounds 是 0、rows 是空的。另外带着这一轮按价位的账(levels)。
     pub fn round(&self, start: i64, address: &str) -> Out<Value> {
         let day = self.inner.engine.day_of(start);
-        let mut info = self.collect(day, address, None, false, Some(start))?;
+        let mut info = self.collect(day, address, None, false, Some(start), Want { levels: true, ..Want::default() })?;
         info["start"] = json!(start);
         Ok(info)
     }
 
     /// day 和 round 的共同部分。only: 只看这一轮。
-    fn collect(&self, day: Date, address: &str, peer: Option<&str>, brief: bool, only: Option<i64>) -> Out<Value> {
+    fn collect(&self, day: Date, address: &str, peer: Option<&str>, brief: bool, only: Option<i64>, want: Want) -> Out<Value> {
         let inner = &self.inner;
         let engine = &inner.engine;
         let cache = &engine.cache;
@@ -234,9 +251,24 @@ impl Versus {
                 .collect()
         };
         let mut have = current(cache.get_pairs(&engine.series, &key, &starts)?);
-        let absent = |have: &IndexMap<i64, _>| -> Vec<i64> { starts.iter().copied().filter(|start| !have.contains_key(start)).collect() };
-        let mut missing = absent(&have);
-        if let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty()) {
+        // 按价位的账: 照着的也得是现在这份记录
+        let current_levels = |found: crate::cache::LevelRows| -> IndexMap<i64, Vec<Vec<i64>>> {
+            found
+                .into_iter()
+                .filter(|(start, (basis, _))| cached.get(start).is_some_and(|record| *basis == record_basis(record)))
+                .map(|(start, (_, rows))| (start, rows))
+                .collect()
+        };
+        let read_levels = || -> Out<IndexMap<i64, Vec<Vec<i64>>>> {
+            Ok(if want.levels { current_levels(cache.get_levels(&engine.series, &key, &starts)?) } else { IndexMap::new() })
+        };
+        let mut levels = read_levels()?;
+        // 要拉的: 没有对手方数据的, 以及要按价位的账、但还没有这份账的
+        let absent = |have: &IndexMap<i64, (bool, Stats)>, levels: &IndexMap<i64, Vec<Vec<i64>>>| -> Vec<i64> {
+            starts.iter().copied().filter(|start| !have.contains_key(start) || (want.levels && !levels.contains_key(start))).collect()
+        };
+        let mut missing = absent(&have, &levels);
+        if let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty() && !want.peek) {
             let now = engine.now();
             let mut waiting: Vec<Slot> = Vec::new();
             let mut state = locked(&inner.state);
@@ -264,7 +296,8 @@ impl Versus {
                 }
                 drop(state);
                 have = current(cache.get_pairs(&engine.series, &key, &starts)?);
-                missing = absent(&have);
+                levels = read_levels()?;
+                missing = absent(&have, &levels);
             }
         }
 
@@ -285,7 +318,8 @@ impl Versus {
             let error = blocked.clone().or(first_failure);
             (blocked, cooling, error)
         };
-        let pending = if online && blocked.is_none() { missing.len() - cooling.len() } else { 0 };
+        // 只看缓存的: 没有的就是还没拉, 不算"正在拉"
+        let pending = if online && blocked.is_none() && !want.peek { missing.len() - cooling.len() } else { 0 };
         let (mut volume, mut pnl, mut fees, mut rebates) = (0i64, 0i64, 0i64, 0i64);
         for start in have.keys() {
             let Some(record) = cached.get(start) else {
@@ -308,6 +342,52 @@ impl Versus {
             "error": if missing.is_empty() { None } else { error },
             "covered": {"volume": volume, "pnl": pnl, "fees": fees, "rebates": rebates}, // 这些轮次里这个地址自己的合计
         });
+        if want.levels {
+            // 按价位的账: 每个(价位, 方向, 买卖)一行, 有这个价位的轮数, 后面几项各轮加起来; 价高的在前
+            let mut sums: LevelSums = BTreeMap::new();
+            // 不分方向时每个(价位, 买卖)在几轮里有: 同一轮 Up、Down 都在这个价位成交的只算一轮
+            let mut merged: BTreeMap<(Reverse<i64>, Reverse<i64>), i64> = BTreeMap::new();
+            let (mut volume, mut pnl, mut fees, mut rebates) = (0i64, 0i64, 0i64, 0i64);
+            for (start, rows) in &levels {
+                let mut seen: HashSet<(i64, i64)> = HashSet::new();
+                for row in rows {
+                    if row.len() <= l::TAKER {
+                        continue;
+                    }
+                    if seen.insert((row[l::PRICE], row[l::BUY])) {
+                        *merged.entry((Reverse(row[l::PRICE]), Reverse(row[l::BUY]))).or_insert(0) += 1;
+                    }
+                    let entry = sums.entry((Reverse(row[l::PRICE]), row[l::SIDE], Reverse(row[l::BUY]))).or_insert((0, [0; 5]));
+                    entry.0 += 1;
+                    for (slot, value) in entry.1.iter_mut().zip(&row[l::FILLS..=l::TAKER]) {
+                        *slot += value;
+                    }
+                }
+                if let Some(record) = cached.get(start) {
+                    volume += record_volume(record);
+                    pnl += record[f::PNL];
+                    fees += record[f::FEES];
+                    rebates += record[f::REBATES];
+                }
+            }
+            info["levelsDone"] = json!(levels.len()); // 按价位的账已经有了的轮数
+            info["levelsCovered"] = json!({"volume": volume, "pnl": pnl, "fees": fees, "rebates": rebates}); // 这几轮它自己的合计
+            info["levelFields"] = json!(level_fields());
+            info["levels"] = sums
+                .into_iter()
+                .map(|((Reverse(price), side, Reverse(buy)), (rounds, values))| {
+                    let mut row = vec![price, side, buy, rounds];
+                    row.extend(values);
+                    json!(row)
+                })
+                .collect();
+            // 不分方向时的轮数: [价位, 买卖, 轮数]
+            info["levelRounds"] = merged.into_iter().map(|((Reverse(price), Reverse(buy)), rounds)| json!([price, buy, rounds])).collect();
+            if want.levels_only && only.is_none() {
+                info["rows"] = Value::Null;
+                return Ok(info);
+            }
+        }
         if let Some(peer) = peer {
             let peer_key = peer.to_lowercase();
             let mut order: Vec<(&i64, &(bool, IndexMap<String, Vec<i64>>))> = have.iter().collect();

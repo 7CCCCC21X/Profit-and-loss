@@ -83,6 +83,16 @@ const SCHEMA: &str = "
         basis TEXT NOT NULL,
         PRIMARY KEY (series, address, start)
     );
+    -- 一个地址在一轮里按成交价位的账(和对手方数据同一次拉的, 每行见 LEVEL_FIELDS), 带着拉的时候照着的那份记录:
+    -- 记录变了(这一轮后来重拉过)就作废。单独一张表: 旧版本不认识它, 照样读写 pairs
+    CREATE TABLE IF NOT EXISTS pair_levels (
+        series TEXT NOT NULL,
+        address TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        basis TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (series, address, start)
+    );
     -- 刚收盘就拉下来、还要再核对一次的轮次(看板重启了也接着核对): 什么时候核对、拉的时候最新那笔成交、出错后又试了几次
     CREATE TABLE IF NOT EXISTS round_checks (
         series TEXT NOT NULL,
@@ -287,6 +297,8 @@ pub struct Cache {
 
 /// 一个地址在一些轮次里存着的对手方数据: 开始时间 -> (和记录对得上吗, 对手 -> 数值, 拉的时候照着的记录)。
 pub type PairRows = IndexMap<i64, (bool, Stats, Option<String>)>;
+/// 开始时间 -> (拉的时候照着的那份记录, 按价位的账: 每行见 LEVEL_FIELDS)
+pub type LevelRows = IndexMap<i64, (String, Vec<Vec<i64>>)>;
 
 /// 一轮要再核对: (开始时间, 什么时候核对, 拉的时候最新那笔成交, 出错后又试了几次)。
 pub type RoundCheck = (i64, f64, Option<String>, u32);
@@ -612,15 +624,19 @@ impl Cache {
                 )
                 .map_err(db_error)?;
             pruned.more |= pruned.pairs >= limit;
-            // 对手方数据照着的记录: 对手方数据删了的就不用留着(没有 fetched_at, 按对应的那条还在不在)
-            batch
-                .execute(
-                    "DELETE FROM pair_basis WHERE rowid IN
-                     (SELECT b.rowid FROM pair_basis b WHERE b.series = ? AND b.start < ? AND NOT EXISTS
-                      (SELECT 1 FROM pairs p WHERE p.series = b.series AND p.address = b.address AND p.start = b.start) LIMIT ?)",
-                    params![series, before, limit as i64],
-                )
-                .map_err(db_error)?;
+            // 对手方数据照着的记录、按价位的账: 对手方数据删了的就不用留着(没有 fetched_at, 按对应的那条还在不在)
+            for table in ["pair_basis", "pair_levels"] {
+                batch
+                    .execute(
+                        &format!(
+                            "DELETE FROM {table} WHERE rowid IN
+                             (SELECT b.rowid FROM {table} b WHERE b.series = ? AND b.start < ? AND NOT EXISTS
+                              (SELECT 1 FROM pairs p WHERE p.series = b.series AND p.address = b.address AND p.start = b.start) LIMIT ?)"
+                        ),
+                        params![series, before, limit as i64],
+                    )
+                    .map_err(db_error)?;
+            }
             batch.execute("DELETE FROM round_checks WHERE series = ? AND start < ?", params![series, before]).map_err(db_error)?;
             pruned.days = batch
                 .execute(
@@ -779,6 +795,54 @@ impl Cache {
             .execute("INSERT OR REPLACE INTO pair_basis VALUES (?, ?, ?, ?)", params![series, key, start, basis])
             .map_err(db_error)?;
         batch.commit().map_err(db_error)
+    }
+
+    /// 存一个地址在一轮里按价位的账(和对手方数据同一次拉的), 带着拉的时候照着的那份记录。
+    pub fn save_levels(&self, series: &str, address: &str, start: i64, basis: &str, levels: &[Vec<i64>]) -> Res<()> {
+        let blob = compress(&serde_json::to_string(levels).map_err(|err| data_error("按价位的账", err))?);
+        self.db()
+            .execute("INSERT OR REPLACE INTO pair_levels VALUES (?, ?, ?, ?, ?)", params![series, address.to_lowercase(), start, basis, blob])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// 一个地址在这几轮里按价位的账(存过的才有)。照着的记录对不对得上由调用方比(见 [`Cache::save_levels`])。
+    pub fn get_levels(&self, series: &str, address: &str, starts: &[i64]) -> Res<LevelRows> {
+        let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
+            return Ok(IndexMap::new());
+        };
+        let wanted: HashSet<i64> = starts.iter().copied().collect();
+        let raw: Vec<(i64, String, Vec<u8>)> = {
+            let db = self.db();
+            let mut query = db
+                .prepare_cached("SELECT start, basis, data FROM pair_levels WHERE series = ? AND address = ? AND start BETWEEN ? AND ?")
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, address.to_lowercase(), first, last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(db_error)?;
+            let mut raw = Vec::new();
+            for row in rows {
+                let row = row.map_err(db_error)?;
+                if wanted.contains(&row.0) {
+                    raw.push(row);
+                }
+            }
+            raw
+        };
+        let mut levels = IndexMap::new();
+        for (start, basis, blob) in raw {
+            let rows: Vec<Vec<i64>> = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("按价位的账", err))?;
+            levels.insert(start, (basis, rows));
+        }
+        Ok(levels)
+    }
+
+    /// 去掉一个地址按价位的账(测试里装作是以前的版本拉的对手方数据: 那时候还没有这份账)。
+    #[cfg(test)]
+    pub fn drop_levels(&self, series: &str, address: &str) {
+        self.db().execute("DELETE FROM pair_levels WHERE series = ? AND address = ?", params![series, address.to_lowercase()]).unwrap();
     }
 
     /// 去掉对手方数据照着的记录(测试里装作是旧版本存的)。

@@ -339,3 +339,61 @@ fn page_glue_for_the_fourth_ux_batch_is_in_place() {
         assert!(css.contains(line), "app.css 里没有这一句: {line}");
     }
 }
+
+/// 按成交价位的盈亏(地址页的卡片、一轮的对手方弹窗里"按价位"): 回答里的每一行换成对象(份数、金额照旧是百万分之一),
+/// 买入的盈亏 = 结算时值 − 花了多少, 卖出的 = 收了多少 − 结算时值; 几天合在一起; 不分方向时 Up、Down 合成一行,
+/// 轮数用看板给的"不分方向的轮数"(同一轮两边都有的只算一轮); 价位写成 0.49 / 0.485。
+#[test]
+fn price_levels_on_the_page() {
+    let body = r#"
+        const M = 1e6, fields = ['price', 'side', 'buy', 'rounds', 'fills', 'shares', 'usd', 'worth', 'taker'];
+        const day1 = { levelFields: fields, levels: [[490, 0, 1, 1, 2, 100 * M, 49 * M, 100 * M, 0], [490, 1, 1, 1, 1, 20 * M, 9.8 * M, 0, 20 * M], [700, 0, 0, 1, 1, 10 * M, 7 * M, 10 * M, 10 * M]],
+          levelRounds: [[700, 0, 1], [490, 1, 1]] };
+        const day2 = { levelFields: fields, levels: [[490, 0, 1, 1, 1, 60 * M, 29.4 * M, 0, 0], [485, 1, 1, 1, 1, 40 * M, 19.4 * M, 40 * M, 0]], levelRounds: [[490, 1, 1], [485, 1, 1]] };
+        const lists = [day1, day2].map(PB.calc.levelRows), rounds = [day1, day2].map(PB.calc.levelRounds);
+        const pick = (row) => [PB.calc.levelPrice(row.price), row.side, row.buy, row.rounds, row.shares / M, Math.round(row.edge) / M];
+        output({
+          rows: lists[0].map(pick),
+          split: PB.calc.mergeLevels(lists, false).map(pick),
+          merged: PB.calc.mergeLevels(lists, true, rounds).map((row) => pick(row).concat([row.up / M, row.down / M])),
+          empty: [PB.calc.levelRows({}), PB.calc.levelRows(null), PB.calc.mergeLevels([], true, [])]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["rows"], json!([["0.49", 0, true, 1, 100, 51], ["0.49", 1, true, 1, 20, -9.8], ["0.70", 0, false, 1, 10, -3]]), "卖出的 = 收了多少 − 结算时值");
+    assert_eq!(
+        found["split"],
+        json!([
+            ["0.70", 0, false, 1, 10, -3],
+            ["0.49", 0, true, 2, 160, 21.6],
+            ["0.49", 1, true, 1, 20, -9.8],
+            ["0.485", 1, true, 1, 40, 20.6]
+        ]),
+        "价高的在前; 一样的价位买入在前、Up 在前; 两天的加起来"
+    );
+    assert_eq!(
+        found["merged"],
+        json!([["0.70", null, false, 1, 10, -3, 10, 0], ["0.49", null, true, 2, 180, 11.8, 160, 20], ["0.485", null, true, 1, 40, 20.6, 0, 40]]),
+        "不分方向: 0.49 的 Up、Down 合成一行, 轮数按看板给的(第一天两边都在 0.49 成交, 只算一轮)"
+    );
+    assert_eq!(found["empty"], json!([[], [], []]));
+}
+
+/// 按价位的盈亏这几处的写法(界面另用无头浏览器实际走过)。
+#[test]
+fn page_glue_for_price_levels_is_in_place() {
+    let address = embedded("js/address.js");
+    for line in [
+        "        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {",
+        "      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));",
+        "      var levels = calc.mergeLevels([calc.levelRows(reply)], false), levelBox = h('div', { class: 'round-levels' });",
+        "      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' }], roundPart, function (value) {",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    assert!(!address.contains("innerHTML"));
+    let data = embedded("js/data.js");
+    assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));"));
+}
