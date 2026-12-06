@@ -69,15 +69,16 @@
     return button;
   };
 
-  // "API 用户"标记: 平时只在确认是的时候显示; full 为真时, "不是 / 查不到 / 还没查"也写出来
+  // "API 用户"标记: 平时显示"API"(是)和"待查"(没查过、也没导入过; 查过不是的什么都不写); full 为真时, "不是 / 查不到"也写出来
+  var WAIT_TIP = '待查: 还没查过这个地址是不是 API 用户, 也没导入过。右上角"设置"里可以导出还没查的地址, 拿去 predict.fun 查完再导回来';
   ui.apiTag = function (address, full) {
     var flag = PB.flagOf(address);
     if (flag === 1) return h('span', { class: 'tag api', title: 'API 用户: 这个账户在 Predict 开通了程序化下单, 多半是机器人或做市程序' }, 'API');
-    if (!full) return null;
+    if (!full) return PB.flagUnknown && PB.flagUnknown(address) ? h('span', { class: 'tag wait', title: WAIT_TIP }, '待查') : null;
     if (flag === 0) return h('span', { class: 'tag', title: '查过了: 这个账户没有开通程序化下单' }, '非 API 用户');
     if (flag === 2) return h('span', { class: 'tag', title: 'Predict 上查不到这个地址对应的账户' }, 'API 用户: 查不到账户');
-    if (PB.meta.snapshot || !PB.openFlagGuide) return h('span', { class: 'tag', title: '还没有查到这个地址是不是 API 用户' }, 'API 用户: 未知');
-    var unknown = h('button', { class: 'tag ask', type: 'button', title: '还没有查到这个地址是不是 API 用户。点一下看怎么查' }, 'API 用户: 未知 · 怎么查?');
+    if (PB.meta.snapshot || !PB.openFlagGuide) return h('span', { class: 'tag wait', title: WAIT_TIP }, 'API 用户: 待查');
+    var unknown = h('button', { class: 'tag ask', type: 'button', title: '还没查过这个地址是不是 API 用户, 也没导入过。点一下看怎么查' }, 'API 用户: 待查 · 怎么查?');
     unknown.addEventListener('click', function (event) { event.preventDefault(); event.stopPropagation(); PB.openFlagGuide(); });
     return unknown;
   };
@@ -92,9 +93,19 @@
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
     if (options.card !== false) cardFor(link, address);
-    return h('span', { class: 'addr-row' }, options.star === false ? null : ui.star(address), link,
+    return h('span', { class: 'addr-row', 'data-addr': options.tag === false ? null : address.toLowerCase() }, options.star === false ? null : ui.star(address), link,
       options.tag === false ? null : ui.apiTag(address));
   };
+  // 问过看板才知道哪些地址"待查"(见 PB.flagUnknown): 知道了不整页重画, 只给已经画出来、还没有标记的地址补上
+  PB.on('flagsnone', function (keys) {
+    var waiting = new Set(keys || []);
+    Array.prototype.forEach.call(document.querySelectorAll('.addr-row[data-addr]'), function (row) {
+      var key = row.getAttribute('data-addr');
+      if (!waiting.has(key) || row.querySelector('.tag')) return;
+      var tag = ui.apiTag(key);
+      if (tag) row.appendChild(tag);
+    });
+  });
 
   // 去 predict.fun 上看这个地址的个人主页: 新标签页打开, 不告诉那边是从哪个网页点过去的
   ui.profileLink = function (address, attrs) {

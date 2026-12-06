@@ -125,3 +125,62 @@ fn page_glue_for_markets_is_in_place() {
     let style = embedded("app.css");
     assert!(style.contains("select.market-pick {") && style.contains(".brand-home { display: flex; }"));
 }
+
+/// "待查": 看板上没有这个地址的 API 用户标记(没查过、也没导入过)。问过看板、看板也没有的才标(没问过的可能看板那边有,
+/// 先不标, 免得一闪); 查到了、导入了就拿掉; 离线快照里没有标记的都算。
+#[test]
+fn addresses_without_a_flag_are_marked_to_check() {
+    let body = r#"
+        const A = '0x' + 'a1'.repeat(20), B = '0x' + 'b2'.repeat(20), C = '0x' + 'c3'.repeat(20);
+        PB.meta = { snapshot: false };
+        PB.source = { lookupFlags: (list) => Promise.resolve({ state: 'off', reason: '', flags: { [A.toLowerCase()]: 1 } }) };
+        const events = [];
+        PB.on('flags', () => { events.push('flags'); });
+        PB.on('flagsnone', (keys) => { events.push(keys); });
+        (async () => {
+          const seen = { before: [PB.flagUnknown(A), PB.flagUnknown(B)] };
+          PB.data.wantFlags([A, B]);
+          await new Promise((done) => setTimeout(done, 300));
+          seen.after = [PB.flagUnknown(A), PB.flagUnknown(B), PB.flagOf(A)];
+          seen.events = events.splice(0);
+          PB.data.loadFlags({ all: { [B.toLowerCase()]: 0 } });       // 后来导入了: 不再是待查
+          seen.imported = [PB.flagUnknown(B), PB.flagOf(B)];
+          seen.never = PB.flagUnknown(C);                               // 没问过看板的不标
+          PB.meta.snapshot = true;
+          seen.snapshot = PB.flagUnknown(C);
+          output(seen);
+        })();
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["before"], json!([false, false]));
+    assert_eq!(found["after"], json!([false, true, 1]), "问过看板: 有标记的照旧, 没有的标待查");
+    // 查到了 A 的标记: 页面照旧重画; B 待查: 只说哪几个地址待查(页面不整页重画, 只给画好的地址补上)
+    assert_eq!(found["events"], json!(["flags", ["0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"]]));
+    assert_eq!(found["imported"], json!([false, 0]));
+    assert_eq!((&found["never"], &found["snapshot"]), (&json!(false), &json!(true)));
+}
+
+/// 列表里的"待查"标记, 和设置里一键"导出还没查的地址"(看板管的几个市场一起算, 查过的、导入过的都去掉)的写法。
+/// 界面另用无头浏览器实际走过(造的数据)。
+#[test]
+fn page_glue_for_addresses_to_check_is_in_place() {
+    let ui = embedded("js/ui.js");
+    assert!(ui.contains("    if (!full) return PB.flagUnknown && PB.flagUnknown(address) ? h('span', { class: 'tag wait', title: WAIT_TIP }, '待查') : null;"));
+    assert!(ui.contains("  PB.on('flagsnone', function (keys) {") && ui.contains("      if (!waiting.has(key) || row.querySelector('.tag')) return;"));
+    let guide = embedded("js/guide.js");
+    for line in [
+        "      return PB.source.allAddresses(null, days, market.series).then(function (reply) {",
+        "          if (row.flag != null) return;           // 查过的、导入过的(看板上和这个页面上记着的)都去掉",
+        "      var name = 'predict-unchecked-' + (markets.length > 1 ? 'all-' : PB.fileTag()) + end + '-' + days + 'd.txt';",
+    ] {
+        assert!(guide.contains(line), "guide.js 里没有这一句: {line}");
+    }
+    let app = embedded("js/app.js");
+    assert!(app.contains("      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));"));
+    let data = embedded("js/data.js");
+    assert!(data.contains("      if (!PB.market || path.indexOf('/api/') !== 0 || /[?&]series=/.test(path)) return path;"));
+    assert!(embedded("app.css").contains(".tag.wait {"));
+    assert!(!ui.contains("innerHTML") && !guide.contains("innerHTML") && !app.contains("innerHTML"));
+}

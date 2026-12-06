@@ -194,6 +194,40 @@
   var exportState = { days: 30, batch: 5000 };
   var FLAG_WORDS = { 1: '是', 0: '否', 2: '查不到账户' };
 
+  // 设置里的"导出还没查的地址": 看板管的几个市场这些天(和"导出全部地址"选的天数一样, 默认 30 天)出现过、还没有 API 用户标记
+  // (没查过、也没导入过)的地址, 同一个地址只算一次, 参与轮数(几个市场加起来)多的在前, 下载成一行一个的 TXT。
+  // onStep(第几个市场, 一共几个) 报进度。返回 Promise: { count 下载了几个, days, failed 读不出来的天数, labels 算了哪几个市场 }
+  PB.exportUnchecked = function (onStep) {
+    var markets = (PB.meta.markets || []).filter(function (item) { return item && item.series; });
+    if (!markets.length) markets = [{ series: PB.meta.series, label: PB.marketLabel() }];
+    var merged = new Map(), failed = 0, end = null, index = 0, days = exportState.days;
+    function next() {
+      if (index >= markets.length) return Promise.resolve();
+      var market = markets[index++];
+      if (onStep) onStep(index, markets.length);
+      return PB.source.allAddresses(null, days, market.series).then(function (reply) {
+        end = end || reply.end;
+        failed += (reply.failed || []).length;
+        PB.data.addressExport(reply).rows.forEach(function (row) {
+          if (row.flag != null) return;           // 查过的、导入过的(看板上和这个页面上记着的)都去掉
+          var key = row.address.toLowerCase(), have = merged.get(key);
+          if (have) have.rounds += row.rounds || 0;
+          else merged.set(key, { address: row.address, rounds: row.rounds || 0 });
+        });
+        return next();
+      });
+    }
+    return next().then(function () {
+      var list = Array.from(merged.values()).sort(function (a, b) { return b.rounds - a.rounds; }).map(function (item) { return item.address; });
+      var result = { count: list.length, days: days, failed: failed, labels: markets.map(function (item) { return item.label || item.series; }) };
+      if (!list.length) return result;
+      var name = 'predict-unchecked-' + (markets.length > 1 ? 'all-' : PB.fileTag()) + end + '-' + days + 'd.txt';
+      if (!PB.download(PB.partialName(name, failed > 0), list.join('\n') + '\n', 'text/plain;charset=utf-8')) result.count = 0;
+      return result;
+    });
+  };
+  PB.uncheckedDays = function () { return exportState.days; };
+
   function exportAll(options) {
     options = options || {};
     var asked = 0, current = null;

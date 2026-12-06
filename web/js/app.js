@@ -481,8 +481,26 @@
       });
       var allButton = h('button', { class: 'btn small', type: 'button', title: '这些天出现过的全部地址(同一个地址只算一次): 看有多少个还没查, 下载下来拿去查' }, '导出全部地址…');
       allButton.addEventListener('click', function () { close(); PB.openAddressExport(); });
+      // 一键导出还没查的: 看板管的几个市场一起算, 查过的、导入过的都去掉
+      var several = (PB.meta.markets || []).length > 1, days = PB.uncheckedDays();
+      var uncheckedButton = h('button', { class: 'btn small', type: 'button',
+        title: (several ? '看板管的几个市场' : '') + '近 ' + days + ' 天出现过、还没查过也没导入过的地址(同一个地址只算一次, 查过的、导入过的都去掉), 下载成一行一个的 TXT, 拿到 predict.fun 的查询窗口里查' }, '导出还没查的地址');
+      uncheckedButton.addEventListener('click', function () {
+        uncheckedButton.disabled = true;
+        PB.exportUnchecked(function (step, total) { uncheckedButton.textContent = total > 1 ? '正在数(' + step + ' / ' + total + ')…' : '正在数…'; }).then(function (result) {
+          var scope = (result.labels.length > 1 ? result.labels.join('、') + ' ' : '') + '近 ' + result.days + ' 天';
+          if (!result.count) { PB.toast(scope + '出现过的地址都查过了(或者导入过), 没有要查的'); return; }
+          PB.toast('已经交给浏览器保存: ' + fmt.int(result.count) + ' 个还没查的地址(' + scope + '; 查过的、导入过的都去掉了), 一行一个'
+            + (result.failed ? '; 有 ' + result.failed + ' 天的数据读不出来, 这份不全(文件名带 -partial)' : ''), '', 8000);
+        }, function (error) {
+          PB.toast('没能导出还没查的地址: ' + ((error && error.message) || '请求失败'), 'bad');
+        }).then(function () {
+          uncheckedButton.disabled = false;
+          uncheckedButton.textContent = '导出还没查的地址';
+        });
+      });
       panel.appendChild(flagText);
-      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, copyButton, allButton));
+      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));
       panel.appendChild(h('h3', null, '导出'));
       var current = PB.span(), snapDays = Math.min(current.days, 14);
       // 默认是能发给别人的那一版: 不带观察列表、备注名和备注(都是私人的)。勾上才带, 并且先写明会带上哪些
@@ -557,7 +575,7 @@
     if (info.browser === 'blocked') return text + '自动查询现在用不了: ' + (info.browserReason || info.reason || 'predict.fun 不让查') + '。半小时后会再试一次; 这期间可以照引导自己查了再导入。';
     return text + '自动查询现在用不了' + (info.reason ? ': ' + info.reason : '') + '。过一阵会再试; 这期间可以照引导自己查了再导入。';
   }
-  // "API 用户怎么查"的分步引导(设置里、"API 用户: 未知"的标记上、对手方页面都能点开)
+  // "API 用户怎么查"的分步引导(设置里、"API 用户: 待查"的标记上、对手方页面都能点开)
   PB.openFlagGuide = function (addresses) {
     if (PB.meta.snapshot) { PB.toast('快照是离线文件, 查不了也存不了标记。请运行 predict web。'); return; }
     PB.guide.open({ status: flagStatus(), onImport: importFlags, onExport: PB.openAddressExport, addresses: Array.isArray(addresses) ? addresses : null });

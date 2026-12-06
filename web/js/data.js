@@ -25,7 +25,7 @@
   function httpSource() {
     // 看的不是第一个市场时, 每个请求都说是哪个市场(series=系列名; 和市场无关的接口不看它)
     function withMarket(path) {
-      if (!PB.market || path.indexOf('/api/') !== 0) return path;
+      if (!PB.market || path.indexOf('/api/') !== 0 || /[?&]series=/.test(path)) return path;     // 指明了哪个市场的不改
       return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'series=' + encodeURIComponent(PB.market);
     }
     function request(path, options) {
@@ -58,7 +58,10 @@
       // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
       rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },
       // 到 end(不给就是今天)为止 days 天里出现过的全部地址, 同一个地址只算一次, 带着 API 用户标记(导出、拿去查用)
-      allAddresses: function (end, days) { return request('/api/addresses?days=' + days + (end ? '&end=' + end : '')); },
+      // series: 要哪个市场的(不给就是现在看的这个)
+      allAddresses: function (end, days, series) {
+        return request('/api/addresses?days=' + days + (end ? '&end=' + end : '') + (series ? '&series=' + encodeURIComponent(series) : ''));
+      },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
       lookupNames: function (list) { return post('/api/names', { addresses: list }).then(function (data) { return data.names; }); },
       // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
@@ -655,12 +658,20 @@
   var flagWaiting = new Map();      // 小写地址 -> 原始写法: 问过了、还没有结果的
   var flagWanted = new Map();       // 小写地址 -> 原始写法: 页面上出现过、想知道标记的(给"复制待查地址"用)
   var flagAsked = new Set();
+  // 问过看板、看板上没有它的标记(没查过、也没导入过)的地址: 页面上标"待查"。查到了、导入了就拿掉
+  var flagNone = new Set();
   var flagTimer = null, flagBusy = false;
   var browser = { busy: false, strikes: 0 };
 
   PB.flagOf = function (address) {
     var value = PB.flags.get(address.toLowerCase());
     return value === undefined ? null : value;
+  };
+  // "待查": 看板上没有这个地址的标记(没查过、也没导入过)。要问过看板才算(没问过的可能看板那边有, 不先标出来);
+  // 离线快照里没有标记的都算
+  PB.flagUnknown = function (address) {
+    var key = address.toLowerCase();
+    return !PB.flags.has(key) && (!!PB.meta.snapshot || flagNone.has(key));
   };
   function setFlags(found) {
     var fresh = false;
@@ -669,6 +680,7 @@
       if (PB.flags.get(lower) !== found[key]) fresh = true;
       PB.flags.set(lower, found[key]);
       flagWaiting.delete(lower);
+      flagNone.delete(lower);
     });
     if (fresh) PB.emit('flags');
   }
@@ -723,6 +735,10 @@
       PB.flagInfo.state = reply.state;
       PB.flagInfo.reason = reply.reason || '';
       setFlags(reply.flags);
+      // 问了看板也没有标记的: 标上"待查"(看板正在查的也是待查, 查到了再换)。不让整页重画, 只在画好的地址旁边补上(见 ui.js)
+      var none = asking.filter(function (key) { return !PB.flags.has(key) && !flagNone.has(key); });
+      none.forEach(function (key) { flagNone.add(key); });
+      if (none.length) PB.emit('flagsnone', none);
       if (before !== reply.state) PB.emit('flagstate');
       if (!flagWaiting.size) return;
       if (reply.state === 'blocked') browserLookup();

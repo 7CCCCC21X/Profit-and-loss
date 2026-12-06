@@ -273,6 +273,8 @@ textarea.input { height: auto; padding: 8px 10px; width: 100%; resize: vertical;
   font-size: 11px; font-weight: 600; white-space: nowrap; background: var(--surface-2); color: var(--text-2);
 }
 .tag.api { background: var(--text); color: var(--surface); letter-spacing: 0.02em; }
+/* 待查: 还没查过是不是 API 用户(也没导入过), 虚线框、淡一点, 和"API"一眼分得开 */
+.tag.wait { background: transparent; border: 1px dashed var(--border-strong); color: var(--text-2); font-weight: 500; }
 button.tag { border: 0; cursor: pointer; }
 button.tag.ask { color: var(--accent); }
 button.tag.ask:hover { text-decoration: underline; }
