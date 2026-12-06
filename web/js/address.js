@@ -621,6 +621,47 @@
     );
     return ui.table({ columns: columns, rows: rows, sort: onSort ? { key: levelView.sort, dir: levelView.dir } : null, onSort: onSort || null });
   }
+  // 一句话: 哪些价位接的(买入的)赚、哪些亏, 各写盈亏(大的在前, 各列前几个; 手机上少列几个)
+  var VERDICT_SHOWN = { wide: 6, narrow: 3 };
+  function levelVerdict(buys, sells) {
+    var shown = ui.narrowScreen() ? VERDICT_SHOWN.narrow : VERDICT_SHOWN.wide;
+    var won = buys.filter(function (row) { return row.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; });
+    var lost = buys.filter(function (row) { return row.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
+    function list(items) {     // 价位和盈亏不拆到两行
+      var parts = [];
+      items.slice(0, shown).forEach(function (row, index) {
+        if (index) parts.push('、');
+        parts.push(h('span', { class: 'nowrap' }, calc.levelPrice(row.price) + ' ' + fmt.signed(row.edge)));
+      });
+      if (items.length > shown) parts.push(' 等 ' + items.length + ' 个');
+      return parts;
+    }
+    return h('p', { class: 'level-verdict' },
+      h('b', null, '接了赚钱的价位: '), won.length ? h('span', { class: 'gain' }, list(won)) : h('span', { class: 'muted' }, '没有'), h('span', { class: 'muted' }, ' · '),
+      h('b', null, '接了亏钱的价位: '), lost.length ? h('span', { class: 'loss' }, list(lost)) : h('span', { class: 'muted' }, '没有'),
+      sells.length ? h('span', { class: 'muted' }, ' · 卖出的 ' + sells.length + ' 个价位另算(见下表), 合计 ', ui.pnl(PB.sum(sells, function (row) { return row.edge; }))) : null);
+  }
+  // 按价位的盈亏分布: 每个价位一根(价从低到高), 赚的朝上、亏的朝下; 只算买入的(Up、Down 合在一起)
+  function levelChart(buys) {
+    var chart = h('div', { class: 'level-chart' });
+    PB.charts.bars(chart, {
+      label: '各价位接的(买入的)盈亏, 价从低到高', height: 210, yFormat: PB.charts.axisMoney, tone: 'sign', labelWidth: 38,
+      items: buys.slice().sort(function (a, b) { return a.price - b.price; }).map(function (row) {
+        return {
+          label: calc.levelPrice(row.price), value: row.edge, cls: row.edge >= 0 ? 'fill-gain' : 'fill-loss',
+          head: calc.levelPrice(row.price) + ' 接的(买入)',
+          rows: [
+            { label: '份数', value: fmt.usd(row.shares, 0) + (row.up && row.down ? '(Up ' + fmt.usd(row.up, 0) + ' · Down ' + fmt.usd(row.down, 0) + ')' : '') },
+            { label: '花了', value: fmt.usd(row.usd) + ' USDT' },
+            { label: '盈亏', value: fmt.signed(row.edge) + ' USDT', tone: ui.tone(row.edge) },
+            { label: '押对的份额', value: fmt.pct(row.shares ? row.worth / row.shares : null, 0) },
+            { label: '轮数', value: fmt.int(row.rounds) }
+          ]
+        };
+      })
+    });
+    return chart;
+  }
   function drawLevels(address, range) {
     var body = h('div', { class: 'levels-body' }, h('p', { class: 'note', role: 'status' }, '正在看看拉过多少…'));
     var card = ui.card('按成交价位的盈亏', '它在每个价位买到(卖出)多少、拿到结算是赚是亏 · 不含手续费和返佣', body);
@@ -678,6 +719,14 @@
         else if (rounds) body.appendChild(ui.empty('还没有算出来的价位', '点上面的"拉取"; 对手方页、逐轮明细里看过对手方的轮次会直接算进来。'));
         return;
       }
+      // 先给结论: 哪些价位接的赚、哪些亏, 再是一张按价位的盈亏分布图(只算买入的, Up、Down 合在一起)
+      var merged = calc.mergeLevels(list.map(calc.levelRows), true, list.map(calc.levelRounds));
+      var buys = merged.filter(function (row) { return row.buy; });
+      if (buys.length) {
+        body.appendChild(levelVerdict(buys, merged.filter(function (row) { return !row.buy; })));
+        body.appendChild(levelChart(buys));
+        body.appendChild(ui.legend([{ cls: 'bg-gain', label: '接了赚' }, { cls: 'bg-loss', label: '接了亏' }]));
+      }
       var mode = ui.seg([{ value: 'merge', label: '不分方向' }, { value: 'split', label: '分 Up / Down' }], levelView.merge ? 'merge' : 'split', function (value) {
         levelView.merge = value === 'merge';
         paint();
@@ -692,6 +741,7 @@
       // 对账: 各价位的输赢加起来, 和这几轮的净盈亏差的是手续费和返佣
       body.appendChild(h('p', { class: 'note' }, '各价位的输赢合计 ', ui.pnl(edges), ' · 这 ' + fmt.int(done) + ' 轮的净盈亏 ', ui.pnl(pnl),
         ' · 差的 ', ui.pnl(pnl - edges), ' 是手续费和返佣(有的手续费按份额收, 按结算时的价值算)。'));
+      PB.charts.flush();
     }
     ask(true).then(paint);
     return card;

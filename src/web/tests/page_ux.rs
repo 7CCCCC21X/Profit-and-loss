@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::page::{embedded, page, run_node};
+use super::page::{embedded, page, run_node, script_file};
 
 /// 全部地址的导出: 看板说了几天有数据(counted)就照实写: 请求几天、有数据几天、没有数据几天、读不出来几天(以前写成
 /// "实际计入 30 / 30 天", 没有数据的日子也算进去了)。文件名里的市场: 只管一个市场时不写; 管着几个时每个市场都写
@@ -396,4 +396,53 @@ fn page_glue_for_price_levels_is_in_place() {
     assert!(!address.contains("innerHTML"));
     let data = embedded("js/data.js");
     assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));"));
+}
+
+/// 按价位的卡片上面先给结论(接了赚钱的价位 / 接了亏钱的价位, 卖出的另算), 再是按价位的盈亏分布图(只算买入的, 价从低到高);
+/// 界面另用无头浏览器实际走过(结论那一句、几根柱子朝上朝下、提示框、卖出的另算、手机上不超出屏幕)。
+#[test]
+fn page_glue_for_the_price_level_verdict_is_in_place() {
+    let address = embedded("js/address.js");
+    for line in [
+        "  var VERDICT_SHOWN = { wide: 6, narrow: 3 };",
+        "      h('b', null, '接了赚钱的价位: '), won.length ? h('span', { class: 'gain' }, list(won)) : h('span', { class: 'muted' }, '没有'), h('span', { class: 'muted' }, ' · '),",
+        "      sells.length ? h('span', { class: 'muted' }, ' · 卖出的 ' + sells.length + ' 个价位另算(见下表), 合计 ', ui.pnl(PB.sum(sells, function (row) { return row.edge; }))) : null);",
+        "      items: buys.slice().sort(function (a, b) { return a.price - b.price; }).map(function (row) {",
+        "      var merged = calc.mergeLevels(list.map(calc.levelRows), true, list.map(calc.levelRounds));",
+        "        body.appendChild(levelVerdict(buys, merged.filter(function (row) { return !row.buy; })));",
+        "        body.appendChild(levelChart(buys));",
+        "      PB.charts.flush();",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    let css = embedded("app.css");
+    assert!(css.contains(".level-verdict { margin: 6px 0 4px; line-height: 1.7; font-variant-numeric: tabular-nums; }"));
+}
+
+/// 纵轴刻度: 步长挑得太大、范围里只落下一个刻度时换细一点的; 柱状图有朝上也有朝下的柱子(有赚有亏)时, 上下都要有刻度,
+/// 细一点也只有一边(朝下的很短)就照原来的; 别的情况和以前一样。
+#[test]
+fn chart_axes_mark_both_sides_of_zero() {
+    let body = r#"
+        global.addEventListener = () => {};
+        require(input.charts);
+        const round = (list) => list.map((value) => Math.round(value * 1000) / 1000);
+        output({
+          single: round(PB.charts.ticks(-29.44, 49.44, 3)),
+          plain: round(PB.charts.ticks(0, 220, 3)),
+          twoSided: round(PB.charts.barTicks(-181.5, 221.2, 4)),
+          kept: round(PB.charts.barTicks(-21, 221, 4)),
+          positive: round(PB.charts.barTicks(0, 220, 4)),
+          already: round(PB.charts.barTicks(-60, 60, 4))
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({"charts": serde_json::from_str::<String>(&script_file("charts.js")).unwrap()})) else {
+        return;
+    };
+    assert_eq!(found["single"], json!([-20, 0, 20, 40]), "-29 到 49 挑了 50 只剩 0: 换成 20 一格");
+    assert_eq!(found["plain"], json!([0, 100, 200]));
+    assert_eq!(found["twoSided"], json!([-100, 0, 100, 200]), "有赚有亏: 朝下的那边也有刻度");
+    assert_eq!(found["kept"], json!([0, 100, 200]), "朝下的很短, 细一点也没有朝下的刻度: 照原来的");
+    assert_eq!(found["positive"], json!([0, 100, 200]));
+    assert_eq!(found["already"], json!([-50, 0, 50]));
 }

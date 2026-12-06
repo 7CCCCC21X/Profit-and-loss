@@ -104,6 +104,18 @@
     if (!(high > low)) { high = low + 1; }
     var step = niceStep(high - low, count), first = Math.ceil(low / step - 1e-9) * step, out = [];
     for (var value = first; value <= high + step * 1e-9; value += step) out.push(Math.abs(value) < step * 1e-9 ? 0 : value);
+    // 步长挑得太大, 范围里只落下一个刻度(比如 -29 到 49 挑了 50, 只剩 0): 换细一点的步长再挑
+    if (out.length < 2 && count < 16) return ticks(low, high, count * 2);
+    return out;
+  }
+  // 柱状图纵轴的刻度: 有朝上的也有朝下的柱子(有赚有亏)时, 上下都要有刻度 —— 只有一边有(比如 -180 到 220 挑了 200,
+  // 只剩 0 和 200)就换细一点的步长; 细一点也还是只有一边(朝下的很短)就照原来的
+  function barTicks(low, high, count) {
+    var out = ticks(low, high, count);
+    if (low < 0 && high > 0 && !(out[0] < 0 && out[out.length - 1] > 0)) {
+      var finer = ticks(low, high, count * 2);
+      if (finer[0] < 0 && finer[finer.length - 1] > 0) out = finer;
+    }
     return out;
   }
   function padRange(low, high, zero) {
@@ -127,6 +139,8 @@
     return { values: out, step: step };
   }
   charts.timeTicks = timeTicks;
+  charts.ticks = ticks;
+  charts.barTicks = barTicks;
   charts.axisMoney = function (value) {      // 纵轴上的金额(单位 USDT, 传进来的是百万分之一)
     var usd = value / PB.MICRO, size = Math.abs(usd);
     if (size >= 1e8) return PB.fmt.num(usd / 1e8, 1) + '亿';
@@ -318,7 +332,7 @@
       var values = items.map(function (item) { return item.value; });
       if (options.guide != null) values.push(options.guide);
       var domain = padRange(Math.min.apply(null, values), Math.max.apply(null, values), true);
-      var yTicks = ticks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
+      var yTicks = barTicks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
       domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
       var plotW = width - left - right, plotH = height - top - bottom;
       var band = plotW / items.length, barW = Math.max(1, Math.min(24, band - (band > 6 ? 2 : band > 3 ? 1 : 0)));
