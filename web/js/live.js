@@ -540,6 +540,14 @@
         book.side = +value; saveBook(); drawControls(); drawBook(true);
       }, '从哪个方向看'));
     }
+    // 打字时停一下就按新的数算(以前要回车或点别处才算); 离开输入框时写不对的改回 500
+    spend.addEventListener('input', PB.debounce(function () {
+      var value = Math.round(Number(spend.value));
+      if (!(value >= 1 && value <= 1e7) || value === book.spend) return;
+      book.spend = value;
+      saveBook();
+      drawBook(true);
+    }, 300));
     spend.addEventListener('change', function () {
       var value = Math.round(Number(spend.value));
       book.spend = value >= 1 && value <= 1e7 ? value : 500;
@@ -556,7 +564,7 @@
       h('div', { class: 'card-head' }, parts.bookStamp),
       parts.book,
       h('label', { class: 'book-try', title: '按现在的卖盘, 从最便宜的一档开始一档档往上吃, 算出来的结果(没算手续费)' },
-        h('span', null, '试算: 用'), spend, parts.bookSide, parts.bookHit));
+        h('span', null, '试算: 用'), spend, parts.bookSide, parts.bookHit, h('small', { class: 'muted' }, ' · 未含手续费')));
   }
 
   function drawPrev(data) {
@@ -635,7 +643,8 @@
     box.checked = !!PB.settings.alerts;
     box.addEventListener('change', function () { PB.setAlerts(box.checked); });
     parts.alerts = box;
-    return h('label', { class: 'note check', title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址下单时提示我');
+    return h('label', { class: 'note check', title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' + (PB.alertScope() ? '。' + PB.alertScope() : '') }, box,
+      '观察的地址下单时提示我' + (PB.alertScope() ? '(' + PB.marketLabel() + ')' : ''));
   }
   PB.on('settings', function () { if (parts && parts.alerts && parts.alerts.isConnected) parts.alerts.checked = !!PB.settings.alerts; });
   PB.on('names', refill);

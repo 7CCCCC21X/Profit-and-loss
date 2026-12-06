@@ -179,7 +179,7 @@ fn page_glue_for_addresses_to_check_is_in_place() {
         assert!(guide.contains(line), "guide.js 里没有这一句: {line}");
     }
     let app = embedded("js/app.js");
-    assert!(app.contains("      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));"));
+    assert!(app.contains("      right.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));"));
     let data = embedded("js/data.js");
     assert!(data.contains("      if (!PB.market || path.indexOf('/api/') !== 0 || /[?&]series=/.test(path)) return path;"));
     assert!(embedded("app.css").contains(".tag.wait {"));

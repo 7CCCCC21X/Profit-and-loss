@@ -398,7 +398,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "else if (!event.shiftKey && (at === last || !box.contains(at))) { event.preventDefault(); first.focus(); }",
             "if (node === openModal || node.classList.contains('toasts') || node.inert) return;",
             "PB.emit('overlay');",
-            "if (saved) PB.toast(now ? '已加入观察列表' : '已从观察列表移除');",
+            "if (saved) PB.toast((now ? '已加入观察列表' : '已从观察列表移除') + ((PB.meta.markets || []).length > 1 ? '(各市场共用)' : ''));",
             "else paint(PB.watch.has(address));",
             "if (!control.id) control.id = 'field-' + (++formRows);",
             "return h('div', { class: 'form-row' }, h('label', { for: control.id }, text), control);",
@@ -446,7 +446,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');",
         ],
     );
-    expect("js/address.js", &["return calc.hourOf(item.start, item.offset) === state.hour;", "ui.formRow('备注(最多 200 个字)', note)"]);
+    expect("js/address.js", &["return calc.hourOf(item.start, item.offset) === state.hour;", "ui.formRow('观察备注(最多 200 个字)', note)"]);
     expect("js/rounds.js", &["var guess = isoDate(start + PB.offsetAt(start, PB.meta.utcOffset || 0));"]);
     expect("js/app.js", &["ui.formRow('或者选一个文件', file),"]);
     expect("js/watch.js", &["var removed = PB.watch.removed;", "PB.watch.restore(gone);"]);

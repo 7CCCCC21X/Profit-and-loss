@@ -289,3 +289,53 @@ fn page_glue_for_the_third_ux_batch_is_in_place() {
         assert!(css.contains(line), "app.css 里没有这一句: {line}");
     }
 }
+
+/// 第四批的写法。界面另用无头浏览器实际走过(造的数据, 三个市场的看板): 逐小时明细按全部日期 / 指定日期 / 指定星期算、手机上四列和
+/// "展开全部 24 小时"; 地址页"备注…"一个对话框; 观察列表写明各市场共用、地址那一栏不重复写备注名; 设置宽屏两栏; 提醒带着市场;
+/// 试算边打字边算; 换页面收起上一页"填的不对"的提示。
+#[test]
+fn page_glue_for_the_fourth_ux_batch_is_in_place() {
+    let expect = |file: &str, lines: &[&str]| {
+        let text = embedded(file);
+        for line in lines {
+            assert!(text.contains(line), "{file} 里没有这一句: {line}");
+        }
+        assert!(!text.contains("innerHTML"), "{file} 不用 innerHTML");
+    };
+    expect(
+        "js/address.js",
+        &[
+            "  function hourScopeOf(value, dates) {",
+            "    if (phone) columns = columns.filter(function (item) { return ['hour', 'pnl', 'rounds', 'days'].indexOf(item.key) >= 0; });",
+            "      onRow: function (sum) { onPick(sum.hour, true, scope.date, scope.day); },",
+            "      var more = h('button', { class: 'btn small hour-all', type: 'button' }, trimmed ? '展开全部 24 小时' : '只看盈亏最大的 ' + TOP_HOURS + ' 个小时');",
+            "    var notes = h('button', { class: 'btn small', type: 'button', title: '备注名(显示在各处的地址旁边)和观察备注, 一起改' }, '备注…');",
+            "      else if (join.checked) PB.watch.add(address, '', text);",
+        ],
+    );
+    expect(
+        "js/watch.js",
+        &[
+            "    return severalMarkets() ? h('p', { class: 'note shared-note' }, '观察名单和备注各市场共用, 以下盈亏只计 ' + PB.marketLabel() + '。') : null;",
+            "        return ui.address(entry.address, { name: nick && nick !== PB.remarkOf(entry.address) ? nick : '' });",
+        ],
+    );
+    expect(
+        "js/app.js",
+        &[
+            "    if (parsed.view !== route.view || parsed.arg !== route.arg) PB.clearPageToasts();",
+            "    var tag = severalMarkets() ? '[' + PB.marketLabel() + '] ' : '';",
+            "    panel.classList.toggle('settings-two', wide);",
+        ],
+    );
+    expect("js/util.js", &["  PB.toast = function (message, kind, keep, page) {", "  PB.clearPageToasts = function () {"]);
+    expect("js/live.js", &["    spend.addEventListener('input', PB.debounce(function () {", "parts.bookHit, h('small', { class: 'muted' }, ' · 未含手续费')));"]);
+    expect("js/versus.js", &["      if (got.error) { PB.toast(got.error, 'bad', 0, true); input.focus(); return; }"]);
+    let css = embedded("app.css");
+    for line in [
+        ".popover.settings-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 18px; align-items: start; }",
+        "  details.hour-table .table-wrap { max-height: none; }",
+    ] {
+        assert!(css.contains(line), "app.css 里没有这一句: {line}");
+    }
+}

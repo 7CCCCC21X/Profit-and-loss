@@ -669,6 +669,18 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
   max-height: min(70vh, 560px); overflow-y: auto;
 }
 .popover.two { display: grid; grid-template-columns: 1fr 1fr; column-gap: 6px; width: 320px; }
+/* 浮层里的内容比浮层高时: 上下边缘有一道淡淡的阴影, 看得出还能往下(往上)滚 */
+.popover {
+  background:
+    linear-gradient(var(--surface) 30%, transparent) center top / 100% 28px no-repeat local,
+    linear-gradient(transparent, var(--surface) 70%) center bottom / 100% 28px no-repeat local,
+    radial-gradient(farthest-side at 50% 0, rgba(0, 0, 0, 0.16), transparent) center top / 100% 10px no-repeat scroll,
+    radial-gradient(farthest-side at 50% 100%, rgba(0, 0, 0, 0.16), transparent) center bottom / 100% 10px no-repeat scroll,
+    var(--surface);
+}
+/* 设置: 宽屏上两栏, 一屏看全(左边主题、配色、提醒、登录, 右边 API 用户标记、导出) */
+.popover.settings-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 18px; align-items: start; }
+.popover.settings-two .settings-foot { grid-column: 1 / -1; }
 .popover.two h3 { grid-column: 1 / -1; }
 .popover h3 { font-size: 12px; color: var(--text-2); font-weight: 500; margin: 6px 4px; }
 .popover label { display: flex; align-items: center; gap: 8px; padding: 4px; border-radius: 6px; cursor: pointer; }
@@ -939,6 +951,9 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .hm-cell { height: 13px; border-radius: 1px; }
   /* 逐小时明细: 手机上默认展开, 一行就是一个点按区域(至少 44px 高), 比热力图的小格子好点得多 */
   .hour-table .tbl tbody td { padding-top: 13px; padding-bottom: 13px; }
+  /* 手机上先只列 8 个小时: 表格框不限高(不然第 8 行藏在框里还要再滚一次); 点了"展开全部 24 小时"才变长 */
+  details.hour-table .table-wrap { max-height: none; }
+  .hour-more { margin-top: 8px; }
   /* "谁在赚钱": 格子左右各留 6px, 5 列加上排序的箭头也放得下(比没有排序时还窄一点) */
   .who-table th, .who-table td { padding-left: 6px; padding-right: 6px; }
 }

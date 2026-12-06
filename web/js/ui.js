@@ -62,7 +62,7 @@
       paint(now);
       // 存上了才说"已加入"; 没存上(观察列表那边会说原因)就把星标改回去
       PB.watch.toggle(address).then(function (saved) {
-        if (saved) PB.toast(now ? '已加入观察列表' : '已从观察列表移除');
+        if (saved) PB.toast((now ? '已加入观察列表' : '已从观察列表移除') + ((PB.meta.markets || []).length > 1 ? '(各市场共用)' : ''));
         else paint(PB.watch.has(address));
       });
     });
@@ -87,7 +87,7 @@
   // 鼠标停在上面一会儿, 弹出地址卡片(见下面); options.card === false 时不弹(比如搜索框的下拉里), 改成提示完整地址
   ui.address = function (address, options) {
     options = options || {};
-    var name = PB.nameOf(address);
+    var name = options.name != null ? options.name : PB.nameOf(address);
     var body = h('span', { class: 'addr' + (name ? '' : ' plain'), title: options.card === false ? address : null },
       name ? h('span', { class: 'name' }, name) : null,
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));

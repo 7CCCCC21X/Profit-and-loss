@@ -8,11 +8,27 @@
   var state = fresh('', 50);
   // 换了地址: 都回到默认(每页几行留着)。hour / hourDate: 下面的明细只看哪个钟点(哪一天的; null 是每一天的);
   // hourDay: 只看哪个星期几的这个钟点(0 = 周一 … 6 = 周日; null 是不分星期几, "账号与活跃"的格子图里点的);
-  // hourSort / hourDir / hourOpen: 逐小时明细按什么排、展开了没有; dates: 这些是哪几天的(换了日期, 只看的钟点不再要)
+  // hourSort / hourDir / hourOpen: 逐小时明细按什么排、展开了没有; dates: 这些是哪几天的(换了日期, 只看的钟点不再要);
+  // hourScope: 逐小时明细按哪几天算('all' 全部日期 / 'date:2026-12-05' 那一天 / 'day:0' 每个周一, 看几天时才有);
+  // hourAll: 手机上逐小时明细是不是 24 个小时都列出来(默认只列盈亏最大的 8 个)
   function fresh(address, size) {
     return { address: address, sort: 'start', dir: 'desc', page: 1, size: size, filter: 'all', hour: null, hourDate: null, hourDay: null,
-      hourSort: 'hour', hourDir: 'asc', hourOpen: null, dates: '' };
+      hourSort: 'hour', hourDir: 'asc', hourOpen: null, hourScope: 'all', hourAll: false, dates: '' };
   }
+  // 逐小时明细的"按哪几天算": { kind: 'all' | 'date' | 'day', date, day, dates(算进来的那几天), test(这一轮算不算) }
+  function hourScopeOf(value, dates) {
+    var match = /^(date|day):(.+)$/.exec(value || '');
+    if (match && match[1] === 'date' && dates.indexOf(match[2]) >= 0) {
+      var date = match[2];
+      return { kind: 'date', date: date, day: null, dates: [date], test: function (item) { return item.date === date; } };
+    }
+    if (match && match[1] === 'day' && /^[0-6]$/.test(match[2])) {
+      var day = +match[2], days = dates.filter(function (one) { return calc.weekdayIndex(one) === day; });
+      if (days.length) return { kind: 'day', date: null, day: day, dates: days, test: function (item) { return calc.weekdayIndex(item.date) === day; } };
+    }
+    return { kind: 'all', date: null, day: null, dates: dates, test: null };
+  }
+  var TOP_HOURS = 8;       // 手机上逐小时明细先列盈亏(绝对值)最大的几个小时
 
   // 把一轮均分成 5 段, 每段的名字(5 分钟市场就是"第 1 分钟"…)
   function phaseNames(interval) {
@@ -87,23 +103,42 @@
     return out;
   }
 
-  // ---------- 备注(观察列表里的) ----------
-  // 备注跟着观察列表走: 还没观察的地址, 写了备注就顺便加进观察列表。名字(备注名)另外改, 见 ui.renameDialog
-  function editNote(address) {
-    var item = PB.watch.get(address) || { note: '' };
+  // ---------- 备注名和观察备注: 一个对话框 ----------
+  // 以前地址页上"改备注名""写备注并观察"是两个按钮、两个对话框, 分不清有什么区别。现在一起改:
+  // 备注名显示在各处的地址旁边(只存在这个看板里, 不会加进观察列表); 观察备注跟着观察列表走 —— 已经在观察的直接改,
+  // 还没观察的勾上"同时加入观察列表"才写得了(不勾就只起备注名)
+  function notesDialog(address) {
+    var watched = PB.watch.has(address), item = PB.watch.get(address) || { note: '' }, current = PB.remarkOf(address);
+    var name = h('input', { class: 'input', maxlength: 40, value: current, placeholder: '比如: 做市商 A、尾盘狙击手', spellcheck: 'false' });
     var note = h('textarea', { class: 'input', rows: 4, maxlength: 200, placeholder: '观察到的打法、为什么关注它…' });
     note.value = item.note || '';
-    var save = h('button', { class: 'btn primary', type: 'button' }, PB.watch.has(address) ? '保存' : '加入观察列表');
+    var join = watched ? null : h('input', { type: 'checkbox' });
+    var noteRow = ui.formRow('观察备注(最多 200 个字)', note);
+    if (join) {
+      noteRow.classList.add('hidden');
+      join.addEventListener('change', function () { noteRow.classList.toggle('hidden', !join.checked); if (join.checked) note.focus(); });
+    }
+    var save = h('button', { class: 'btn primary', type: 'button' }, '保存');
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     cancel.addEventListener('click', ui.closeModal);
-    save.addEventListener('click', function () {
-      if (PB.watch.has(address)) PB.watch.update(address, { note: note.value.trim() });
-      else PB.watch.add(address, '', note.value.trim());
+    function finish() {
+      var named = PB.data.tidyName(name.value), text = note.value.trim();
       ui.closeModal();
-    });
-    ui.modal('观察备注', h('div', null,
-      ui.formRow('备注(最多 200 个字)', note),
-      PB.watch.has(address) ? null : h('p', { class: 'note' }, '备注存在观察列表里: 保存时会把这个地址加进观察列表。')), [cancel, save]);
+      if (named !== current) PB.rename(address, name.value).then(function (saved) { if (saved) PB.toast(named ? '备注名已保存' : '备注名已清除'); });
+      if (watched) { if (text !== (item.note || '')) PB.watch.update(address, { note: text }); }
+      else if (join.checked) PB.watch.add(address, '', text);
+    }
+    save.addEventListener('click', finish);
+    name.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); finish(); } });
+    var nick = PB.names.get(address.toLowerCase()) || '';
+    ui.modal('备注: ' + (current || nick ? (current || nick) + ' · ' : '') + fmt.short(address), h('div', { class: 'rename' },
+      ui.formRow('备注名(显示在各处的地址旁边, 最多 40 个字; 留空就是不要了)', name),
+      nick ? h('p', { class: 'note' }, 'Predict 上的昵称: ' + nick) : null,
+      join ? h('label', { class: 'check' }, join, '同时加入观察列表, 写观察备注') : null,
+      noteRow,
+      h('p', { class: 'note' }, watched ? '备注名和观察备注都只存在这个看板里。从观察列表移除点地址前面的 ★(备注名留着)。'
+        : '只起备注名不会把地址加进观察列表; 观察备注存在观察列表里。都只存在这个看板里。')), [cancel, save]);
+    name.select();
   }
 
   // ---------- 各块内容 ----------
@@ -111,17 +146,16 @@
     var name = PB.nameOf(address), item = PB.watch.get(address), platform = PB.names.get(address.toLowerCase());
     var copy = h('button', { class: 'btn small', type: 'button', title: '复制地址' }, '复制');
     copy.addEventListener('click', function () { PB.copy(address); });
-    var rename = h('button', { class: 'btn small', type: 'button', title: '给这个地址起个名字, 显示在各处的地址旁边; 不会加入观察列表' }, PB.remarkOf(address) ? '改备注名' : '起备注名');
-    rename.addEventListener('click', function () { ui.renameDialog(address); });
-    var edit = h('button', { class: 'btn small', type: 'button' }, item ? '编辑备注' : '写备注并观察');
-    edit.addEventListener('click', function () { editNote(address); });
+    // 备注名和观察备注一个按钮、一个对话框(以前"改备注名""写备注并观察"两个)
+    var notes = h('button', { class: 'btn small', type: 'button', title: '备注名(显示在各处的地址旁边)和观察备注, 一起改' }, '备注…');
+    notes.addEventListener('click', function () { notesDialog(address); });
     return h('div', { class: 'page-head' },
       h('div', null,
         h('h1', null, name || fmt.short(address)),
         h('div', { class: 'addr-row', style: { 'margin-top': '4px', 'flex-wrap': 'wrap' } },
           ui.star(address),
           h('span', { class: 'addr plain' }, h('span', { class: 'hex' }, address)), ui.apiTag(address, !PB.meta.snapshot || PB.flagOf(address) != null), copy,
-          ui.profileLink(address, { class: 'btn small' }), rename, edit,
+          ui.profileLink(address, { class: 'btn small' }), notes,
           platform && platform !== name ? h('span', { class: 'chip' }, '平台昵称: ' + platform) : null),
         item && item.note ? h('p', { class: 'sub', style: { 'margin-top': '6px', 'max-width': '720px' } }, '备注: ' + item.note) : null),
       h('div', { class: 'addr-row' },
@@ -417,11 +451,17 @@
       h('span', null, '点一格: 下面的明细只看那一天的那个小时'));
   }
   // 逐小时明细: 可以按盈亏排, 看哪几个钟点赚、哪几个亏(图的另一种看法, 也给读屏用)。点一行: 下面的明细只看那个小时
-  function hourTable(view, multi, onPick) {
+  // source: { rounds, dates, done } 按"指定日期 / 指定星期"重新合计时用。手机上只留 钟点 / 盈亏 / 轮数 / 天数 四列(以前七列, 第四列被切掉一半),
+  // 先列盈亏最大的 8 个小时, 下面一个"展开全部 24 小时"
+  function hourTable(view, multi, onPick, source) {
     function per(sum) { return sum.rounds ? sum.pnl / sum.rounds : null; }
+    var phone = ui.narrowScreen(), scope = multi && source ? hourScopeOf(state.hourScope, source.dates) : hourScopeOf('all', []);
+    var allView = view;
+    if (scope.kind !== 'all') view = calc.addressHours(source.rounds.filter(scope.test), scope.dates, source.done);
+    function again() { return hourTable(allView, multi, onPick, source); }
     var columns = [
       { key: 'hour', title: '钟点', align: 'left', cls: 'left num', sort: true, value: function (sum) { return sum.hour; }, cell: function (sum) { return hourSpan(sum.hour); } },
-      { key: 'pnl', title: multi ? '净盈亏(合计)' : '净盈亏', sort: true, value: function (sum) { return sum.rounds ? sum.pnl : null; },
+      { key: 'pnl', title: phone ? '盈亏' : multi && scope.kind !== 'date' ? '净盈亏(合计)' : '净盈亏', sort: true, value: function (sum) { return sum.rounds ? sum.pnl : null; },
         cell: function (sum) { return sum.rounds ? ui.pnl(sum.pnl) : '–'; } },
       { key: 'rounds', title: '轮数', sort: true, value: function (sum) { return sum.rounds || null; }, cell: function (sum) { return sum.rounds ? fmt.int(sum.rounds) : '–'; } },
       { key: 'wins', title: '赚 : 亏', tip: '赚了的轮数 : 亏了的轮数', cell: function (sum) { return sum.rounds ? sum.wins + ' : ' + sum.losses : '–'; } },
@@ -429,7 +469,10 @@
       { key: 'round', title: '平均每轮', sort: true, value: per, cell: function (sum) { return sum.rounds ? ui.pnl(per(sum)) : '–'; } },
       { key: 'buy', title: '买入额', sort: true, value: function (sum) { return sum.rounds ? sum.buy : null; }, cell: function (sum) { return sum.rounds ? fmt.usd(sum.buy) : '–'; } }
     ];
-    if (multi) columns.splice(3, 0, { key: 'days', title: '有成交的天数', sort: true, value: function (sum) { return sum.days || null; }, cell: function (sum) { return sum.days ? String(sum.days) : '–'; } });
+    // 有成交的天数: 看几天、而且不是只看某一天时才有
+    if (multi && scope.kind !== 'date') columns.splice(3, 0, { key: 'days', title: phone ? '天数' : '有成交的天数', tip: '这个钟点有成交的天数', sort: true,
+      value: function (sum) { return sum.days || null; }, cell: function (sum) { return sum.days ? String(sum.days) : '–'; } });
+    if (phone) columns = columns.filter(function (item) { return ['hour', 'pnl', 'rounds', 'days'].indexOf(item.key) >= 0; });
     var column = columns.filter(function (item) { return item.key === state.hourSort; })[0] || columns[0];
     var sign = state.hourDir === 'asc' ? 1 : -1;
     var rows = view.hours.slice().sort(function (a, b) {
@@ -438,24 +481,66 @@
       if (y == null) return -1;
       return x === y ? a.hour - b.hour : (x < y ? -sign : sign);
     });
+    // 手机上先列盈亏(绝对值)最大的几个小时(排序照选的来), 点"展开全部 24 小时"再全列
+    var trimmed = phone && !state.hourAll;
+    if (trimmed) {
+      var top = new Set(rows.filter(function (sum) { return sum.rounds; }).sort(function (a, b) { return Math.abs(b.pnl) - Math.abs(a.pnl) || a.hour - b.hour; })
+        .slice(0, TOP_HOURS).map(function (sum) { return sum.hour; }));
+      rows = rows.filter(function (sum) { return top.has(sum.hour); });
+    }
     var holder = h('div');
-    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, '逐小时明细(点一行只看那个小时; 点表头可以按盈亏排)'), holder);
+    var details = h('details', { class: 'help trend-table hour-table' }, h('summary', null, trimmed ? '逐小时明细: 盈亏最大的 ' + TOP_HOURS + ' 个小时(点一行只看那个小时)' :
+      '逐小时明细(点一行只看那个小时; 点表头可以按盈亏排)'), holder);
+    // 换掉整张(换了排序、按哪几天算、展开全部): 开合的 toggle 事件要稍后才到, 刚点开马上换, 新换上的表也照现在这样开着
+    function swap(focusOf) {
+      state.hourOpen = details.open;
+      var focused = details.contains(document.activeElement), next = again();
+      details.replaceWith(next);
+      var target = focused ? focusOf(next) : null;
+      if (target) target.focus();
+    }
+    // 看几天时: 全部日期 / 指定日期 / 指定星期(手机上热力图的小格子不好点, 在这里选好再点一行)
+    if (multi && source) {
+      var pick = h('select', { class: 'input hour-scope', 'aria-label': '逐小时明细按哪几天算' });
+      pick.appendChild(h('option', { value: 'all' }, '全部日期(' + source.dates.length + ' 天)'));
+      var byDate = h('optgroup', { label: '指定日期' }), byDay = h('optgroup', { label: '指定星期' });
+      source.dates.slice().reverse().forEach(function (date) { byDate.appendChild(h('option', { value: 'date:' + date }, PB.dates.short(date) + ' ' + PB.dates.weekday(date))); });
+      calc.WEEKDAYS.forEach(function (name, day) {
+        var count = source.dates.filter(function (date) { return calc.weekdayIndex(date) === day; }).length;
+        if (count) byDay.appendChild(h('option', { value: 'day:' + day }, '每个' + name + '(' + count + ' 天)'));
+      });
+      pick.appendChild(byDate);
+      pick.appendChild(byDay);
+      pick.value = scope.kind === 'date' ? 'date:' + scope.date : scope.kind === 'day' ? 'day:' + scope.day : 'all';
+      pick.addEventListener('change', function () {
+        state.hourScope = pick.value;
+        swap(function (next) { return next.querySelector('.hour-scope'); });
+      });
+      holder.appendChild(h('div', { class: 'toolbar hour-scope-bar' }, h('span', { class: 'muted' }, '按哪几天算'), pick,
+        scope.kind === 'all' ? null : h('span', { class: 'muted' }, '点一行只看' + (scope.kind === 'date' ? ' ' + PB.dates.short(scope.date) + ' 的' : '每个' + calc.WEEKDAYS[scope.day] + '的') + '那个小时')));
+    }
+    var pickedHere = function (sum) {
+      return state.hour === sum.hour && (state.hourDate || null) === scope.date && (state.hourDay == null ? null : state.hourDay) === scope.day;
+    };
     holder.appendChild(ui.table({
       columns: columns, rows: rows, sort: { key: column.key, dir: state.hourDir },
       onSort: function (key) {
         if (state.hourSort === key) state.hourDir = state.hourDir === 'desc' ? 'asc' : 'desc';
         else { state.hourSort = key; state.hourDir = key === 'hour' ? 'asc' : 'desc'; }
-        // 开合的 toggle 事件要稍后才到: 刚点开马上排序, 新换上的表也照现在这样开着(不然会按"没开合过"收起来)
-        state.hourOpen = details.open;
-        var again = hourTable(view, multi, onPick), at = columns.map(function (item) { return item.key; }).indexOf(key);
-        var focused = details.contains(document.activeElement);
-        details.replaceWith(again);
-        var button = focused ? again.querySelectorAll('thead th')[at].querySelector('button') : null;
-        if (button) button.focus();
+        var at = columns.map(function (item) { return item.key; }).indexOf(key);
+        swap(function (next) { var th = next.querySelectorAll('thead th')[at]; return th ? th.querySelector('button') : null; });
       },
-      onRow: function (sum) { onPick(sum.hour, true); },
-      rowClass: function (sum) { return wholeHour(sum.hour) ? 'is-picked' : ''; }
+      onRow: function (sum) { onPick(sum.hour, true, scope.date, scope.day); },
+      rowClass: function (sum) { return pickedHere(sum) ? 'is-picked' : ''; }
     }));
+    if (phone) {
+      var more = h('button', { class: 'btn small hour-all', type: 'button' }, trimmed ? '展开全部 24 小时' : '只看盈亏最大的 ' + TOP_HOURS + ' 个小时');
+      more.addEventListener('click', function () {
+        state.hourAll = !state.hourAll;
+        swap(function (next) { return next.querySelector('.hour-all'); });
+      });
+      holder.appendChild(h('div', { class: 'hour-more' }, more));
+    }
     // 没开合过的: 手机上默认展开(热力图的格子太小, 从这里选小时), 别的默认收着
     details.open = state.hourOpen == null ? ui.narrowScreen() : state.hourOpen;
     details.addEventListener('toggle', function () { state.hourOpen = details.open; });
@@ -468,7 +553,8 @@
     var sub = multi ? '各个钟点这 ' + range.dates.length + ' 天的合计(按每一轮开始的时刻, ' + PB.meta.timezone + ') · 点柱子或格子, 下面的明细只看那个小时' :
       '按每一轮开始的时刻合计(' + PB.meta.timezone + ') · 点柱子, 下面的明细只看那个小时';
     var card = ui.card('每小时盈亏', sub, body);
-    var view = calc.addressHours(rounds, range.dates, calc.doneHours(range.days, PB.meta.interval));
+    var done = calc.doneHours(range.days, PB.meta.interval), view = calc.addressHours(rounds, range.dates, done);
+    var source = { rounds: rounds, dates: range.dates, done: done };
     var open = range.days.filter(function (day) { return !day.complete; }), live = null;
     if (!multi && open.length) live = open[0].date === PB.today() ? '今天还没过完, 后面的钟点还会变' : '这一天还有轮次没结算或没拉到, 数还会变';
     var FOCUSABLE = 'button, summary, [tabindex]';
@@ -482,7 +568,7 @@
         body.appendChild(hourHeat(view, onCell));
         body.appendChild(heatLegend(view));
       }
-      body.appendChild(hourTable(view, multi, onPick));
+      body.appendChild(hourTable(view, multi, onPick, source));
       PB.charts.flush();
       var again = spot >= 0 ? body.querySelectorAll(FOCUSABLE)[spot] : null;
       if (again) again.focus({ preventScroll: true });
@@ -1090,7 +1176,7 @@
       }
       var row = range.row(data.address), address = row ? row[0] : data.address;
       if (state.address !== address.toLowerCase()) state = fresh(address.toLowerCase(), state.size);
-      if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, page: 1 });
+      if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, hourScope: 'all', page: 1 });
       var box = h('div', { class: 'stack' });
       root.appendChild(drawHead(address, range));
       root.appendChild(box);

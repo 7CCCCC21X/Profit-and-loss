@@ -173,7 +173,7 @@
     var button = h('button', { class: 'btn primary', type: 'button' }, '查看对手方');
     function submit() {
       var got = picker.resolve();
-      if (got.error) { PB.toast(got.error, 'bad'); input.focus(); return; }
+      if (got.error) { PB.toast(got.error, 'bad', 0, true); input.focus(); return; }
       PB.go('/versus/' + got.address);
     }
     button.addEventListener('click', submit);
@@ -512,7 +512,7 @@
       if (!self.merged) return;
       var rows = listRows(self.merged).filter(function (item) { return !item.self; });
       if (rows.length) copyAddresses(rows, '对手');
-      else PB.toast('没有可复制的地址', 'bad');
+      else PB.toast('没有可复制的地址', 'bad', 0, true);
     });
     var filters = ui.seg([{ value: 'all', label: '全部' }, { value: 'api', label: 'API 用户', title: '只列已经查明是 API 用户的' }, { value: 'human', label: '非 API', title: '只列已经查明不是 API 用户的' },
       { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],

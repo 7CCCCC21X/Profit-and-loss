@@ -17,7 +17,7 @@
     var key = address.toLowerCase();
     state.touched = true;
     if (compared(address)) { state.compare = state.compare.filter(function (entry) { return entry.key !== key; }); return true; }
-    if (state.compare.length >= SLOTS.length) { PB.toast('最多同时对比 ' + SLOTS.length + ' 个地址, 先取消一个', 'bad'); return false; }
+    if (state.compare.length >= SLOTS.length) { PB.toast('最多同时对比 ' + SLOTS.length + ' 个地址, 先取消一个', 'bad', 0, true); return false; }
     var used = state.compare.map(function (entry) { return entry.slot; });
     for (var slot = 0; slot < SLOTS.length; slot++) if (used.indexOf(slot) < 0) break;
     state.compare.push({ key: key, slot: slot });
@@ -214,7 +214,10 @@
         box.addEventListener('change', function () { if (toggleCompare(entry.address)) onCompare(); else box.checked = false; });
         return box;
       } },
-      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) { return ui.address(entry.address); } },
+      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) {
+        var nick = PB.names.get(entry.key) || '';
+        return ui.address(entry.address, { name: nick && nick !== PB.remarkOf(entry.address) ? nick : '' });
+      } },
       { key: 'label', title: '备注名', align: 'left', cls: 'left', tip: '显示在地址旁边的名字。和地址菜单里、地址页上改的是同一个; 从观察列表移除以后名字还留着', cell: nameEditor },
       metric('pnl', '净盈亏', '所选日期内的净盈亏', function (r) { return r[R.pnl]; }, function (r) { return ui.pnl(r[R.pnl]); }),
       { key: 'rank', title: '排名', sort: true, tip: '在所选日期的全部地址里排第几: 赚了的写盈利榜上的名次, 亏了的写亏损榜上的名次(从亏得最多的数起), 和排行榜上这两张榜一样; 下面一行是一共多少个地址',
@@ -293,7 +296,13 @@
     undo.addEventListener('click', function () {
       PB.watch.restore(gone);
     });
-    return h('div', { class: 'banner' }, '已从观察列表移除 ' + (gone.length === 1 ? (PB.nameOf(gone[0].address) || fmt.short(gone[0].address)) : gone.length + ' 个地址') + '(备注一起删掉了, 备注名还留着)。', undo);
+    return h('div', { class: 'banner' }, '已从观察列表移除 ' + (gone.length === 1 ? (PB.nameOf(gone[0].address) || fmt.short(gone[0].address)) : gone.length + ' 个地址') +
+      (severalMarkets() ? '(观察列表各市场共用, 所有市场都不再观察它; 备注一起删掉了, 备注名还留着)。' : '(备注一起删掉了, 备注名还留着)。'), undo);
+  }
+  function severalMarkets() { return (PB.meta.markets || []).length > 1; }
+  // 看板管着几个市场时: 观察列表、备注名、备注各市场共用一份(在这里移除, 别的市场也不再观察), 下面的盈亏只算正在看的市场
+  function sharedNote() {
+    return severalMarkets() ? h('p', { class: 'note shared-note' }, '观察名单和备注各市场共用, 以下盈亏只计 ' + PB.marketLabel() + '。') : null;
   }
 
   PB.views.watch = {
@@ -324,7 +333,7 @@
         var found = (input.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || []).map(function (address, position) {
           return { address: address, label: position === 0 ? label.value.trim() : '', note: '' };
         });
-        if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad'); return; }
+        if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad', 0, true); return; }
         addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : done.named ? '备注名改好了' : '这些地址已经在列表里了'; });
       }
       add.addEventListener('click', submit);
@@ -337,7 +346,8 @@
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, '观察列表'),
           h('div', { class: 'sub' }, (PB.watch.pending ? '正在读取…' : fmt.int(PB.watch.items.length) + ' 个地址') + ' · ' +
-            (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来')),
+            (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来'),
+          sharedNote()),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, importButton, PB.watch.items.length ? exportButton : null)));
       var undo = drawUndo();
       if (undo) root.appendChild(undo);

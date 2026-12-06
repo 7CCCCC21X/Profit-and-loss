@@ -340,12 +340,17 @@
   };
 
   var toastBox = null;
-  PB.toast = function (message, kind, keep) {
+  // page 为真: 只和这一页有关的提示(填的地址不对、最多对比几个……), 换页面时一起收起来, 不留到别的页面上误导人
+  PB.toast = function (message, kind, keep, page) {
     if (!toastBox) { toastBox = PB.h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.appendChild(toastBox); }
-    var node = PB.h('div', { class: 'toast' + (kind ? ' ' + kind : '') }, message);
+    var node = PB.h('div', { class: 'toast' + (kind ? ' ' + kind : ''), 'data-page': page ? '' : null }, message);
     toastBox.appendChild(node);
     while (toastBox.children.length > 4) toastBox.removeChild(toastBox.firstChild);
     setTimeout(function () { node.remove(); }, keep || 3200);
+    return node;
+  };
+  PB.clearPageToasts = function () {
+    if (toastBox) Array.prototype.forEach.call(toastBox.querySelectorAll('.toast[data-page]'), function (node) { node.remove(); });
   };
 
   // 简单的事件: 数据变了通知界面

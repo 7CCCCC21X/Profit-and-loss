@@ -308,7 +308,9 @@ fn page_glue_for_names_and_the_address_card_is_in_place() {
     expect("js/app.js", &["ui.hideCard();", "ui.address(item.address, { star: false, link: false, card: false })", "PB.remarks.each(function (name, key) {"]);
     expect(
         "js/address.js",
-        &["ui.profileLink(address, { class: 'btn small' }), rename, edit,", "rename.addEventListener('click', function () { ui.renameDialog(address); });"],
+        // 页头: 备注名和观察备注一个"备注…"按钮、一个对话框
+        &["ui.profileLink(address, { class: 'btn small' }), notes,", "    notes.addEventListener('click', function () { notesDialog(address); });",
+          "      if (named !== current) PB.rename(address, name.value).then(function (saved) { if (saved) PB.toast(named ? '备注名已保存' : '备注名已清除'); });"],
     );
     expect(
         "js/watch.js",

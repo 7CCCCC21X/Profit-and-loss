@@ -78,6 +78,8 @@
   function keeps(view) { return !!(PB.views[view] && PB.views[view].keepsParams); }
   function setRoute(parsed, explicit) {
     var params = explicit ? parsed.params : (keeps(parsed.view) && lastParams[parsed.view]) || {};
+    // 换了页面: 上一页"填的地址不对"这类提示一起收起来
+    if (parsed.view !== route.view || parsed.arg !== route.arg) PB.clearPageToasts();
     route = { view: parsed.view, arg: parsed.arg, params: params };
     if (keeps(parsed.view)) lastParams[parsed.view] = params;
   }
@@ -488,26 +490,31 @@
       try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
     }
     schedulePoll();
-    PB.toast(settings.alerts ? '已开启: 观察列表里的地址下单时会提示' : '已关闭下单提示');
+    PB.toast(settings.alerts ? '已开启: 观察列表里的地址在' + (severalMarkets() ? ' ' + PB.marketLabel() + ' ' : '') + '下单时会提示' : '已关闭下单提示');
     PB.emit('settings');
   };
+  function severalMarkets() { return (PB.meta.markets || []).length > 1; }
+  // 下单提醒只盯这个页面正在看的市场(几个市场时写明, 别以为别的市场也在盯)
+  PB.alertScope = function () { return severalMarkets() ? '只提醒当前选中的市场(' + PB.marketLabel() + ')' : ''; };
   function buildSettings(panel, close) {
-    panel.style.width = '300px';
-    panel.appendChild(h('h3', null, '主题'));
-    panel.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'auto', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }],
+    // 宽屏上两栏: 左边主题、配色、提醒、登录, 右边 API 用户标记、导出(以前一栏到底, 要在浮层里往下滚才看得到退出登录和版本)
+    var left = h('div', { class: 'settings-col' }), right = h('div', { class: 'settings-col' });
+    left.appendChild(h('h3', null, '主题'));
+    left.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'auto', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }],
       settings.theme, function (value) { settings.theme = value; saveSettings(); close(); }, '主题')));
-    panel.appendChild(h('h3', null, '盈亏配色'));
-    panel.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'green', label: '绿盈红亏' }, { value: 'red', label: '红盈绿亏' }],
+    left.appendChild(h('h3', null, '盈亏配色'));
+    left.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'green', label: '绿盈红亏' }, { value: 'red', label: '红盈绿亏' }],
       settings.pnl, function (value) { settings.pnl = value; saveSettings(); close(); }, '盈亏配色')));
     if (PB.meta.online) {
-      panel.appendChild(h('h3', null, '提醒'));
+      left.appendChild(h('h3', null, '提醒'));
       var box = h('input', { type: 'checkbox' });
       box.checked = !!settings.alerts;
       box.addEventListener('change', function () { PB.setAlerts(box.checked); });
-      panel.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
+      left.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
+      if (PB.alertScope()) left.appendChild(h('p', { class: 'note', style: { margin: '0 4px 4px' } }, PB.alertScope()));
     }
     if (!PB.meta.snapshot) {
-      panel.appendChild(h('h3', null, 'API 用户标记'));
+      right.appendChild(h('h3', null, 'API 用户标记'));
       var flagText = h('p', { class: 'note', style: { margin: '0 4px 6px' } }, flagStatus());
       var guideButton = h('button', { class: 'btn small primary', type: 'button', title: '一步一步教你在 predict.fun 的页面上查, 再把结果导回来' }, '怎么查? 看引导');
       guideButton.addEventListener('click', function () { close(); PB.openFlagGuide(); });
@@ -540,9 +547,9 @@
           uncheckedButton.textContent = '导出还没查的地址';
         });
       });
-      panel.appendChild(flagText);
-      panel.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));
-      panel.appendChild(h('h3', null, '导出'));
+      right.appendChild(flagText);
+      right.appendChild(h('div', { class: 'row', style: { 'justify-content': 'flex-start', 'flex-wrap': 'wrap' } }, guideButton, importButton, uncheckedButton, copyButton, allButton));
+      right.appendChild(h('h3', null, '导出'));
       var current = PB.span(), snapDays = Math.min(current.days, 14);
       // 默认是能发给别人的那一版: 不带观察列表、备注名和备注(都是私人的)。勾上才带, 并且先写明会带上哪些
       var keepWatch = h('input', { type: 'checkbox' });
@@ -576,13 +583,13 @@
           exportButton.textContent = '导出离线快照';
         });
       });
-      panel.appendChild(h('div', { class: 'row' }, exportButton,
+      right.appendChild(h('div', { class: 'row' }, exportButton,
         h('span', { class: 'note' }, (current.days > 14 ? '最多 14 天: 导出到 ' + current.end + ' 为止的 14 天' : snapDays > 1 ? '当前这 ' + snapDays + ' 天' : current.end + ' 这一天') + ', 单个网页文件')));
-      panel.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、备注名和备注(文件名后面带 -private)。默认不带, 可以直接发给别人' }, keepWatch, '带上我的观察列表、备注名和备注(私人的)'));
-      panel.appendChild(privateNote);
+      right.appendChild(h('label', { title: '勾着: 文件里带着你的观察列表、备注名和备注(文件名后面带 -private)。默认不带, 可以直接发给别人' }, keepWatch, '带上我的观察列表、备注名和备注(私人的)'));
+      right.appendChild(privateNote);
     }
     if (PB.meta.login) {      // 设了访问密码才有
-      panel.appendChild(h('h3', null, '登录'));
+      left.appendChild(h('h3', null, '登录'));
       var leaveButton = h('button', { class: 'btn small', type: 'button', title: '让这个浏览器不再记着登录; 下次打开要重新输入访问密码' }, '退出登录');
       leaveButton.addEventListener('click', function () {
         leaveButton.disabled = true;
@@ -598,9 +605,14 @@
           PB.toast('没能退出登录: ' + error.message, 'bad');
         });
       });
-      panel.appendChild(h('div', { class: 'row' }, leaveButton, h('span', { class: 'note' }, '登录一次, 这个浏览器记住 30 天')));
+      left.appendChild(h('div', { class: 'row' }, leaveButton, h('span', { class: 'note' }, '登录一次, 这个浏览器记住 30 天')));
     }
-    panel.appendChild(h('p', { class: 'note', style: { margin: '10px 4px 2px' } },
+    var wide = right.children.length > 0 && !!(window.matchMedia && window.matchMedia('(min-width: 720px)').matches);
+    panel.classList.toggle('settings-two', wide);
+    panel.style.width = wide ? '640px' : '300px';
+    panel.appendChild(left);
+    if (right.children.length) panel.appendChild(right);
+    panel.appendChild(h('p', { class: 'note settings-foot', style: { margin: '10px 4px 2px' } },
       '数据来自 Predict.fun 接口 · ' + PB.meta.series + ' · 按 ' + PB.meta.timezone + ' 划分每一天 · ' + versionLine()));
   }
 
@@ -899,9 +911,11 @@
     seenFills.seq = Math.max(seenFills.seq, top);
     if (!settings.alerts || !fresh.length) return;
     var alerts = PB.calc.fillAlerts(fresh);
-    alerts.toasts.forEach(function (text) { PB.toast(text, '', 8000); });
+    // 几个市场时前面写上是哪个市场的(开着几个标签页时分得清)
+    var tag = severalMarkets() ? '[' + PB.marketLabel() + '] ' : '';
+    alerts.toasts.forEach(function (text) { PB.toast(tag + text, '', 8000); });
     try {      // 切到别的窗口时: 一次只弹一条通知, 写最新那一笔和一共几笔
-      if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification('观察的地址下单了', { body: alerts.summary });
+      if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification(tag + '观察的地址下单了', { body: alerts.summary });
     } catch (error) { /* 通知发不出去就只在页面里提示 */ }
   }
 
