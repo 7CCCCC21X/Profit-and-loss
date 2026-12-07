@@ -130,6 +130,8 @@ pub fn market_symbol(series: &str) -> String {
 
 /// 汇总页每个地址一行的各列(最后一格是它在各个市场的, 见 OVERALL_MARKET_FIELDS)
 pub const OVERALL_FIELDS: [&str; 10] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"];
+/// 汇总页只要一个地址时, 它每一天一行的各列(最后一格是它那天在各个市场的, 各列同 OVERALL_MARKET_FIELDS)
+pub const OVERALL_DAILY_FIELDS: [&str; 10] = ["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"];
 /// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数)
 pub const OVERALL_MARKET_FIELDS: [&str; 9] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills"];
 
@@ -464,7 +466,8 @@ impl App {
     /// 汇总页: 到 `end` 为止 `count` 天, 全部市场合起来每个地址一行 —— 总盈亏、成交额、轮数、胜负、手续费、返佣、笔数,
     /// 和它在每个市场里各是多少(玩过哪几个市场)。`address` 给了就只要这一个地址(连同它按总盈亏排第几)。
     ///
-    /// 回答: `{"end", "days", "dates", "pending", "markets": [...], "fields", "marketFields", "rows", "count"}`。
+    /// 回答: `{"end", "days", "dates", "pending", "markets": [...], "fields", "marketFields", "rows", "count"}`; 只要一个地址时
+    /// 还有 `"rank"`(按总盈亏排第几) 和 `"daily"`(它每一天的合计和各市场的, 各列见 dailyFields, 看每天的成交额用)。
     /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
     /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed"}`(几天加起来; 还没算出来的天数、读不出来的天数);
     /// rows 每行的最后一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数], ...]`(各列见 marketFields)。
@@ -480,6 +483,9 @@ impl App {
         let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
         let wanted = address.map(str::to_ascii_lowercase);
         let mut people: IndexMap<String, Person> = IndexMap::new();
+        // 只要一个地址的时候, 另外记下它每一天的: 第几天 -> (合计, [(第几个市场, 这个市场的)])
+        type DaySums = ([i64; 8], Vec<(usize, [i64; 8])>);
+        let mut daily: Vec<DaySums> = vec![([0; 8], Vec::new()); dates.len()];
         let (mut pending, mut broken) = (0usize, Vec::<String>::new());
         let mut summaries = Vec::with_capacity(self.markets.len());
         for (index, market) in self.markets.iter().enumerate() {
@@ -487,7 +493,7 @@ impl App {
             let mut sums = [0i64; 8];
             let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for &day in &dates {
+            for (day_at, &day) in dates.iter().enumerate() {
                 let mut attempt = || -> Out<Option<DayPeople>> {
                     let found = engine.day_people(day, false)?;
                     if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
@@ -518,6 +524,11 @@ impl App {
                     let cells = [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills];
                     for (sum, cell) in sums.iter_mut().zip(cells) {
                         *sum += cell;
+                    }
+                    if wanted.as_ref().is_some_and(|wanted| *wanted == key) {
+                        let (total, markets) = &mut daily[day_at];
+                        total.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell);
+                        markets.push((index, cells));
                     }
                     seen.insert(key.clone());
                     let person = people.entry(key).or_insert_with(|| Person { address: row.address.clone(), total: [0; 8], markets: Vec::new() });
@@ -564,6 +575,24 @@ impl App {
                 let rank = order.iter().position(|person| person.address.to_ascii_lowercase() == wanted);
                 reply["rows"] = Value::from(rank.map(|at| vec![line(order[at])]).unwrap_or_default());
                 reply["rank"] = rank.map_or(Value::Null, |at| Value::from(at + 1));
+                // 每一天(从早到晚, 没有成交的日子也在, 是 0): 合计, 和它那天在各个市场的(成交额大的在前)
+                reply["daily"] = Value::from(
+                    dates
+                        .iter()
+                        .zip(&daily)
+                        .map(|(day, (total, markets))| {
+                            let mut markets = markets.clone();
+                            markets.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.0.cmp(&b.0)));
+                            let mut cells: Vec<Value> = vec![Value::from(day.to_string())];
+                            cells.extend(total.iter().map(|cell| Value::from(*cell)));
+                            cells.push(Value::from(
+                                markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                            ));
+                            Value::from(cells)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                reply["dailyFields"] = json!(OVERALL_DAILY_FIELDS);
             }
             None => reply["rows"] = Value::from(order.iter().map(|person| line(person)).collect::<Vec<_>>()),
         }

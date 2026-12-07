@@ -237,21 +237,7 @@
     });
     var bars = h('div'), barCard;
     if (range.multi) {
-      PB.charts.bars(bars, {
-        label: '每天的盈亏', height: 200, yFormat: PB.charts.axisMoney, tone: 'sign',
-        items: range.days.map(function (day) {
-          var row = day.index.get(state.address);
-          var R = PB.R;
-          return {
-            label: PB.dates.short(day.date), value: row ? row[R.pnl] : 0, date: day.date, head: day.date,
-            rows: row ? [{ label: '净盈亏', value: fmt.signed(row[R.pnl]), tone: ui.tone(row[R.pnl]) },
-              { label: '轮数', value: fmt.int(row[R.rounds]) }, { label: '胜率', value: fmt.pct(calc.winRate(row)) },
-              { label: '成交额', value: fmt.usd(calc.volume(row)) }] : [{ label: '这一天', value: '没有成交' }]
-          };
-        }),
-        onClick: function (item) { PB.setSpan({ end: item.date, days: 1 }); }
-      });
-      barCard = ui.card('每天的盈亏', '点一根柱子只看那一天', bars);
+      barCard = drawDays(range);
     } else {
       PB.charts.bars(bars, {
         label: '每一轮的盈亏', height: 200, yFormat: PB.charts.axisMoney, tone: 'sign',
@@ -270,6 +256,61 @@
       barCard = ui.card('每一轮的盈亏', '点一根柱子看那一轮', bars);
     }
     return h('div', { class: 'cols-2' }, ui.card('累计盈亏', '每一轮结算后的累计(USDT)', chart), barCard);
+  }
+
+  // 看几天时右边那张卡: 每天的盈亏 / 每天的成交额(柱子, 点一根只看那一天) / 每天一行的表(成交额、盈亏、轮数、胜率、笔数), 换着看;
+  // 看的是哪一种记着。上面一句写几天合计的成交额、有成交的几天、平均每天、最多的那一天
+  var DAY_VIEWS = [{ value: 'pnl', label: '盈亏' }, { value: 'volume', label: '成交额' }, { value: 'table', label: '每天一行' }];
+  var dayView = 'pnl';
+  function drawDays(range) {
+    var R = PB.R, body = h('div'), card = ui.card('每天', '', body);
+    card.classList.add('days-card');
+    var days = range.days.map(function (day) {
+      var row = day.index.get(state.address);
+      return { date: day.date, row: row, pnl: row ? row[R.pnl] : 0, volume: row ? calc.volume(row) : 0, rounds: row ? row[R.rounds] : 0,
+        rate: row ? calc.winRate(row) : null, fills: row ? row[R.fills] : 0 };
+    });
+    var sum = calc.dailySummary(days);
+    function paint() {
+      PB.clear(body);
+      card.querySelector('.card-head h2').textContent = dayView === 'volume' ? '每天的成交额' : dayView === 'table' ? '每一天' : '每天的盈亏';
+      body.appendChild(h('div', { class: 'toolbar days-tools' }, ui.seg(DAY_VIEWS, dayView, function (value) { dayView = value; paint(); PB.charts.flush(); }, '每天看什么'),
+        h('span', { class: 'note' }, '成交额合计 ' + fmt.usd(sum.total, 0) + ' · 有成交 ' + sum.active + ' / ' + sum.days + ' 天' +
+          (sum.active ? ' · 平均每天 ' + fmt.usd(sum.mean, 0) : '') + (sum.top ? ' · 最多 ' + PB.dates.short(sum.top.date) + ' ' + fmt.usd(sum.top.volume, 0) : ''))));
+      if (dayView === 'table') {
+        var top = Math.max.apply(null, days.map(function (day) { return day.volume; }).concat([1]));
+        body.appendChild(h('div', { class: 'days-table' }, ui.table({
+          columns: [
+            { key: 'date', title: '日期', align: 'left', cls: 'left num', cell: function (day) { return day.date.slice(5) + ' ' + PB.dates.weekday(day.date); } },
+            { key: 'volume', title: '成交额', cell: function (day) {
+              return day.row ? h('span', { class: 'nowrap' }, ui.mini(day.volume / top, 'bg-vol'), ' ', fmt.usd(day.volume, 0)) : h('span', { class: 'muted' }, '没有成交');
+            } },
+            { key: 'pnl', title: '盈亏', cell: function (day) { return day.row ? ui.pnl(day.pnl) : h('span', { class: 'muted' }, '–'); } },
+            { key: 'rounds', title: '轮数', cell: function (day) { return day.row ? fmt.int(day.rounds) : h('span', { class: 'muted' }, '–'); } },
+            { key: 'rate', title: '胜率', cell: function (day) { return day.row ? fmt.pct(day.rate, 0) : h('span', { class: 'muted' }, '–'); } }
+          ],
+          rows: days.slice().reverse(),            // 最近的在上面
+          onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }
+        })));
+        return;
+      }
+      var chart = h('div'), volume = dayView === 'volume';
+      body.appendChild(chart);
+      PB.charts.bars(chart, {
+        label: volume ? '每天的成交额' : '每天的盈亏', height: 200, yFormat: PB.charts.axisMoney, tone: volume ? 'fill-vol' : 'sign',
+        items: days.map(function (day) {
+          return {
+            label: PB.dates.short(day.date), value: volume ? day.volume : day.pnl, date: day.date, head: day.date + ' ' + PB.dates.weekday(day.date),
+            rows: day.row ? [{ label: '成交额', value: fmt.usd(day.volume) }, { label: '净盈亏', value: fmt.signed(day.pnl), tone: ui.tone(day.pnl) },
+              { label: '轮数', value: fmt.int(day.rounds) }, { label: '胜率', value: fmt.pct(day.rate) }] : [{ label: '这一天', value: '没有成交' }]
+          };
+        }),
+        onClick: function (item) { PB.setSpan({ end: item.date, days: 1 }); }
+      });
+      body.appendChild(h('p', { class: 'note' }, '点一根柱子只看那一天; 只算' + PB.marketLabel() + (PB.meta.markets && PB.meta.markets.length > 1 ? '(所有市场合起来的在"全部市场"页)' : '') + '。'));
+    }
+    paint();
+    return card;
   }
 
   function drawProfile(row, prof, rounds) {

@@ -73,7 +73,74 @@
       rows: person.markets
     });
     return ui.card('这个地址在各个市场的盈亏', rangeText(reply) + ' · 盈亏多的(绝对值)在前', head, total, table,
-      h('p', { class: 'note' }, '点市场名或"看明细"打开它在那个市场的地址页。金额不含还没结算的轮次。'));
+      h('p', { class: 'note' }, '点市场名或"看明细"打开它在那个市场的地址页。金额不含还没结算的轮次。'), dailySection(person.address, ctx));
+  }
+
+  // 这个地址每一天在所有市场的成交额: 看几天时一张柱子(点一根只看那一天)和每天一行的表(那天在哪几个市场、各多少);
+  // 只看一天时给"近 7 天 / 近 30 天"。要的是只要这一个地址的回答(带着每一天的)
+  function dailySection(address, ctx) {
+    var box = h('div', { class: 'daily-box' });
+    box.appendChild(h('h3', null, '每天的成交额(所有市场)'));
+    if (ctx.days === 1) {
+      var spans = [7, 30].map(function (count) {
+        var button = h('button', { class: 'btn small', type: 'button' }, '近 ' + count + ' 天');
+        button.addEventListener('click', function () { PB.setSpan({ days: count }); });
+        return button;
+      });
+      box.appendChild(h('p', { class: 'note' }, '看它每天的成交额, 把日期换成 ', spans[0], ' ', spans[1], '。'));
+      return box;
+    }
+    var holder = h('div', null, h('p', { class: 'note', role: 'status' }, '正在读它每一天的…'));
+    box.appendChild(holder);
+    var tries = 0;
+    function ask() {
+      PB.source.overall(ctx.end, ctx.days, address).then(function (one) {
+        if (!holder.isConnected) return;
+        paint(calc.overallDaily(one), one);
+        if (one.pending && tries++ < POLL_TRIES) setTimeout(function () { if (holder.isConnected) ask(); }, POLL_MS);
+      }, function (error) { if (holder.isConnected) PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '没读出来: ' + error.message)); });
+    }
+    function paint(days, one) {
+      PB.clear(holder);
+      var sum = calc.dailySummary(days), top = Math.max.apply(null, days.map(function (day) { return day.volume; }).concat([1]));
+      holder.appendChild(h('p', { class: 'note' }, '合计 ' + fmt.usd(sum.total, 0) + ' USDT · 有成交 ' + sum.active + ' / ' + sum.days + ' 天' +
+        (sum.active ? ' · 平均每天 ' + fmt.usd(sum.mean, 0) : '') + (sum.top ? ' · 最多 ' + PB.dates.short(sum.top.date) + ' ' + fmt.usd(sum.top.volume, 0) : '') +
+        (one.pending ? ' · 还有市场在整理…' : '')));
+      var chart = h('div', { class: 'daily-chart' });
+      holder.appendChild(chart);
+      PB.charts.bars(chart, {
+        label: '每天的成交额(所有市场)', height: 180, yFormat: PB.charts.axisMoney, tone: 'fill-vol',
+        items: days.map(function (day) {
+          return {
+            label: PB.dates.short(day.date), value: day.volume, date: day.date, head: day.date + ' ' + PB.dates.weekday(day.date),
+            rows: day.volume ? [{ label: '成交额', value: fmt.usd(day.volume) }, { label: '净盈亏', value: fmt.signed(day.pnl), tone: ui.tone(day.pnl) },
+              { label: '轮数', value: fmt.int(day.rounds) }, { label: '市场', value: day.markets.slice(0, 3).map(function (item) { return shortName(item) + ' ' + fmt.usd(item.volume, 0); }).join('、') +
+                (day.markets.length > 3 ? ' 等 ' + day.markets.length + ' 个' : '') }] : [{ label: '这一天', value: '没有成交' }]
+          };
+        }),
+        onClick: function (item) { PB.setSpan({ end: item.date, days: 1 }); }
+      });
+      holder.appendChild(h('div', { class: 'days-table' }, ui.table({
+        columns: [
+          { key: 'date', title: '日期', align: 'left', cls: 'left num', cell: function (day) { return day.date.slice(5) + ' ' + PB.dates.weekday(day.date); } },
+          { key: 'volume', title: '成交额', cell: function (day) {
+            return day.volume ? h('span', { class: 'nowrap' }, ui.mini(day.volume / top, 'bg-vol'), ' ', fmt.usd(day.volume, 0)) : h('span', { class: 'muted' }, '没有成交');
+          } },
+          { key: 'pnl', title: '盈亏', cell: function (day) { return day.volume ? ui.pnl(day.pnl) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'rounds', title: '轮数', cell: function (day) { return day.volume ? fmt.int(day.rounds) : h('span', { class: 'muted' }, '–'); } },
+          { key: 'markets', title: '那天在哪些市场(成交额)', align: 'left', cls: 'left', cell: function (day) {
+            return h('span', { class: 'chips' }, day.markets.map(function (item) {
+              return h('span', { class: 'chip market-chip', title: item.label + ': 成交额 ' + fmt.usd(item.volume) + ' · 盈亏 ' + fmt.signed(item.pnl) }, shortName(item), h('b', null, fmt.usd(item.volume, 0)));
+            }));
+          } }
+        ],
+        rows: days.slice().reverse(),             // 最近的在上面
+        onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }
+      })));
+      PB.charts.flush();
+    }
+    ask();
+    return box;
   }
 
   // 查一个地址: 也认备注名、昵称

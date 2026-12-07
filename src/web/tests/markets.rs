@@ -266,6 +266,18 @@ fn the_overall_board_adds_every_market_up_by_address() {
     let three = board.get_json("/api/overall?end=2026-12-04&days=3");
     assert_eq!(three["dates"], json!(["2026-12-02", "2026-12-03", "2026-12-04"]));
     assert_eq!(three["rows"], overall["rows"]);
+    assert_eq!((three.get("daily"), mine.get("daily").map(|daily| daily.as_array().unwrap().len())), (None, Some(1)), "只有要一个地址时才有每一天的");
+    // 只要一个地址: 每一天一行(没有成交的日子是 0), 那天的合计和各个市场的(成交额大的在前)
+    let daily = board.get_json(&format!("/api/overall?end=2026-12-04&days=3&address={ME}"));
+    assert_eq!(daily["dailyFields"], json!(["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"]));
+    let days = daily["daily"].as_array().unwrap();
+    assert_eq!(days.iter().map(|day| day[0].clone()).collect::<Vec<_>>(), [json!("2026-12-02"), json!("2026-12-03"), json!("2026-12-04")]);
+    assert_eq!((days[0][2].clone(), days[0][9].clone(), days[2][9].clone()), (json!(0), json!([]), json!([])));
+    let row = &rows[place];
+    assert_eq!(days[1].as_array().unwrap()[1..9], row.as_array().unwrap()[1..9], "那一天的合计就是这几天的合计(别的日子没成交)");
+    let mut by_volume = row[9].as_array().unwrap().clone();
+    by_volume.sort_by(|a, b| b[2].as_i64().cmp(&a[2].as_i64()).then(a[0].as_u64().cmp(&b[0].as_u64())));
+    assert_eq!(days[1][9], json!(by_volume), "那天的各个市场, 成交额大的在前");
     // 不收的
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=0").expect(400)["error"].as_str().unwrap().contains("days"));
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=31").expect(400)["error"].as_str().unwrap().contains("days"));

@@ -2591,6 +2591,33 @@
       return row;
     });
   };
+  // 汇总页只要一个地址时的每一天(回答里的 daily, 各列见 dailyFields; 各市场那一格同 marketFields): 从早到晚
+  // [{ date, pnl, volume, rounds, wins, losses, fees, rebates, fills, markets: [{ index, series, label, name, interval, pnl, volume, … }] }]
+  calc.overallDaily = function (reply) {
+    var at = {}, own = {}, markets = (reply && reply.markets) || [];
+    ((reply && reply.dailyFields) || []).forEach(function (name, index) { at[name] = index; });
+    ((reply && reply.marketFields) || []).forEach(function (name, index) { own[name] = index; });
+    if (at.date == null) return [];
+    return ((reply && reply.daily) || []).map(function (line) {
+      var day = { date: line[at.date] };
+      OVERALL_SUMS.forEach(function (name) { day[name] = line[at[name]] || 0; });
+      day.markets = (line[at.markets] || []).map(function (cells) {
+        var index = cells[own.market], info = markets[index] || {};
+        var item = { index: index, series: info.series || '', label: info.label || '?', name: info.name || info.label || '?', interval: info.interval || 0 };
+        OVERALL_SUMS.forEach(function (name) { item[name] = cells[own[name]] || 0; });
+        return item;
+      });
+      return day;
+    });
+  };
+  // 每一天的成交额概况: 合计、有成交的天数、平均每天(只算有成交的)、最多的那一天
+  calc.dailySummary = function (days) {
+    var active = (days || []).filter(function (day) { return day.volume > 0; });
+    var total = PB.sum(active, function (day) { return day.volume; });
+    var top = active.reduce(function (best, day) { return !best || day.volume > best.volume ? day : best; }, null);
+    return { days: (days || []).length, active: active.length, total: total, mean: active.length ? total / active.length : 0, top: top };
+  };
+
   // 汇总页的排序: 总盈亏、成交额、轮数、胜率、玩了几个市场; 一样的按总盈亏、再按地址
   calc.overallSorters = {
     pnl: function (row) { return row.pnl; }, volume: function (row) { return row.volume; }, rounds: function (row) { return row.rounds; },

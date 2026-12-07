@@ -986,4 +986,9 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .all-board .tbl th, .all-board .tbl td { padding-left: 5px; padding-right: 5px; }
   .all-board .addr .name { max-width: 8.5em; }
 }
+/* 每天的成交额: 表格太长时在卡片里滚, 不把一屏撑满 */
+.days-table .table-wrap { max-height: 320px; overflow: auto; }
+.days-tools { flex-wrap: wrap; gap: 6px 12px; }
+.daily-box { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
+.daily-box h3 { font-size: 14px; margin: 0 0 6px; }
 

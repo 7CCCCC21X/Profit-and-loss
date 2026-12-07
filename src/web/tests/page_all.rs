@@ -131,3 +131,68 @@ fn page_glue_for_all_markets_is_in_place() {
     assert!(embedded("index.html").contains("<script src=\"js/all.js\"></script>\n<script src=\"js/guide.js\"></script>"));
     assert!(embedded("app.css").contains(".market-chip { display: inline-flex;"));
 }
+
+/// 一个地址每一天的(汇总只要一个地址时的 daily): 换成对象, 各市场带着名字; 每一天的成交额概况: 合计、有成交的天数、
+/// 平均每天(只算有成交的)、最多的那一天; 认不出的回答是空的。
+#[test]
+fn daily_volume_turns_into_objects_and_sums_up() {
+    let body = r#"
+        const M = 1e6;
+        const reply = {
+          dailyFields: ['date', 'pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills', 'markets'],
+          marketFields: ['market', 'pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills'],
+          markets: [{ series: 'btc-updown-5m', label: 'BTC 5 分钟', name: 'BTC', interval: 300 }, { series: 'xau-updown-15m', label: '黄金 15 分钟', name: '黄金', interval: 900 }],
+          daily: [
+            ['2026-12-05', 0, 0, 0, 0, 0, 0, 0, 0, []],
+            ['2026-12-06', 5 * M, 300 * M, 6, 4, 2, M, 0, 9, [[1, 2 * M, 200 * M, 2, 1, 1, 0, 0, 3], [0, 3 * M, 100 * M, 4, 3, 1, M, 0, 6]]],
+            ['2026-12-07', -2 * M, 100 * M, 2, 0, 2, 0, 0, 2, [[0, -2 * M, 100 * M, 2, 0, 2, 0, 0, 2]]]
+          ]
+        };
+        const days = PB.calc.overallDaily(reply);
+        output({
+          shape: days.map((day) => [day.date, day.volume / M, day.markets.map((item) => [item.series, item.name, item.volume / M])]),
+          second: [days[1].pnl, days[1].rounds, days[1].wins, days[1].fills],
+          sum: (() => { const sum = PB.calc.dailySummary(days); return [sum.days, sum.active, sum.total / M, sum.mean / M, sum.top.date]; })(),
+          none: PB.calc.dailySummary([]),
+          odd: [PB.calc.overallDaily({}), PB.calc.overallDaily(null)]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(
+        found["shape"],
+        json!([
+            ["2026-12-05", 0, []],
+            ["2026-12-06", 300, [["xau-updown-15m", "黄金", 200], ["btc-updown-5m", "BTC", 100]]],
+            ["2026-12-07", 100, [["btc-updown-5m", "BTC", 100]]]
+        ])
+    );
+    assert_eq!(found["second"], json!([5_000_000, 6, 4, 9]));
+    assert_eq!(found["sum"], json!([3, 2, 400, 200, "2026-12-06"]), "3 天里有成交的 2 天, 平均每天按有成交的算");
+    assert_eq!(found["none"], json!({"days": 0, "active": 0, "total": 0, "mean": 0, "top": null}));
+    assert_eq!(found["odd"], json!([[], []]));
+}
+
+/// 每天的成交额这几处的写法: 地址页看几天时"每天"可以换成成交额、每天一行; 汇总页一个地址的卡片下面每天在各个市场的成交额
+/// (要只要这一个地址的回答), 只看一天时给"近 7 天 / 近 30 天"。
+#[test]
+fn page_glue_for_daily_volume_is_in_place() {
+    let address = embedded("js/address.js");
+    for line in [
+        "  var DAY_VIEWS = [{ value: 'pnl', label: '盈亏' }, { value: 'volume', label: '成交额' }, { value: 'table', label: '每天一行' }];",
+        "      barCard = drawDays(range);",
+        "        label: volume ? '每天的成交额' : '每天的盈亏', height: 200, yFormat: PB.charts.axisMoney, tone: volume ? 'fill-vol' : 'sign',",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    let all = embedded("js/all.js");
+    for line in [
+        "      h('p', { class: 'note' }, '点市场名或\"看明细\"打开它在那个市场的地址页。金额不含还没结算的轮次。'), dailySection(person.address, ctx));",
+        "      PB.source.overall(ctx.end, ctx.days, address).then(function (one) {",
+        "        button.addEventListener('click', function () { PB.setSpan({ days: count }); });",
+    ] {
+        assert!(all.contains(line), "all.js 里没有这一句: {line}");
+    }
+    assert!(embedded("app.css").contains(".days-table .table-wrap { max-height: 320px; overflow: auto; }"));
+}
