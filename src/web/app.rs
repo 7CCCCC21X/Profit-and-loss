@@ -128,12 +128,13 @@ pub fn market_symbol(series: &str) -> String {
     }
 }
 
-/// 汇总页每个地址一行的各列(最后一格是它在各个市场的, 见 OVERALL_MARKET_FIELDS)
-pub const OVERALL_FIELDS: [&str; 10] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"];
-/// 汇总页只要一个地址时, 它每一天一行的各列(最后一格是它那天在各个市场的, 各列同 OVERALL_MARKET_FIELDS)
-pub const OVERALL_DAILY_FIELDS: [&str; 10] = ["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"];
+/// 汇总页每个地址一行的各列(markets 是它在各个市场的, 见 OVERALL_MARKET_FIELDS; invested 是投入, 算 ROI 用: 买入花掉的钱,
+/// 卖出的份额比买入多的把铸造的本金也算上, 各个市场每天各算各的再加)
+pub const OVERALL_FIELDS: [&str; 11] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested"];
+/// 汇总页只要一个地址时, 它每一天一行的各列(markets 是它那天在各个市场的, 各列同 OVERALL_MARKET_FIELDS)
+pub const OVERALL_DAILY_FIELDS: [&str; 11] = ["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested"];
 /// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数)
-pub const OVERALL_MARKET_FIELDS: [&str; 9] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills"];
+pub const OVERALL_MARKET_FIELDS: [&str; 10] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "invested"];
 
 /// 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 后台同步照常拉; 后面的可以让一让(见 [`Market::new`])
 pub const MAIN_MARKETS: usize = 3;
@@ -471,13 +472,28 @@ impl App {
     /// 看每天的成交额用)。
     /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
     /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed"}`(几天加起来; 还没算出来的天数、读不出来的天数);
-    /// rows 每行的最后一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数], ...]`(各列见 marketFields)。
+    /// rows 每行的 markets 一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数, 投入], ...]`(各列见 marketFields),
+    /// 后面的 invested 是投入(算 ROI 用, 见 [`PersonDay::invested`](super::engine::PersonDay))。
     /// 总盈亏多的在前。和每天的合计一样: 要现算的(还没算过那一天的汇总)这次时间不够就先记成 pending, 页面过一会儿再来要。
     pub fn overall(&self, end: Date, count: usize, address: Option<&str>, wait: f64) -> Out<Value> {
+        // 一个地址(或者它在一个市场、在一天里)的合计: 盈亏、成交额、轮数、胜、负、手续费、返佣、笔数, 最后是投入(算 ROI 用)
+        type Sums = [i64; 9];
         struct Person {
             address: String,
-            total: [i64; 8],
-            markets: Vec<(usize, [i64; 8])>,
+            total: Sums,
+            markets: Vec<(usize, Sums)>,
+        }
+        // 写进回答: 一个市场的是 [第几个市场, 九个数]; 一个地址、一天的是 [地址或日期, 前八个数, 各个市场的, 投入]
+        // (投入是后来加的, 放在最后面, 以前各列的位置不动)
+        fn market_cells(markets: &[(usize, Sums)]) -> Value {
+            Value::from(markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>())
+        }
+        fn line_cells(head: String, total: &Sums, markets: &[(usize, Sums)]) -> Value {
+            let mut cells: Vec<Value> = vec![Value::from(head)];
+            cells.extend(total[..8].iter().map(|cell| Value::from(*cell)));
+            cells.push(market_cells(markets));
+            cells.push(Value::from(total[8]));
+            Value::from(cells)
         }
         let began = Instant::now();
         let mut computed = false;
@@ -485,13 +501,13 @@ impl App {
         let wanted = address.map(str::to_ascii_lowercase);
         let mut people: IndexMap<String, Person> = IndexMap::new();
         // 只要一个地址的时候, 另外记下它每一天的: 第几天 -> (合计, [(第几个市场, 这个市场的)])
-        type DaySums = ([i64; 8], Vec<(usize, [i64; 8])>);
-        let mut daily: Vec<DaySums> = vec![([0; 8], Vec::new()); dates.len()];
+        type DaySums = (Sums, Vec<(usize, Sums)>);
+        let mut daily: Vec<DaySums> = vec![([0; 9], Vec::new()); dates.len()];
         let (mut pending, mut broken) = (0usize, Vec::<String>::new());
         let mut summaries = Vec::with_capacity(self.markets.len());
         for (index, market) in self.markets.iter().enumerate() {
             let engine = &market.engine;
-            let mut sums = [0i64; 8];
+            let mut sums: Sums = [0; 9];
             let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (day_at, &day) in dates.iter().enumerate() {
@@ -522,7 +538,7 @@ impl App {
                 for row in found.rows.iter() {
                     // 只要一个地址的时候别的地址也得加: 排第几要按全部地址的总盈亏排
                     let key = row.address.to_ascii_lowercase();
-                    let cells = [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills];
+                    let cells: Sums = [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills, row.invested];
                     for (sum, cell) in sums.iter_mut().zip(cells) {
                         *sum += cell;
                     }
@@ -532,7 +548,7 @@ impl App {
                         markets.push((index, cells));
                     }
                     seen.insert(key.clone());
-                    let person = people.entry(key).or_insert_with(|| Person { address: row.address.clone(), total: [0; 8], markets: Vec::new() });
+                    let person = people.entry(key).or_insert_with(|| Person { address: row.address.clone(), total: [0; 9], markets: Vec::new() });
                     for (sum, cell) in person.total.iter_mut().zip(cells) {
                         *sum += cell;
                     }
@@ -547,7 +563,7 @@ impl App {
             summaries.push(json!({
                 "series": engine.series, "label": market.label, "name": name, "group": group, "interval": engine.interval,
                 "settled": settled, "total": total, "ended": ended, "missing": missing, "addresses": seen.len(),
-                "pnl": sums[0], "volume": sums[1], "fees": sums[5], "rebates": sums[6], "pending": waiting, "failed": failed,
+                "pnl": sums[0], "volume": sums[1], "fees": sums[5], "rebates": sums[6], "invested": sums[8], "pending": waiting, "failed": failed,
             }));
         }
         if let Some(first) = broken.first() {
@@ -558,14 +574,9 @@ impl App {
         // 总盈亏多的在前; 一样的成交额大的在前, 再按地址
         order.sort_by(|a, b| b.total[0].cmp(&a.total[0]).then(b.total[1].cmp(&a.total[1])).then_with(|| a.address.cmp(&b.address)));
         let line = |person: &Person| {
-            let mut cells: Vec<Value> = vec![Value::from(person.address.clone())];
-            cells.extend(person.total.iter().map(|cell| Value::from(*cell)));
             let mut markets = person.markets.clone();
             markets.sort_by(|a, b| b.1[0].abs().cmp(&a.1[0].abs()).then(a.0.cmp(&b.0)));
-            cells.push(Value::from(
-                markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>(),
-            ));
-            Value::from(cells)
+            line_cells(person.address.clone(), &person.total, &markets)
         };
         let mut reply = json!({
             "end": end.to_string(), "days": count, "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>(), "pending": pending,
@@ -593,12 +604,7 @@ impl App {
                         .map(|(day, (total, markets))| {
                             let mut markets = markets.clone();
                             markets.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.0.cmp(&b.0)));
-                            let mut cells: Vec<Value> = vec![Value::from(day.to_string())];
-                            cells.extend(total.iter().map(|cell| Value::from(*cell)));
-                            cells.push(Value::from(
-                                markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>(),
-                            ));
-                            Value::from(cells)
+                            line_cells(day.to_string(), total, &markets)
                         })
                         .collect::<Vec<_>>(),
                 );

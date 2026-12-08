@@ -5,9 +5,15 @@
   var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt, calc = PB.calc;
   // 榜单怎么排、翻到第几页、搜什么、只看玩了几个市场以上的、只看某个市场的; 换日期时留着(换了页又回来也一样)
   // 各个市场那张表: 按什么排(默认成交额从大到小)、是不是全列出来(默认先列成交额最大的几个)
+  // minVolume: 榜单只排成交额至少这么多(USDT)的地址; autoVolume: 这个门槛是按 ROI 排时自动加的(换回别的排法就撤掉)
   var state = { sort: { key: 'pnl', dir: 'desc' }, pager: { page: 1, size: 50 }, query: '', scope: 'all', market: '', quiet: false,
-    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false };
+    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false, minVolume: 0, autoVolume: false };
   var MARKETS_SHOWN = 8;
+  var VOLUME_STEPS = [0, 100, 1000, 10000, 100000];
+  // 按 ROI 排的时候, 成交额至少这么多才排(和每个市场的"ROI 榜"一个门槛): 不然只买了几块钱、碰对一次的排在最前面
+  var ROI_MIN_VOLUME = 1000;
+  function roiOf(item) { return calc.roiOf(item.pnl, item.invested); }
+  function roiCell(item, digits) { return ui.roi(item.pnl, { invested: item.invested }, digits); }
   var POLL_MS = 1000, POLL_TRIES = 90;        // 看板还在整理的市场: 每秒再要一次, 最多一分半
   var SPAN_SHORT = { 300: '5m', 900: '15m', 3600: '1h', 86400: '日' };
   var CHIPS_SHOWN = 3;                        // 榜单里每行列出盈亏最多(绝对值)的几个市场, 多的写"等 N 个"
@@ -50,6 +56,8 @@
     }
     var total = h('div', { class: 'person-total' },
       ui.kpi('总盈亏', ui.pnl(person.pnl), place ? '全部 ' + fmt.int(count) + ' 个地址里排第 ' + fmt.int(place) : null),
+      ui.kpi('ROI', fmt.signedPct(roiOf(person), 2), person.invested > 0 ? '净盈亏 ÷ 投入 ' + fmt.usd(person.invested, 0) : '没有买入, 算不了',
+        { tone: person.invested > 0 ? ui.tone(person.pnl) : '', title: 'ROI = 净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入是买入花掉的钱(卖出的份额比买入多的, 铸造的本金也算), 各个市场加起来' }),
       ui.kpi('成交额(USDT)', fmt.usd(person.volume, 0), (volumePlace ? '成交额排第 ' + fmt.int(volumePlace) + ' · ' : '') + fmt.int(person.rounds) + ' 轮 · ' + fmt.int(person.fills) + ' 笔'),
       ui.kpi('玩过的市场', fmt.int(person.markets.length) + ' 个', person.markets.filter(function (item) { return item.pnl > 0; }).length + ' 个赚、' +
         person.markets.filter(function (item) { return item.pnl < 0; }).length + ' 个亏'),
@@ -64,6 +72,7 @@
         { key: 'pnl', title: '盈亏', cell: function (item) {
           return h('span', { class: 'nowrap' }, ui.mini(Math.abs(item.pnl) / top, item.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(item.pnl));
         } },
+        { key: 'roi', title: 'ROI', tip: '这个市场的净盈亏 ÷ 投入(买入花掉的钱)', cell: function (item) { return roiCell(item); } },
         { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume); } },
         { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
         { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(winRate(item), 0); } },
@@ -253,10 +262,26 @@
       return { value: String(index), label: item.label + (item.addresses ? '(' + item.addresses + ')' : '') };
     }).filter(function (option, index) { return markets[index].addresses > 0; }));
     var only = ui.select(options, state.market, function (value) { state.market = value; state.pager.page = 1; paint(); }, '只看玩过某个市场的地址');
-    // 一下换成按成交额排(点表头也行; 再点一次倒过来)
-    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' }], state.sort.key, function (value) {
-      state.sort = { key: value, dir: 'desc' }; state.pager.page = 1; paint();
+    // 一下换成按成交额、按 ROI 排(点表头也行; 再点一次倒过来)
+    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },
+      { value: 'roi', label: '按 ROI', title: '按 ROI(净盈亏 ÷ 投入)从高到低; 顺带只排成交额 ' + fmt.int(ROI_MIN_VOLUME) + ' 以上的(小额碰对一两次的不算), 门槛可以在右边改' }], state.sort.key, function (value) {
+      setSort(value, 'desc');
     }, '按什么排');
+    // 成交额的门槛: 不到的不排(名次也不算它们)
+    var least = ui.select(VOLUME_STEPS.map(function (amount) {
+      return { value: amount, label: amount ? '成交额 ≥ ' + (amount >= 10000 ? amount / 10000 + ' 万' : fmt.int(amount)) : '成交额不限' };
+    }), state.minVolume, function (value) { state.minVolume = +value; state.autoVolume = false; state.pager.page = 1; paint(); }, '成交额至少多少才排进来');
+    // 换排法: 从别的排法换成按 ROI 排、而且门槛不到 1,000 的, 自动加上门槛(右边的下拉框跟着变); 再换成别的排法就撤掉自动加的。
+    // 已经在按 ROI 排的时候(换升降序、再点一次"按 ROI")不动门槛: 人自己改成"不限"的就一直是不限
+    function setSort(key, dir) {
+      var entering = key === 'roi' && state.sort.key !== 'roi', leaving = key !== 'roi' && state.sort.key === 'roi';
+      state.sort = { key: key, dir: dir };
+      if (entering && state.minVolume < ROI_MIN_VOLUME) { state.minVolume = ROI_MIN_VOLUME; state.autoVolume = true; }
+      else if (leaving && state.autoVolume) { state.minVolume = 0; state.autoVolume = false; }
+      least.value = String(state.minVolume);
+      state.pager.page = 1;
+      paint();
+    }
     var box = h('div', { class: 'all-board' }), card = null;
     search.addEventListener('input', PB.debounce(function () { state.query = search.value.trim(); state.pager.page = 1; paint(); }, 200));
     function filtered() {
@@ -270,8 +295,9 @@
       });
     }
     function paint() {
-      // 名次照现在的排法、在全部地址里排第几(搜索、筛选只是挑出几行, 名次不变)
-      var ranked = calc.sortOverall(rows, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};
+      // 名次照现在的排法、在全部地址(成交额够门槛的)里排第几; 搜索、筛选只是挑出几行, 名次不变
+      var floor = state.minVolume * PB.MICRO, pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;
+      var ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};
       ranked.forEach(function (row, index) { ranks[row.address.toLowerCase()] = index + 1; });
       var list = ranked.filter(function (row) { return wanted.has(row); });
       Array.prototype.forEach.call(order.querySelectorAll('button'), function (button) {
@@ -282,26 +308,27 @@
       PB.data.wantNames(page.map(function (row) { return row.address; }));
       PB.clear(box);
       if (!list.length) {
-        box.appendChild(ui.empty(rows.length ? '没有对得上的地址' : '所选日期还没有成交', rows.length ? '换个搜索词, 或者把上面的筛选放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。'));
+        box.appendChild(ui.empty(rows.length ? '没有对得上的地址' : '所选日期还没有成交', rows.length ? '换个搜索词, 或者把上面的筛选' + (floor ? '、成交额的门槛' : '') + '放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。'));
         return;
       }
       var top = Math.max.apply(null, page.map(function (row) { return Math.abs(row.pnl); }).concat([1]));
       var narrow = ui.narrowScreen();       // 手机上只留 名次 / 地址 / 总盈亏(下面一小行写几个市场), 一行不用横着滑
       box.appendChild(ui.table({
         columns: [
-          { key: 'rank', title: '#', tip: '按现在的排法在全部地址里排第几', cell: function (row) { return fmt.int(ranks[row.address.toLowerCase()]); } },
+          { key: 'rank', title: '#', tip: '按现在的排法在全部地址里排第几(设了成交额门槛时, 不到门槛的不排)', cell: function (row) { return fmt.int(ranks[row.address.toLowerCase()]); } },
           { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: !narrow, cell: function (row) {
             return ui.address(row.address, narrow ? { link: false, star: false, tag: false } : { link: false });
           } },
           { key: 'pnl', title: '总盈亏', sort: true, tip: '所有市场加起来(含手续费和返佣)', cell: function (row) {
             if (narrow) {
               // 手机上: 盈亏下面一小行写玩了几个市场、盈亏最多的那一个
-              var first = row.markets[0];
-              return h('span', { class: 'pnl-stack' }, ui.pnl(row.pnl), h('small', { class: 'muted' }, row.markets.length + ' 个市场'),
+              var first = row.markets[0], roi = roiOf(row);
+              return h('span', { class: 'pnl-stack' }, ui.pnl(row.pnl), h('small', { class: 'muted' }, (roi == null ? '' : 'ROI ' + fmt.signedPct(roi, 1) + ' · ') + row.markets.length + ' 个市场'),
                 first && row.markets.length > 1 ? h('small', { class: 'muted' }, shortName(first) + ' ' + fmt.signed(first.pnl)) : null);
             }
             return h('span', { class: 'nowrap' }, ui.mini(Math.abs(row.pnl) / top, row.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(row.pnl));
           } },
+          narrow ? null : { key: 'roi', title: 'ROI', sort: true, tip: '净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入是买入花掉的钱(卖出的份额比买入多的, 铸造的本金也算), 各个市场加起来', cell: function (row) { return roiCell(row); } },
           narrow ? null : { key: 'volume', title: '成交额', sort: true, cell: function (row) { return fmt.usd(row.volume, 0); } },
           narrow ? null : { key: 'rounds', title: '轮数', sort: true, cell: function (row) { return fmt.int(row.rounds); } },
           narrow ? null : { key: 'rate', title: '胜率', sort: true, tip: '赚钱的轮次占它参与的轮次(各市场合起来)', cell: function (row) { return fmt.pct(winRate(row), 0); } },
@@ -313,12 +340,7 @@
         ].filter(Boolean),
         rows: page,
         sort: state.sort,
-        onSort: function (key) {
-          if (state.sort.key === key) state.sort.dir = state.sort.dir === 'desc' ? 'asc' : 'desc';
-          else state.sort = { key: key, dir: 'desc' };
-          state.pager.page = 1;
-          paint();
-        },
+        onSort: function (key) { setSort(key, state.sort.key === key && state.sort.dir === 'desc' ? 'asc' : 'desc'); },
         onRow: function (row) { PB.go('/all/' + row.address + spanQuery(ctx)); }
       }));
       if (list.length > state.pager.size || state.pager.page > 1) box.appendChild(ui.pager(list.length, state.pager, paint));
@@ -328,11 +350,12 @@
       var key = state.sort.key, up = state.sort.dir === 'asc';
       if (key === 'pnl') return up ? '谁亏得最多(全部市场)' : '谁在赚钱(全部市场)';
       if (key === 'volume') return up ? '成交额最小的(全部市场)' : '谁的成交额最大(全部市场)';
+      if (key === 'roi') return up ? 'ROI 最低的(全部市场)' : '谁的 ROI 最高(全部市场)';
       return '地址排行(全部市场)';
     }
     var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
     card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
-      h('div', { class: 'toolbar' }, order, search, scope, only), box);
+      h('div', { class: 'toolbar' }, order, search, scope, only, least), box);
     paint();
     return card;
   }

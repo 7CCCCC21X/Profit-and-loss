@@ -220,6 +220,7 @@
       } },
       { key: 'label', title: '备注名', align: 'left', cls: 'left', tip: '显示在地址旁边的名字。和地址菜单里、地址页上改的是同一个; 从观察列表移除以后名字还留着', cell: nameEditor },
       metric('pnl', '净盈亏', '所选日期内的净盈亏', function (r) { return r[R.pnl]; }, function (r) { return ui.pnl(r[R.pnl]); }),
+      metric('roi', 'ROI', '净盈亏 ÷ 投入(买入花掉的钱): 投进去的钱赚(亏)了百分之几, 和排行榜的 ROI 一样算', function (r) { return range.roi(r); }, function (r) { return ui.roi(r[R.pnl], range.stakeOf(r)); }),
       { key: 'rank', title: '排名', sort: true, tip: '在所选日期的全部地址里排第几: 赚了的写盈利榜上的名次, 亏了的写亏损榜上的名次(从亏得最多的数起), 和排行榜上这两张榜一样; 下面一行是一共多少个地址',
         value: function (entry) { return entry.rank == null ? null : -entry.rank; }, cell: function (entry) { return ui.standing(entry.standing); } },
       metric('rounds', '轮数', '参与并已结算的轮数', function (r) { return r[R.rounds]; }, function (r) { return fmt.int(r[R.rounds]); }),
@@ -235,8 +236,8 @@
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       })
     ];
-    // 手机上先看净盈亏和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
-    if (PB.narrow()) list.splice(4, 0, list.splice(2, 1)[0]);
+    // 手机上先看净盈亏、ROI 和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
+    if (PB.narrow()) list.splice(5, 0, list.splice(2, 1)[0]);
     if (PB.meta.online) {
       list.push({ key: 'live', title: '这一轮', align: 'left', cls: 'left', tip: '正在进行的这一轮里的净持仓, 每几秒更新一次', cell: function (entry) {
         var cell = h('span', { dataset: { live: entry.key } });
@@ -503,11 +504,11 @@
           ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
         ]);
         PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial),
-          ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比'],
+          ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比', '投入', 'ROI'],
           shown.map(function (entry) {
             var r = entry.row;
             return [entry.address, PB.remarkOf(entry.item.address), entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
-              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r))] : ['', '', '', '', '', '', '', '']);
+              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r))] : ['', '', '', '', '', '', '', '', '', '']);
           }), info.notes);
       });
       drawTable();

@@ -218,8 +218,13 @@ fn the_overall_board_adds_every_market_up_by_address() {
     );
     // 照两个市场各自的排行榜算一遍
     let volume = |row: &Value, at: &dyn Fn(&str) -> usize| ["buy_a", "sell_a", "buy_b", "sell_b"].iter().map(|name| row[at(name)].as_i64().unwrap()).sum::<i64>();
-    // 小写地址 -> (总盈亏, 成交额, 轮数, [(第几个市场, 盈亏)])
-    type Sums = (i64, i64, i64, Vec<(usize, i64)>);
+    // 投入(算 ROI 用): 买入花掉的钱; 卖出的份额比买入多的(先铸造再卖), 多卖的那部分按 1 USDT 一份也算
+    let invested = |row: &Value, at: &dyn Fn(&str) -> usize| {
+        let cell = |name: &str| row[at(name)].as_i64().unwrap();
+        cell("buy_a") + cell("buy_b") + (cell("sell_shares_a") - cell("buy_shares_a")).max(cell("sell_shares_b") - cell("buy_shares_b")).max(0)
+    };
+    // 小写地址 -> (总盈亏, 成交额, 轮数, [(第几个市场, 盈亏)], 投入, 买入额)
+    type Sums = (i64, i64, i64, Vec<(usize, i64)>, i64, i64);
     let mut expected: std::collections::BTreeMap<String, Sums> = std::collections::BTreeMap::new();
     for (index, series) in [SERIES, QUARTER].iter().enumerate() {
         let day = board.get_json(&format!("/api/day?date=2026-12-03&series={series}"));
@@ -233,6 +238,8 @@ fn the_overall_board_adds_every_market_up_by_address() {
             entry.1 += volume(row, &at);
             entry.2 += row[at("rounds")].as_i64().unwrap();
             entry.3.push((index, pnl));
+            entry.4 += invested(row, &at);
+            entry.5 += row[at("buy_a")].as_i64().unwrap() + row[at("buy_b")].as_i64().unwrap();
         }
     }
     let rows = overall["rows"].as_array().unwrap();
@@ -240,14 +247,20 @@ fn the_overall_board_adds_every_market_up_by_address() {
     assert_eq!(rows.len(), expected.len());
     assert!(rows.iter().any(|row| row[9].as_array().unwrap().len() == 2), "有两个市场都玩过的地址");
     for row in rows {
-        let (pnl, volume, rounds, markets) = &expected[&row[0].as_str().unwrap().to_lowercase()];
+        let (pnl, volume, rounds, markets, put, _) = &expected[&row[0].as_str().unwrap().to_lowercase()];
         assert_eq!((row[1].as_i64().unwrap(), row[2].as_i64().unwrap(), row[3].as_i64().unwrap()), (*pnl, *volume, *rounds), "{row}");
         let mut own: Vec<(usize, i64)> = row[9].as_array().unwrap().iter().map(|item| (item[0].as_u64().unwrap() as usize, item[1].as_i64().unwrap())).collect();
         own.sort_unstable();
         assert_eq!(&own, markets, "{row}");
         let sum: i64 = row[9].as_array().unwrap().iter().map(|item| item[1].as_i64().unwrap()).sum();
         assert_eq!(sum, *pnl, "各市场加起来就是总盈亏");
+        // 投入在最后一格(以前各列的位置不动), 各市场的加起来就是它
+        assert_eq!(row[10].as_i64().unwrap(), *put, "{row}");
+        assert_eq!(row[9].as_array().unwrap().iter().map(|item| item[9].as_i64().unwrap()).sum::<i64>(), *put, "{row}");
     }
+    assert!(expected.values().any(|sums| sums.4 > sums.5), "有卖出的份额比买入多的地址: 投入里算了铸造的本金");
+    assert!(expected.values().any(|sums| sums.4 == sums.5 && sums.5 > 0), "也有只买入的地址: 投入就是买入额");
+    assert_eq!(overall["markets"][0]["invested"], json!(rows.iter().flat_map(|row| row[9].as_array().unwrap().iter()).filter(|item| item[0] == 0).map(|item| item[9].as_i64().unwrap()).sum::<i64>()));
     let pnls: Vec<i64> = rows.iter().map(|row| row[1].as_i64().unwrap()).collect();
     assert!(pnls.windows(2).all(|pair| pair[0] >= pair[1]), "总盈亏多的在前: {pnls:?}");
     // 每个市场: 多少个地址、合计的成交额
@@ -276,7 +289,7 @@ fn the_overall_board_adds_every_market_up_by_address() {
     assert_eq!((three.get("daily"), mine.get("daily").map(|daily| daily.as_array().unwrap().len())), (None, Some(1)), "只有要一个地址时才有每一天的");
     // 只要一个地址: 每一天一行(没有成交的日子是 0), 那天的合计和各个市场的(成交额大的在前)
     let daily = board.get_json(&format!("/api/overall?end=2026-12-04&days=3&address={ME}"));
-    assert_eq!(daily["dailyFields"], json!(["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets"]));
+    assert_eq!(daily["dailyFields"], json!(["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested"]));
     let days = daily["daily"].as_array().unwrap();
     assert_eq!(days.iter().map(|day| day[0].clone()).collect::<Vec<_>>(), [json!("2026-12-02"), json!("2026-12-03"), json!("2026-12-04")]);
     assert_eq!((days[0][2].clone(), days[0][9].clone(), days[2][9].clone()), (json!(0), json!([]), json!([])));
@@ -285,6 +298,7 @@ fn the_overall_board_adds_every_market_up_by_address() {
     let mut by_volume = row[9].as_array().unwrap().clone();
     by_volume.sort_by(|a, b| b[2].as_i64().cmp(&a[2].as_i64()).then(a[0].as_u64().cmp(&b[0].as_u64())));
     assert_eq!(days[1][9], json!(by_volume), "那天的各个市场, 成交额大的在前");
+    assert_eq!((days[0][10].clone(), days[1][10].clone()), (json!(0), row[10].clone()), "每一天的投入");
     // 不收的
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=0").expect(400)["error"].as_str().unwrap().contains("days"));
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=31").expect(400)["error"].as_str().unwrap().contains("days"));

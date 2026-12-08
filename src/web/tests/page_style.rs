@@ -345,7 +345,7 @@ fn page_glue_for_trader_kinds_is_in_place() {
             "        value: function (r) { return calc.STYLE_KINDS.indexOf(kindOf(range, r)); }, cell: function (r) { return kindTag(range, r); } },",
             "        if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;",
             "    var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind,",
-            "        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : '')];",
+            "        calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : ''),",
             "        tally(groups, function (row) { return byKind[kindOf(range, row)]; });",
             "        onRow: state.who === 'kind' ? function (g) { pickKind(g.kind); } : null,",
             "    change({ kind: picking ? kind : 'all' });",
@@ -407,7 +407,7 @@ fn page_glue_for_sorting_who_earns_is_in_place() {
     let board = embedded("js/board.js");
     for line in [
         "  var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')",
-        "    PB.store.set('board', { size: state.size, hidden: state.hidden, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });",
+        "    PB.store.set('board', { size: state.size, hidden: state.hidden, roi: true, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });",
         "        { key: 'count', title: '地址数', sort: true, cell: function (g) { return fmt.int(g.count); } },",
         "        { key: 'pnl', title: '合计盈亏', sort: true, cell: function (g) { return ui.pnl(g.pnl); } },",
         "        columns.unshift({ key: 'order', title: '类型', sort: true, tip: '点一下回到本来的顺序, 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) {",

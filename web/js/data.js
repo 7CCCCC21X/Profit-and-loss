@@ -537,6 +537,26 @@
     }
     return known;
   };
+  // 一个地址(它在这个区间里的那一行)的投入和其中铸造的本金(见 calc.invested): 看几天时一天一天算了再加(和"全部市场"页一样,
+  // 不让这一天多卖的和另一天多买的互相抵掉), 算过的记着
+  Range.prototype.stakeOf = function (row) {
+    var calc = PB.calc;
+    if (!this.multi) return { invested: calc.invested(row), minted: calc.minted(row), buy: calc.buy(row) };
+    var key = row[0].toLowerCase();
+    if (!this.stakes) this.stakes = new Map();
+    var known = this.stakes.get(key);
+    if (!known) {
+      known = { invested: 0, minted: 0, buy: calc.buy(row) };
+      this.days.forEach(function (day) {
+        var own = day.index.get(key);
+        if (own) { known.invested += calc.invested(own); known.minted += calc.minted(own); }
+      });
+      this.stakes.set(key, known);
+    }
+    return known;
+  };
+  // ROI: 净盈亏 ÷ 投入(没有投入的是 null)
+  Range.prototype.roi = function (row) { return PB.calc.roiOf(row[PB.R.pnl], this.stakeOf(row).invested); };
   Range.prototype.label = function () {
     return this.multi ? this.dates[0] + ' ~ ' + this.dates[this.dates.length - 1] + '(' + this.dates.length + ' 天)' : this.dates[0];
   };
@@ -1436,6 +1456,15 @@
       return shares > 0 ? calc.buy(row) / shares : null;
     },
     margin: function (row) { var volume = calc.volume(row); return volume ? row[PB.R.pnl] / volume : null; },
+    // 铸造的本金: 卖出的份额比买入的多时(先把 1 USDT 铸造成一对 Up + Down 再卖出去, 多是做市地址), 多卖的那部分是 1 USDT 一份铸造的。
+    // 份额和金额都是百万分之一, 一份正好 1 USDT。这一行是几天合起来的话各天之间会互相抵掉一些(所以是下限); 一天一天算的见 Range.prototype.stakeOf
+    minted: function (row) { var R = PB.R; return Math.max(0, row[R.sell_shares_a] - row[R.buy_shares_a], row[R.sell_shares_b] - row[R.buy_shares_b]); },
+    // 投入(算 ROI 用): 买入花掉的钱 + 铸造的本金(绝大多数地址没有铸造, 投入就是买入额)
+    invested: function (row) { return calc.buy(row) + calc.minted(row); },
+    // ROI: 净盈亏 ÷ 投入, 投进去的钱赚(亏)了百分之几; 没有投入的(一笔买入都没有, 也没有多卖)是 null
+    roi: function (row) { var put = calc.invested(row); return put > 0 ? row[PB.R.pnl] / put : null; },
+    // 净盈亏 ÷ 投入(投入不是正数的是 null): 汇总页这类已经有合计的地方用
+    roiOf: function (pnl, invested) { return invested > 0 ? pnl / invested : null; },
     // 挂单占比 = 1 − 主动吃单占比(和 takerVolume 一个口径: 一笔主动吃单都没有的正好是 100%)
     makerShare: function (row) { var volume = calc.volume(row); return volume ? (volume - calc.takerVolume(row)) / volume : null; },
     // 有主动吃单的轮数: 看板一轮一轮数的(服务端 STYLE_FIELDS 的 taker_rounds, 四舍五入差出来的几个百万分之一不算);
@@ -2582,15 +2611,19 @@
     return ((reply && reply.rows) || []).map(function (line) {
       var row = { address: line[at.address], markets: [] };
       OVERALL_SUMS.forEach(function (name) { row[name] = line[at[name]] || 0; });
+      row.invested = picked(line, at.invested);
       row.markets = (line[at.markets] || []).map(function (cells) {
         var index = cells[own.market], info = markets[index] || {};
         var item = { index: index, series: info.series || '', label: info.label || '?', name: info.name || info.label || '?', interval: info.interval || 0 };
         OVERALL_SUMS.forEach(function (name) { item[name] = cells[own[name]] || 0; });
+        item.invested = picked(cells, own.invested);
         return item;
       });
       return row;
     });
   };
+  // 投入(算 ROI 用)是后来加的一格: 回答里没有这一列(更早的看板)就是 null, ROI 写"–"
+  function picked(cells, at) { return at == null || cells[at] == null ? null : cells[at]; }
   // 汇总页只要一个地址时的每一天(回答里的 daily, 各列见 dailyFields; 各市场那一格同 marketFields): 从早到晚
   // [{ date, pnl, volume, rounds, wins, losses, fees, rebates, fills, markets: [{ index, series, label, name, interval, pnl, volume, … }] }]
   calc.overallDaily = function (reply) {
@@ -2601,10 +2634,12 @@
     return ((reply && reply.daily) || []).map(function (line) {
       var day = { date: line[at.date] };
       OVERALL_SUMS.forEach(function (name) { day[name] = line[at[name]] || 0; });
+      day.invested = picked(line, at.invested);
       day.markets = (line[at.markets] || []).map(function (cells) {
         var index = cells[own.market], info = markets[index] || {};
         var item = { index: index, series: info.series || '', label: info.label || '?', name: info.name || info.label || '?', interval: info.interval || 0 };
         OVERALL_SUMS.forEach(function (name) { item[name] = cells[own[name]] || 0; });
+        item.invested = picked(cells, own.invested);
         return item;
       });
       return day;
@@ -2622,12 +2657,16 @@
   calc.overallSorters = {
     pnl: function (row) { return row.pnl; }, volume: function (row) { return row.volume; }, rounds: function (row) { return row.rounds; },
     rate: function (row) { return row.rounds ? row.wins / row.rounds : -1; }, markets: function (row) { return row.markets.length; },
-    fees: function (row) { return row.fees - row.rebates; }
+    fees: function (row) { return row.fees - row.rebates; },
+    // ROI: 净盈亏 ÷ 投入; 没有投入的(null)不管从大到小还是从小到大都排最后
+    roi: function (row) { return calc.roiOf(row.pnl, row.invested); }
   };
   calc.sortOverall = function (rows, key, dir) {
     var pick = calc.overallSorters[key] || calc.overallSorters.pnl, sign = dir === 'asc' ? 1 : -1;
     return rows.slice().sort(function (a, b) {
-      return sign * (pick(a) - pick(b)) || b.pnl - a.pnl || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+      var x = pick(a), y = pick(b), tie = b.pnl - a.pnl || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+      if (x == null || y == null) return x == null && y == null ? tie : x == null ? 1 : -1;      // 没有数值的排最后
+      return sign * (x - y) || tie;
     });
   };
 

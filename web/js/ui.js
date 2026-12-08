@@ -36,6 +36,17 @@
     return h('span', { class: 'num ' + (micro > 0 ? 'gain' : micro < 0 ? 'loss' : 'muted') }, text);
   };
   ui.tone = function (value) { return value > 0 ? 'gain' : value < 0 ? 'loss' : ''; };
+  // ROI(净盈亏 ÷ 投入): 赚的绿、亏的红, 鼠标停上去写着怎么算的; 没有投入的写"–"。
+  // stake: { invested 投入, minted 其中铸造的本金(没有就不写), buy 买入额 }(都是百万分之一 USDT); 带 * 的是投入里算了铸造本金的
+  ui.roi = function (pnl, stake, digits) {
+    var invested = stake ? stake.invested : null;
+    if (!(invested > 0)) return h('span', { class: 'num muted', title: '没有投入(一笔买入都没有), 算不了 ROI' }, '–');
+    var minted = stake.minted > 0;
+    return h('span', { class: 'num roi ' + (pnl > 0 ? 'gain' : pnl < 0 ? 'loss' : 'muted'),
+      title: '净盈亏 ' + fmt.signed(pnl) + ' ÷ 投入 ' + fmt.usd(invested) + (minted ? '(买入 ' + fmt.usd(stake.buy != null ? stake.buy : invested - stake.minted) + ' + 铸造后卖出的本金约 ' + fmt.usd(stake.minted) +
+        ': 它卖出的份额比买入的多, 多卖的是先按 1 USDT 一份铸造出来的)' : '') },
+      fmt.signedPct(pnl / invested, digits == null ? 1 : digits), minted ? h('small', { class: 'muted' }, '*') : null);
+  };
 
   // 方向 / 结果: 0 = Up, 1 = Down, 2 = 平局
   ui.side = function (value, text) {

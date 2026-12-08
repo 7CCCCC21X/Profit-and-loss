@@ -19,6 +19,7 @@ mod page_hours;
 mod page_live;
 mod page_all;
 mod page_markets;
+mod page_roi;
 mod page_names;
 mod page_patterns;
 mod page_pnl_hours;

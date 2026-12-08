@@ -81,10 +81,11 @@ fn overall_rows_turn_into_objects_and_sort() {
     let m = 1_000_000;
     assert_eq!(
         found["first"],
-        json!({"address": "0xA", "pnl": 30 * m, "volume": 500 * m, "rounds": 10, "wins": 6, "losses": 4, "fees": 2 * m, "rebates": m, "fills": 20,
+        // 这份回答里没有后来加的"投入"一格(更早的看板): invested 是 null(有这一格的见 page_roi)
+        json!({"address": "0xA", "pnl": 30 * m, "volume": 500 * m, "rounds": 10, "wins": 6, "losses": 4, "fees": 2 * m, "rebates": m, "fills": 20, "invested": null,
                "markets": [
-                   {"index": 0, "series": "btc-updown-5m", "label": "BTC 5 分钟", "name": "BTC", "interval": 300, "pnl": 40 * m, "volume": 400 * m, "rounds": 8, "wins": 5, "losses": 3, "fees": 2 * m, "rebates": m, "fills": 16},
-                   {"index": 1, "series": "xau-updown-15m", "label": "黄金 15 分钟", "name": "黄金", "interval": 900, "pnl": -10 * m, "volume": 100 * m, "rounds": 2, "wins": 1, "losses": 1, "fees": 0, "rebates": 0, "fills": 4}
+                   {"index": 0, "series": "btc-updown-5m", "label": "BTC 5 分钟", "name": "BTC", "interval": 300, "pnl": 40 * m, "volume": 400 * m, "rounds": 8, "wins": 5, "losses": 3, "fees": 2 * m, "rebates": m, "fills": 16, "invested": null},
+                   {"index": 1, "series": "xau-updown-15m", "label": "黄金 15 分钟", "name": "黄金", "interval": 900, "pnl": -10 * m, "volume": 100 * m, "rounds": 2, "wins": 1, "losses": 1, "fees": 0, "rebates": 0, "fills": 4, "invested": null}
                ]})
     );
     assert_eq!(found["volume"], json!(["0xB", "0xA", "0xC"]));
@@ -203,10 +204,10 @@ fn page_glue_for_daily_volume_is_in_place() {
 fn page_glue_for_volume_ranking_is_in_place() {
     let all = embedded("js/all.js");
     for line in [
-        "    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false };",
+        "    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false, minVolume: 0, autoVolume: false };",
         "      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || b.volume - a.volume || a.index - b.index; });",
-        "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' }], state.sort.key, function (value) {",
-        "      var ranked = calc.sortOverall(rows, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};",
+        "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },",
+        "      var ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};",
         "      stack.appendChild(marketsCard(reply, ctx));\n      stack.appendChild(boardCard(rows, reply, ctx));",
         "        var volumePlace = person ? calc.sortOverall(rows, 'volume', 'desc').indexOf(person) + 1 : 0;",
     ] {

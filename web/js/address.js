@@ -190,13 +190,23 @@
       { title: '挂单: 挂着的单被别人吃到的成交(拿返佣); 主动吃单: 主动去吃别人挂的单(主动买、主动卖, 付手续费)。挂单 ' + fmt.usd(maker) + ' USDT · 主动吃单 ' + fmt.usd(taker) + ' USDT' });
   }
 
+  // ROI: 净盈亏 ÷ 投入(和排行榜的 ROI 一列一样算); 下面写着投入多少, 以及按成交额算的利润率
+  function roiKpi(range, row) {
+    var R = PB.R, stake = range.stakeOf(row), roi = calc.roiOf(row[R.pnl], stake.invested);
+    return ui.kpi('ROI', fmt.signedPct(roi, 2), roi == null ? '没有买入, 算不了' : '投入 ' + fmt.compact(stake.invested) + (stake.minted > 0 ? '(含铸造本金)' : '') + ' · 利润率 ' + fmt.signedPct(calc.margin(row), 2),
+      { tone: roi == null ? '' : ui.tone(row[R.pnl]),
+        title: 'ROI = 净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入 ' + fmt.usd(stake.invested) + ' USDT' +
+          (stake.minted > 0 ? '(买入 ' + fmt.usd(stake.buy) + ' + 铸造后卖出的本金约 ' + fmt.usd(stake.minted) + ': 它卖出的份额比买入的多)' : '(买入花掉的钱)') +
+          '。利润率 = 净盈亏 ÷ 成交额(买入额 + 卖出额)' });
+  }
+
   function drawKpis(range, row, prof) {
     var R = PB.R;
     function when(item) { return item ? (range.multi ? fmt.dateTime(item.start, item.offset) : fmt.clock(item.start, item.offset)) + ' 那一轮' : ''; }
     var kpis = [
       ui.kpi('买入额', fmt.compact(calc.buy(row)), '卖出额 ' + fmt.compact(calc.sell(row)), { title: '买入 ' + fmt.usd(calc.buy(row)) + ' · 卖出 ' + fmt.usd(calc.sell(row)) }),
       ui.kpi('均买价', fmt.price(calc.avgBuy(row)), '每轮买入 ' + fmt.compact(calc.stake(row)), { title: '买入金额 ÷ 买入份额' }),
-      ui.kpi('利润率', fmt.signedPct(calc.margin(row), 2), '净盈亏 ÷ 成交额', { tone: ui.tone(row[R.pnl]) }),
+      roiKpi(range, row),
       makerKpi(row)
     ];
     if (prof) {
@@ -822,7 +832,9 @@
         body.appendChild(h('p', { class: 'note' }, '所选日期它在这 ' + markets.length + ' 个市场都没有已结算的成交' + (waiting ? '(还有 ' + waiting + ' 个市场在整理…)' : '') + '。'));
         return;
       }
-      body.appendChild(h('p', { class: 'note markets-line' }, '合计 ', ui.pnl(person.pnl), ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
+      var roiAll = calc.roiOf(person.pnl, person.invested);
+      body.appendChild(h('p', { class: 'note markets-line' }, '合计 ', ui.pnl(person.pnl), roiAll == null ? '' : ' · ROI ' + fmt.signedPct(roiAll, 1),
+        ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
         (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里总盈亏排第 ' + fmt.int(reply.rank) + (reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '') : '') +
         (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
       var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
@@ -835,6 +847,7 @@
           { key: 'pnl', title: '盈亏', cell: function (item) {
             return h('span', { class: 'nowrap' }, ui.mini(Math.abs(item.pnl) / top, item.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(item.pnl));
           } },
+          { key: 'roi', title: 'ROI', tip: '这个市场的净盈亏 ÷ 投入(买入花掉的钱)', cell: function (item) { return ui.roi(item.pnl, { invested: item.invested }); } },
           { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume, 0); } },
           { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
           { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(item.rounds ? item.wins / item.rounds : null, 0); } }
