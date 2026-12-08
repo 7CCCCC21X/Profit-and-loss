@@ -823,7 +823,8 @@
         return;
       }
       body.appendChild(h('p', { class: 'note markets-line' }, '合计 ', ui.pnl(person.pnl), ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
-        (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里排第 ' + fmt.int(reply.rank) : '') + (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
+        (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里总盈亏排第 ' + fmt.int(reply.rank) + (reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '') : '') +
+        (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
       var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
       body.appendChild(ui.table({
         columns: [

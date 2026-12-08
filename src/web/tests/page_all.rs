@@ -196,3 +196,21 @@ fn page_glue_for_daily_volume_is_in_place() {
     }
     assert!(embedded("app.css").contains(".days-table .table-wrap { max-height: 320px; overflow: auto; }"));
 }
+
+/// 所有市场的成交额排序: 各个市场默认按成交额从大到小(可以换成按地址数、平台净收), 放在地址榜单上面; 地址榜单可以一下换成
+/// 按成交额排, 名次跟着排法走; 一个地址写着成交额排第几(汇总页自己算, 地址页用看板给的 volumeRank)。
+#[test]
+fn page_glue_for_volume_ranking_is_in_place() {
+    let all = embedded("js/all.js");
+    for line in [
+        "    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false };",
+        "      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || b.volume - a.volume || a.index - b.index; });",
+        "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' }], state.sort.key, function (value) {",
+        "      var ranked = calc.sortOverall(rows, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};",
+        "      stack.appendChild(marketsCard(reply, ctx));\n      stack.appendChild(boardCard(rows, reply, ctx));",
+        "        var volumePlace = person ? calc.sortOverall(rows, 'volume', 'desc').indexOf(person) + 1 : 0;",
+    ] {
+        assert!(all.contains(line), "all.js 里没有这一句: {line}");
+    }
+    assert!(embedded("js/address.js").contains("(reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '')"));
+}

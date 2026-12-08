@@ -467,7 +467,8 @@ impl App {
     /// 和它在每个市场里各是多少(玩过哪几个市场)。`address` 给了就只要这一个地址(连同它按总盈亏排第几)。
     ///
     /// 回答: `{"end", "days", "dates", "pending", "markets": [...], "fields", "marketFields", "rows", "count"}`; 只要一个地址时
-    /// 还有 `"rank"`(按总盈亏排第几) 和 `"daily"`(它每一天的合计和各市场的, 各列见 dailyFields, 看每天的成交额用)。
+    /// 还有 `"rank"`(按总盈亏排第几)、`"volumeRank"`(按成交额排第几) 和 `"daily"`(它每一天的合计和各市场的, 各列见 dailyFields,
+    /// 看每天的成交额用)。
     /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
     /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed"}`(几天加起来; 还没算出来的天数、读不出来的天数);
     /// rows 每行的最后一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数], ...]`(各列见 marketFields)。
@@ -575,6 +576,15 @@ impl App {
                 let rank = order.iter().position(|person| person.address.to_ascii_lowercase() == wanted);
                 reply["rows"] = Value::from(rank.map(|at| vec![line(order[at])]).unwrap_or_default());
                 reply["rank"] = rank.map_or(Value::Null, |at| Value::from(at + 1));
+                // 按成交额排第几(一样的按总盈亏、再按地址, 和页面上按成交额排的一样)
+                reply["volumeRank"] = rank.map_or(Value::Null, |at| {
+                    let me = order[at];
+                    let ahead = order.iter().filter(|other| {
+                        (other.total[1], other.total[0]) > (me.total[1], me.total[0])
+                            || ((other.total[1], other.total[0]) == (me.total[1], me.total[0]) && other.address < me.address)
+                    });
+                    Value::from(ahead.count() + 1)
+                });
                 // 每一天(从早到晚, 没有成交的日子也在, 是 0): 合计, 和它那天在各个市场的(成交额大的在前)
                 reply["daily"] = Value::from(
                     dates

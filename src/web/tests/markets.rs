@@ -260,8 +260,15 @@ fn the_overall_board_adds_every_market_up_by_address() {
     assert_eq!(mine["rows"].as_array().unwrap().len(), 1);
     assert_eq!(mine["rows"][0], rows[place]);
     assert_eq!((mine["rank"].clone(), mine["count"].clone()), (json!(place + 1), json!(rows.len())));
+    // 按成交额排第几: 照成交额(一样的按总盈亏、再按地址)排一遍
+    let mut by_volume: Vec<&Value> = rows.iter().collect();
+    by_volume.sort_by(|a, b| {
+        (b[2].as_i64(), b[1].as_i64()).cmp(&(a[2].as_i64(), a[1].as_i64())).then(a[0].as_str().unwrap().cmp(b[0].as_str().unwrap()))
+    });
+    let volume_place = by_volume.iter().position(|row| row[0].as_str().unwrap().eq_ignore_ascii_case(ME)).unwrap();
+    assert_eq!(mine["volumeRank"], json!(volume_place + 1));
     let nobody = board.get_json(&format!("/api/overall?end=2026-12-03&days=1&address=0x{}", "9".repeat(40)));
-    assert_eq!((nobody["rows"].clone(), nobody["rank"].clone()), (json!([]), Value::Null));
+    assert_eq!((nobody["rows"].clone(), nobody["rank"].clone(), nobody["volumeRank"].clone()), (json!([]), Value::Null, Value::Null));
     // 几天合起来: 别的日子没有数据, 合计照旧
     let three = board.get_json("/api/overall?end=2026-12-04&days=3");
     assert_eq!(three["dates"], json!(["2026-12-02", "2026-12-03", "2026-12-04"]));
