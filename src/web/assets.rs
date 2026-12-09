@@ -15,6 +15,7 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/board.js", include_str!("../../web/js/board.js")),
     ("js/charts.js", include_str!("../../web/js/charts.js")),
     ("js/data.js", include_str!("../../web/js/data.js")),
+    ("js/flow.js", include_str!("../../web/js/flow.js")),
     ("js/guide.js", include_str!("../../web/js/guide.js")),
     ("js/inflate.js", include_str!("../../web/js/inflate.js")),
     ("js/live.js", include_str!("../../web/js/live.js")),

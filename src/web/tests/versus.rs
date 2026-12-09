@@ -174,11 +174,12 @@ fn counterparties_of_a_day() {
     );
     assert_eq!(info["fields"], json!(versus_fields()));
     // 成交额大的在前
-    // 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间
+    // 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间, 最早一笔的时间
+    // (OTHER 两轮都是开盘后第 60 秒第一笔: 最早的是第一轮的)
     let expected = json!([
-        [OTHER, 2, 3, usd("107.2"), 0, usd("100"), usd("210"), usd("47.2") - usd("50"), MIDNIGHT + 360],
-        [OTHER2, 1, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), MIDNIGHT + 80],
-        [ME2, 1, 1, 0, usd("10"), 0, usd("40"), usd("10"), MIDNIGHT + 100],
+        [OTHER, 2, 3, usd("107.2"), 0, usd("100"), usd("210"), usd("47.2") - usd("50"), MIDNIGHT + 360, MIDNIGHT + 60],
+        [OTHER2, 1, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), MIDNIGHT + 80, MIDNIGHT + 70],
+        [ME2, 1, 1, 0, usd("10"), 0, usd("40"), usd("10"), MIDNIGHT + 100, MIDNIGHT + 100],
     ]);
     assert_eq!(info["rows"], expected);
 

@@ -2782,4 +2782,184 @@
         (hit.short ? ' · 卖盘不够, 只能成交 ' + fmt.num(hit.spent, 0) + ' USDT' : ask ? ' · 比卖一贵 ' + fmt.pct(hit.average / ask - 1, 2) : '')
       : '现在没有卖盘, 买不到') + (doubtful ? ' · 这是按可能已经过时的盘口算的' : '');
   };
+
+  // ---------- 资金流向图(对手方): 建图、每边只画前几个、展开一层、分列摆位置、时间轴 ----------
+  // 输入的每一行是一个对手。行属于谁(中间那个地址, 或者被展开的那个对手)下面叫"本方":
+  //   { address 对手, buy 本方从对手那买入的金额, sell 本方卖给对手的金额(百万分之一 USDT), shares 份额, fills 笔数,
+  //     edge 本方对这个对手的输赢(按结算价; 没结算是 null), ifUp / ifDown 没结算时若 Up / Down 赢本方的输赢(实时的才有),
+  //     taker / maker 本方吃单 / 挂单的金额, rounds 相遇的轮数, first / last 第一笔 / 最后一笔成交(Unix 秒; 不知道是 null) }
+  // 钱的方向: 本方买入是本方付钱(钱流向对手), 卖出是对手付钱(钱流进本方); 两样都有的看净额。
+  // 图从左往右是钱流的方向: 付钱给本方的对手摆在本方左边一列, 收了本方的钱的摆在右边一列。
+  calc.FLOW_LIMIT = 12;
+  function flowKey(address) { return String(address == null ? '' : address).toLowerCase(); }
+  function flowPair(a, b) { return a < b ? a + '|' + b : b + '|' + a; }
+  function flowAmount(row) { return (row.buy || 0) + (row.sell || 0); }
+  // 'out': 本方付钱给对手(对手在右边); 'in': 对手付钱给本方(在左边)。买卖一样多的算本方付钱
+  calc.flowSide = function (row) {
+    var buy = row.buy || 0, sell = row.sell || 0;
+    return buy > sell || (buy === sell && buy > 0) ? 'out' : 'in';
+  };
+  // 每边先画哪几个: 'usd' 成交额大的(默认), 'edge' 输赢的金额大的; 一样的按成交额、再按地址
+  function flowOrder(rank) {
+    return function (a, b) {
+      if (rank === 'edge') {
+        var x = Math.abs(a.edge || 0), y = Math.abs(b.edge || 0);
+        if (x !== y) return y - x;
+      }
+      var p = flowAmount(a), q = flowAmount(b);
+      if (p !== q) return q - p;
+      var s = flowKey(a.address), t = flowKey(b.address);
+      return s < t ? -1 : s > t ? 1 : 0;
+    };
+  }
+  function flowLine(owner, other, side, row, fold) {
+    function pick(name) { return row[name] == null ? null : row[name]; }
+    return {
+      key: fold ? other : flowPair(owner, other), from: side === 'out' ? owner : other, to: side === 'out' ? other : owner,
+      owner: owner, other: other, side: side, fold: !!fold, cross: false, amount: flowAmount(row), buy: row.buy || 0, sell: row.sell || 0,
+      shares: row.shares || 0, fills: row.fills || 0, taker: row.taker || 0, maker: row.maker || 0, rounds: pick('rounds'),
+      edge: pick('edge'), ifUp: pick('ifUp'), ifDown: pick('ifDown'), first: pick('first'), last: pick('last')
+    };
+  }
+  // 几行合成一行("其余 N 个"那一条线): 金额这些相加; 输赢有一个不知道就是不知道; 时间取最早的第一笔和最晚的最后一笔
+  calc.flowSum = function (rows) {
+    var sum = { buy: 0, sell: 0, shares: 0, fills: 0, taker: 0, maker: 0, rounds: null, edge: 0, ifUp: 0, ifDown: 0, first: null, last: null };
+    rows.forEach(function (row) {
+      ['buy', 'sell', 'shares', 'fills', 'taker', 'maker'].forEach(function (name) { sum[name] += row[name] || 0; });
+      ['edge', 'ifUp', 'ifDown'].forEach(function (name) { sum[name] = sum[name] == null || row[name] == null ? null : sum[name] + row[name]; });
+      if (row.first != null && (sum.first == null || row.first < sum.first)) sum.first = row.first;
+      if (row.last != null && (sum.last == null || row.last > sum.last)) sum.last = row.last;
+    });
+    return sum;
+  };
+  // 建图。spec: { focus 中间的地址, layers: [{ owner 本方, rows }](第一层是中间那个地址自己的, 后面是依次展开的对手),
+  //   limit 每边先画几个(默认 FLOW_LIMIT; 多出来的合成"其余 N 个", 只多一个的不合), limits: { '本方|in' 或 '本方|out': 这一边画几个 },
+  //   rank: 'usd' / 'edge' 先画哪几个 }
+  // 返回 { focus, nodes, edges, self(中间那个地址自成交的行数, 不画) }:
+  //   节点 { key 小写地址(合起来的是 'fold|本方|in/out'), address, column 第几列(中间是 0, 左负右正), parent 谁带进来的, block 第几层,
+  //          side 在本方的哪边, rank 这一边的第几个, focus, expanded 展开过没有, fold: null 或 { owner, side, count, rows } }
+  //   连线 { key, from 付钱的, to 收钱的, owner 本方, other, side, fold, cross, amount 成交额, buy, sell, shares, fills, taker, maker, rounds, edge, ifUp, ifDown, first, last }
+  // 已经在图上的对手只加一条线(cross: 不是它把对手带进来的那条, 画成虚线); 两个地址之间已经有线了(从另一头展开时画过)不再画;
+  // 本方不在图上了(带它进来的那层收起了)的层跳过
+  calc.flowGraph = function (spec) {
+    var focus = flowKey(spec.focus), limit = spec.limit || calc.FLOW_LIMIT, limits = spec.limits || {}, order = flowOrder(spec.rank);
+    var nodes = [], index = new Map(), lines = [], seen = new Set(), self = 0;
+    function add(node) { nodes.push(node); index.set(node.key, node); return node; }
+    function link(line) { seen.add(line.key); lines.push(line); }
+    add({ key: focus, address: spec.focus, column: 0, parent: null, block: -1, side: null, rank: 0, focus: true, expanded: false, fold: null });
+    (spec.layers || []).forEach(function (layer, block) {
+      var ownerKey = flowKey(layer.owner), owner = index.get(ownerKey);
+      if (!owner || owner.fold || owner.expanded) return;
+      owner.expanded = true;
+      var groups = { in: [], out: [] };
+      (layer.rows || []).forEach(function (row) {
+        var key = flowKey(row.address);
+        if (!key) return;
+        if (key === ownerKey) { if (owner.focus) self += 1; return; }
+        if (!(flowAmount(row) > 0) || seen.has(flowPair(ownerKey, key))) return;
+        var side = calc.flowSide(row);
+        if (index.has(key)) {
+          var line = flowLine(ownerKey, key, side, row, false);
+          line.cross = true;
+          link(line);
+          return;
+        }
+        groups[side].push(row);
+      });
+      ['in', 'out'].forEach(function (side) {
+        var rows = groups[side].sort(order), keep = limits[ownerKey + '|' + side] || limit;
+        var cut = rows.length > keep + 1 ? keep : rows.length, column = owner.column + (side === 'out' ? 1 : -1);
+        rows.slice(0, cut).forEach(function (row, rank) {
+          var key = flowKey(row.address);
+          add({ key: key, address: row.address, column: column, parent: ownerKey, block: block, side: side, rank: rank, focus: false, expanded: false, fold: null });
+          link(flowLine(ownerKey, key, side, row, false));
+        });
+        if (cut < rows.length) {
+          var rest = rows.slice(cut), foldKey = 'fold|' + ownerKey + '|' + side;
+          add({ key: foldKey, address: null, column: column, parent: ownerKey, block: block, side: side, rank: cut, focus: false, expanded: false,
+            fold: { owner: ownerKey, side: side, count: rest.length, rows: rest } });
+          link(flowLine(ownerKey, foldKey, side, calc.flowSum(rest), true));
+        }
+      });
+    });
+    return { focus: focus, nodes: nodes, edges: lines, self: self };
+  };
+  // 摆位置(单位是像素, y 是方框的中心)。每一列从上往下: 同一个本方带进来的挨在一起(按挑的先后, "其余 N 个"在最后),
+  // 这一块尽量和本方对齐; 一列里几块挤在一起就往下推, 推完整列往回挪一些(各块离想要的位置差不多), 中间那个地址一直在 0。
+  // 本方挪了, 跟着它的也要挪, 所以来回排几遍。size 可以改方框大小、间距、列宽; size.heights(Map: key -> 高度)给某几个方框加高
+  // (线多的: 接线的地方排得开)。返回 Map: key -> { x, y, w, h }
+  calc.flowLayout = function (graph, size) {
+    size = Object.assign({ width: 176, height: 46, focusWidth: 204, focusHeight: 62, gap: 16, blockGap: 30, column: 420 }, size || {});
+    var at = new Map(), columns = new Map(), heights = size.heights || new Map();
+    graph.nodes.forEach(function (node) {
+      var tall = Math.max(node.focus ? size.focusHeight : size.height, heights.get(node.key) || 0);
+      at.set(node.key, { x: node.column * size.column, y: 0, w: node.focus ? size.focusWidth : size.width, h: tall });
+      var column = columns.get(node.column);
+      if (!column) { column = new Map(); columns.set(node.column, column); }
+      var group = node.focus ? '' : node.parent, block = column.get(group);
+      if (!block) { block = { parent: node.focus ? null : node.parent, order: node.focus ? -1 : node.block, nodes: [] }; column.set(group, block); }
+      block.nodes.push(node);
+    });
+    function pack(blocks, middle) {
+      blocks.forEach(function (block) {
+        var parent = block.parent == null ? null : at.get(block.parent);
+        block.want = parent ? parent.y : 0;
+        block.height = block.nodes.reduce(function (sum, node) { return sum + at.get(node.key).h; }, 0) + size.gap * (block.nodes.length - 1);
+      });
+      blocks.sort(function (a, b) { return a.want - b.want || a.order - b.order; });
+      var cursor = -Infinity, pull = 0, weight = 0, pin = 0;
+      blocks.forEach(function (block) {
+        var top = Math.max(block.want - block.height / 2, cursor), y = top;
+        block.nodes.forEach(function (node) {
+          var box = at.get(node.key);
+          box.y = y + box.h / 2;
+          y += box.h + size.gap;
+          if (node.focus) pin = box.y;
+        });
+        pull += (block.want - (top + block.height / 2)) * block.nodes.length;
+        weight += block.nodes.length;
+        cursor = top + block.height + size.blockGap;
+      });
+      var shift = middle ? -pin : weight ? pull / weight : 0;
+      blocks.forEach(function (block) { block.nodes.forEach(function (node) { at.get(node.key).y += shift; }); });
+    }
+    var keys = Array.from(columns.keys()).sort(function (a, b) { return Math.abs(a) - Math.abs(b) || a - b; });
+    for (var pass = 0; pass < 4; pass++) {
+      keys.forEach(function (key) { pack(Array.from(columns.get(key).values()), key === 0); });
+    }
+    at.forEach(function (box) { box.y = Math.round(box.y); });
+    return at;
+  };
+  // 时间轴: 每条线一张卡片("其余 N 个"那几条除外), 最后一笔成交晚的在前; 不知道时间的放最后; 一样的成交额大的在前
+  calc.flowEvents = function (graph) {
+    return graph.edges.filter(function (line) { return !line.fold; }).sort(function (a, b) {
+      var x = a.last == null ? -Infinity : a.last, y = b.last == null ? -Infinity : b.last;
+      if (x !== y) return x < y ? 1 : -1;
+      if (a.amount !== b.amount) return b.amount - a.amount;
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+    });
+  };
+  // 一轮的对手方(看板的 /api/versus?start=, 各列见 fields)换成流向图的行: 时间从"距开盘几秒"换成 Unix 秒
+  calc.flowRoundRows = function (reply) {
+    var at = {}, start = reply ? reply.start : null;
+    ((reply && reply.fields) || []).forEach(function (name, i) { at[name] = i; });
+    function when(value) { return start == null || value == null ? null : start + value; }
+    return ((reply && reply.rows) || []).map(function (line) {
+      var taker = line[at.taker_usd] || 0, maker = line[at.maker_usd] || 0, buy = line[at.buy_usd] || 0;
+      return { address: line[at.address], buy: buy, sell: taker + maker - buy, shares: line[at.shares] || 0, fills: line[at.fills] || 0,
+        taker: taker, maker: maker, rounds: 1, edge: line[at.edge] == null ? null : line[at.edge], first: when(line[at.t_first]), last: when(line[at.t_last]) };
+    });
+  };
+  // 实时监控的对手方(/api/livepeers, 各列见 fields): 结算了用实际的输赢(平局两边各算一半), 没结算的输赢是 null, 带着若涨 / 若跌
+  calc.flowLiveRows = function (reply) {
+    var at = {}, start = reply && reply.round ? reply.round.start : null, win = reply ? reply.win : null;
+    ((reply && reply.fields) || []).forEach(function (name, i) { at[name] = i; });
+    function when(value) { return start == null || value == null ? null : start + value; }
+    return ((reply && reply.rows) || []).map(function (line) {
+      var up = line[at.if_a], down = line[at.if_b];
+      return { address: line[at.address], buy: line[at.buy_usd] || 0, sell: line[at.sell_usd] || 0, shares: line[at.shares] || 0, fills: line[at.fills] || 0,
+        taker: line[at.taker_usd] || 0, maker: line[at.maker_usd] || 0, rounds: 1, ifUp: up == null ? null : up, ifDown: down == null ? null : down,
+        edge: win === 0 ? up : win === 1 ? down : win === 2 ? (up + down) / 2 : null, first: when(line[at.t_first]), last: when(line[at.t_last]) };
+    });
+  };
 })();

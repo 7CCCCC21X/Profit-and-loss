@@ -33,6 +33,19 @@ pub struct Want {
 }
 
 type Slot = (String, i64);
+
+/// 一个对手在一天里和这个地址的往来合起来(见 [`versus_fields`](super::versus_fields))。
+struct PeerDay {
+    /// 地址的写法(第一次遇到时的)
+    spelling: String,
+    /// 遇到的轮数
+    rounds: i64,
+    /// PAIR_FIELDS 里可以相加的几项
+    sums: [i64; PAIR_SUMS],
+    /// 最近一笔、最早一笔成交的时间(Unix 秒)
+    last: i64,
+    first: i64,
+}
 /// 按价位的账合起来时的一格: (价位, 方向, 买卖) -> (有这个价位的轮数, 笔数 / 份数 / 金额 / 结算时值 / 吃单份数)
 type LevelKey = (Reverse<i64>, i64, Reverse<i64>);
 type LevelSums = BTreeMap<LevelKey, (i64, [i64; 5])>;
@@ -421,27 +434,30 @@ impl Versus {
             info["rows"] = Value::Null;
             return Ok(info);
         }
-        // 小写地址 -> (写法, 遇到的轮数, 可相加的几项, 最近一笔成交的时间)
-        let mut totals: IndexMap<String, (String, i64, [i64; PAIR_SUMS], i64)> = IndexMap::new();
+        // 小写地址 -> 写法, 遇到的轮数, 可相加的几项, 最近一笔、最早一笔成交的时间
+        let mut totals: IndexMap<String, PeerDay> = IndexMap::new();
         for (start, (_, pairs)) in &have {
             for (other, values) in pairs {
-                let row = totals.entry(other.to_lowercase()).or_insert_with(|| (other.clone(), 0, [0; PAIR_SUMS], 0));
-                row.1 += 1;
-                for (slot, value) in row.2.iter_mut().zip(values) {
+                let first = start + values.get(p::T_FIRST).copied().unwrap_or(0);
+                let row = totals.entry(other.to_lowercase()).or_insert_with(|| PeerDay { spelling: other.clone(), rounds: 0, sums: [0; PAIR_SUMS], last: 0, first });
+                row.rounds += 1;
+                for (slot, value) in row.sums.iter_mut().zip(values) {
                     *slot += value;
                 }
-                row.3 = row.3.max(start + values.get(p::T_LAST).copied().unwrap_or(0));
+                row.last = row.last.max(start + values.get(p::T_LAST).copied().unwrap_or(0));
+                row.first = row.first.min(first);
             }
         }
-        let mut rows: Vec<(String, (String, i64, [i64; PAIR_SUMS], i64))> = totals.into_iter().collect();
-        rows.sort_by_cached_key(|(lower, row)| (Reverse(row.2[p::TAKER_USD] + row.2[p::MAKER_USD]), lower.clone()));
+        let mut rows: Vec<(String, PeerDay)> = totals.into_iter().collect();
+        rows.sort_by_cached_key(|(lower, row)| (Reverse(row.sums[p::TAKER_USD] + row.sums[p::MAKER_USD]), lower.clone()));
         info["rows"] = rows
             .into_iter()
-            .map(|(_, (other, rounds, sums, last))| {
-                let mut row = vec![Value::from(other), Value::from(rounds)];
-                row.extend(sums.into_iter().map(Value::from));
-                row.push(Value::from(last));
-                Value::Array(row)
+            .map(|(_, row)| {
+                let mut cells = vec![Value::from(row.spelling), Value::from(row.rounds)];
+                cells.extend(row.sums.into_iter().map(Value::from));
+                cells.push(Value::from(row.last));
+                cells.push(Value::from(row.first));
+                Value::Array(cells)
             })
             .collect();
         Ok(info)

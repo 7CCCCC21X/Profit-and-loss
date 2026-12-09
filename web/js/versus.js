@@ -108,7 +108,7 @@
       (reply.rows || []).forEach(function (row) {
         var key = row[at.address].toLowerCase(), item = index.get(key);
         if (!item) {
-          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0, dates: [] };
+          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0, first: null, dates: [] };
           index.set(key, item);
           rows.push(item);
         }
@@ -121,6 +121,9 @@
         item.shares += row[at.shares];
         item.edge += row[at.edge];
         if (row[at.last] > item.last) item.last = row[at.last];
+        // 最早一笔成交的时间(资金流向图的时间轴用): 旧版本的看板没有这一列
+        var first = at.first == null ? null : row[at.first];
+        if (first != null && (item.first == null || first < item.first)) item.first = first;
       });
     });
     var me = current.address.toLowerCase(), sums = { usd: 0, taker: 0, edge: 0, fills: 0, self: 0, won: 0, lost: 0, peers: 0 };
@@ -478,7 +481,7 @@
   function buildFrame(holder, current, range, ctx) {
     PB.clear(holder);
     var self = { current: current, holder: holder, merged: null };
-    var kpis = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
+    var kpis = h('div'), flowBox = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
     // 不看表格挂没挂到页面上: 按返回键回来时数据是现成的, 表格是在页面挂上去之前画的(以前这里一跳过, 就只剩"共 N 个"、表格空着)
     function redrawTable() { if (self.merged) drawTable(table, current, self.merged, range, ctx); }
     var later = PB.debounce(redrawTable, 180);
@@ -515,6 +518,7 @@
       { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],
       state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');  // 筛选只影响下面的表格
     holder.appendChild(kpis);
+    holder.appendChild(flowBox);
     holder.appendChild(ranks);
     holder.appendChild(kinds);
     holder.appendChild(h('section', { class: 'card flush' },
@@ -529,6 +533,37 @@
       ['API 用户', '在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序。这个标记来自 predict.fun 网站, 查不到的时候显示为未知; 右上角"设置"里有一步一步自己查的引导。'],
       ['范围', '只包含已经结算的轮次。正在进行的这一轮, 可以在"实时监控"的成交动态里看每一笔的对手。多天的一天一天地拉, 拉完一天先按拉完的这几天算。']
     ]));
+    // 资金流向图: 宽屏上默认展开、手机上默认收起(两种屏幕各记各的); 收着的时候不画
+    var flowCard = null, flowView = null;
+    function flowOpen() {
+      var saved = PB.store.get('versus-flow', {}), which = PB.narrow() ? 'phone' : 'wide';
+      return saved[which] == null ? !PB.narrow() : !!saved[which];
+    }
+    function paintFlow(merged) {
+      if (!flowCard) {
+        var toggle = h('button', { class: 'btn small', type: 'button' }), body = h('div', { class: 'flow-body' });
+        flowCard = ui.card('资金流向图', '它和对手之间钱往哪边走: 左边的付钱给它(它卖给对方), 右边的收了它的钱(它从对方买) · 线越粗成交额越大, 颜色是它赢还是输', body);
+        flowCard.classList.add('flow-card');
+        flowCard.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, toggle));
+        var sync = function () {
+          var open = flowOpen();
+          toggle.textContent = open ? '收起' : '展开';
+          toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+          body.classList.toggle('hidden', !open);
+          if (open && !flowView && self.merged) { flowView = makeFlow(current, self, range, ctx, flowCard); body.appendChild(flowView.root); }
+        };
+        toggle.addEventListener('click', function () {
+          var saved = PB.store.get('versus-flow', {});
+          saved[PB.narrow() ? 'phone' : 'wide'] = !flowOpen();
+          PB.store.set('versus-flow', saved);
+          sync();
+        });
+        flowBox.appendChild(flowCard);
+        flowCard.sync = sync;
+      }
+      if (flowView) flowView.update(flowRows(merged.rows));
+      else flowCard.sync();
+    }
     self.update = function (merged) {
       self.merged = merged;
       var others = merged.rows.filter(function (item) { return !item.self; });
@@ -537,6 +572,7 @@
       var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
       PB.data.wantNames(winners.slice(0, RANK_SHOWN).concat(losers.slice(0, RANK_SHOWN)).map(function (item) { return item.address; }));
       PB.clear(kpis).appendChild(drawKpis(merged, range));
+      paintFlow(merged);
       PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
         rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手'),
         rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手')));
@@ -545,6 +581,113 @@
       redrawTable();
     };
     return self;
+  }
+
+  // ---------- 资金流向图 ----------
+  function flowRows(rows) {
+    return rows.map(function (item) {
+      return { address: item.address, buy: item.buy, sell: item.sell, shares: item.shares, fills: item.fills, taker: item.taker, maker: item.maker,
+        rounds: item.rounds, edge: item.edge, first: item.first, last: item.last || null };
+    });
+  }
+  var FLOW_HEAVY = 300;      // 展开一个对手要拉的轮数超过这么多: 先说一声要多久, 再点一次才拉
+  function makeFlow(current, frame, range, ctx) {
+    var multi = range.multi, end = range.dates[range.dates.length - 1];
+    function one(seconds) { var offset = range.offsetFor(seconds); return multi ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset); }
+    function query() {
+      var parts = [];
+      if (ctx.end && ctx.end !== PB.today()) parts.push('end=' + ctx.end);
+      if (ctx.days !== 1) parts.push('days=' + ctx.days);
+      return parts.length ? '?' + parts.join('&') : '';
+    }
+    var view = PB.flow.create({
+      focus: current.address,
+      rows: flowRows(frame.merged.rows),
+      zone: PB.flow.zone(PB.now()),
+      when: function (first, last) {
+        if (first == null || last == null || first === last) return one(first == null ? last : first);
+        var sameDay = fmt.monthDay(first, range.offsetFor(first)) === fmt.monthDay(last, range.offsetFor(last));
+        return one(first) + ' – ' + (multi && sameDay ? fmt.clock(last, range.offsetFor(last)) : one(last));
+      },
+      kindOf: function (address) { var kind = kindOf(range, address); return kind === UNKNOWN ? null : calc.STYLE_NAMES[kind]; },
+      expand: function (address, progress) { return loadPeers(address, current.dates, progress, function () { return view.root.isConnected; }); },
+      heavy: function (address) {
+        var row = range.row(address), rounds = row ? row[PB.R.rounds] : 0;
+        if (rounds <= FLOW_HEAVY) return null;
+        return '它在所选日期参与了 ' + fmt.int(rounds) + ' 轮, 第一次展开要把这些轮次里它的成交都拉一遍, 大约 ' + Math.max(1, Math.round(rounds * 0.1 / 60)) +
+          ' 分钟(拉过的看板会存下来, 以后很快)。';
+      },
+      peer: function (address) {
+        var item = frame.merged && frame.merged.index.get(address.toLowerCase());
+        if (item) openPeer(item, current, range);
+      },
+      center: function (address) { PB.go('/versus/' + address + query()); },
+      open: function (address) { PB.go('/address/' + address); },
+      names: false,          // 名字变了: 页面自己重画(连这张图)
+      title: '资金流向图(' + range.label() + ')',
+      file: 'predict-flow-' + PB.fileTag() + current.address.slice(0, 10) + '-' + range.dates[0] + (multi ? '_' + end : '')
+    });
+    return view;
+  }
+  // 展开流向图上的一个对手: 所选的这几天一天一天问它的对手方(看板还在拉的过一会儿再问; 同时问 2 天), 合起来。
+  // 有几天没读出来、有几轮暂时拉不了的, 照样用读出来的画, 说一声; 一天也没读出来才算失败。图不在页面上了就不再问
+  function loadPeers(address, dates, progress, wanted) {
+    var replies = {}, failed = [], tries = {};
+    function report() {
+      var done = 0, rounds = 0;
+      dates.forEach(function (date) { var reply = replies[date]; if (reply) { done += reply.done; rounds += reply.rounds; } });
+      progress('正在拉它的成交 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮');
+    }
+    function day(date) {
+      if (!wanted()) return Promise.resolve();
+      return PB.source.versus(date, address, { brief: true }).then(function (reply) {
+        replies[date] = reply;
+        report();
+        tries[date] = (tries[date] || 0) + 1;
+        if (reply.pending > 0 && tries[date] < 400) return pause(400).then(function () { return day(date); });
+        // 等不到拉完(或者 brief 时没带行): 要一次带着行的, 拉完了多少用多少
+        if (!reply.rows) return PB.source.versus(date, address, {}).then(function (full) { replies[date] = full; });
+        return null;
+      });
+    }
+    return PB.mapLimit(dates, 2, function (date) {
+      return day(date).then(null, function (error) { failed.push(date); replies[date] = replies[date] || null; return error; });
+    }).then(function () {
+      if (!wanted()) return null;
+      var index = new Map(), rows = [], lost = 0;
+      dates.forEach(function (date) {
+        var reply = replies[date];
+        if (!reply || !reply.rows) return;
+        lost += reply.failed || 0;
+        var at = fieldIndex(reply.fields);
+        reply.rows.forEach(function (row) {
+          var key = row[at.address].toLowerCase(), item = index.get(key);
+          if (!item) {
+            item = { address: row[at.address], buy: 0, sell: 0, shares: 0, fills: 0, taker: 0, maker: 0, rounds: 0, edge: 0, first: null, last: null };
+            index.set(key, item);
+            rows.push(item);
+          }
+          var taker = row[at.taker_usd], maker = row[at.maker_usd], buy = row[at.buy_usd];
+          item.buy += buy;
+          item.sell += taker + maker - buy;
+          item.taker += taker;
+          item.maker += maker;
+          item.shares += row[at.shares];
+          item.fills += row[at.fills];
+          item.rounds += row[at.rounds];
+          item.edge += row[at.edge];
+          if (row[at.last] && (item.last == null || row[at.last] > item.last)) item.last = row[at.last];
+          var first = at.first == null ? null : row[at.first];
+          if (first != null && (item.first == null || first < item.first)) item.first = first;
+        });
+      });
+      if (failed.length === dates.length) throw new Error(dates.length > 1 ? '这几天都没读出来' : '没读出来');
+      if (failed.length || lost) {
+        PB.toast(label(address) + ': ' + (failed.length ? '有 ' + failed.length + ' 天没读出来' : '') + (failed.length && lost ? ', ' : '') +
+          (lost ? '有 ' + fmt.int(lost) + ' 轮暂时拉不了' : '') + ', 图上不含这些', 'bad', 0, true);
+      }
+      return rows;
+    });
   }
 
   // ---------- 和某一个对手逐轮的往来 ----------

@@ -992,3 +992,119 @@ details.exec > .form-grid { margin: 10px 0 0; }
 .daily-box { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
 .daily-box h3 { font-size: 14px; margin: 0 0 6px; }
 
+
+/* ---------- 资金流向图(对手方): 中间是它, 左边付钱给它的, 右边收它钱的; 下面是时间轴 ---------- */
+.flow { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.flow-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.flow-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; color: var(--text-2); }
+.flow-legend span { white-space: nowrap; }
+.flow-legend i { display: inline-block; margin-right: 5px; }
+.flow-legend i.dot { width: 8px; height: 8px; border-radius: 50%; vertical-align: 0; }
+.flow-legend i.line { width: 16px; height: 3px; border-radius: 2px; vertical-align: 3px; }
+.flow-legend .in { background: var(--series-4); }
+.flow-legend .me { background: var(--accent); }
+.flow-legend .out { background: var(--vol); }
+.flow-legend .gain { background: var(--gain); }
+.flow-legend .loss { background: var(--loss); }
+.flow-legend .flat { background: var(--neutral); }
+.flow-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.flow-tools .input { width: auto; }
+.flow-summary { margin: 0; }
+.flow-stage {
+  position: relative; height: 560px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  background-color: var(--surface-2); background-image: radial-gradient(var(--border-strong) 1px, transparent 1.2px); background-size: 18px 18px;
+  touch-action: none; cursor: grab; user-select: none; -webkit-user-select: none;
+}
+.flow-stage.is-panning { cursor: grabbing; }
+.flow-svg { display: block; width: 100%; height: 100%; }
+.flow-zoom { position: absolute; top: 8px; right: 8px; display: flex; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; box-shadow: var(--shadow); }
+.flow-zoom button { border: 0; background: transparent; padding: 5px 10px; font: inherit; font-size: 13px; color: var(--text); cursor: pointer; min-width: 32px; }
+.flow-zoom button + button { border-left: 1px solid var(--border); }
+.flow-zoom button:hover { background: var(--surface-2); }
+.flow-hint {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); background: rgba(0, 0, 0, 0.74); color: #fff;
+  padding: 8px 14px; border-radius: 8px; font-size: 13px; pointer-events: none; opacity: 0; transition: opacity 0.2s; white-space: nowrap;
+}
+.flow-hint.is-on { opacity: 1; }
+/* 方框 */
+.flow-node { cursor: pointer; }
+.flow-node .box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.2; }
+.flow-node .dot { fill: var(--text-2); }
+.flow-node.in .box { stroke: var(--series-4); }
+.flow-node.in .dot { fill: var(--series-4); }
+.flow-node.out .box { stroke: var(--vol); }
+.flow-node.out .dot { fill: var(--vol); }
+.flow-node.me .box { stroke: var(--accent); stroke-width: 2.2; }
+.flow-node.me .dot { fill: var(--accent); }
+.flow-node.fold .box { stroke-dasharray: 4 3; fill: var(--surface-2); }
+.flow-node .title { font-size: 12.5px; font-weight: 600; fill: var(--text); }
+.flow-node .sub { font-size: 11px; fill: var(--text-2); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.flow-node.fold .sub { font-family: inherit; }
+.flow-node .meta { font-size: 11px; fill: var(--text-2); }
+.flow-node .meta.pnl.gain { fill: var(--gain-text); font-weight: 600; }
+.flow-node .meta.pnl.loss { fill: var(--loss-text); font-weight: 600; }
+.flow-label .amount.gain { fill: var(--gain-text); }
+.flow-label .amount.loss { fill: var(--loss-text); }
+.flow-node:hover .box { stroke-width: 2; }
+.flow-node.is-on .box { stroke: var(--text); stroke-width: 2.6; }
+.flow-node:focus { outline: none; }
+.flow-node:focus-visible .box { stroke: var(--accent); stroke-width: 3; }
+.flow-handle { cursor: pointer; }
+.flow-handle circle { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.2; }
+.flow-handle text { font-size: 13px; font-weight: 700; fill: var(--text); }
+.flow-handle:hover circle { stroke: var(--accent); stroke-width: 2; }
+.flow-handle.busy text { fill: var(--text-2); }
+/* 线 */
+.flow-edge .line { fill: none; stroke-opacity: 0.8; stroke-linecap: round; }
+.flow-edge.gain .line { stroke: var(--gain); }
+.flow-edge.loss .line { stroke: var(--loss); }
+.flow-edge.flat .line { stroke: var(--neutral); }
+.flow-edge.cross .line { stroke-dasharray: 5 4; }
+.flow-edge .hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
+.flow-edge:hover .hit, .flow-edge.is-hover .hit, .flow-edge.is-on .hit { stroke: var(--text); stroke-opacity: 0.13; }
+.flow-edge.is-on .line { stroke-opacity: 1; }
+.flow-arrow.gain path { fill: var(--gain); }
+.flow-arrow.loss path { fill: var(--loss); }
+.flow-arrow.flat path { fill: var(--neutral); }
+.flow-label { cursor: pointer; }
+.flow-label text { font-size: 11.5px; fill: var(--text-2); paint-order: stroke; stroke: var(--surface-2); stroke-width: 4px; stroke-linejoin: round; font-variant-numeric: tabular-nums; }
+.flow-label .amount { font-weight: 650; fill: var(--text); }
+.flow-label .pnl.gain { fill: var(--gain-text); }
+.flow-label .pnl.loss { fill: var(--loss-text); }
+.flow-svg .is-dim { opacity: 0.16; }
+/* 详情条 */
+.flow-detail { min-height: 34px; font-size: 13px; }
+.flow-detail .note { margin: 0; }
+.flow-detail-head { flex-wrap: wrap; gap: 6px 8px; }
+.flow-figures { margin: 6px 0 0; line-height: 1.6; }
+.flow-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.flow-actions .btn.is-busy { opacity: 0.7; cursor: progress; }
+/* 时间轴: 一条线一张卡片, 横着滚 */
+.flow-timeline { border-top: 1px solid var(--border); padding-top: 8px; min-width: 0; }
+.flow-timeline-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13px; margin-bottom: 6px; }
+.flow-timeline-head .muted { font-size: 12px; }
+.flow-events { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
+.flow-event {
+  flex: none; display: grid; gap: 2px; width: 176px; text-align: left; border: 1px solid var(--border); background: var(--surface);
+  border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 12px; color: var(--text); cursor: pointer; scroll-snap-align: start;
+}
+.flow-event:hover { border-color: var(--border-strong); }
+.flow-event .when { color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-event .what { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.flow-event .who { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-event .pnl { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.flow-event .pnl.gain { color: var(--gain-text); }
+.flow-event .pnl.loss { color: var(--loss-text); }
+.flow-event.is-on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+/* 铺满整个窗口 */
+.flow.is-max { position: fixed; inset: 0; z-index: 90; background: var(--page); padding: 12px 16px; overflow: auto; }
+.flow.is-max .flow-stage { flex: 1 1 auto; height: auto !important; min-height: 320px; }   /* 平时的高是按图算好写在元素上的 */
+html.flow-max { overflow: hidden; }
+html.flow-max .addr-card, html.flow-max .popover { z-index: 96; }
+html.flow-max .modal-back { z-index: 97; }
+.flow-card .card-head .btn { flex: none; }
+@media (max-width: 560px) {
+  .flow-stage { height: 440px; }
+  .flow-tools { margin-left: 0; }
+  .flow-event { width: 156px; }
+}

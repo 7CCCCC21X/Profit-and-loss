@@ -15,6 +15,7 @@ mod online;
 mod page;
 mod page_activity;
 mod page_fetch;
+mod page_flow;
 mod page_hours;
 mod page_live;
 mod page_all;

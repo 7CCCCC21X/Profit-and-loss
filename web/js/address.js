@@ -1237,7 +1237,7 @@
   // 逐轮明细里点"对手方": 这一轮它和每个对手成交了多少、是赢是输(按结算价算, 不含手续费和返佣), 赢得多的在前。
   // 第一次查要把这一轮它自己的成交拉下来(一般几秒钟), 拉好的存在看板里, 以后直接读; 弹窗关了就不再往下问
   var ROUND_PEER_TRIES = 40;
-  var roundPart = 'peers';       // 一轮的对手方弹窗里看的是"按对手"还是"按价位"(记着, 下一轮打开还是它)
+  var roundPart = 'peers';       // 一轮的对手方弹窗里看的是"按对手""按价位"还是"流向图"(记着, 下一轮打开还是它)
   function openRoundPeers(address, item, range) {
     var interval = PB.meta.interval || 300, offset = item.offset;
     var when = (range.multi ? item.date + ' ' : '') + fmt.clock(item.start, offset) + '–' + fmt.clock(item.start + interval, offset);
@@ -1310,16 +1310,25 @@
       }
       // 默认按份额从多到少; 点表头换一列排, 再点一次倒过来
       var sort = { key: 'shares', dir: 'desc' }, tableBox = h('div');
+      // 流向图: 第一次切过去才画
+      var flowBox = h('div', { class: 'round-flow' }), flowView = null;
       function showPart() {
         tableBox.classList.toggle('hidden', roundPart !== 'peers');
         levelBox.classList.toggle('hidden', roundPart !== 'levels');
+        flowBox.classList.toggle('hidden', roundPart !== 'flow');
+        if (roundPart === 'flow' && !flowView) {
+          flowView = roundFlow(address, item, range, reply);
+          flowBox.appendChild(flowView.root);
+        }
       }
-      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' }], roundPart, function (value) {
+      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' },
+        { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走、什么时候成交的; 点对手旁边的 + 再展开它这一轮的对手方' }], roundPart, function (value) {
         roundPart = value;
         showPart();
-      }, '按对手还是按价位看')));
+      }, '按对手、按价位还是看流向图')));
       holder.appendChild(tableBox);
       holder.appendChild(levelBox);
+      holder.appendChild(flowBox);
       showPart();
       function clock(seconds) { return fmt.clockSeconds(item.start + seconds, offset); }
       function drawTable() {
@@ -1353,6 +1362,46 @@
       drawTable();
     }
     ask();
+  }
+
+  // 这一轮的资金流向图: 它在中间, 付钱给它的在左、收它钱的在右; 点对手旁边的 + 拉那个对手这一轮的对手方(往外多一层)
+  function roundFlow(address, item, range, reply) {
+    var offset = item.offset;
+    function clock(seconds) { return fmt.clockSeconds(seconds, range.offsetFor(seconds)); }
+    return PB.flow.create({
+      focus: address,
+      rows: calc.flowRoundRows(reply),
+      zone: PB.flow.zone(item.start),
+      when: function (first, last) {
+        if (first == null || last == null || first === last) return clock(first == null ? last : first);
+        return clock(first) + '–' + clock(last);
+      },
+      kindOf: function (other) { var row = range.row(other); return row ? calc.STYLE_NAMES[range.styleOf(row).verdict.kind] : null; },
+      expand: function (other, progress) { return roundPeersOf(item.start, other, progress); },
+      title: '资金流向图(' + item.date + ' ' + fmt.clock(item.start, offset) + ' 那一轮)',
+      file: 'predict-flow-' + PB.fileTag() + address.slice(0, 10) + '-' + item.date + '-' + fmt.clock(item.start, offset).replace(':', '')
+    });
+  }
+  // 某个地址这一轮的对手方, 换成流向图的行: 看板第一次查要拉几秒(过一会儿再问); 拉不了的算失败
+  function roundPeersOf(start, address, progress) {
+    var tries = 0;
+    return new Promise(function (resolve, reject) {
+      function ask() {
+        PB.source.versusRound(start, address).then(function (reply) {
+          if (reply.pending > 0 && tries++ < ROUND_PEER_TRIES) {
+            progress('正在拉它这一轮的成交…');
+            setTimeout(ask, 700);
+            return;
+          }
+          if (!(reply.rows && reply.rows.length) && reply.rounds && (reply.error || reply.online === false || reply.pending > 0)) {
+            reject(new Error(reply.error || (reply.online === false ? '看板没有联网, 以前也没查过它这一轮' : '还没拉下来, 过一会儿再试')));
+            return;
+          }
+          resolve(calc.flowRoundRows(reply));
+        }, reject);
+      }
+      ask();
+    });
   }
 
   // 只看某个钟点(上面"每小时盈亏"里点的): 那个钟点开始的轮次; hourDate 不是 null 时只看那一天的, hourDay 不是 null 时只看那个星期几的

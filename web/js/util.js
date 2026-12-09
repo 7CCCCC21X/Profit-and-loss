@@ -309,8 +309,14 @@
   };
 
   PB.download = function (filename, text, type) {
+    var blob;
+    try { blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' }); } catch (error) { blob = null; }
+    return PB.saveBlob(filename, blob);
+  };
+  // 把一块二进制数据(图片这类)存成文件
+  PB.saveBlob = function (filename, blob) {
     try {
-      var blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
+      if (!blob) throw new Error('没有内容');
       var url = URL.createObjectURL(blob);
       var link = PB.h('a', { href: url, download: filename, class: 'sr-only' });
       document.body.appendChild(link);

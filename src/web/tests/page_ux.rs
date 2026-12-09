@@ -156,7 +156,7 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
         ],
     );
     expect("js/versus.js", &["      h('div', { class: 'lookup' }, input, picker.list, button,", "      rows: slice, offset: from, stickyHead: true,"]);
-    expect("js/live.js", &["      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs),", "      var got = picker.resolve();"]);
+    expect("js/live.js", &["      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs, modes),", "      var got = picker.resolve();"]);
     expect(
         "js/app.js",
         &["      var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;", "        var outside = range ? '昵称 · 不在这一页的日期里' : '昵称';"],
@@ -389,7 +389,7 @@ fn page_glue_for_price_levels_is_in_place() {
         "        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {",
         "      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));",
         "      var levels = calc.mergeLevels([calc.levelRows(reply)], false), levelBox = h('div', { class: 'round-levels' });",
-        "      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' }], roundPart, function (value) {",
+        "      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' },",
     ] {
         assert!(address.contains(line), "address.js 里没有这一句: {line}");
     }

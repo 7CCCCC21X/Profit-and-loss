@@ -241,13 +241,15 @@
   // 它这一轮(或上一轮)和谁成交了、和每个对手各做了多少、Up 赢 / Down 赢的话对每个对手是赚是赔; 结算了就是实际的输赢。
   // 用看板已经拉下来的实时成交算(不另外去问 predict.fun), 弹窗开着时每几秒更新一次
   var PEERS_EVERY = 3000, PEERS_SHOWN = 200;
+  var peersMode = 'table';      // 对手方弹窗看表格还是流向图(记着, 下次打开还是它)
   function openPeers(address, which) {
     // sort: 表格按哪一列排(默认份额从多到少), 每 3 秒更新时照旧
     var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false, sort: { key: 'shares', dir: 'desc' } };
     // 也认备注名和昵称(下拉里有候选)
     var picker = ui.addressInput({ value: view.address, placeholder: '地址, 或者备注名、昵称', 'aria-label': '看哪个地址的对手方(也认备注名、昵称)' }), input = picker.input;
     var find = h('button', { class: 'btn', type: 'button' }, '查');
-    var tabs = h('div'), head = h('div', { class: 'addr-row live-peers-head' }), holder = h('div', { class: 'round-peers', role: 'status' });
+    var tabs = h('div'), modes = h('div'), head = h('div', { class: 'addr-row live-peers-head' }), holder = h('div', { class: 'round-peers', role: 'status' });
+    var flowView = null, lastReply = null;     // 流向图: 同一个地址、同一轮一直用这一张(每几秒更新数字, 缩放、选中的都留着)
     var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把全部对手的地址复制下来(和表格现在的顺序一样), 一行一个' }, '复制对手地址');
     var open = h('button', { class: 'btn', type: 'button', disabled: !PB.isAddress(view.address), title: '打开这个地址的页面' }, '打开地址页');
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
@@ -279,8 +281,12 @@
       }, '看哪一轮'));
     }
     drawTabs();
+    modes.appendChild(ui.seg([{ value: 'table', label: '表格' }, { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走; 点对手旁边的 + 再看那个对手这一轮的对手方' }], peersMode, function (value) {
+      peersMode = value;
+      if (lastReply) paint(lastReply);
+    }, '看表格还是流向图'));
     ui.modal('对手方(实时)', h('div', null,
-      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs),
+      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs, modes),
       head, holder), [copy, open, close], 'table');
     // fresh: 换了地址或者换了哪一轮, 马上重问(之前问着的回答不要了)
     function ask(fresh) {
@@ -313,6 +319,7 @@
       });
     }
     function paint(reply) {
+      lastReply = reply;
       PB.clear(head);
       PB.clear(holder);
       peers = [];
@@ -368,6 +375,35 @@
       }
       summary.push('(按结算价算, 不含手续费和返佣; 对手那边正好相反)');
       holder.appendChild(h('p', { class: 'note' }, summary));
+      if (peersMode === 'flow') {
+        peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
+        var flowKey = String(reply.address).toLowerCase() + '|' + round.start, flowRows = PB.calc.flowLiveRows(reply);
+        if (!flowView || flowView.key !== flowKey) {
+          var whichRound = view.round;
+          flowView = PB.flow.create({
+            focus: reply.address,
+            rows: flowRows,
+            live: win == null,
+            zone: PB.flow.zone(round.start),
+            when: function (first, last) {
+              if (first == null || last == null || first === last) return fmt.clockSeconds(first == null ? last : first, offset);
+              return fmt.clockSeconds(first, offset) + '–' + fmt.clockSeconds(last, offset);
+            },
+            // 别的地址这一轮的对手方: 也是看板已经拉下来的实时成交算的(不另外去问 predict.fun)
+            expand: function (other) { return PB.source.livePeers(other, whichRound).then(function (theirs) { return PB.calc.flowLiveRows(theirs); }); },
+            open: function (other) { ui.closeModal(); PB.go('/address/' + other); },
+            title: '资金流向图(' + fmt.clock(round.start, offset) + ' 那一轮, 实时)',
+            file: 'predict-flow-' + PB.fileTag() + String(reply.address).slice(0, 10) + '-' + fmt.clock(round.start, offset).replace(':', '')
+          });
+          flowView.key = flowKey;
+        } else {
+          flowView.update(flowRows);
+        }
+        holder.appendChild(flowView.root);
+        holder.appendChild(h('p', { class: 'note' }, win == null ? '用看板已经拉下来的实时成交算, 每 ' + PEERS_EVERY / 1000 + ' 秒更新一次; 还没结算的线是灰的, 鼠标停上去看若涨 / 若跌的输赢。' : '这一轮已经结算。'));
+        copy.disabled = !peers.length;
+        return;
+      }
       var columns = [
         { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
           return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), groupChip(row.group), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
