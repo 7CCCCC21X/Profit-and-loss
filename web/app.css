@@ -1060,6 +1060,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
 .flow-edge.loss .line { stroke: var(--loss); }
 .flow-edge.flat .line { stroke: var(--neutral); }
 .flow-edge.cross .line { stroke-dasharray: 5 4; }
+.flow-edge.fold .line { stroke-opacity: 0.42; }      /* "其余 N 个"合起来的: 淡一些(粗细封顶了, 金额看字) */
 .flow-edge .hit { fill: none; stroke: transparent; stroke-width: 14; cursor: pointer; }
 .flow-edge:hover .hit, .flow-edge.is-hover .hit, .flow-edge.is-on .hit { stroke: var(--text); stroke-opacity: 0.13; }
 .flow-edge.is-on .line { stroke-opacity: 1; }
@@ -1096,6 +1097,42 @@ details.exec > .form-grid { margin: 10px 0 0; }
 .flow-event .pnl.gain { color: var(--gain-text); }
 .flow-event .pnl.loss { color: var(--loss-text); }
 .flow-event.is-on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+/* 值得注意的往来 */
+.notable { display: grid; gap: 14px; }
+.notable-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.notable-group h3 { font-size: 13.5px; margin: 0 0 2px; }
+.notable-group h3 .num { font-size: 13px; }
+.notable-group > .note { margin: 0 0 6px; }
+.notable-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 5px 0; border-top: 1px solid var(--border); }
+.notable-row .notable-text { flex: 1 1 260px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+/* 对手 × 钟点: 行头是对手的名字(比日期长) */
+.peer-hours .hourmap { margin-top: 8px; }
+.peer-hours .hourmap .hm-row { grid-template-columns: 128px repeat(24, minmax(0, 1fr)) 64px; }
+.peer-hours .hourmap .hm-date { text-overflow: ellipsis; color: var(--text); }
+@media (max-width: 560px) {
+  .peer-hours .hourmap .hm-row { grid-template-columns: 70px repeat(24, minmax(0, 1fr)); }
+}
+/* 一轮的成交时间线 */
+.timeline { display: grid; gap: 3px; font-size: 12px; }
+.timeline .note { margin: 0 0 6px; }
+.tl-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 150px; align-items: center; gap: 10px; min-height: 18px; border-radius: 4px; }
+.tl-row:not(.tl-axis):hover, .tl-row:focus-visible { background: var(--surface-2); }
+.tl-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-track { position: relative; height: 18px; }
+.tl-axis .tl-track { height: 16px; color: var(--text-2); font-size: 11px; }
+.tl-tick { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.tl-tick.open, .tl-tick.close { color: var(--text); font-weight: 600; }
+.tl-guide { position: absolute; top: -2px; bottom: -2px; width: 1px; background: var(--axis); }
+.tl-guide.close { background: var(--border-strong); }
+.tl-bar { position: absolute; top: 50%; transform: translateY(-50%); border-radius: 3px; min-width: 4px; background: var(--neutral); }
+.tl-bar.gain { background: var(--gain); }
+.tl-bar.loss { background: var(--loss); }
+.tl-figure { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.legend .bg-flat { background: var(--neutral); }
+@media (max-width: 560px) {
+  .tl-row { grid-template-columns: 74px minmax(0, 1fr) 70px; gap: 6px; }
+  .tl-figure b { display: none; }
+}
 /* 铺满整个窗口 */
 .flow.is-max { position: fixed; inset: 0; z-index: 90; background: var(--page); padding: 12px 16px; overflow: auto; }
 .flow.is-max .flow-stage { flex: 1 1 auto; height: auto !important; min-height: 320px; }   /* 平时的高是按图算好写在元素上的 */

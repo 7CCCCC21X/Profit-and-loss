@@ -1237,7 +1237,7 @@
   // 逐轮明细里点"对手方": 这一轮它和每个对手成交了多少、是赢是输(按结算价算, 不含手续费和返佣), 赢得多的在前。
   // 第一次查要把这一轮它自己的成交拉下来(一般几秒钟), 拉好的存在看板里, 以后直接读; 弹窗关了就不再往下问
   var ROUND_PEER_TRIES = 40;
-  var roundPart = 'peers';       // 一轮的对手方弹窗里看的是"按对手""按价位"还是"流向图"(记着, 下一轮打开还是它)
+  var roundPart = 'peers';       // 一轮的对手方弹窗里看的是"按对手""按价位""流向图"还是"时间线"(记着, 下一轮打开还是它)
   function openRoundPeers(address, item, range) {
     var interval = PB.meta.interval || 300, offset = item.offset;
     var when = (range.multi ? item.date + ' ' : '') + fmt.clock(item.start, offset) + '–' + fmt.clock(item.start + interval, offset);
@@ -1310,25 +1310,33 @@
       }
       // 默认按份额从多到少; 点表头换一列排, 再点一次倒过来
       var sort = { key: 'shares', dir: 'desc' }, tableBox = h('div');
-      // 流向图: 第一次切过去才画
-      var flowBox = h('div', { class: 'round-flow' }), flowView = null;
+      // 流向图、时间线: 第一次切过去才画
+      var flowBox = h('div', { class: 'round-flow' }), flowView = null, lineBox = h('div', { class: 'round-timeline' }), lineView = null;
       function showPart() {
         tableBox.classList.toggle('hidden', roundPart !== 'peers');
         levelBox.classList.toggle('hidden', roundPart !== 'levels');
         flowBox.classList.toggle('hidden', roundPart !== 'flow');
+        lineBox.classList.toggle('hidden', roundPart !== 'timeline');
         if (roundPart === 'flow' && !flowView) {
           flowView = roundFlow(address, item, range, reply);
           flowBox.appendChild(flowView.root);
         }
+        if (roundPart === 'timeline' && !lineView) {
+          lineView = PB.flow.timeline({ rows: calc.flowRoundRows(reply), focus: address, start: item.start, interval: PB.meta.interval || 300,
+            clock: function (seconds) { return fmt.clockSeconds(seconds, range.offsetFor(seconds)); } });
+          lineBox.appendChild(lineView.root);
+        }
       }
       holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' },
-        { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走、什么时候成交的; 点对手旁边的 + 再展开它这一轮的对手方' }], roundPart, function (value) {
+        { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走、什么时候成交的; 点对手旁边的 + 再展开它这一轮的对手方' },
+        { value: 'timeline', label: '时间线', title: '每个对手一行, 从开盘前到收盘, 看谁先谁后和它成交' }], roundPart, function (value) {
         roundPart = value;
         showPart();
-      }, '按对手、按价位还是看流向图')));
+      }, '按对手、按价位、流向图还是时间线')));
       holder.appendChild(tableBox);
       holder.appendChild(levelBox);
       holder.appendChild(flowBox);
+      holder.appendChild(lineBox);
       showPart();
       function clock(seconds) { return fmt.clockSeconds(item.start + seconds, offset); }
       function drawTable() {

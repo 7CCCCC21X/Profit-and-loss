@@ -17,7 +17,9 @@
   var NARROW = { width: 118, height: 42, focusWidth: 132, focusHeight: 54, gap: 12, blockGap: 22, column: 220 };
   var PAD = 36;                          // "全图"时四周留的空
   var TOP = 34;                          // 上面再多留一点: 右上角有缩放按钮
-  var STAGE = { wide: 560, narrow: 440, least: 300 };   // 画布的高: 最高多少(对手少的时候矮一些, 不空着一大片)
+  // 画布的高: 对手少的时候矮一些(不空着一大片); 最高: 宽屏按窗口的高(480 ~ 760), 手机 440
+  var STAGE = { narrow: 440, least: 300, low: 480, high: 760 };
+  function stageMost(narrow) { return narrow ? STAGE.narrow : clamp((window.innerHeight || 900) - 220, STAGE.low, STAGE.high); }
   var EXPORT_KEEP = ['fill', 'fill-opacity', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-dasharray', 'stroke-linecap', 'stroke-linejoin',
     'opacity', 'font-family', 'font-size', 'font-weight', 'paint-order', 'visibility'];
 
@@ -54,6 +56,80 @@
     return /^utc/i.test(name) ? text : name + '(' + text + ')';
   };
 
+  // ---------- 一轮的成交时间线: 每个对手一行, 横轴是这一轮从开盘前到收盘, 一根条从和它的第一笔到最后一笔 ----------
+  // 第一笔早的在上面; 条的颜色是它对这个对手赢(绿)还是输(红)(没结算的灰), 粗细是成交额; 右边写金额和输赢。鼠标停上去看详情。
+  // options: { rows(同流向图的行, first / last 是 Unix 秒), focus 它自己的地址(自成交那一行不画), start 这一轮开始的 Unix 秒, interval 一轮几秒,
+  //   clock(seconds) 一个时刻写成几点几分几秒, live 还没结算(写若涨 / 若跌), limit 最多列几个(默认 40, 多的按成交额挑) }
+  // 返回 { root, update(rows) }
+  var TIMELINE_LIMIT = 40;
+  function sinceOpen(seconds) { return seconds < 0 ? '开盘前 ' + fmt.beforeOpen(-seconds) : Math.floor(seconds / 60) + ':' + PB.pad(Math.floor(seconds % 60)); }
+  flow.timeline = function (options) {
+    var root = h('div', { class: 'timeline' }), interval = options.interval || 300;
+    function draw(rows) {
+      PB.clear(root);
+      var me = String(options.focus || '').toLowerCase();
+      var all = rows.filter(function (row) { return (row.buy || 0) + (row.sell || 0) > 0 && row.first != null && String(row.address).toLowerCase() !== me; });
+      var self = rows.some(function (row) { return me && String(row.address).toLowerCase() === me; });
+      if (!all.length) { root.appendChild(h('p', { class: 'note' }, '没有成交。')); return; }
+      var limit = options.limit || TIMELINE_LIMIT, picked = all;
+      if (all.length > limit) picked = all.slice().sort(function (a, b) { return (b.buy + b.sell) - (a.buy + a.sell); }).slice(0, limit);
+      picked = picked.slice().sort(function (a, b) { return a.first - b.first || (b.buy + b.sell) - (a.buy + a.sell); });
+      var start = options.start, early = Math.min.apply(null, picked.map(function (row) { return row.first - start; }));
+      var late = Math.max.apply(null, picked.map(function (row) { return (row.last == null ? row.first : row.last) - start; }));
+      var low = Math.min(0, early), high = Math.max(interval, late), span = Math.max(1, high - low);
+      low -= span * 0.02;
+      high += span * 0.02;
+      span = high - low;
+      function at(seconds) { return ((seconds - low) / span * 100).toFixed(2) + '%'; }
+      var top = Math.max.apply(null, picked.map(function (row) { return row.buy + row.sell; }).concat([1]));
+      var preOpen = all.filter(function (row) { return row.first < start; }).length, lastMinute = all.filter(function (row) { return row.last != null && row.last >= start + interval - 60; }).length;
+      root.appendChild(h('p', { class: 'note' }, fmt.int(all.length) + ' 个对手(按和它第一笔成交的先后排' + (all.length > picked.length ? ', 列了成交额最大的 ' + picked.length + ' 个' : '') + ') · ' +
+        '开盘前就成交的 ' + fmt.int(preOpen) + ' 个 · 收盘前最后一分钟还在成交的 ' + fmt.int(lastMinute) + ' 个' + (self ? ' · 自成交没画' : '')));
+      // 刻度: 开盘、收盘, 中间每分钟(太长就隔几分钟); 开盘前那一段也标出来
+      var step = span > 1200 ? 300 : span > 600 ? 120 : 60, ticks = [];
+      for (var t = Math.ceil(low / step) * step; t <= high; t += step) ticks.push(t);
+      if (ticks.indexOf(interval) < 0) ticks.push(interval);
+      var axis = h('div', { class: 'tl-row tl-axis', 'aria-hidden': 'true' }, h('span', { class: 'tl-name' }),
+        h('span', { class: 'tl-track' }, ticks.map(function (tick) {
+          var mark = h('span', { class: 'tl-tick' + (tick === 0 ? ' open' : tick === interval ? ' close' : '') }, tick === 0 ? '开盘' : tick === interval ? '收盘' : sinceOpen(tick));
+          mark.style.left = at(tick);
+          return mark;
+        })), h('span', { class: 'tl-figure' }));
+      root.appendChild(axis);
+      picked.forEach(function (row) {
+        var first = row.first - start, last = (row.last == null ? row.first : row.last) - start, amount = row.buy + row.sell;
+        var kind = row.edge == null ? 'flat' : tone(row.edge);
+        var bar = h('i', { class: 'tl-bar ' + kind });
+        bar.style.left = at(first);
+        bar.style.width = 'calc(' + ((last - first) / span * 100).toFixed(2) + '% + 4px)';
+        bar.style.height = (3 + 9 * Math.sqrt(amount / top)).toFixed(1) + 'px';
+        var open = h('i', { class: 'tl-guide' }), close = h('i', { class: 'tl-guide close' });
+        open.style.left = at(0);
+        close.style.left = at(interval);
+        var pnl = row.edge != null ? fmt.compact(row.edge, true) : row.ifUp != null ? '若涨 ' + fmt.compact(row.ifUp, true) + ' / 若跌 ' + fmt.compact(row.ifDown, true) : '';
+        var line = h('div', { class: 'tl-row', tabindex: '0' },
+          h('span', { class: 'tl-name', title: row.address }, label(row.address)),
+          h('span', { class: 'tl-track' }, open, close, bar),
+          h('span', { class: 'tl-figure' }, money(amount), ' ', h('b', { class: row.edge == null ? 'muted' : tone(row.edge) === 'flat' ? 'muted' : tone(row.edge) }, pnl)));
+        PB.hint(line, function () {
+          var list = [{ label: '成交时间', value: fmt.openSpan(first, last, sinceOpen) + (options.clock ? '(' + options.clock(row.first) + (last !== first ? '–' + options.clock(row.first - first + last) : '') + ')' : '') }];
+          if (row.buy) list.push({ label: '它买入', value: money(row.buy) });
+          if (row.sell) list.push({ label: '它卖出', value: money(row.sell) });
+          list.push({ label: '笔数', value: fmt.int(row.fills) + ' 笔 · 它吃单 ' + fmt.pct(amount ? row.taker / amount : null, 0) });
+          if (row.edge != null) list.push({ label: '它的输赢', value: fmt.signed(row.edge), tone: tone(row.edge) === 'flat' ? '' : tone(row.edge) });
+          else if (row.ifUp != null) { list.push({ label: '若 Up 赢', value: fmt.signed(row.ifUp) }); list.push({ label: '若 Down 赢', value: fmt.signed(row.ifDown) }); }
+          return { head: label(row.address), rows: list };
+        });
+        root.appendChild(line);
+      });
+      root.appendChild(ui.legend([{ cls: 'bg-gain', label: options.live ? '它赢(已结算)' : '它赢' }, { cls: 'bg-loss', label: options.live ? '它输(已结算)' : '它输' },
+        { cls: 'bg-flat', label: options.live ? '还没结算 / 没输赢' : '没输赢' }]));
+      root.appendChild(h('p', { class: 'note' }, '一根条从它和这个对手的第一笔成交画到最后一笔, 越粗成交额越大; 竖线是开盘和收盘, 开盘线左边的是开盘以前就成交了的(早早挂着的单被吃了)。'));
+    }
+    draw(options.rows || []);
+    return { root: root, update: function (rows) { draw(rows || []); } };
+  };
+
   // options: {
   //   focus 中间的地址, rows 它的对手(一行的样子见 data.js 的 calc.flowGraph),
   //   when(first, last) 成交时间写成字(标签和时间轴用), zone 时区的说明(比如 "UTC+8"),
@@ -63,7 +139,8 @@
   //   peer(address) 看它俩逐轮的往来(只对和中间那个地址直接相连的), center(address) 换成以它为中心, open(address) 打开地址页,
   //   title 图的名字(导出用), file 导出的文件名(不带扩展名), note 图例下面再写一句,
   //   names: false 名字变了不用它自己重画(页面自己会重画的, 比如对手方页) }
-  // 返回 { root, update(rows) 中间那个地址的对手换了(展开过的留着), refresh() 名字这些变了重画 }
+  // 返回 { root, update(rows, note) 中间那个地址的对手换了(展开过的留着; note: 换掉上面那句的补充说明, 比如只画了筛出来的),
+  //   refresh() 名字这些变了重画 }
   flow.create = function (options) {
     var id = 'flow' + (++serial), focus = options.focus, focusKey = String(focus).toLowerCase();
     var narrow = PB.narrow(), size = narrow ? NARROW : WIDE;
@@ -73,6 +150,7 @@
       // moved: 自己拖过、缩放过(之后图变了也不动它); 没动过时按 fit 放: 'first' 先看全貌(太大就按宽度), 'all' 全图, 'width' 适合宽度
       view: { k: 1, x: 0, y: 0 }, moved: false, fit: 'first', max: false,
       loading: {},                // 正在展开的: 小写地址 -> 进度
+      failed: {},                 // 上次没展开成的: 小写地址 -> 原因(详情里一直写着, 再点一次重试)
       confirm: null               // 展开它要拉很久: 等着再点一次的地址
     };
     var graph = null, at = null, bounds = null, nodeMap = new Map(), edgeMap = new Map();
@@ -80,7 +158,8 @@
     // ---------- 架子 ----------
     var legend = h('div', { class: 'flow-legend' });
     var summary = h('div', { class: 'flow-summary note' });
-    var rankSeg = ui.seg([{ value: 'usd', label: '按成交额', title: '每边先画成交额大的对手' }, { value: 'edge', label: '按输赢', title: '每边先画输赢金额大的对手(赢得多、输得多的)' }],
+    var rankSeg = ui.seg([{ value: 'usd', label: '按成交额', title: '每边先画成交额大的对手, 大的在上面' }, { value: 'edge', label: '按输赢', title: '每边先画输赢金额大的对手(赢得多、输得多的)' },
+      { value: 'time', label: '按时间', title: '还是画成交额大的那几个, 从上往下按第一笔成交的先后排: 看谁先、谁后和它成交' }],
       state.rank, function (value) { state.rank = value; render(); }, '每边先画哪几个对手');
     var limitSelect = ui.select(LIMITS.map(function (count) { return { value: count, label: '每边 ' + count + ' 个' }; }).concat(
       LIMITS.indexOf(state.limit) < 0 ? [{ value: state.limit, label: '每边 ' + state.limit + ' 个' }] : []).sort(function (a, b) { return a.value - b.value; }),
@@ -197,10 +276,12 @@
     function drawEdges() {
       PB.clear(edgeLayer);
       PB.clear(labelLayer);
-      var top = Math.max.apply(null, graph.edges.map(function (line) { return line.amount; }).concat([1]));
+      // 线的粗细按单个对手里最大的那个算: "其余 N 个"合起来的金额常常比单个大得多, 拿它当标尺别的线都成了细线; 它自己封顶(淡一些)
+      var single = graph.edges.filter(function (line) { return !line.fold; });
+      var top = Math.max.apply(null, (single.length ? single : graph.edges).map(function (line) { return line.amount; }).concat([1]));
       graph.edges.forEach(function (line) {
         var p = pathOf(line), d = 'M' + p[0] + ',' + p[1] + ' C' + p[2] + ',' + p[3] + ' ' + p[4] + ',' + p[5] + ' ' + p[6] + ',' + p[7];
-        var width = line.cross ? 1.4 : 1.5 + 5 * Math.sqrt(line.amount / top), kind = lineTone(line);
+        var width = line.cross ? 1.4 : 1.5 + 5 * Math.sqrt(Math.min(1, line.amount / top)), kind = lineTone(line);
         line.points = p;
         var group = s('g', { class: 'flow-edge ' + kind + (line.cross ? ' cross' : '') + (line.fold ? ' fold' : ''), 'data-key': line.key, 'data-from': line.from, 'data-to': line.to },
           s('path', { class: 'hit', d: d }),
@@ -308,7 +389,8 @@
       if (known) summary.appendChild(ui.pnl(edge));
       if (known) summary.appendChild(document.createTextNode('(按结算价, 不含手续费和返佣)'));
       if (graph.self) summary.appendChild(document.createTextNode(' · 自成交没画'));
-      if (options.note) summary.appendChild(document.createTextNode(' · ' + options.note));
+      var note = state.note != null ? state.note : options.note;
+      if (note) summary.appendChild(document.createTextNode(' · ' + note));
     }
 
     // ---------- 事件时间轴 ----------
@@ -456,6 +538,7 @@
       }
       var loading = state.loading[node.key];
       if (loading) detail.appendChild(h('p', { class: 'note' }, loading));
+      if (state.failed[node.key] && !loading) detail.appendChild(h('p', { class: 'note loss', role: 'alert' }, '没能拉到它的对手方: ' + state.failed[node.key] + '。点"展开它的对手方"再试一次。'));
       if (state.confirm === node.key) detail.appendChild(h('p', { class: 'note loss' }, options.heavy(node.address) + ' 再点一次"展开它的对手方"开始拉。'));
       var buttons = h('div', { class: 'flow-actions' });
       if (options.expand) {
@@ -505,6 +588,7 @@
       if (warning && state.confirm !== node.key) { state.confirm = node.key; state.selected = { type: 'node', key: node.key }; paintSelection(); drawDetail(); return; }
       state.confirm = null;
       var key = node.key, address = node.address;
+      delete state.failed[key];
       state.loading[key] = '正在拉它的对手方…';
       render();
       options.expand(address, function (text) {
@@ -525,8 +609,9 @@
         if (state.moved) revealAll(added.map(function (item) { return item.key; }).concat([key]));
       }, function (error) {
         delete state.loading[key];
+        state.failed[key] = (error && error.message) || String(error);
         render();
-        PB.toast('没能拉到它的对手方: ' + ((error && error.message) || error), 'bad', 0, true);
+        PB.toast('没能拉到它的对手方: ' + state.failed[key], 'bad', 6000, true);
       });
     }
     // 收起: 去掉它那一层, 以及因此不在图上了的地址展开的层(再展开它时重新拉, 一般很快: 看板存着)
@@ -614,10 +699,11 @@
       if (!width || !height || !bounds) return;
       var k = clamp(Math.min(1, (width - PAD) / (bounds.right - bounds.left)), MIN_ZOOM, MAX_ZOOM);
       if (narrow) k = Math.max(k, 0.45);       // 手机上缩得太小就什么都看不清了: 先看中间一块, 左右拖
+      // 太高放不下的: 从最上面看起(每一列成交额大的在上面), 往下拖看别的
       var tall = (bounds.bottom - bounds.top) * k > height - PAD - TOP;
-      var center = tall ? 0 : (bounds.top + bounds.bottom) / 2;
       var middle = (bounds.right - bounds.left) * k <= width ? (bounds.left + bounds.right) / 2 : 0;
-      state.view = { k: k, x: width / 2 - middle * k, y: (height + TOP) / 2 - center * k };
+      var y = tall ? PAD / 2 + TOP - bounds.top * k : (height + TOP) / 2 - (bounds.top + bounds.bottom) / 2 * k;
+      state.view = { k: k, x: width / 2 - middle * k, y: y };
       state.moved = !auto;
       applyView();
     }
@@ -876,11 +962,11 @@
       drawDetail();
       if (!state.moved) applyFit(); else applyView();
     }
-    // 画布的高跟着图走: 按宽度放得下时有多高就多高(对手少的矮一些, 不空着一大片), 最高 560(手机 440), 再高的拖着看、或者放到整个窗口
+    // 画布的高跟着图走: 按宽度放得下时有多高就多高(对手少的矮一些, 不空着一大片), 最高看窗口有多高(手机 440), 再高的拖着看、或者放到整个窗口
     function sizeStage() {
       if (!bounds || state.max) return;
       var width = stage.clientWidth, k = width ? clamp(Math.min(1, (width - PAD * 2) / (bounds.right - bounds.left)), MIN_ZOOM, 1) : 1;
-      var want = Math.round(clamp((bounds.bottom - bounds.top) * k + PAD * 2 + TOP, STAGE.least, narrow ? STAGE.narrow : STAGE.wide));
+      var want = Math.round(clamp((bounds.bottom - bounds.top) * k + PAD * 2 + TOP, STAGE.least, stageMost(narrow)));
       if (stage.style.height !== want + 'px') stage.style.height = want + 'px';
     }
     // 第一次挂到页面上、或者大小变了(铺满窗口、换了横竖屏): 重新定高, 没动过的重新放好
@@ -898,8 +984,9 @@
     render();
     var api = {
       root: root,
-      update: function (rows) {
+      update: function (rows, note) {
         state.layers[0] = { owner: focus, rows: rows || [] };
+        if (note !== undefined) state.note = note;
         render();
       },
       refresh: function () { if (root.isConnected) render(); }

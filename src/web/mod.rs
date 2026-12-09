@@ -181,12 +181,11 @@ pub fn record_fields() -> Vec<&'static str> {
 pub const PAIR_SUMS: usize = crate::rounds::p::EDGE + 1;
 
 /// 一个对手在一天里的合计: 地址、遇到的轮数、可相加的几项、最近一笔成交的时间(Unix 秒);
-/// first(最早一笔成交的时间, 资金流向图的时间轴用)是后来加的, 放在最后
+/// 后来加的放在最后: first(最早一笔成交的时间, 资金流向图的时间轴用), won / lost(它对这个对手赢了几轮、输了几轮)
 pub fn versus_fields() -> Vec<&'static str> {
     let mut fields = vec!["address", "rounds"];
     fields.extend(&PAIR_FIELDS[..PAIR_SUMS]);
-    fields.push("last");
-    fields.push("first");
+    fields.extend(["last", "first", "won", "lost"]);
     fields
 }
 

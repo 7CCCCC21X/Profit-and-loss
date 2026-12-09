@@ -241,7 +241,7 @@
   // 它这一轮(或上一轮)和谁成交了、和每个对手各做了多少、Up 赢 / Down 赢的话对每个对手是赚是赔; 结算了就是实际的输赢。
   // 用看板已经拉下来的实时成交算(不另外去问 predict.fun), 弹窗开着时每几秒更新一次
   var PEERS_EVERY = 3000, PEERS_SHOWN = 200;
-  var peersMode = 'table';      // 对手方弹窗看表格还是流向图(记着, 下次打开还是它)
+  var peersMode = 'table';      // 对手方弹窗看表格、流向图还是时间线(记着, 下次打开还是它)
   function openPeers(address, which) {
     // sort: 表格按哪一列排(默认份额从多到少), 每 3 秒更新时照旧
     var view = { address: address || '', round: which === 'prev' ? 'prev' : 'now', start: null, serial: 0, timer: null, followed: false, sort: { key: 'shares', dir: 'desc' } };
@@ -250,6 +250,7 @@
     var find = h('button', { class: 'btn', type: 'button' }, '查');
     var tabs = h('div'), modes = h('div'), head = h('div', { class: 'addr-row live-peers-head' }), holder = h('div', { class: 'round-peers', role: 'status' });
     var flowView = null, lastReply = null;     // 流向图: 同一个地址、同一轮一直用这一张(每几秒更新数字, 缩放、选中的都留着)
+    var lineView = null;                       // 时间线: 每次更新照新的数重画
     var copy = h('button', { class: 'btn', type: 'button', disabled: true, title: '把全部对手的地址复制下来(和表格现在的顺序一样), 一行一个' }, '复制对手地址');
     var open = h('button', { class: 'btn', type: 'button', disabled: !PB.isAddress(view.address), title: '打开这个地址的页面' }, '打开地址页');
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
@@ -281,7 +282,8 @@
       }, '看哪一轮'));
     }
     drawTabs();
-    modes.appendChild(ui.seg([{ value: 'table', label: '表格' }, { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走; 点对手旁边的 + 再看那个对手这一轮的对手方' }], peersMode, function (value) {
+    modes.appendChild(ui.seg([{ value: 'table', label: '表格' }, { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走; 点对手旁边的 + 再看那个对手这一轮的对手方' },
+      { value: 'timeline', label: '时间线', title: '每个对手一行, 从开盘前到收盘, 看谁先谁后和它成交' }], peersMode, function (value) {
       peersMode = value;
       if (lastReply) paint(lastReply);
     }, '看表格还是流向图'));
@@ -375,6 +377,19 @@
       }
       summary.push('(按结算价算, 不含手续费和返佣; 对手那边正好相反)');
       holder.appendChild(h('p', { class: 'note' }, summary));
+      if (peersMode === 'timeline') {
+        peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
+        var lineRows = PB.calc.flowLiveRows(reply);
+        var lineOptions = { rows: lineRows, focus: reply.address, start: round.start, interval: round.end - round.start, live: win == null,
+          clock: function (seconds) { return fmt.clockSeconds(seconds, offset); } };
+        // 换了地址、换了哪一轮: 横轴(这一轮的开盘、收盘)跟着换, 重新建一张
+        var lineKey = String(reply.address).toLowerCase() + '|' + round.start;
+        if (!lineView || lineView.key !== lineKey) { lineView = PB.flow.timeline(lineOptions); lineView.key = lineKey; } else lineView.update(lineRows);
+        holder.appendChild(lineView.root);
+        holder.appendChild(h('p', { class: 'note' }, win == null ? '用看板已经拉下来的实时成交算, 每 ' + PEERS_EVERY / 1000 + ' 秒更新一次; 还没结算的条是灰的。' : '这一轮已经结算。'));
+        copy.disabled = !peers.length;
+        return;
+      }
       if (peersMode === 'flow') {
         peers = rows.filter(function (row) { return !row.self; }).map(function (row) { return row.address; });
         var flowKey = String(reply.address).toLowerCase() + '|' + round.start, flowRows = PB.calc.flowLiveRows(reply);

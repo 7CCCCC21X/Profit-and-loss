@@ -236,7 +236,7 @@ fn page_glue_for_the_flow_graph_is_in_place() {
         assert!(versus.contains(line), "versus.js 里没有这一句: {line}");
     }
     let address = embedded("js/address.js");
-    assert!(address.contains("        { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走、什么时候成交的; 点对手旁边的 + 再展开它这一轮的对手方' }], roundPart, function (value) {"));
+    assert!(address.contains("        { value: 'flow', label: '流向图', title: '它和对手之间钱往哪边走、什么时候成交的; 点对手旁边的 + 再展开它这一轮的对手方' },"));
     assert!(address.contains("      rows: calc.flowRoundRows(reply),"));
     let live = embedded("js/live.js");
     assert!(live.contains("        var flowKey = String(reply.address).toLowerCase() + '|' + round.start, flowRows = PB.calc.flowLiveRows(reply);"));
@@ -250,10 +250,138 @@ fn page_glue_for_the_flow_graph_is_in_place() {
     assert!(css.contains("html.flow-max .addr-card, html.flow-max .popover { z-index: 96; }"));
 }
 
-/// 对手方一天的合计最后多了一列 first(最早一笔成交的时间), 加在最后, 以前各列的位置不动。
+/// 对手方一天的合计后来多了几列, 都加在最后, 以前各列的位置不动: first(最早一笔成交的时间), won / lost(赢了几轮、输了几轮)。
 #[test]
 fn a_day_of_counterparties_also_says_when_they_first_traded() {
     let fields: Vec<Value> = crate::web::versus_fields().into_iter().map(Value::from).collect();
-    assert_eq!(fields[fields.len() - 2..], [json!("last"), json!("first")]);
+    assert_eq!(fields[fields.len() - 4..], [json!("last"), json!("first"), json!("won"), json!("lost")]);
     assert_eq!(fields[..2], [json!("address"), json!("rounds")]);
+}
+
+/// 值得注意的往来(对手方页): 几乎每轮都碰到的(它参与的轮次 60% 以上、至少 10 轮)、它几乎总是赢 / 总是输的(相遇至少 5 轮,
+/// 80% 以上是赢 / 输, 金额也不小)、来回对做输赢接近 0 的(买卖各占 1/4 以上、成交额 100 以上、输赢不到 1%)、成交额集中的
+/// (占它和别人成交额的 1/4 以上), 以及自成交那一行。每一组按要紧的程度排; 旧看板没有赢 / 输几轮的, "总是赢 / 总是输"挑不出来。
+#[test]
+fn notable_counterparties_are_picked_by_simple_rules() {
+    let body = r#"
+        const calc = PB.calc, M = 1e6;
+        const addr = (i) => '0x' + (i + 1).toString(16).padStart(4, '0').repeat(10);
+        const row = (i, values) => Object.assign({ address: addr(i), rounds: 1, usd: 10 * M, buy: 10 * M, sell: 0, edge: 0, won: 0, lost: 0, fills: 1, self: false }, values);
+        const rows = [
+          row(0, { rounds: 11, usd: 900 * M, buy: 900 * M, edge: 360 * M, won: 10, lost: 1 }),
+          row(1, { rounds: 6, usd: 820 * M, buy: 820 * M, edge: -246 * M, won: 0, lost: 6 }),
+          row(2, { rounds: 2, usd: 420 * M, buy: 300 * M, sell: 120 * M, edge: 0.2 * M, won: 1, lost: 1 }),
+          row(3, { rounds: 5, usd: 50 * M, buy: 50 * M, edge: 4 * M, won: 5, lost: 0 }),
+          row(4, { rounds: 8, usd: 80 * M, buy: 80 * M, edge: -10 * M, won: 3, lost: 5 }),
+          row(5, { rounds: 3, usd: 90 * M, buy: 45 * M, sell: 45 * M, edge: 0.1 * M }),
+          row(6, { rounds: 10, usd: 300 * M, buy: 300 * M, edge: 30 * M, won: 4, lost: 1 }),
+          Object.assign(row(7, { rounds: 1, usd: 10 * M, buy: 5 * M, sell: 5 * M }), { self: true })
+        ];
+        const short = (list) => list.map((item) => 'P' + (parseInt(item.address.slice(2, 6), 16) - 1));
+        const found = calc.notablePeers(rows, 12);
+        const big = calc.notablePeers([row(0, { usd: 700 * M, buy: 700 * M }), row(1, { usd: 100 * M, buy: 100 * M }), row(2, { usd: 200 * M, buy: 200 * M })], 3);
+        const old = calc.notablePeers([row(0, { rounds: 11, usd: 900 * M, buy: 900 * M, edge: 360 * M, won: null, lost: null })], 12);
+        const none = calc.notablePeers([], 0);
+        output({ regular: short(found.regular), beats: short(found.beats), beaten: short(found.beaten), wash: short(found.wash), big: short(found.big),
+          self: found.self ? short([found.self]) : null, total: found.total / M, bigOnly: short(big.big), old: [old.beats.length, old.regular.length],
+          none: [none.regular.length, none.beats.length, none.wash.length, none.big.length, none.self, none.total] });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["regular"], json!(["P0", "P6"]), "12 轮里碰到 11 轮、10 轮的(至少 10 轮、60% 以上); 碰到多的在前");
+    assert_eq!(found["beats"], json!(["P0", "P6"]), "11 轮赢 10 轮的、5 轮赢 4 轮(80% 刚好够)而且赢了 30 的; 5 轮全赢但只赢了 4 块的不算(太少); 赢得多的在前");
+    assert_eq!(found["beaten"], json!(["P1"]), "6 轮全输的; 8 轮输 5 轮的(不到 80%)不算");
+    assert_eq!(found["wash"], json!(["P2"]), "又买又卖、输赢只有 0.2 的; 成交额不到 100 的不算");
+    assert_eq!(found["big"], json!(["P0", "P1"]), "占它和别人成交额 1/4 以上的(900 和 820, 一共 2,660)");
+    assert_eq!(found["self"], json!(["P7"]), "自成交那一行单独拿出来");
+    assert_eq!(found["total"], json!(2660), "它和别人(不算自己)的成交额");
+    assert_eq!(found["bigOnly"], json!(["P0"]), "成交额集中: 1,000 里有 700 是和它的");
+    assert_eq!(found["old"], json!([0, 1]), "旧看板没有赢 / 输几轮: 只挑不出\"总是赢 / 总是输\"");
+    assert_eq!(found["none"], json!([0, 0, 0, 0, null, 0]));
+}
+
+/// 对手 × 钟点: 挑成交额最大的几个(没有钟点数据的不算), 每行加起来; 成交额按有成交的格子里最少、最多分深浅, 输赢按绝对值最大的一格。
+#[test]
+fn counterparty_hours_pick_the_biggest_and_scale_the_cells() {
+    let body = r#"
+        const calc = PB.calc;
+        const cells = (spec) => { const list = new Array(24).fill(null); Object.keys(spec).forEach((hour) => { const [usd, edge, rounds] = spec[hour]; list[hour] = { usd, edge, rounds }; }); return list; };
+        const peers = [
+          { address: 'a', usd: 900, cells: cells({ 1: [600, 300, 7], 2: [300, 60, 4] }) },
+          { address: 'b', usd: 820, cells: cells({ 2: [820, -246, 6] }) },
+          { address: 'c', usd: 420, cells: cells({ 1: [420, -84, 1] }) },
+          { address: 'd', usd: 999, cells: new Array(24).fill(null) }
+        ];
+        const grid = calc.peerHours(peers, 2), all = calc.peerHours(peers, 10);
+        output({ rows: grid.rows.map((row) => [row.address, row.usd, row.edge, row.rounds]), scale: grid.scale, peak: grid.peak,
+          levels: [calc.heatLevel(600, grid.scale), calc.heatLevel(300, grid.scale), calc.heatLevel(820, grid.scale), calc.pnlLevel(-246, grid.peak), calc.pnlLevel(60, grid.peak)],
+          all: all.rows.map((row) => row.address), empty: calc.peerHours([], 5) });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["rows"], json!([["a", 900, 360, 11], ["b", 820, -246, 6]]), "成交额最大的两个(没有钟点数据的 d 不算); 每行是各钟点加起来的");
+    assert_eq!(json!([found["scale"], found["peak"]]), json!([{"low": 300, "high": 820}, 300]));
+    assert_eq!(found["levels"], json!([3, 1, 5, "n4", "g2"]));
+    assert_eq!(found["all"], json!(["a", "b", "c"]));
+    assert_eq!(found["empty"], json!({"rows": [], "scale": null, "peak": 0}));
+}
+
+/// "按时间"排: 还是挑成交额大的那几个(不是最早的那几个), 只是从上往下按和它第一笔成交的先后排; 不知道时间的在后面。
+#[test]
+fn ordering_by_time_keeps_the_biggest_but_sorts_them_by_first_trade() {
+    let body = r#"
+        const calc = PB.calc, M = 1e6;
+        const addr = (i) => '0x' + (i + 1).toString(16).padStart(4, '0').repeat(10);
+        const F = '0x' + 'a1'.repeat(20);
+        const rows = [
+          { address: addr(0), buy: 100 * M, sell: 0, first: 1300, last: 1400 },
+          { address: addr(1), buy: 90 * M, sell: 0, first: 1100, last: 1200 },
+          { address: addr(2), buy: 80 * M, sell: 0, first: null, last: null },
+          { address: addr(3), buy: 70 * M, sell: 0, first: 1200, last: 1250 },
+          { address: addr(4), buy: 10 * M, sell: 0, first: 900, last: 950 },
+          { address: addr(5), buy: 5 * M, sell: 0, first: 800, last: 850 }
+        ];
+        const short = (key) => key.startsWith('fold|') ? 'fold' : 'P' + (parseInt(key.slice(2, 6), 16) - 1);
+        const pick = (rank) => calc.flowGraph({ focus: F, layers: [{ owner: F, rows }], limit: 4, rank }).nodes.filter((node) => node.side === 'out').map((node) => short(node.key));
+        output({ usd: pick('usd'), time: pick('time') });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["usd"], json!(["P0", "P1", "P2", "P3", "fold"]));
+    assert_eq!(found["time"], json!(["P1", "P3", "P0", "P2", "fold"]), "挑的还是成交额最大的 4 个, 按第一笔成交的先后排(不知道时间的 P2 在后); 最早的 P4、P5 还在其余里");
+}
+
+/// 这一批的页面接法: 对手方页的图跟着表格的筛选、"值得注意的往来"和"什么时候和谁成交"两张卡片、一轮的时间线(地址页和实时监控),
+/// 展开没成的原因留在详情里; 都不用 innerHTML。
+#[test]
+fn page_glue_for_the_counterparty_analysis_is_in_place() {
+    let versus = embedded("js/versus.js");
+    for line in [
+        "    function flowPick(merged) { return filtering() ? listRows(merged) : merged.rows; }",
+        "      return '只画了下面表格筛出来的对手(' + parts.join(' · ') + ')';",
+        "    var rounds = merged.total.done, found = calc.notablePeers(merged.rows, rounds), rule = calc.NOTABLE;",
+        "    var grid = calc.peerHours(peers, PB.narrow() ? 10 : HOUR_PEERS);",
+        "        throw new Error(offline ? '看板没有联网(离线运行), 以前也没查过它这' + (dates.length > 1 ? '几天' : '一天') + '的成交' : '它的成交暂时拉不下来, 过一会儿再试');",
+        "        if (at.won != null && row[at.won] != null) { item.won = (item.won || 0) + row[at.won]; item.lost = (item.lost || 0) + row[at.lost]; }",
+    ] {
+        assert!(versus.contains(line), "versus.js 里没有这一句: {line}");
+    }
+    let flow = embedded("js/flow.js");
+    for line in [
+        "  flow.timeline = function (options) {",
+        "      var top = Math.max.apply(null, (single.length ? single : graph.edges).map(function (line) { return line.amount; }).concat([1]));",
+        "      if (state.failed[node.key] && !loading) detail.appendChild(h('p', { class: 'note loss', role: 'alert' }, '没能拉到它的对手方: ' + state.failed[node.key] + '。点\"展开它的对手方\"再试一次。'));",
+    ] {
+        assert!(flow.contains(line), "flow.js 里没有这一句: {line}");
+    }
+    let address = embedded("js/address.js");
+    assert!(address.contains("          lineView = PB.flow.timeline({ rows: calc.flowRoundRows(reply), focus: address, start: item.start, interval: PB.meta.interval || 300,"));
+    let live = embedded("js/live.js");
+    assert!(live.contains("        if (!lineView || lineView.key !== lineKey) { lineView = PB.flow.timeline(lineOptions); lineView.key = lineKey; } else lineView.update(lineRows);"));
+    for (name, text) in [("flow.js", &flow), ("versus.js", &versus), ("address.js", &address), ("live.js", &live)] {
+        assert!(!text.contains("innerHTML"), "{name} 不用 innerHTML");
+    }
 }

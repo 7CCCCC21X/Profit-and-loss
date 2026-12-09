@@ -90,7 +90,7 @@
   // 这一天用哪一份: 这次拉到的; 还没拉到(或这次没拉下来)就先用上一次查到的
   function replyFor(current, date) { return current.replies[date] || current.earlier[date] || null; }
   function merge(current) {
-    var index = new Map(), rows = [], errors = [];
+    var index = new Map(), rows = [], errors = [], hourly = new Map(), hourlyDays = 0;
     var total = { rounds: 0, done: 0, failed: 0, mismatch: 0, volume: 0, pnl: 0, fees: 0, rebates: 0, online: true, days: 0, stale: 0 };
     current.dates.forEach(function (date) {
       var reply = replyFor(current, date);
@@ -104,11 +104,26 @@
       ['volume', 'pnl', 'fees', 'rebates'].forEach(function (name) { total[name] += reply.covered[name]; });
       if (reply.error && errors.indexOf(reply.error) < 0) errors.push(reply.error);
       if (reply.online === false) total.online = false;
+      // 对手 × 钟点: 每天各是成交额最大的那些对手, 按钟点加起来(旧版本的看板没有)
+      if (reply.hourly) {
+        hourlyDays += 1;
+        var hat = fieldIndex(reply.hourlyFields);
+        reply.hourly.forEach(function (entry) {
+          var key = String(entry[0]).toLowerCase(), peer = hourly.get(key);
+          if (!peer) { peer = { address: entry[0], cells: new Array(24).fill(null) }; hourly.set(key, peer); }
+          (entry[1] || []).forEach(function (cell) {
+            var hour = cell[hat.hour], sum = peer.cells[hour] || (peer.cells[hour] = { usd: 0, edge: 0, rounds: 0 });
+            sum.usd += cell[hat.usd];
+            sum.edge += cell[hat.edge];
+            sum.rounds += cell[hat.rounds];
+          });
+        });
+      }
       var at = fieldIndex(reply.fields);
       (reply.rows || []).forEach(function (row) {
         var key = row[at.address].toLowerCase(), item = index.get(key);
         if (!item) {
-          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0, first: null, dates: [] };
+          item = { address: row[at.address], rounds: 0, fills: 0, taker: 0, maker: 0, buy: 0, shares: 0, edge: 0, last: 0, first: null, won: null, lost: null, dates: [] };
           index.set(key, item);
           rows.push(item);
         }
@@ -121,9 +136,10 @@
         item.shares += row[at.shares];
         item.edge += row[at.edge];
         if (row[at.last] > item.last) item.last = row[at.last];
-        // 最早一笔成交的时间(资金流向图的时间轴用): 旧版本的看板没有这一列
+        // 最早一笔成交的时间(资金流向图的时间轴用)、它对这个对手赢了几轮输了几轮(值得注意的往来用): 旧版本的看板没有这几列
         var first = at.first == null ? null : row[at.first];
         if (first != null && (item.first == null || first < item.first)) item.first = first;
+        if (at.won != null && row[at.won] != null) { item.won = (item.won || 0) + row[at.won]; item.lost = (item.lost || 0) + row[at.lost]; }
       });
     });
     var me = current.address.toLowerCase(), sums = { usd: 0, taker: 0, edge: 0, fills: 0, self: 0, won: 0, lost: 0, peers: 0 };
@@ -142,7 +158,7 @@
     });
     rows.sort(function (a, b) { return b.usd - a.usd || (a.address < b.address ? -1 : 1); });
     rows.forEach(function (item, position) { item.rank = position + 1; });
-    return { rows: rows, index: index, total: total, errors: errors, sums: sums };
+    return { rows: rows, index: index, total: total, errors: errors, sums: sums, hourly: hourly, hourlyDays: hourlyDays };
   }
   function startJob(address, range) {
     var dates = range.dates.slice(), previous = job;
@@ -481,9 +497,9 @@
   function buildFrame(holder, current, range, ctx) {
     PB.clear(holder);
     var self = { current: current, holder: holder, merged: null };
-    var kpis = h('div'), flowBox = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
+    var kpis = h('div'), flowBox = h('div'), notable = h('div'), hoursBox = h('div'), ranks = h('div'), kinds = h('div'), table = h('div', { class: 'versus-list' }), count = h('span', { class: 'muted' });
     // 不看表格挂没挂到页面上: 按返回键回来时数据是现成的, 表格是在页面挂上去之前画的(以前这里一跳过, 就只剩"共 N 个"、表格空着)
-    function redrawTable() { if (self.merged) drawTable(table, current, self.merged, range, ctx); }
+    function redrawTable() { if (self.merged) { drawTable(table, current, self.merged, range, ctx); syncFlow(); } }
     var later = PB.debounce(redrawTable, 180);
     var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '筛选地址、昵称或备注名', value: state.query, 'aria-label': '筛选对手方', 'data-keep': 'search' });
     search.addEventListener('input', function () { state.query = search.value; state.page = 1; later(); });
@@ -516,9 +532,11 @@
     });
     var filters = ui.seg([{ value: 'all', label: '全部' }, { value: 'api', label: 'API 用户', title: '只列已经查明是 API 用户的' }, { value: 'human', label: '非 API', title: '只列已经查明不是 API 用户的' },
       { value: 'watch', label: '观察列表' }, { value: 'won', label: '它赢的' }, { value: 'lost', label: '它输的' }],
-      state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');  // 筛选只影响下面的表格
+      state.filter, function (value) { state.filter = value; state.page = 1; redrawTable(); }, '筛选对手方');  // 筛选影响下面的表格和上面的资金流向图
     holder.appendChild(kpis);
     holder.appendChild(flowBox);
+    holder.appendChild(notable);
+    holder.appendChild(hoursBox);
     holder.appendChild(ranks);
     holder.appendChild(kinds);
     holder.appendChild(h('section', { class: 'card flush' },
@@ -550,7 +568,11 @@
           toggle.textContent = open ? '收起' : '展开';
           toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
           body.classList.toggle('hidden', !open);
-          if (open && !flowView && self.merged) { flowView = makeFlow(current, self, range, ctx, flowCard); body.appendChild(flowView.root); }
+          if (open && !flowView && self.merged) {
+            flowView = makeFlow(current, self, range, ctx, flowPick(self.merged), flowNote());
+            flowKey = [state.filter, state.kind, state.query.trim()].join('|');
+            body.appendChild(flowView.root);
+          }
         };
         toggle.addEventListener('click', function () {
           var saved = PB.store.get('versus-flow', {});
@@ -561,8 +583,28 @@
         flowBox.appendChild(flowCard);
         flowCard.sync = sync;
       }
-      if (flowView) flowView.update(flowRows(merged.rows));
+      if (flowView) flowView.update(flowRows(flowPick(merged)), flowNote());
       else flowCard.sync();
+    }
+    // 图跟着下面表格的筛选走(API 用户、观察列表、它赢的 / 输的、类型、搜索): 筛了的话只画筛出来的, 上面那句写明
+    var FILTER_NAMES = { api: 'API 用户', human: '非 API', watch: '观察列表里的', won: '它赢的', lost: '它输的' };
+    function filtering() { return state.filter !== 'all' || state.kind !== 'all' || !!state.query.trim(); }
+    function flowPick(merged) { return filtering() ? listRows(merged) : merged.rows; }
+    function flowNote() {
+      if (!filtering()) return null;
+      var parts = [];
+      if (state.filter !== 'all') parts.push(FILTER_NAMES[state.filter] || state.filter);
+      if (state.kind !== 'all') parts.push(kindName(state.kind));
+      if (state.query.trim()) parts.push('搜"' + state.query.trim() + '"');
+      return '只画了下面表格筛出来的对手(' + parts.join(' · ') + ')';
+    }
+    var flowKey = '';
+    function syncFlow() {
+      if (!flowView || !self.merged) return;
+      var key = [state.filter, state.kind, state.query.trim()].join('|');
+      if (key === flowKey) return;
+      flowKey = key;
+      flowView.update(flowRows(flowPick(self.merged)), flowNote());
     }
     self.update = function (merged) {
       self.merged = merged;
@@ -573,6 +615,10 @@
       PB.data.wantNames(winners.slice(0, RANK_SHOWN).concat(losers.slice(0, RANK_SHOWN)).map(function (item) { return item.address; }));
       PB.clear(kpis).appendChild(drawKpis(merged, range));
       paintFlow(merged);
+      PB.clear(notable).appendChild(notableCard(merged, current, range));
+      var hoursCard = peerHoursCard(merged, current, range);
+      PB.clear(hoursBox);
+      if (hoursCard) hoursBox.appendChild(hoursCard);
       PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
         rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手'),
         rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手')));
@@ -583,6 +629,113 @@
     return self;
   }
 
+  // ---------- 值得注意的往来: 按几条规则从全部对手里挑出来的提示(规则见 data.js 的 calc.notablePeers) ----------
+  var NOTABLE_SHOWN = 5;        // 每一组列几个
+  function notableCard(merged, current, range) {
+    var rounds = merged.total.done, found = calc.notablePeers(merged.rows, rounds), rule = calc.NOTABLE;
+    var groups = [
+      { key: 'regular', title: '几乎每轮都碰到', tip: '它参与的轮次里, ' + fmt.pct(rule.regularShare, 0) + ' 以上(至少 ' + rule.regularRounds + ' 轮)都和这个对手成交: 多半是它主要的对家, 比如常驻的做市商',
+        text: function (row) { return '和它成交了 ' + fmt.int(row.rounds) + ' 轮(占它 ' + fmt.int(rounds) + ' 轮的 ' + fmt.pct(row.rounds / rounds, 0) + ') · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } },
+      { key: 'beats', title: '它几乎总是赢的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮, 其中 ' + fmt.pct(rule.sidedShare, 0) + ' 以上是它赢, 而且赢的钱不少: 它从这个对手身上稳定地赚钱',
+        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮里它赢了 ' + fmt.int(row.won) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它一共赢了 '; } },
+      { key: 'beaten', title: '它几乎总是输给的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮, 其中 ' + fmt.pct(rule.sidedShare, 0) + ' 以上是它输, 而且输的钱不少: 这个对手稳定地从它身上赚钱',
+        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮里它输了 ' + fmt.int(row.lost) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它一共输了 '; } },
+      { key: 'wash', title: '来回对做、几乎不输不赢', tip: '和这个对手又买又卖(买、卖各占成交额的 ' + fmt.pct(rule.washSide, 0) + ' 以上), 输赢不到成交额的 ' + fmt.pct(rule.washEdge, 0) +
+        ': 可能是对倒刷量, 也可能只是两个做市程序互相成交, 要结合逐轮的往来看',
+        text: function (row) { return '它买 ' + fmt.compact(row.buy) + ' / 卖 ' + fmt.compact(row.sell) + ' · ' + fmt.int(row.rounds) + ' 轮 · 输赢只有 '; } },
+      { key: 'big', title: '成交额集中在一个对手身上', tip: '它和别人的成交额里, ' + fmt.pct(rule.bigShare, 0) + ' 以上是和这一个对手做的',
+        text: function (row) { return '占它和别人成交额的 ' + fmt.pct(found.total ? row.usd / found.total : null, 0) + ' · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } }
+    ];
+    var body = h('div', { class: 'notable' }), any = false;
+    groups.forEach(function (group) {
+      var list = found[group.key];
+      if (!list.length) return;
+      any = true;
+      PB.data.wantNames(list.slice(0, NOTABLE_SHOWN).map(function (row) { return row.address; }));
+      // 这一组合起来它赢了还是输了多少; 整组的地址可以一下复制走(粘到观察列表、查 API 用户的窗口里都认)
+      var groupEdge = list.reduce(function (sum, row) { return sum + row.edge; }, 0);
+      var copy = h('button', { class: 'btn small', type: 'button', title: '把这一组全部 ' + fmt.int(list.length) + ' 个对手的地址复制下来(不只是列出来的), 一行一个' }, '复制这 ' + fmt.int(list.length) + ' 个地址');
+      copy.addEventListener('click', function () { copyAddresses(list, '"' + group.title + '"里的对手'); });
+      body.appendChild(h('div', { class: 'notable-group', 'data-group': group.key },
+        h('div', { class: 'notable-head' }, h('h3', { title: group.tip }, group.title, h('span', { class: 'muted' }, ' · ' + fmt.int(list.length) + ' 个 · 它的输赢合计 '), ui.pnl(groupEdge)), copy),
+        h('p', { class: 'note' }, group.tip),
+        list.slice(0, NOTABLE_SHOWN).map(function (row) {
+          var line = h('div', { class: 'notable-row' }, ui.address(row.address, { star: false }),
+            h('span', { class: 'notable-text' }, group.text(row), ui.pnl(row.edge)));
+          var detail = h('button', { class: 'btn small', type: 'button', title: '它俩每一轮的成交' }, '逐轮往来');
+          detail.addEventListener('click', function () { openPeer(row, current, range); });
+          line.appendChild(detail);
+          return line;
+        }),
+        list.length > NOTABLE_SHOWN ? h('p', { class: 'note' }, '还有 ' + fmt.int(list.length - NOTABLE_SHOWN) + ' 个, 在下面的表里按相遇轮数、输赢排着看') : null));
+    });
+    if (found.self) {
+      any = true;
+      body.appendChild(h('div', { class: 'notable-group', 'data-group': 'self' }, h('h3', null, '吃到了自己挂的单(自成交)'),
+        h('p', { class: 'note' }, '它和自己成交了 ' + fmt.int(found.self.fills) + ' 笔、' + fmt.int(found.self.rounds) + ' 轮, 成交额 ' + fmt.compact(found.self.usd) +
+          '(两条腿各算一次)。偶尔有是正常的(挂单和吃单碰上了); 很多的话, 可能是在刷成交量。')));
+    }
+    if (!any) {
+      body.appendChild(h('p', { class: 'note' }, '没发现特别值得注意的对手: 没有几乎每轮都碰到的、总是赢或总是输的、来回对做输赢接近 0 的、成交额集中在一个对手身上的, 也没有自成交。'));
+    } else if (found.beats.length + found.beaten.length === 0 && merged.rows.some(function (row) { return !row.self && row.won == null; })) {
+      body.appendChild(h('p', { class: 'note' }, '这个看板版本较早, 没有每个对手赢 / 输了几轮的数, "总是赢 / 总是输"这两条没法挑。'));
+    }
+    return ui.card('值得注意的往来', '按几条规则从全部对手里挑出来的提示, 不是定论 · 点"逐轮往来"看它俩每一轮的成交', body);
+  }
+
+  // ---------- 对手 × 钟点: 成交额最大的几个对手, 一天里每个钟点和它成交了多少、它赢还是输 ----------
+  var HOUR_PEERS = 15, hourMetric = 'usd';       // 列几个对手; 格子的颜色看成交额还是它的输赢(记着, 换一个地址还是它)
+  function peerHoursCard(merged, current, range) {
+    var peers = merged.rows.filter(function (row) { return !row.self && merged.hourly.has(row.address.toLowerCase()); }).map(function (row) {
+      return { address: row.address, usd: row.usd, item: row, cells: merged.hourly.get(row.address.toLowerCase()).cells };
+    });
+    var grid = calc.peerHours(peers, PB.narrow() ? 10 : HOUR_PEERS);
+    if (!grid.rows.length) return null;
+    var items = new Map(peers.map(function (peer) { return [peer.address.toLowerCase(), peer.item]; }));
+    var box = h('div', { class: 'peer-hours' }), multi = range.multi;
+    function paint() {
+      PB.clear(box);
+      box.appendChild(ui.hourGrid({
+        label: '每个对手每个钟点和它的' + (hourMetric === 'usd' ? '成交额' : '输赢') + ', 颜色越深越多',
+        rows: grid.rows.map(function (row) {
+          var total = hourMetric === 'usd' ? fmt.compact(row.usd) : h('span', { class: ui.tone(row.edge) }, fmt.compact(row.edge, true));
+          return { key: row.address, head: fitName(row.address), headTitle: row.address + (PB.nameOf(row.address) ? '(' + PB.nameOf(row.address) + ')' : ''), cells: row.cells, total: total,
+            totalTitle: '成交额 ' + fmt.usd(row.usd) + ' · 它的输赢 ' + fmt.signed(row.edge) + ' · 相遇 ' + fmt.int(row.rounds) + ' 轮' };
+        }),
+        cell: function (row, hour) {
+          var cell = row.cells[hour];
+          return {
+            cls: !cell ? 'l0' : hourMetric === 'usd' ? 'l' + calc.heatLevel(cell.usd, grid.scale) : calc.pnlLevel(cell.edge, grid.peak),
+            label: cell ? '成交额 ' + fmt.usd(cell.usd) + ', 它的输赢 ' + fmt.signed(cell.edge) + ', ' + cell.rounds + ' 轮' : '没有成交',
+            hint: function () {
+              return { head: label(row.key) + ' · ' + ui.hourSpan(hour), rows: cell ? [
+                { label: '成交额', value: fmt.usd(cell.usd) }, { label: '它的输赢', value: fmt.signed(cell.edge), tone: ui.tone(cell.edge) },
+                { label: '相遇', value: fmt.int(cell.rounds) + ' 轮' }, { label: '', value: '点一下看它俩逐轮的往来' }] : [{ label: '', value: '这个钟点没有成交' }] };
+            }
+          };
+        },
+        onCell: function (address) { var item = items.get(String(address).toLowerCase()); if (item) openPeer(item, current, range); }
+      }));
+      box.appendChild(hourMetric === 'usd'
+        ? h('div', { class: 'legend hm-legend', 'aria-hidden': 'true' }, h('span', { class: 'ramp' }, '少', [1, 2, 3, 4, 5].map(function (level) { return h('i', { class: 'hm-cell l' + level }); }), '多'),
+          h('span', null, h('i', { class: 'hm-cell l0' }), '没有成交'))
+        : h('div', { class: 'legend hm-legend', 'aria-hidden': 'true' },
+          h('span', { class: 'ramp' }, '它输得多', [4, 3, 2, 1].map(function (level) { return h('i', { class: 'hm-cell n' + level }); }), h('i', { class: 'hm-cell z' }),
+            [1, 2, 3, 4].map(function (level) { return h('i', { class: 'hm-cell g' + level }); }), '它赢得多'),
+          h('span', null, h('i', { class: 'hm-cell l0' }), '没有成交')));
+    }
+    var seg = ui.seg([{ value: 'usd', label: '成交额' }, { value: 'edge', label: '它的输赢' }], hourMetric, function (value) { hourMetric = value; paint(); }, '格子的颜色看什么');
+    paint();
+    var note = multi ? '看几天时按钟点合起来(每天各取成交额最大的 30 个对手; 某个对手哪天不在前 30, 那天的不在这里)。' : '';
+    return ui.card('什么时候和谁成交', '成交额最大的 ' + grid.rows.length + ' 个对手, 一天里每个钟点和它的成交 · 钟点按看板的时区 · 点一格看它俩逐轮的往来',
+      h('div', { class: 'toolbar' }, seg), box, note ? h('p', { class: 'note' }, note) : null);
+  }
+  function fitName(address) {
+    var name = PB.nameOf(address);
+    if (!name) return fmt.short(address);
+    return Array.from(name).length > 12 ? Array.from(name).slice(0, 11).join('') + '…' : name;
+  }
+
   // ---------- 资金流向图 ----------
   function flowRows(rows) {
     return rows.map(function (item) {
@@ -591,7 +744,7 @@
     });
   }
   var FLOW_HEAVY = 300;      // 展开一个对手要拉的轮数超过这么多: 先说一声要多久, 再点一次才拉
-  function makeFlow(current, frame, range, ctx) {
+  function makeFlow(current, frame, range, ctx, rows, note) {
     var multi = range.multi, end = range.dates[range.dates.length - 1];
     function one(seconds) { var offset = range.offsetFor(seconds); return multi ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset); }
     function query() {
@@ -602,7 +755,8 @@
     }
     var view = PB.flow.create({
       focus: current.address,
-      rows: flowRows(frame.merged.rows),
+      rows: flowRows(rows),
+      note: note,
       zone: PB.flow.zone(PB.now()),
       when: function (first, last) {
         if (first == null || last == null || first === last) return one(first == null ? last : first);
@@ -654,11 +808,12 @@
       return day(date).then(null, function (error) { failed.push(date); replies[date] = replies[date] || null; return error; });
     }).then(function () {
       if (!wanted()) return null;
-      var index = new Map(), rows = [], lost = 0;
+      var index = new Map(), rows = [], lost = 0, offline = false;
       dates.forEach(function (date) {
         var reply = replies[date];
         if (!reply || !reply.rows) return;
         lost += reply.failed || 0;
+        if (reply.online === false) offline = true;
         var at = fieldIndex(reply.fields);
         reply.rows.forEach(function (row) {
           var key = row[at.address].toLowerCase(), item = index.get(key);
@@ -682,9 +837,13 @@
         });
       });
       if (failed.length === dates.length) throw new Error(dates.length > 1 ? '这几天都没读出来' : '没读出来');
+      // 一个对手也没拿到, 又有没拉下来的轮次: 说清楚为什么(不然看着像"它没有别的对手")
+      if (!rows.length && (lost || failed.length)) {
+        throw new Error(offline ? '看板没有联网(离线运行), 以前也没查过它这' + (dates.length > 1 ? '几天' : '一天') + '的成交' : '它的成交暂时拉不下来, 过一会儿再试');
+      }
       if (failed.length || lost) {
         PB.toast(label(address) + ': ' + (failed.length ? '有 ' + failed.length + ' 天没读出来' : '') + (failed.length && lost ? ', ' : '') +
-          (lost ? '有 ' + fmt.int(lost) + ' 轮暂时拉不了' : '') + ', 图上不含这些', 'bad', 0, true);
+          (lost ? (offline ? '看板没联网, 有 ' + fmt.int(lost) + ' 轮以前没查过' : '有 ' + fmt.int(lost) + ' 轮暂时拉不了') : '') + ', 图上不含这些', 'bad', 0, true);
       }
       return rows;
     });

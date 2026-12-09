@@ -52,7 +52,7 @@ fn page_glue_for_the_first_ux_batch_is_in_place() {
         assert!(!text.contains("innerHTML"), "{file} 不用 innerHTML");
     };
     // 对手方: 按返回键回来时数据是现成的, 表格在页面挂上去之前就要画好
-    expect("js/versus.js", &["    function redrawTable() { if (self.merged) drawTable(table, current, self.merged, range, ctx); }"]);
+    expect("js/versus.js", &["    function redrawTable() { if (self.merged) { drawTable(table, current, self.merged, range, ctx); syncFlow(); } }"]);
     // 方向榜: 门槛按有效方向的次数; 单元格写着押中几次 / 有效几次; 手机上正在排的那一列挪到地址后面
     expect(
         "js/board.js",

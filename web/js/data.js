@@ -2799,7 +2799,8 @@
     var buy = row.buy || 0, sell = row.sell || 0;
     return buy > sell || (buy === sell && buy > 0) ? 'out' : 'in';
   };
-  // 每边先画哪几个: 'usd' 成交额大的(默认), 'edge' 输赢的金额大的; 一样的按成交额、再按地址
+  // 每边先画哪几个: 'usd' 成交额大的(默认), 'edge' 输赢的金额大的('time' 也是先挑成交额大的, 只是画的时候按时间排);
+  // 一样的按成交额、再按地址
   function flowOrder(rank) {
     return function (a, b) {
       if (rank === 'edge') {
@@ -2811,6 +2812,12 @@
       var s = flowKey(a.address), t = flowKey(b.address);
       return s < t ? -1 : s > t ? 1 : 0;
     };
+  }
+  // 第一笔成交早的在前(不知道时间的在后); 一样早的成交额大的在前
+  function flowEarlier(a, b) {
+    var x = a.first == null ? Infinity : a.first, y = b.first == null ? Infinity : b.first;
+    if (x !== y) return x < y ? -1 : 1;
+    return flowAmount(b) - flowAmount(a);
   }
   function flowLine(owner, other, side, row, fold) {
     function pick(name) { return row[name] == null ? null : row[name]; }
@@ -2834,7 +2841,7 @@
   };
   // 建图。spec: { focus 中间的地址, layers: [{ owner 本方, rows }](第一层是中间那个地址自己的, 后面是依次展开的对手),
   //   limit 每边先画几个(默认 FLOW_LIMIT; 多出来的合成"其余 N 个", 只多一个的不合), limits: { '本方|in' 或 '本方|out': 这一边画几个 },
-  //   rank: 'usd' / 'edge' 先画哪几个 }
+  //   rank: 'usd' / 'edge' 先画哪几个; 'time': 挑成交额大的, 从上往下按第一笔成交的先后排(不知道时间的在后) }
   // 返回 { focus, nodes, edges, self(中间那个地址自成交的行数, 不画) }:
   //   节点 { key 小写地址(合起来的是 'fold|本方|in/out'), address, column 第几列(中间是 0, 左负右正), parent 谁带进来的, block 第几层,
   //          side 在本方的哪边, rank 这一边的第几个, focus, expanded 展开过没有, fold: null 或 { owner, side, count, rows } }
@@ -2869,7 +2876,9 @@
       ['in', 'out'].forEach(function (side) {
         var rows = groups[side].sort(order), keep = limits[ownerKey + '|' + side] || limit;
         var cut = rows.length > keep + 1 ? keep : rows.length, column = owner.column + (side === 'out' ? 1 : -1);
-        rows.slice(0, cut).forEach(function (row, rank) {
+        var shown = rows.slice(0, cut);
+        if (spec.rank === 'time') shown.sort(flowEarlier);
+        shown.forEach(function (row, rank) {
           var key = flowKey(row.address);
           add({ key: key, address: row.address, column: column, parent: ownerKey, block: block, side: side, rank: rank, focus: false, expanded: false, fold: null });
           link(flowLine(ownerKey, key, side, row, false));
@@ -2939,6 +2948,62 @@
       return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     });
   };
+  // ---------- 值得注意的往来(对手方页): 从每个对手的合计里按几条规则挑出来; 只是提示, 不是定论 ----------
+  // rows: 对手方页合起来的每个对手 { address, rounds 相遇轮数, usd 成交额, buy 它买入, sell 它卖出, edge 它的输赢, won / lost 它赢 / 输了几轮(旧看板没有是 null), self 是不是它自己 }
+  // rounds: 它这些天参与、并且拉到了对手方的轮数(算"常驻"的比例用)。金额都是百万分之一 USDT。
+  // 返回 { regular 常驻(它参与的轮次里一大半都碰到), beats 总是赢它, beaten 总是输给它, wash 来回对做(又买又卖、输赢几乎是 0),
+  //        big 占比大(它的成交额有一大块是和这一个做的), self 自成交那一行(没有是 null), total 它和别人(不算自己)的成交额 }, 每一组按要紧的程度排好
+  calc.NOTABLE = { regularRounds: 10, regularShare: 0.6, sidedRounds: 5, sidedShare: 0.8, sidedEdge: 5e6, sidedPart: 0.02,
+    washVolume: 100e6, washSide: 0.25, washEdge: 0.01, washRounds: 2, bigShare: 0.25 };
+  calc.notablePeers = function (rows, rounds) {
+    var rule = calc.NOTABLE, others = rows.filter(function (row) { return !row.self; });
+    var total = others.reduce(function (sum, row) { return sum + row.usd; }, 0);
+    function sided(row, mine) {
+      var met = (row.won || 0) + (row.lost || 0), side = mine ? row.won : row.lost;
+      if (row.won == null || met < rule.sidedRounds || side < rule.sidedShare * met) return false;
+      var floor = Math.max(rule.sidedEdge, rule.sidedPart * row.usd);
+      return mine ? row.edge >= floor : row.edge <= -floor;
+    }
+    function by(pick) { return function (a, b) { return pick(b) - pick(a) || (a.address < b.address ? -1 : 1); }; }
+    return {
+      regular: rounds > 0 ? others.filter(function (row) { return row.rounds >= rule.regularRounds && row.rounds >= rule.regularShare * rounds; }).sort(by(function (row) { return row.rounds; })) : [],
+      beats: others.filter(function (row) { return sided(row, true); }).sort(by(function (row) { return row.edge; })),
+      beaten: others.filter(function (row) { return sided(row, false); }).sort(by(function (row) { return -row.edge; })),
+      wash: others.filter(function (row) {
+        return row.usd >= rule.washVolume && row.rounds >= rule.washRounds && row.buy >= rule.washSide * row.usd && row.sell >= rule.washSide * row.usd &&
+          Math.abs(row.edge) <= rule.washEdge * row.usd;
+      }).sort(by(function (row) { return row.usd; })),
+      big: total > 0 ? others.filter(function (row) { return row.usd >= rule.bigShare * total; }).sort(by(function (row) { return row.usd; })) : [],
+      self: rows.filter(function (row) { return row.self; })[0] || null,
+      total: total
+    };
+  };
+
+  // ---------- 对手 × 钟点(对手方页的热力图): 主要对手在一天里哪几个钟点和它成交、输赢 ----------
+  // peers: [{ address, usd 成交额(挑谁用), cells: 24 格(没成交是 null, 有的是 { usd, edge, rounds }) }]; 挑成交额最大的 limit 个。
+  // 返回 { rows: [{ address, usd, edge, rounds, cells }](成交额大的在前; usd / edge / rounds 是这 24 格加起来的),
+  //   scale: { low, high } 有成交的格子里成交额最少、最多(按它分深浅, 见 heatLevel), peak: 格子里输赢的绝对值最大是多少(见 pnlLevel) }
+  calc.peerHours = function (peers, limit) {
+    var picked = peers.filter(function (peer) { return peer.cells && peer.cells.some(Boolean); }).sort(function (a, b) {
+      return b.usd - a.usd || (a.address < b.address ? -1 : 1);
+    }).slice(0, limit);
+    var low = Infinity, high = 0, peak = 0;
+    var rows = picked.map(function (peer) {
+      var row = { address: peer.address, usd: 0, edge: 0, rounds: 0, cells: peer.cells };
+      peer.cells.forEach(function (cell) {
+        if (!cell) return;
+        row.usd += cell.usd;
+        row.edge += cell.edge;
+        row.rounds += cell.rounds;
+        low = Math.min(low, cell.usd);
+        high = Math.max(high, cell.usd);
+        peak = Math.max(peak, Math.abs(cell.edge));
+      });
+      return row;
+    });
+    return { rows: rows, scale: rows.length ? { low: low, high: high } : null, peak: peak };
+  };
+
   // 一轮的对手方(看板的 /api/versus?start=, 各列见 fields)换成流向图的行: 时间从"距开盘几秒"换成 Unix 秒
   calc.flowRoundRows = function (reply) {
     var at = {}, start = reply ? reply.start : null;

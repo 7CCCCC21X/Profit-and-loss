@@ -34,6 +34,11 @@ pub struct Want {
 
 type Slot = (String, i64);
 
+/// 对手 × 钟点的热力图: 一天里成交额最大的这么多个对手(不算它自己), 每个钟点各算一份
+pub const HOURLY_PEERS: usize = 30;
+/// 一个对手一个钟点的那一份: 成交额、它的输赢、相遇轮数
+type HourCell = [i64; 3];
+
 /// 一个对手在一天里和这个地址的往来合起来(见 [`versus_fields`](super::versus_fields))。
 struct PeerDay {
     /// 地址的写法(第一次遇到时的)
@@ -45,6 +50,9 @@ struct PeerDay {
     /// 最近一笔、最早一笔成交的时间(Unix 秒)
     last: i64,
     first: i64,
+    /// 它对这个对手赢了几轮、输了几轮(按结算价, 一轮里输赢是 0 的不算)
+    won: i64,
+    lost: i64,
 }
 /// 按价位的账合起来时的一格: (价位, 方向, 买卖) -> (有这个价位的轮数, 笔数 / 份数 / 金额 / 结算时值 / 吃单份数)
 type LevelKey = (Reverse<i64>, i64, Reverse<i64>);
@@ -439,8 +447,13 @@ impl Versus {
         for (start, (_, pairs)) in &have {
             for (other, values) in pairs {
                 let first = start + values.get(p::T_FIRST).copied().unwrap_or(0);
-                let row = totals.entry(other.to_lowercase()).or_insert_with(|| PeerDay { spelling: other.clone(), rounds: 0, sums: [0; PAIR_SUMS], last: 0, first });
+                let row = totals.entry(other.to_lowercase()).or_insert_with(|| PeerDay { spelling: other.clone(), rounds: 0, sums: [0; PAIR_SUMS], last: 0, first, won: 0, lost: 0 });
                 row.rounds += 1;
+                match values.get(p::EDGE).copied().unwrap_or(0) {
+                    edge if edge > 0 => row.won += 1,
+                    edge if edge < 0 => row.lost += 1,
+                    _ => {}
+                }
                 for (slot, value) in row.sums.iter_mut().zip(values) {
                     *slot += value;
                 }
@@ -448,6 +461,8 @@ impl Versus {
                 row.first = row.first.min(first);
             }
         }
+        info["hourlyFields"] = json!(["hour", "usd", "edge", "rounds"]);
+        info["hourly"] = hourly(&have, &totals, &key, &engine.zone);
         let mut rows: Vec<(String, PeerDay)> = totals.into_iter().collect();
         rows.sort_by_cached_key(|(lower, row)| (Reverse(row.sums[p::TAKER_USD] + row.sums[p::MAKER_USD]), lower.clone()));
         info["rows"] = rows
@@ -457,9 +472,54 @@ impl Versus {
                 cells.extend(row.sums.into_iter().map(Value::from));
                 cells.push(Value::from(row.last));
                 cells.push(Value::from(row.first));
+                cells.push(Value::from(row.won));
+                cells.push(Value::from(row.lost));
                 Value::Array(cells)
             })
             .collect();
         Ok(info)
     }
+}
+
+/// 对手 × 钟点: 这一天成交额最大的 HOURLY_PEERS 个对手(不算它自己), 每个对手 `[地址, [[钟点, 成交额, 它的输赢, 相遇轮数], ...]]`,
+/// 只列有成交的钟点, 成交额大的对手在前。钟点按每一轮开始的时刻、看板的时区算(和"每小时盈亏"一样)。
+fn hourly(have: &IndexMap<i64, (bool, Stats)>, totals: &IndexMap<String, PeerDay>, me: &str, zone: &crate::clock::Zone) -> Value {
+    let mut ranked: Vec<(&String, i64)> = totals
+        .iter()
+        .filter(|(lower, _)| lower.as_str() != me)
+        .map(|(lower, row)| (lower, row.sums[p::TAKER_USD] + row.sums[p::MAKER_USD]))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    ranked.truncate(HOURLY_PEERS);
+    let picked: HashMap<&str, usize> = ranked.iter().enumerate().map(|(at, (lower, _))| (lower.as_str(), at)).collect();
+    let mut cells: Vec<[HourCell; 24]> = vec![[[0; 3]; 24]; ranked.len()];
+    for (start, (_, pairs)) in have {
+        let hour = zone.hour_of(start.saturating_mul(1_000_000)).clamp(0, 23) as usize;
+        for (other, values) in pairs {
+            let Some(&at) = picked.get(other.to_lowercase().as_str()) else {
+                continue;
+            };
+            let field = |index: usize| values.get(index).copied().unwrap_or(0);
+            let cell = &mut cells[at][hour];
+            cell[0] += field(p::TAKER_USD) + field(p::MAKER_USD);
+            cell[1] += field(p::EDGE);
+            cell[2] += 1;
+        }
+    }
+    Value::Array(
+        ranked
+            .iter()
+            .zip(cells)
+            .map(|((lower, _), hours)| {
+                let spelling = totals.get(*lower).map_or(lower.as_str(), |row| row.spelling.as_str());
+                let filled: Vec<Value> = hours
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cell)| cell[2] > 0)
+                    .map(|(hour, cell)| json!([hour, cell[0], cell[1], cell[2]]))
+                    .collect();
+                json!([spelling, filled])
+            })
+            .collect(),
+    )
 }

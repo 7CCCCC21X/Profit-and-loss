@@ -117,8 +117,8 @@ fn counterparties() {
     assert_eq!(pick(&first, &["online", "rounds", "done", "pending", "rows"]), json!([true, 2, 1, 1, null]));
     let info = board.get_json(&format!("{path}&brief=1"));
     assert_eq!(pick(&info, &["done", "pending", "failed", "error"]), json!([2, 0, 0, null]));
-    // 一轮赢它 50, 一轮输它 50; 最后是最近一笔、最早一笔成交的时间
-    assert_eq!(info["rows"], json!([[OTHER, 2, 2, usd("100"), 0, usd("100"), usd("200"), 0, MIDNIGHT + 360, MIDNIGHT + 60]]));
+    // 一轮赢它 50, 一轮输它 50; 最后是最近一笔、最早一笔成交的时间, 赢 1 轮、输 1 轮
+    assert_eq!(info["rows"], json!([[OTHER, 2, 2, usd("100"), 0, usd("100"), usd("200"), 0, MIDNIGHT + 360, MIDNIGHT + 60, 1, 1]]));
     let meetings = board.get_json(&format!("{path}&peer={OTHER}"));
     assert_eq!(each(&meetings["rows"], |row| json!([row[0], row[1]])), json!([[MIDNIGHT, 1], [MIDNIGHT + 300, 1]]));
     assert_eq!(board.api().count("/orders/matches"), 2);

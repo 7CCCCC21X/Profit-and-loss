@@ -174,14 +174,24 @@ fn counterparties_of_a_day() {
     );
     assert_eq!(info["fields"], json!(versus_fields()));
     // 成交额大的在前
-    // 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间, 最早一笔的时间
-    // (OTHER 两轮都是开盘后第 60 秒第一笔: 最早的是第一轮的)
+    // 地址, 遇到几轮, 成交几笔, ME 吃单额, ME 挂单额, ME 买入额, 份数, ME 的输赢, 最近一笔的时间, 最早一笔的时间, 赢了几轮, 输了几轮
+    // (OTHER 两轮都是开盘后第 60 秒第一笔: 最早的是第一轮的; 第一轮赢它 47.2、第二轮输它 50: 赢 1 轮输 1 轮)
     let expected = json!([
-        [OTHER, 2, 3, usd("107.2"), 0, usd("100"), usd("210"), usd("47.2") - usd("50"), MIDNIGHT + 360, MIDNIGHT + 60],
-        [OTHER2, 1, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), MIDNIGHT + 80, MIDNIGHT + 70],
-        [ME2, 1, 1, 0, usd("10"), 0, usd("40"), usd("10"), MIDNIGHT + 100, MIDNIGHT + 100],
+        [OTHER, 2, 3, usd("107.2"), 0, usd("100"), usd("210"), usd("47.2") - usd("50"), MIDNIGHT + 360, MIDNIGHT + 60, 1, 1],
+        [OTHER2, 1, 2, usd("73.8"), 0, usd("60"), usd("120"), usd("33.8"), MIDNIGHT + 80, MIDNIGHT + 70, 1, 0],
+        [ME2, 1, 1, 0, usd("10"), 0, usd("40"), usd("10"), MIDNIGHT + 100, MIDNIGHT + 100, 1, 0],
     ]);
     assert_eq!(info["rows"], expected);
+    // 对手 × 钟点(热力图用): 成交额大的对手在前, 不算它自己, 只列有成交的钟点; 两轮都在 0 点那个小时
+    assert_eq!(info["hourlyFields"], json!(["hour", "usd", "edge", "rounds"]));
+    assert_eq!(
+        info["hourly"],
+        json!([
+            [OTHER, [[0, usd("107.2"), usd("47.2") - usd("50"), 2]]],
+            [OTHER2, [[0, usd("73.8"), usd("33.8"), 1]]],
+            [ME2, [[0, usd("10"), usd("10"), 1]]],
+        ])
+    );
 
     // 这些轮次里这个地址自己的合计(页面拿它和上面的数字对账)
     let ranking = desk.bench.day_data(&desk.bench.engine());
