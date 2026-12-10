@@ -1505,6 +1505,24 @@
     daysActive: function (row) { return row[PB.R.daysActive] == null ? 1 : row[PB.R.daysActive]; }
   };
 
+  // 表格按一列排: value(row) 取值(数或字符串), dir 'desc' 从大到小 / 'asc' 从小到大; 没有值的(null、算不出来的)不管怎么排都在最后;
+  // 一样的按 tie(row) 从大到小(比如日期新的在前), 没给 tie 或还一样的保持原来的先后。返回新的数组, 原来的不动
+  calc.sortBy = function (rows, value, dir, tie) {
+    var sign = dir === 'asc' ? 1 : -1;
+    function missing(x) { return x == null || (typeof x === 'number' && !isFinite(x)); }
+    return rows.map(function (row, index) { return { row: row, value: value(row), index: index }; }).sort(function (a, b) {
+      var x = a.value, y = b.value;
+      if (missing(x)) return missing(y) ? a.index - b.index : 1;
+      if (missing(y)) return -1;
+      if (x !== y) return x < y ? -sign : sign;
+      if (tie) {
+        var p = tie(a.row), q = tie(b.row);
+        if (p !== q) return p < q ? 1 : -1;
+      }
+      return a.index - b.index;
+    }).map(function (item) { return item.row; });
+  };
+
   // 一轮的市场成交额里开盘前成交的(flow 第一格: 开盘前那一段, 每笔只算吃单一侧, 和这一轮的成交额一样算); 没有分段成交额的是 null
   calc.preOf = function (round) {
     var flow = round[PB.D.flow];

@@ -192,29 +192,33 @@
       var pick = MARKET_SORTERS[state.marketSort.key] || MARKET_SORTERS.volume, sign = state.marketSort.dir === 'asc' ? 1 : -1;
       return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || marketVolume(b) - marketVolume(a) || a.index - b.index; });
     }
-    // 其中盘前: 金额和占这个市场成交额的多少
+    // 其中盘前: 金额和占这个市场成交额的多少(手机上占比写在下面一小行)
     function preCell(item, small) {
       if (item.pre == null) return h('span', { class: 'muted' }, '–');
       var share = fmt.pct(preShare(item), 1);
-      return small ? h('div', { class: 'note' }, '盘前 ' + fmt.usd(item.pre, 0) + ' · ' + share)
+      return small ? h('div', null, h('span', { class: 'nowrap' }, fmt.usd(item.pre, 0)), h('div', { class: 'note' }, '占 ' + share))
         : h('span', { class: 'nowrap' }, fmt.usd(item.pre, 0), ' ', h('span', { class: 'muted' }, share));
     }
+    function shareText(item) { return fmt.pct(total ? marketVolume(item) / total : null, 1); }
     function paintTable() {
       var list = sorted(), shown = state.marketsAll ? list : list.slice(0, MARKETS_SHOWN);
-      var narrow = ui.narrowScreen();       // 手机上只留 名次 / 市场 / 成交额(下面一小行写盘前) / 占比, 不用横着滑
+      // 手机上只留 名次 / 市场 / 成交额(下面一小行写占所有市场的多少) / 其中盘前, 不用横着滑; 成交额、其中盘前都能点表头升降序。
+      // 看板没给盘前的(旧版)照原来的: 名次 / 市场 / 成交额 / 占比
+      var narrow = ui.narrowScreen(), compact = narrow && hasPre;
       PB.clear(tableBox).appendChild(ui.table({
         columns: [
           { key: 'place', title: '#', tip: '按现在的排法排第几', cell: function (item) { return fmt.int(list.indexOf(item) + 1); } },
           { key: 'label', title: '市场', align: 'left', cls: 'left', cell: function (item) {
             return h('a', { class: 'link', href: boardHref(item.series, ctx), title: '打开' + item.label + '的排行榜' }, item.label);
           } },
-          { key: 'volume', title: '成交额', sort: true, tip: '市场成交额: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样', cell: function (item) {
-            var line = h('span', { class: 'nowrap' }, ui.mini(marketVolume(item) / top, 'bg-vol'), ' ', fmt.usd(marketVolume(item), 0));
-            return narrow && hasPre ? h('div', null, line, preCell(item, true)) : line;
+          { key: 'volume', title: '成交额', sort: true, tip: '市场成交额: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样; 点表头升降序', cell: function (item) {
+            // 手机上不画小横条(放不下), 占所有市场的多少写在下面一小行
+            if (compact) return h('div', null, h('span', { class: 'nowrap' }, fmt.usd(marketVolume(item), 0)), h('div', { class: 'note' }, '占全部 ' + shareText(item)));
+            return h('span', { class: 'nowrap' }, ui.mini(marketVolume(item) / top, 'bg-vol'), ' ', fmt.usd(marketVolume(item), 0));
           } },
-          narrow || !hasPre ? null : { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这个市场成交额的多少',
-            cell: function (item) { return preCell(item, false); } },
-          { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: function (item) { return fmt.pct(total ? marketVolume(item) / total : null, 1); } },
+          hasPre ? { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这个市场成交额的多少; 点表头按它从多到少排, 再点一次从少到多',
+            cell: function (item) { return preCell(item, compact); } } : null,
+          compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText },
           narrow ? null : { key: 'addresses', title: '地址', sort: true, tip: '有成交的地址', cell: function (item) { return fmt.int(item.addresses); } },
           narrow ? null : { key: 'net', title: '平台净收', sort: true, tip: '手续费 − 挂单返佣', cell: function (item) { return fmt.usd(item.fees - item.rebates); } },
           narrow ? null : { key: 'rounds', title: '已结算 / 已收盘', tip: '已经结算(拉下来)的轮次 / 到现在已经收盘的轮次', cell: function (item) {

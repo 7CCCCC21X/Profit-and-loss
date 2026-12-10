@@ -146,8 +146,9 @@ fn page_glue_for_roi_is_in_place() {
         "    { key: 'roi', label: 'ROI 榜', sort: 'roi', dir: 'desc', minRounds: 10, minVolume: 1000, tip: '至少 10 轮、成交额 1000 以上, 按 ROI(净盈亏 ÷ 投入)从高到低排: 找本金用得最有效的地址' },",
         "    if (key === 'margin') key = 'roi';",
         "        value: function (r) { return range.roi(r); }, cell: function (r) { return ui.roi(r[R.pnl], range.stakeOf(r)); } },",
-        "      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI'];",
-        "        usd(range.stakeOf(row).invested), ratio(range.roi(row))];",
+        // 投入、ROI 加在导出的末尾(以前各列的位置不动); 后来又在最后加了盘前买入
+        "      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI', '盘前买入'];",
+        "        usd(range.stakeOf(row).invested), ratio(range.roi(row)), usd(row[R.buy_pre])];",
     ] {
         assert!(board.contains(line), "board.js 里没有这一句: {line}");
     }

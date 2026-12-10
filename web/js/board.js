@@ -116,6 +116,12 @@
       { key: 'volume', title: '成交额', tip: '买入额 + 卖出额', value: calc.volume, cell: function (r) { return fmt.usd(calc.volume(r)); } },
       { key: 'buy', title: '买入额', tip: '买入花掉的 USDT', value: calc.buy, cell: function (r) { return fmt.usd(calc.buy(r)); } },
       { key: 'sell', title: '卖出额', tip: '卖出的成交金额(未扣手续费)', value: calc.sell, cell: function (r) { return fmt.usd(calc.sell(r)); } },
+      { key: 'preBuy', title: '盘前买入', tip: '开盘前买入的金额(这一轮的市场开盘以前就能下单: 早早挂着的单在开盘前被吃了, 或者开盘前主动买的), 后面是占它全部买入的多少。'
+          + '开盘前卖出的很少, 没算在内。点表头按它从多到少排, 再点一次从少到多; 开盘前一笔都没买的写 –, 两种排法都在最后',
+        value: function (r) { return r[R.buy_pre] > 0 ? r[R.buy_pre] : null; }, cell: function (r) {
+          var pre = r[R.buy_pre], buy = calc.buy(r);
+          return pre > 0 ? h('span', { class: 'nowrap' }, fmt.usd(pre), ' ', h('span', { class: 'muted' }, fmt.part(buy > 0 ? pre / buy : null, 0))) : h('span', { class: 'muted' }, '–');
+        } },
       { key: 'avgBuy', title: '均买价', tip: '买入金额 ÷ 买入份额。接近 0.5 多是开盘就进, 接近 1 多是临收盘追确定性', value: calc.avgBuy, cell: function (r) { return fmt.price(calc.avgBuy(r)); } },
       { key: 'margin', title: '利润率', tip: '净盈亏 ÷ 成交额(买入额 + 卖出额)。没卖出过的地址和 ROI 一样; 买了又卖的, 成交额把本金算了两遍, 这个数比 ROI 小', value: calc.margin, cell: function (r) { return fmt.pct(calc.margin(r)); } },
       { key: 'maker', title: '挂单占比', tip: '挂单(maker)成交额 ÷ 成交额; 剩下的是主动吃单(主动买、主动卖)。100% 是一笔主动吃单都没有; 高的多是做市地址',
@@ -204,14 +210,14 @@
     var R = PB.R, usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '有方向的轮数', '方向押中的轮数', '盈亏比', '成交额', '买入额', '卖出额',
-      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI'];
+      '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI', '盘前买入'];
     var body = rows.map(function (row, index) {
       return [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
         ratio(calc.dirRate(row)), row[R.dir_rounds], row[R.dir_wins], ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
         ratio(calc.avgBuy(row)), ratio(calc.margin(row)), ratio(calc.makerShare(row)), usd(row[R.fees]), usd(row[R.rebates]),
         usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : ''),
-        usd(range.stakeOf(row).invested), ratio(range.roi(row))];
+        usd(range.stakeOf(row).invested), ratio(range.roi(row)), usd(row[R.buy_pre])];
     });
     var filters = activeFilters().map(function (item) { return item.text; });
     var info = PB.rangeNotes(range, [
@@ -447,6 +453,7 @@
   };
   var trend = null;            // 页面上现在的那张走势图; 重画以后换成新的, 旧的不再更新
   var trendOpen = false;       // "逐日明细"展开着没有(图重画时保持原样)
+  var trendSort = { key: 'date', dir: 'desc' };   // "逐日明细"按哪一列排(点表头换, 再点一次倒过来; 默认最新的在最上面)
   function trendRows(day) {
     if (day.state === 'pending') return [{ label: '这一天', value: '还在算…' }];
     if (day.state === 'error') return [{ label: '这一天', value: '数据读不出来' }];
@@ -463,26 +470,41 @@
       { label: '约占成交额', value: fmt.pct(day.share, 2) }
     ].filter(Boolean);
   }
+  // "逐日明细": 每天一行, 点表头按那一列排(第一次从大到小, 再点一次从小到大); 没有数的(比如旧看板没给盘前的日子)排在最后
+  var TREND_COLUMNS = [
+    { key: 'date', title: '日期', align: 'left', cls: 'left', sort: true, value: function (day) { return day.date; },
+      cell: function (day) { return day.date + ' ' + PB.dates.weekday(day.date) + (day.state === 'partial' ? ' (还没结算完)' : ''); } },
+    { key: 'net', title: '平台净收', sort: true, value: function (day) { return day.net; }, cell: function (day) { return fmt.usd(day.net); } },
+    { key: 'rounds', title: '已结算轮次', sort: true, value: function (day) { return day.settled; }, cell: function (day) { return fmt.int(day.settled) + ' / ' + fmt.int(day.expected); } },
+    { key: 'market', title: '市场成交额', sort: true, value: function (day) { return day.market; }, cell: function (day) { return fmt.usd(day.market); } },
+    { key: 'pre', title: '其中盘前', sort: true, tip: '市场成交额里开盘前成交的, 后面是占多少; 点表头按盘前成交额排, 再点一次倒过来',
+      value: function (day) { return day.pre == null ? null : day.pre; }, cell: function (day) {
+        return day.pre == null ? h('span', { class: 'muted' }, '–') : h('span', { class: 'nowrap' }, fmt.usd(day.pre), ' ', h('span', { class: 'muted' }, fmt.pct(day.preShare, 1)));
+      } },
+    { key: 'accounts', title: '参与地址', sort: true, value: function (day) { return day.accounts; }, cell: function (day) { return fmt.int(day.accounts); } },
+    { key: 'fees', title: '手续费', sort: true, value: function (day) { return day.fees; }, cell: function (day) { return fmt.usd(day.fees); } },
+    { key: 'rebates', title: '返佣', sort: true, value: function (day) { return day.rebates; }, cell: function (day) { return fmt.usd(day.rebates); } },
+    { key: 'share', title: '约占成交额', sort: true, value: function (day) { return day.share; }, cell: function (day) { return fmt.pct(day.share, 2); } }
+  ];
   function trendTable(days) {
-    var rows = days.filter(function (day) { return day.state === 'done' || day.state === 'partial'; }).reverse();
+    var rows = days.filter(function (day) { return day.state === 'done' || day.state === 'partial'; });
     if (!rows.length) return null;
-    var details = h('details', { class: 'help trend-table' }, h('summary', null, '逐日明细'), ui.table({
-      columns: [
-        { key: 'date', title: '日期', align: 'left', cls: 'left', cell: function (day) { return day.date + ' ' + PB.dates.weekday(day.date) + (day.state === 'partial' ? ' (还没结算完)' : ''); } },
-        { key: 'net', title: '平台净收', cell: function (day) { return fmt.usd(day.net); } },
-        { key: 'rounds', title: '已结算轮次', cell: function (day) { return fmt.int(day.settled) + ' / ' + fmt.int(day.expected); } },
-        { key: 'market', title: '市场成交额', cell: function (day) { return fmt.usd(day.market); } },
-        { key: 'pre', title: '其中盘前', tip: '市场成交额里开盘前成交的, 后面是占多少', cell: function (day) {
-          return day.pre == null ? h('span', { class: 'muted' }, '–') : h('span', { class: 'nowrap' }, fmt.usd(day.pre), ' ', h('span', { class: 'muted' }, fmt.pct(day.preShare, 1)));
-        } },
-        { key: 'accounts', title: '参与地址', cell: function (day) { return fmt.int(day.accounts); } },
-        { key: 'fees', title: '手续费', cell: function (day) { return fmt.usd(day.fees); } },
-        { key: 'rebates', title: '返佣', cell: function (day) { return fmt.usd(day.rebates); } },
-        { key: 'share', title: '约占成交额', cell: function (day) { return fmt.pct(day.share, 2); } }
-      ],
-      rows: rows,
-      onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }
-    }));
+    var holder = h('div');
+    var details = h('details', { class: 'help trend-table' }, h('summary', null, '逐日明细(点表头可以排序)'), holder);
+    function paint() {
+      var column = TREND_COLUMNS.filter(function (item) { return item.key === trendSort.key; })[0] || TREND_COLUMNS[0];
+      var sorted = calc.sortBy(rows, column.value, trendSort.dir, function (day) { return day.date; });
+      PB.clear(holder).appendChild(ui.table({
+        columns: TREND_COLUMNS, rows: sorted, sort: trendSort,
+        onSort: function (key) {
+          if (trendSort.key === key) trendSort.dir = trendSort.dir === 'desc' ? 'asc' : 'desc';
+          else trendSort = { key: key, dir: 'desc' };
+          paint();
+        },
+        onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }
+      }));
+    }
+    paint();
     details.open = trendOpen;
     details.addEventListener('toggle', function () { trendOpen = details.open; });
     return details;

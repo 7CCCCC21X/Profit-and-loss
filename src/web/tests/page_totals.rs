@@ -253,6 +253,65 @@ fn snapshot_has_totals_only_for_the_days_it_carries() {
     );
 }
 
+/// 表格按一列升序、降序排(逐日明细用): 第一次从大到小, 倒过来从小到大; 没有数的(null、算不出来的)两种排法都在最后;
+/// 一样的按日期新的在前, 还一样的保持原来的先后; 日期这种字符串也能排; 原来的数组不动。
+#[test]
+fn table_columns_sort_both_ways() {
+    let body = r#"
+        const rows = [
+          { date: '2026-12-01', pre: 50 }, { date: '2026-12-02', pre: null }, { date: '2026-12-03', pre: 10 },
+          { date: '2026-12-04', pre: 50 }, { date: '2026-12-05', pre: Infinity }, { date: '2026-12-06', pre: 0 }
+        ];
+        const pre = (day) => day.pre, date = (day) => day.date, dates = (list) => list.map(date);
+        const copy = rows.slice();
+        output({
+          desc: dates(PB.calc.sortBy(rows, pre, 'desc', date)),
+          asc: dates(PB.calc.sortBy(rows, pre, 'asc', date)),
+          byDate: dates(PB.calc.sortBy(rows, date, 'desc')),
+          oldest: dates(PB.calc.sortBy(rows, date, 'asc')),
+          noTie: dates(PB.calc.sortBy(rows, pre, 'desc')),
+          untouched: JSON.stringify(rows) === JSON.stringify(copy)
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    // 50 有两天: 新的(12-04)在前; 没有数的 12-02(null)、12-05(算不出来)在最后, 按原来的先后
+    assert_eq!(found["desc"], json!(["2026-12-04", "2026-12-01", "2026-12-03", "2026-12-06", "2026-12-02", "2026-12-05"]));
+    assert_eq!(found["asc"], json!(["2026-12-06", "2026-12-03", "2026-12-04", "2026-12-01", "2026-12-02", "2026-12-05"]));
+    assert_eq!(found["byDate"], json!(["2026-12-06", "2026-12-05", "2026-12-04", "2026-12-03", "2026-12-02", "2026-12-01"]));
+    assert_eq!(found["oldest"], json!(["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06"]));
+    assert_eq!(found["noTie"], json!(["2026-12-01", "2026-12-04", "2026-12-03", "2026-12-06", "2026-12-02", "2026-12-05"]), "没给 tie: 一样的保持原来的先后");
+    assert_eq!(found["untouched"], true);
+}
+
+/// 盘前成交额能升降序: 逐日明细每一列(连"其中盘前")点表头排, 再点一次倒过来, 默认最新的在最上面; 排行榜每个地址多一列"盘前买入"
+/// (在卖出额后面, 能排), 导出的末尾多一列。跑不了浏览器, 核对写法还在(界面另用无头浏览器实际走过)。
+#[test]
+fn page_glue_for_sorting_pre_open_volume_is_in_place() {
+    let board = embedded("js/board.js");
+    for line in [
+        "  var trendSort = { key: 'date', dir: 'desc' };",
+        "    { key: 'pre', title: '其中盘前', sort: true,",
+        "      var sorted = calc.sortBy(rows, column.value, trendSort.dir, function (day) { return day.date; });",
+        "          if (trendSort.key === key) trendSort.dir = trendSort.dir === 'desc' ? 'asc' : 'desc';",
+        "    var details = h('details', { class: 'help trend-table' }, h('summary', null, '逐日明细(点表头可以排序)'), holder);",
+        "      { key: 'preBuy', title: '盘前买入',",
+        // 开盘前一笔都没买的(大多数地址)没有数, 两种排法都在最后: 从少到多看到的是真在开盘前买过的
+        "        value: function (r) { return r[R.buy_pre] > 0 ? r[R.buy_pre] : null; }, cell: function (r) {",
+    ] {
+        assert!(board.contains(line), "board.js 里没有这一句: {line}");
+    }
+    let sell_at = board.find("      { key: 'sell', title: '卖出额'").unwrap();
+    let pre_at = board.find("      { key: 'preBuy', title: '盘前买入'").unwrap();
+    let price_at = board.find("      { key: 'avgBuy', title: '均买价'").unwrap();
+    assert!(sell_at < pre_at && pre_at < price_at, "盘前买入在卖出额后面");
+    // 逐日明细的每一列都能点
+    let table = &board[board.find("  var TREND_COLUMNS = [").unwrap()..board.find("  function trendTable(days) {").unwrap()];
+    assert_eq!(table.matches("{ key: '").count(), 9);
+    assert_eq!(table.matches("sort: true").count(), 9);
+}
+
 /// 画图、换日子、重新要的那几行: 跑不了浏览器, 核对写法还在(界面另用无头浏览器实际走过)。
 #[test]
 fn page_glue_for_the_platform_fee_card_and_trend_is_in_place() {
