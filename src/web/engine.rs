@@ -309,6 +309,9 @@ impl<'de> Deserialize<'de> for PeopleRow {
 struct PeopleDay {
     #[serde(default)]
     rows: Vec<PeopleRow>,
+    /// 各轮的概况: 只为了加出这一天的市场成交额和开盘前的
+    #[serde(default)]
+    rounds: Vec<SumRound>,
 }
 
 /// 一个地址在一个市场一天里的合计(汇总页用; 金额都是百万分之一 USDT)。
@@ -335,6 +338,8 @@ pub struct PersonDay {
 pub struct DayPeople {
     pub info: DayInfo,
     pub rows: Arc<Vec<PersonDay>>,
+    /// 这一天的市场成交额(每笔成交只算吃单一侧)和其中开盘前成交的
+    pub market: MarketVolume,
 }
 
 /// 几天里出现过的一个地址(见 [`Engine::seen_addresses`])。
@@ -451,8 +456,34 @@ const fn round_field(name: &str) -> usize {
 /// 算每个钟点的合计, 要读一轮里的这几格: 开始时间、结果、成交额、手续费、地址数、成交笔数。
 const HOUR_SOURCES: [usize; 6] =
     [round_field("start"), round_field("win"), round_field("volume"), round_field("fees"), round_field("accounts"), round_field("events")];
+/// 还有每一段的成交额(开盘前 + 十等分): 只要第一格, 开盘前的。
+const FLOW_SOURCE: usize = round_field("flow");
 
-/// 一轮(ROUND_FIELDS 那一行)里只取 HOUR_SOURCES 那几格, 别的格子跳过不读。没有数(null)的当 0, 结果没有的是 None。
+/// 一轮的 flow(开盘前 + 十等分, 每一段的成交额)里只取第一格: 开盘前成交的。别的格子跳过不读。
+struct FirstCell(Option<i64>);
+
+impl<'de> Deserialize<'de> for FirstCell {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct First;
+        impl<'de> Visitor<'de> for First {
+            type Value = FirstCell;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("每一段的成交额")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<FirstCell, A::Error> {
+                let first = cells.next_element::<Option<i64>>()?.flatten();
+                while cells.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FirstCell(first))
+            }
+        }
+        deserializer.deserialize_seq(First)
+    }
+}
+
+/// 一轮(ROUND_FIELDS 那一行)里只取 HOUR_SOURCES 那几格和开盘前的成交额, 别的格子跳过不读。没有数(null)的当 0,
+/// 结果没有的是 None; 没有分段成交额(flow)的, 开盘前的成交额是 None。
 struct SumRound {
     start: i64,
     win: Option<i64>,
@@ -460,6 +491,8 @@ struct SumRound {
     fees: i64,
     accounts: i64,
     events: i64,
+    /// 开盘前成交的(每笔只算吃单一侧, 和 volume 一样算)
+    pre: Option<i64>,
 }
 
 impl<'de> Deserialize<'de> for SumRound {
@@ -474,16 +507,24 @@ impl<'de> Deserialize<'de> for SumRound {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut cells: A) -> Result<SumRound, A::Error> {
                 let mut found = [None; HOUR_SOURCES.len()];
+                let mut pre = None;
                 let mut index = 0;
                 loop {
-                    match HOUR_SOURCES.iter().position(|column| index == *column) {
-                        Some(slot) => match cells.next_element::<Option<i64>>()? {
-                            Some(value) => found[slot] = value,
+                    if index == FLOW_SOURCE {
+                        match cells.next_element::<Option<FirstCell>>()? {
+                            Some(flow) => pre = flow.and_then(|cell| cell.0),
                             None => break,
-                        },
-                        None => {
-                            if cells.next_element::<IgnoredAny>()?.is_none() {
-                                break;
+                        }
+                    } else {
+                        match HOUR_SOURCES.iter().position(|column| index == *column) {
+                            Some(slot) => match cells.next_element::<Option<i64>>()? {
+                                Some(value) => found[slot] = value,
+                                None => break,
+                            },
+                            None => {
+                                if cells.next_element::<IgnoredAny>()?.is_none() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -497,6 +538,7 @@ impl<'de> Deserialize<'de> for SumRound {
                     fees: fees.unwrap_or(0),
                     accounts: accounts.unwrap_or(0),
                     events: events.unwrap_or(0),
+                    pre,
                 })
             }
         }
@@ -528,11 +570,48 @@ fn hour_sums(rounds: &[SumRound], zone: &Zone) -> Vec<HourSums> {
         let hour = zone.hour_of(round.start.saturating_mul(1_000_000)).clamp(0, 23) as usize;
         let cell = &mut hours[hour];
         let won = [i64::from(round.win == Some(0)), i64::from(round.win == Some(1))];
-        for (sum, value) in cell.iter_mut().zip([1, round.volume, round.fees, round.accounts, round.events, won[0], won[1]]) {
+        let pre = round.pre.unwrap_or(0);
+        for (sum, value) in cell.iter_mut().zip([1, round.volume, round.fees, round.accounts, round.events, won[0], won[1], pre]) {
             *sum = sum.saturating_add(value);
         }
     }
     hours
+}
+
+/// 一天里各轮加起来的市场成交额(每笔成交只算吃单一侧)和其中开盘前成交的。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarketVolume {
+    /// 市场成交额: 各轮的成交额加起来
+    pub market: i64,
+    /// 其中开盘前成交的: 各轮开盘前那一段的成交额加起来(这一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了)
+    pub pre: i64,
+    /// 有分段成交额的轮数(pre 是这几轮的); 都有的时候就是已结算的轮数
+    pub pre_rounds: i64,
+    /// 这几轮的市场成交额(算开盘前的占多少用; 都有分段成交额的时候和 market 一样)
+    pub pre_base: i64,
+}
+
+impl MarketVolume {
+    fn of(rounds: &[SumRound]) -> MarketVolume {
+        let mut out = MarketVolume::default();
+        for round in rounds {
+            out.market = out.market.saturating_add(round.volume);
+            if let Some(pre) = round.pre {
+                out.pre = out.pre.saturating_add(pre);
+                out.pre_rounds += 1;
+                out.pre_base = out.pre_base.saturating_add(round.volume);
+            }
+        }
+        out
+    }
+
+    /// 几天(或几个市场)的加在一起。
+    pub fn add(&mut self, other: MarketVolume) {
+        self.market = self.market.saturating_add(other.market);
+        self.pre = self.pre.saturating_add(other.pre);
+        self.pre_rounds += other.pre_rounds;
+        self.pre_base = self.pre_base.saturating_add(other.pre_base);
+    }
 }
 
 /// 一天里全体地址的合计, 就是把这一天排行榜的每一行加起来(和页面上"当天概况"那几张卡片用的同一份数)。
@@ -555,6 +634,9 @@ pub struct DayTotals {
     pub volume: i64,
     /// 其中以挂单方式成交的部分: 市场成交额(每笔成交只算吃单一侧) = volume - maker
     pub maker: i64,
+    /// 市场成交额里开盘前成交的(各轮开盘前那一段加起来), 和是几轮的(见 [`MarketVolume`])
+    pub pre: i64,
+    pub pre_rounds: i64,
     /// 每个钟点(0 ~ 23 点)的合计; 一轮都还没结算的日子是空的
     pub hours: Vec<HourSums>,
 }
@@ -565,6 +647,7 @@ impl DayTotals {
         let raw = gunzip(payload).map_err(Fail::internal)?;
         let day: SumDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let [pnl, maker, fees, rebates, buy_a, sell_a, buy_b, sell_b] = day.rows.sums;
+        let market = MarketVolume::of(&day.rounds);
         Ok(DayTotals {
             signature: signature.to_string(),
             slots: day.slots,
@@ -577,6 +660,8 @@ impl DayTotals {
             rebates,
             volume: buy_a.saturating_add(sell_a).saturating_add(buy_b).saturating_add(sell_b),
             maker,
+            pre: market.pre,
+            pre_rounds: market.pre_rounds,
             hours: hour_sums(&day.rounds, zone),
         })
     }
@@ -605,6 +690,8 @@ impl DayTotals {
             "rebates": self.rebates,
             "volume": self.volume,
             "maker": self.maker,
+            "pre": self.pre,
+            "preRounds": self.pre_rounds,
             "hours": self.hours,
         })
     }
@@ -1048,10 +1135,10 @@ impl Engine {
     pub fn day_people(&self, day: Date, may_compute: bool) -> Out<Option<DayPeople>> {
         let info = self.day_info(day)?;
         if info.settled == 0 {
-            return Ok(Some(DayPeople { info, rows: Arc::default() }));
+            return Ok(Some(DayPeople { info, rows: Arc::default(), market: MarketVolume::default() }));
         }
         if let Some(known) = locked(&self.people_cache).get(&day).filter(|known| known.info.signature == info.signature) {
-            return Ok(Some(DayPeople { info, rows: known.rows.clone() }));
+            return Ok(Some(DayPeople { info, rows: known.rows.clone(), market: known.market }));
         }
         if !may_compute {
             return Ok(None);
@@ -1059,6 +1146,7 @@ impl Engine {
         let (_, payload) = self.day_payload(day)?;
         let raw = gunzip(&payload).map_err(Fail::internal)?;
         let parsed: PeopleDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        let parsed_rounds = parsed.rounds;
         let rows: Vec<PersonDay> = parsed
             .rows
             .into_iter()
@@ -1069,7 +1157,7 @@ impl Engine {
                 Some(PersonDay { address, pnl, rounds, wins, losses, fees, rebates, fills, volume: buy_a + sell_a + buy_b + sell_b, invested: buy_a + buy_b + minted })
             })
             .collect();
-        let found = DayPeople { info, rows: Arc::new(rows) };
+        let found = DayPeople { info, rows: Arc::new(rows), market: MarketVolume::of(&parsed_rounds) };
         let mut cache = locked(&self.people_cache);
         if cache.len() > 40 {
             cache.clear();

@@ -731,6 +731,9 @@ details.trend-table .table-wrap { margin-top: 8px; max-height: 360px; overflow: 
 /* 每小时成交额: 用紫色(这个页面上蓝、橙是 Up / Down)。高于平均的深、低于平均的浅, 虚线是平均 */
 .fill-vol { fill: var(--vol); } .fill-vol-soft { fill: var(--vol-soft); }
 .bg-vol { background: var(--vol); } .bg-vol-soft { background: var(--vol-soft); }
+/* 成交额里开盘前成交的: 叠在柱子底下的一段(青绿, 和成交额的紫分得开), 和上面那段之间空 2px */
+.fill-pre { fill: var(--series-3); } .bg-pre { background: var(--series-3); }
+.chart .bar-sep { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
 .chart .guide { stroke: var(--text-2); stroke-width: 1.5; stroke-dasharray: 4 3; pointer-events: none; }
 .legend i.guide-key { width: 16px; height: 0; border-radius: 0; border-top: 2px dashed var(--text-2); background: none; }
 .hour-facts .link { font-weight: 650; font-variant-numeric: tabular-nums; }

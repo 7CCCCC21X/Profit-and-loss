@@ -14,7 +14,7 @@ use crate::{clock, rank};
 
 use super::account::Accounts;
 use super::assets::Assets;
-use super::engine::{DayPeople, DayRounds, DayTotals, Engine, Seen, PATTERN_FIELDS};
+use super::engine::{DayPeople, DayRounds, DayTotals, Engine, MarketVolume, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
@@ -258,7 +258,8 @@ impl Market {
         *locked(&self.status_cache) = None;
     }
     /// 到 `end` 为止 `count` 天, 每天全体地址的合计(看板上"平台每天净收的手续费"用), 从早到晚。
-    /// 每一天还带着每个钟点的合计(`hours`, 各列见回答里的 `hourFields`): 轮次复盘页看近几天的"每小时成交额"用。
+    /// 每一天还带着市场成交额里开盘前成交的(`pre`, 是 `preRounds` 轮的)和每个钟点的合计(`hours`, 各列见回答里的 `hourFields`):
+    /// 轮次复盘页看近几天的"每小时成交额"用。
     ///
     /// 没算过的日子要现算(一天零点几秒, 看板刚启动时 30 天都没算过): 从最近的一天往前算, 一次请求最多算 `wait` 秒
     /// (至少算完一天), 剩下的日子标上 `"pending": true`, 页面过一会儿再来要。`pending` 是还差几天。
@@ -471,7 +472,10 @@ impl App {
     /// 还有 `"rank"`(按总盈亏排第几)、`"volumeRank"`(按成交额排第几) 和 `"daily"`(它每一天的合计和各市场的, 各列见 dailyFields,
     /// 看每天的成交额用)。
     /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
-    /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed"}`(几天加起来; 还没算出来的天数、读不出来的天数);
+    /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed", "market", "pre", "preRounds", "preBase"}`
+    /// (几天加起来; 还没算出来的天数、读不出来的天数)。volume 是各地址的成交额加起来(一笔成交买卖两边各算一次);
+    /// market 是市场成交额(每笔成交只算吃单一侧, 和排行榜的"市场成交额"一样), pre 是其中开盘前成交的、preRounds 是有分段
+    /// 成交额的轮数、preBase 是这几轮的市场成交额(见 [`MarketVolume`]);
     /// rows 每行的 markets 一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数, 投入], ...]`(各列见 marketFields),
     /// 后面的 invested 是投入(算 ROI 用, 见 [`PersonDay::invested`](super::engine::PersonDay))。
     /// 总盈亏多的在前。和每天的合计一样: 要现算的(还没算过那一天的汇总)这次时间不够就先记成 pending, 页面过一会儿再来要。
@@ -508,6 +512,7 @@ impl App {
         for (index, market) in self.markets.iter().enumerate() {
             let engine = &market.engine;
             let mut sums: Sums = [0; 9];
+            let mut flows = MarketVolume::default();
             let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (day_at, &day) in dates.iter().enumerate() {
@@ -535,6 +540,7 @@ impl App {
                 total += found.info.total;
                 ended += found.info.ended;
                 missing += found.info.missing;
+                flows.add(found.market);
                 for row in found.rows.iter() {
                     // 只要一个地址的时候别的地址也得加: 排第几要按全部地址的总盈亏排
                     let key = row.address.to_ascii_lowercase();
@@ -564,6 +570,7 @@ impl App {
                 "series": engine.series, "label": market.label, "name": name, "group": group, "interval": engine.interval,
                 "settled": settled, "total": total, "ended": ended, "missing": missing, "addresses": seen.len(),
                 "pnl": sums[0], "volume": sums[1], "fees": sums[5], "rebates": sums[6], "invested": sums[8], "pending": waiting, "failed": failed,
+                "market": flows.market, "pre": flows.pre, "preRounds": flows.pre_rounds, "preBase": flows.pre_base,
             }));
         }
         if let Some(first) = broken.first() {

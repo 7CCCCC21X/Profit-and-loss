@@ -75,7 +75,7 @@
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
 
   function dayStats(day) {
-    var D = PB.D, out = { up: 0, down: 0, tie: 0, volume: 0, accounts: 0, first: null, last: null };
+    var D = PB.D, out = { up: 0, down: 0, tie: 0, volume: 0, accounts: 0, first: null, last: null, pre: calc.preSum(day.rounds) };
     day.rounds.forEach(function (round) {
       var win = round[D.win];
       if (win === 0) out.up++; else if (win === 1) out.down++; else out.tie++;
@@ -110,6 +110,19 @@
     return ui.kpi('最长连续', value, clickable ? '点数字在图上找到它' : '连续同一个结果的轮数');
   }
 
+  // "成交额合计"卡片上鼠标停着看的: 精确的数、平均每轮, 和其中开盘前成交的
+  function volumeTitle(stats, count) {
+    var pre = stats.pre, text = fmt.usd(stats.volume) + ' USDT, 每笔成交只算一次; 平均每轮 ' + fmt.usd(count ? stats.volume / count : null);
+    if (!pre.preRounds) return text;
+    return text + '。其中开盘前成交的 ' + fmt.usd(pre.pre) + ' USDT, 占 ' + fmt.pct(pre.preShare, 1) +
+      (pre.preRounds < count ? '(只算了有分段成交额的 ' + fmt.int(pre.preRounds) + ' 轮)' : '') +
+      ': 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了';
+  }
+  // 一轮的"其中盘前": 金额和占这一轮的多少; 没有分段成交额的是 null
+  function preText(round) {
+    var pre = calc.preOf(round), volume = PB.D ? round[PB.D.volume] : 0;
+    return pre == null ? null : fmt.usd(pre) + (volume > 0 ? '(' + fmt.pct(pre / volume, 1) + ')' : '');
+  }
   function drawDayKpis(day, stats, runs, onRun) {
     var count = day.rounds.length, decided = stats.up + stats.down;
     var move = stats.first != null && stats.last != null ? stats.last - stats.first : null;
@@ -119,7 +132,8 @@
       streakKpi(runs, onRun),
       ui.kpi(PB.marketSymbol() + ' 这一天', move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
         { tone: move == null ? '' : ui.tone(move), title: '第一轮的开盘价到最后一轮的收盘价' }),
-      ui.kpi('成交额合计', fmt.compact(stats.volume), '平均每轮 ' + fmt.compact(count ? stats.volume / count : null), { title: fmt.usd(stats.volume) + ' USDT, 每笔成交只算一次' }),
+      ui.kpi('成交额合计', fmt.compact(stats.volume), stats.pre.preRounds ? '盘前 ' + fmt.compact(stats.pre.pre) + ' · 占 ' + fmt.pct(stats.pre.preShare, 1)
+        : '平均每轮 ' + fmt.compact(count ? stats.volume / count : null), { title: volumeTitle(stats, count) }),
       ui.kpi('平均每轮地址数', count ? fmt.int(stats.accounts / count) : '–', '每一轮有多少个地址参与'));
   }
 
@@ -128,8 +142,9 @@
       { label: '结果', value: sideName(round[D.win]) },
       { label: PB.marketSymbol(), value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + (delta > 0 ? '+' : '') + fmt.num(delta, 2) + ')') },
       { label: '成交额', value: fmt.usd(round[D.volume]) },
+      preText(round) ? { label: '其中盘前', value: preText(round) } : null,
       { label: '地址数', value: fmt.int(round[D.accounts]) }
-    ];
+    ].filter(Boolean);
     var streak = runText(run, round[D.start], day.interval);
     if (streak) rows.splice(1, 0, { label: '连续', value: streak });
     if (mine) rows.push({ label: '这个地址', value: fmt.signed(mine.pnl), tone: ui.tone(mine.pnl) });
@@ -434,6 +449,7 @@
     info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
       h('span', null, PB.marketSymbol() + ' ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
       h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round[D.volume]))),
+      preText(round) ? h('span', null, '其中盘前 ', h('b', { class: 'num' }, preText(round))) : null,
       h('span', null, '地址 ', h('b', { class: 'num' }, fmt.int(round[D.accounts]))),
       h('span', null, '笔数 ', h('b', { class: 'num' }, fmt.int(round[D.events]))))));
     info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '买入'), ui.leanBar(round[D.buyA], round[D.buyB])));
@@ -465,12 +481,16 @@
   function hourRows(view, sum, multi, perHour) {
     if (!sum.seen) return [{ label: '这个钟点', value: '还没有已结算的轮次' }];
     var rows = [];
+    // 其中开盘前成交的: 金额(看近几天的是平均每天)和占多少
+    var pre = view.hasPre ? { label: '其中盘前', value: fmt.usd(sum.preValue) + (sum.value > 0 ? '(' + fmt.pct(sum.preValue / sum.value, 1) + ')' : '') } : null;
     if (multi) {
       rows.push({ label: '平均每天', value: fmt.usd(sum.value) + ' USDT' });
+      if (pre) rows.push(pre);
       rows.push({ label: '按几天算', value: sum.days ? sum.days + ' 天' + (sum.seen > sum.days ? '(还没结算完的 ' + (sum.seen - sum.days) + ' 天不算)' : '') : '还没有结算完的, 按已结算的算' });
       rows.push({ label: '合计', value: fmt.usd(sum.volume) });
     } else {
       rows.push({ label: '成交额', value: fmt.usd(sum.volume) + ' USDT' });
+      if (pre) rows.push(pre);
       if (sum.partial) rows.push({ label: '已结算', value: sum.rounds + ' / ' + perHour + ' 轮(还没结算完)' });
       else if (view.total) rows.push({ label: '占这一天', value: fmt.pct(sum.volume / view.total) });
     }
@@ -498,6 +518,10 @@
       box.appendChild(h('span', null, multi ? '每个钟点平均每天 ' : '平均每小时 ', h('b', null, shortMoney(view.mean))));
     }
     if (multi && view.counted) box.appendChild(h('span', { title: fmt.usd(view.total) + ' USDT' }, '合计 ', h('b', null, shortMoney(view.total))));
+    if (view.hasPre && view.pre > 0 && view.total > 0) {
+      box.appendChild(h('span', { title: '开盘前成交的 ' + fmt.usd(view.pre) + ' USDT(柱子底下青绿色那一段): 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了' },
+        '其中盘前 ', h('b', null, shortMoney(view.pre)), '(' + fmt.pct(view.pre / view.total, 1) + ')'));
+    }
     if (view.pending) box.appendChild(h('span', null, '还有 ' + view.pending + ' 天在算, 马上就好…'));
     if (view.errors && retry) box.appendChild(ui.failedDays(view.errors, retry));
     return box;
@@ -514,6 +538,7 @@
         return {
           hour: sum.hour, label: PB.pad(sum.hour), value: sum.value, marked: picked,
           cls: (view.mean != null && sum.value >= view.mean ? 'fill-vol' : 'fill-vol-soft') + (sum.partial ? ' bar-partial' : ''),
+          part: view.hasPre ? sum.preValue : null, partCls: 'fill-pre' + (sum.partial ? ' bar-partial' : ''),
           text: view.top.indexOf(sum.hour) >= 0 ? shortMoney(sum.value) : null,
           head: hourSpan(sum.hour) + (picked ? ' · 下面的表正在看' : ''), rows: hourRows(view, sum, multi, perHour)
         };
@@ -524,6 +549,7 @@
   }
   function chartLegend(view, multi) {
     var items = [{ cls: 'bg-vol', label: '高于平均' }, { cls: 'bg-vol-soft', label: '低于平均' }];
+    if (view.hasPre && view.pre > 0) items.push({ cls: 'bg-pre', label: '其中开盘前成交的(盘前)' });
     if (view.mean != null) items.push({ cls: 'guide-key', label: (multi ? '每个钟点平均每天的平均 ' : '平均每小时 ') + shortMoney(view.mean) });
     if (view.hours.some(function (sum) { return sum.partial; })) items.push({ cls: 'bg-vol faded', label: '还没结算完的小时' });
     if (mapState.hour != null) items.push({ cls: 'bg-mark', label: '下面的表正在看的小时' });
@@ -554,8 +580,9 @@
           hint: function () {
             var rows = cell ? [
               { label: '成交额', value: fmt.usd(cell.volume) + ' USDT' },
+              view.hasPre ? { label: '其中盘前', value: fmt.usd(cell.pre) + (cell.volume > 0 ? '(' + fmt.pct(cell.pre / cell.volume, 1) + ')' : '') } : null,
               { label: '已结算', value: cell.finished ? cell.rounds + ' 轮' : cell.rounds + ' / ' + perHour + ' 轮(还没结算完)' }
-            ] : [{ label: '这个钟点', value: HEAT_EMPTY[row.state] || '没有已结算的轮次' }];
+            ].filter(Boolean) : [{ label: '这个钟点', value: HEAT_EMPTY[row.state] || '没有已结算的轮次' }];
             if (cell && row.mean && cell.finished) rows.push({ label: '比这一天平均', value: fmt.signedPct(cell.volume / row.mean - 1, 0) });
             if (cell) rows.push({ label: '平均每轮地址', value: fmt.int(cell.accounts / cell.rounds) }, { label: '结果', value: 'Up ' + cell.up + ' · Down ' + cell.down });
             return { head: row.date + ' ' + PB.dates.weekday(row.date) + ' ' + hourSpan(hour), rows: rows };
@@ -585,6 +612,13 @@
         cell: function (sum) { return sum.seen ? fmt.usd(sum.value) + (sum.partial ? ' (没结算完)' : '') : '–'; } },
       { key: 'versus', title: '比平均', sort: true, value: versus, cell: function (sum) { return fmt.signedPct(versus(sum), 0); } }
     ];
+    if (view.hasPre) {
+      columns.splice(2, 0, { key: 'pre', title: multi ? '其中盘前(平均每天)' : '其中盘前', sort: true, tip: '开盘前成交的, 后面是占多少',
+        value: function (sum) { return sum.seen ? sum.preValue : null; },
+        cell: function (sum) {
+          return sum.seen ? h('span', { class: 'nowrap' }, fmt.usd(sum.preValue), ' ', h('span', { class: 'muted' }, fmt.pct(sum.value > 0 ? sum.preValue / sum.value : null, 1))) : '–';
+        } });
+    }
     if (multi) columns.push({ key: 'days', title: '按几天算', sort: true, value: function (sum) { return sum.days; }, cell: function (sum) { return sum.days ? String(sum.days) : '–'; } });
     columns.push(
       { key: 'rounds', title: multi ? '轮数(合计)' : '轮数', sort: true, value: function (sum) { return sum.rounds; }, cell: function (sum) { return fmt.int(sum.rounds); } },
@@ -705,6 +739,12 @@
       { key: 'close', title: PB.marketSymbol() + ' 收盘', cell: function (r) { return btc(r[D.endPrice]); } },
       { key: 'change', title: '涨跌', sort: true, value: change, cell: function (r) { return changeNode(change(r)); } },
       { key: 'volume', title: '成交额', sort: true, tip: '每笔成交只按吃单一侧算一次', value: function (r) { return r[D.volume]; }, cell: function (r) { return fmt.usd(r[D.volume]); } },
+      { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这一轮成交额的多少',
+        value: function (r) { return calc.preOf(r); }, cell: function (r) {
+          var pre = calc.preOf(r);
+          return pre == null ? h('span', { class: 'muted' }, '–')
+            : h('span', { class: 'nowrap' }, fmt.usd(pre), ' ', h('span', { class: 'muted' }, fmt.part(r[D.volume] > 0 ? pre / r[D.volume] : null, 0)));
+        } },
       { key: 'accounts', title: '地址数', sort: true, value: function (r) { return r[D.accounts]; }, cell: function (r) { return fmt.int(r[D.accounts]); } },
       { key: 'events', title: '笔数', sort: true, value: function (r) { return r[D.events]; }, cell: function (r) { return fmt.int(r[D.events]); } },
       { key: 'lean', title: '买入偏向', align: 'left', cls: 'left', sort: true, tip: '全部买入金额里 Up 和 Down 各占多少',
@@ -1063,7 +1103,10 @@
         var delta = change(round), sharesA = round[D.sharesA], sharesB = round[D.sharesB];
         box.appendChild(h('div', { class: 'kpis' },
           ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2), btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]), { tone: delta == null ? '' : ui.tone(delta) }),
-          ui.kpi('成交额', fmt.compact(round[D.volume]), '每笔成交只算一次', { title: fmt.usd(round[D.volume]) + ' USDT' }),
+          ui.kpi('成交额', fmt.compact(round[D.volume]), calc.preOf(round) == null ? '每笔成交只算一次' : '盘前 ' + fmt.compact(calc.preOf(round)) +
+            (round[D.volume] > 0 ? ' · 占 ' + fmt.pct(calc.preOf(round) / round[D.volume], 1) : ''), {
+            title: fmt.usd(round[D.volume]) + ' USDT, 每笔成交只算一次' + (calc.preOf(round) == null ? '' : '。其中开盘前成交的 ' + fmt.usd(calc.preOf(round)) + ' USDT')
+          }),
           ui.kpi('参与地址', fmt.int(round[D.accounts]), fmt.int(round[D.events]) + ' 笔成交'),
           ui.kpi('买入 Up', fmt.compact(round[D.buyA]), sharesA ? '均价 ' + fmt.price(round[D.buyA] / sharesA) + ' · ' + fmt.compact(sharesA) + ' 份' : ''),
           ui.kpi('买入 Down', fmt.compact(round[D.buyB]), sharesB ? '均价 ' + fmt.price(round[D.buyB] / sharesB) + ' · ' + fmt.compact(sharesB) + ' 份' : ''),
@@ -1075,7 +1118,9 @@
           label: '成交额分布', height: 220, tone: 'fill-accent', yFormat: PB.charts.axisMoney, name: '成交额',
           valueFormat: function (value) { return fmt.usd(value) + ' USDT'; },
           items: (round[D.flow] || []).map(function (value, index) {
-            return { label: index === 0 ? '盘前' : String(Math.round(interval / 10 * (index - 1))) + 's', value: value || 0, head: bucketLabel(index, interval) };
+            // 开盘前那一根用青绿色(和别处"其中盘前"那一段一样)
+            return { label: index === 0 ? '盘前' : String(Math.round(interval / 10 * (index - 1))) + 's', value: value || 0, head: bucketLabel(index, interval),
+              cls: index === 0 ? 'fill-pre' : null };
           })
         });
         box.appendChild(h('div', { class: 'cols-2' },

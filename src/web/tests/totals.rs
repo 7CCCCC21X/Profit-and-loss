@@ -31,7 +31,7 @@ fn hours_of(data: &Value) -> Vec<HourSums> {
         let cell = &mut hours[((line[round("start")].as_i64().unwrap() - data["first"].as_i64().unwrap()) / 3600) as usize];
         let win = line[round("win")].as_i64();
         let values = [1, line[round("volume")].as_i64().unwrap(), line[round("fees")].as_i64().unwrap(), line[round("accounts")].as_i64().unwrap(),
-            line[round("events")].as_i64().unwrap(), i64::from(win == Some(0)), i64::from(win == Some(1))];
+            line[round("events")].as_i64().unwrap(), i64::from(win == Some(0)), i64::from(win == Some(1)), line[round("flow")][0].as_i64().unwrap()];
         for (sum, value) in cell.iter_mut().zip(values) {
             *sum += value;
         }
@@ -55,6 +55,8 @@ fn added_up(engine: &Engine, day: Date) -> DayTotals {
         rebates: sum(rows, "rebates"),
         volume: sum(rows, "buy_a") + sum(rows, "sell_a") + sum(rows, "buy_b") + sum(rows, "sell_b"),
         maker: sum(rows, "maker_volume"),
+        pre: data["rounds"].as_array().unwrap().iter().map(|line| line[round("flow")][0].as_i64().unwrap()).sum(),
+        pre_rounds: data["rounds"].as_array().unwrap().len() as i64,
         hours: hours_of(&data),
     }
 }
@@ -73,7 +75,8 @@ fn day_totals_add_up_the_leaderboard() {
     let bench = Bench::new("totals-sum");
     settle(&bench.cache, MIDNIGHT, &Trade::default()); // ME 买 Up 赢了
     settle(&bench.cache, MIDNIGHT + 300, &Trade { winner: Some("Down"), ..Trade::default() }); // ME 买 Up 输了
-    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, outcome: DOWN, price: "0.4", ..Trade::default() });
+    // 这一笔在开盘前 30 秒成交(早早挂着的单被吃了)
+    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, outcome: DOWN, price: "0.4", second: -30, ..Trade::default() });
     bench.cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 900, State::Missing), (MIDNIGHT + 2000) as f64).unwrap(); // 这一轮没开出来
     let engine = bench.engine();
     let totals = engine.day_totals(day(), true).unwrap().expect("让算就应当算出来");
@@ -87,16 +90,18 @@ fn day_totals_add_up_the_leaderboard() {
     assert!(totals.pnl < 0, "{totals:?}");
     // 三笔成交, 每笔买卖两边都算: 50 + 50 + 40, 两倍; 其中挂单一侧(OTHER)各算一次
     assert_eq!((totals.volume, totals.maker), (2 * usd("140"), usd("140")));
-    // 三轮都在 0 点那个小时: 市场成交额每笔只算吃单一侧(50 + 50 + 40); 每轮两个地址、一笔成交; Up 赢两轮、Down 赢一轮
+    // 市场成交额里开盘前成交的: 只有开盘前 30 秒那一笔(40); 三轮都有分段的成交额
+    assert_eq!((totals.pre, totals.pre_rounds), (usd("40"), 3));
+    // 三轮都在 0 点那个小时: 市场成交额每笔只算吃单一侧(50 + 50 + 40); 每轮两个地址、一笔成交; Up 赢两轮、Down 赢一轮; 开盘前的 40
     let mut hours = vec![[0; HOUR_FIELDS.len()]; 24];
-    hours[0] = [3, usd("140"), totals.fees, 6, 3, 2, 1];
+    hours[0] = [3, usd("140"), totals.fees, 6, 3, 2, 1, usd("40")];
     assert_eq!(totals.hours, hours);
     assert_eq!(
         totals.json(day()),
         json!({
             "date": "2026-12-03", "slots": 288, "settled": 3, "missing": 1, "complete": false, "accounts": 3,
             "pnl": totals.pnl, "fees": totals.fees, "rebates": totals.rebates, "volume": totals.volume, "maker": totals.maker,
-            "hours": hours,
+            "pre": usd("40"), "preRounds": 3, "hours": hours,
         })
     );
     // 已经算过而且没有新数据: 不让算也拿得到
@@ -231,7 +236,7 @@ fn totals_endpoint_checks_its_parameters() {
     let reply = board.get_json("/api/totals?end=2026-12-03&days=3");
     let engine = &board.app.engine;
     let expected: Vec<Value> = (0..3).rev().map(|back| added_up(engine, days_ago(back)).json(days_ago(back))).collect();
-    let fields = ["rounds", "volume", "fees", "accounts", "events", "up", "down"];
+    let fields = ["rounds", "volume", "fees", "accounts", "events", "up", "down", "pre"];
     assert_eq!(reply, json!({"end": "2026-12-03", "days": expected, "pending": 0, "hourFields": fields}));
     assert_eq!(reply["days"][2]["accounts"], 2);
 

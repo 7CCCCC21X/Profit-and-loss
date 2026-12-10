@@ -132,6 +132,7 @@ fn positions_flows_and_fills_of_the_running_round() {
     assert_eq!(info["priceAt"], json!((MIDNIGHT + 30) as f64)); // 页面会标出这个价格是多久以前的成交
     assert_eq!(info["path"], json!([[10, 0.5], [20, 0.6], [30, 0.6]]));
     assert_eq!(info["volume"], json!(usd("50") + usd("600") + usd("4")));
+    assert_eq!(info["pre"], json!(0)); // 都是开盘以后成交的
 
     let listed: BTreeSet<&str> = info["positions"].as_array().unwrap().iter().filter_map(|item| item["address"].as_str()).collect();
     assert_eq!(listed, BTreeSet::from([ME, OTHER2])); // 只列观察的和聪明钱
@@ -345,6 +346,8 @@ fn next_round_is_loaded_shortly_before_it_starts() {
     let view = desk.view(&[ME], &[]);
     assert_eq!(json!([view["round"]["start"], view["round"]["primed"], view["round"]["events"]]), json!([upcoming, true, 1]));
     assert_eq!(view["round"]["positions"][0]["first"], json!(-15));
+    // 这一轮唯一的一笔是开盘前 15 秒成交的: 成交额全是开盘前的
+    assert_eq!(json!([view["round"]["volume"], view["round"]["pre"]]), json!([usd("50"), usd("50")]));
     assert_eq!(view["prev"]["start"], json!(MIDNIGHT));
     let incremental = [("categoryId".to_string(), slug_of(upcoming)), ("executedAfter".to_string(), ((upcoming - 15) * 1000 - 2000).to_string())];
     assert_eq!(desk.calls(), [("/orders/matches".to_string(), HashMap::from(incremental))]);

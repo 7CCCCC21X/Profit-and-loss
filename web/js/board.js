@@ -224,13 +224,24 @@
   }
 
   // ---------- 上半部分: 一行指标卡; 盈亏分布、谁在赚钱、平台每天的手续费收在"市场概况"里(可以收起) ----------
+  // "市场成交额"卡片: 下面一行写其中开盘前成交了多少、占多少; 鼠标停上去看精确的数和怎么算的
+  function marketNote(sum) {
+    return sum.preRounds ? '盘前 ' + fmt.compact(sum.pre) + ' · 占 ' + fmt.pct(sum.preShare, 1) : '每笔成交只算一次(吃单一侧)';
+  }
+  function marketTitle(sum, rounds) {
+    var text = fmt.usd(sum.marketVolume) + ' USDT, 每笔成交只算一次(吃单一侧)';
+    if (!sum.preRounds) return text;
+    return text + '。其中开盘前成交的 ' + fmt.usd(sum.pre) + ' USDT, 占 ' + fmt.pct(sum.preShare, 1) +
+      (sum.preRounds < rounds ? '(只算了有分段成交额的 ' + fmt.int(sum.preRounds) + ' 轮)' : '') +
+      ': 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了';
+  }
   function drawKpis(range, sum) {
     var platform = 0 - sum.net;
     var kpis = h('div', { class: 'kpis' },
       ui.kpi('参与地址', fmt.int(sum.accounts), '盈利 ' + fmt.int(sum.winners) + ' · 亏损 ' + fmt.int(sum.losers),
         { title: '在已结算的轮次里有过成交的地址数' }),
       ui.kpi('盈利地址占比', fmt.pct(sum.accounts ? sum.winners / sum.accounts : null), '赚钱的地址占多少'),
-      ui.kpi('市场成交额', fmt.compact(sum.marketVolume), '每笔成交只算一次(吃单一侧)', { title: fmt.usd(sum.marketVolume) + ' USDT' }),
+      ui.kpi('市场成交额', fmt.compact(sum.marketVolume), marketNote(sum), { title: marketTitle(sum, range.rounds.length) }),
       ui.kpi('手续费合计', fmt.compact(sum.fees), '其中返佣给挂单方 ' + fmt.compact(sum.rebates), { title: fmt.usd(sum.fees) + ' USDT' }),
       ui.kpi('平台净收手续费', fmt.compact(platform), sum.marketVolume > 0 ? '约占市场成交额 ' + fmt.pct(platform / sum.marketVolume, 2) : '已经扣掉返佣', {
         title: fmt.usd(platform) + ' USDT。所有地址的盈亏加起来是 ' + fmt.signed(sum.net) + ' USDT: 大家互相输赢会抵消, 剩下亏掉的就是平台收走的手续费(已经扣掉返佣)。'
@@ -430,7 +441,7 @@
   function axisShare(value) { return fmt.pct(value, value && Math.abs(value) < 0.001 ? 3 : 2); }
   var TREND = {
     net: { tab: '平台净收', title: '平台每天净收的手续费', axis: PB.charts.axisMoney, tip: '所有地址的盈亏加起来取负, 就是平台收走的手续费(已经扣掉返佣)' },
-    market: { tab: '成交额', title: '每天的市场成交额', axis: PB.charts.axisMoney, tip: '每笔成交只按吃单一侧算一次' },
+    market: { tab: '成交额', title: '每天的市场成交额', axis: PB.charts.axisMoney, tip: '每笔成交只按吃单一侧算一次; 柱子底下青绿色那一段是开盘前成交的' },
     accounts: { tab: '参与地址', title: '每天参与的地址数', axis: axisCount, tip: '这一天在已结算的轮次里有过成交的地址数' },
     share: { tab: '净费率', title: '每天的净费率', axis: axisShare, tip: '平台净收 ÷ 市场成交额: 每成交 100 USDT 平台净收多少' }
   };
@@ -445,11 +456,12 @@
       { label: '平台净收', value: fmt.usd(day.net) + ' USDT' },
       { label: '已结算轮次', value: fmt.int(day.settled) + ' / ' + fmt.int(day.expected) + (day.state === 'partial' ? '(还没结算完)' : '') },
       { label: '市场成交额', value: fmt.usd(day.market) },
+      day.pre != null ? { label: '其中盘前', value: fmt.usd(day.pre) + '(' + fmt.pct(day.preShare, 1) + ')' } : null,
       { label: '参与地址', value: fmt.int(day.accounts) },
       { label: '手续费', value: fmt.usd(day.fees) },
       { label: '返佣', value: fmt.usd(day.rebates) },
       { label: '约占成交额', value: fmt.pct(day.share, 2) }
-    ];
+    ].filter(Boolean);
   }
   function trendTable(days) {
     var rows = days.filter(function (day) { return day.state === 'done' || day.state === 'partial'; }).reverse();
@@ -460,6 +472,9 @@
         { key: 'net', title: '平台净收', cell: function (day) { return fmt.usd(day.net); } },
         { key: 'rounds', title: '已结算轮次', cell: function (day) { return fmt.int(day.settled) + ' / ' + fmt.int(day.expected); } },
         { key: 'market', title: '市场成交额', cell: function (day) { return fmt.usd(day.market); } },
+        { key: 'pre', title: '其中盘前', tip: '市场成交额里开盘前成交的, 后面是占多少', cell: function (day) {
+          return day.pre == null ? h('span', { class: 'muted' }, '–') : h('span', { class: 'nowrap' }, fmt.usd(day.pre), ' ', h('span', { class: 'muted' }, fmt.pct(day.preShare, 1)));
+        } },
         { key: 'accounts', title: '参与地址', cell: function (day) { return fmt.int(day.accounts); } },
         { key: 'fees', title: '手续费', cell: function (day) { return fmt.usd(day.fees); } },
         { key: 'rebates', title: '返佣', cell: function (day) { return fmt.usd(day.rebates); } },
@@ -521,7 +536,9 @@
       var money = metric === 'net' || metric === 'market';
       if (money) {
         return [series.total != null ? h('span', null, '合计 ', h('b', null, fmt.compact(series.total)), ' USDT') : null,
-          series.average != null ? h('span', { title: '只算结算完了的日子(' + info.complete + ' 天)' }, '平均每天 ', h('b', null, fmt.compact(series.average))) : null];
+          series.average != null ? h('span', { title: '只算结算完了的日子(' + info.complete + ' 天)' }, '平均每天 ', h('b', null, fmt.compact(series.average))) : null,
+          series.preTotal != null ? h('span', { title: fmt.usd(series.preTotal) + ' USDT: 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了' },
+            '其中盘前 ', h('b', null, fmt.compact(series.preTotal)), '(' + fmt.pct(series.preShare, 1) + ')') : null];
       }
       if (metric === 'accounts') {
         return [series.average != null ? h('span', { title: '只算结算完了的日子(' + info.complete + ' 天)' }, '平均每天 ', h('b', null, fmt.int(Math.round(series.average))), ' 个') : null,
@@ -534,12 +551,15 @@
       var info = PB.calc.platformDays(reply, range.dates), metric = trendMetric, series = calc.trendSeries(info.days, metric);
       var marking = info.days.some(function (day) { return day.marked; }) && info.days.some(function (day) { return !day.marked; });
       var chart = h('div');
+      // 成交额是紫色(和别处的成交额一样), 底下叠一段开盘前成交的; 别的几项是蓝色
+      var tone = metric === 'market' ? 'fill-vol' : 'fill-accent', parts = metric === 'market' ? series.parts : null;
       PB.charts.bars(chart, {
         label: TREND[metric].title, height: 200, yFormat: TREND[metric].axis, labelEnd: true,
         items: info.days.map(function (day, index) {
+          var partial = day.state === 'partial' ? ' bar-partial' : '';
           return {
             date: day.date, label: PB.dates.short(day.date), value: series.values[index] || 0, marked: marking && day.marked,
-            cls: day.state === 'partial' ? 'fill-accent bar-partial' : 'fill-accent',
+            cls: tone + partial, part: parts ? parts[index] : null, partCls: 'fill-pre' + partial,
             head: day.date + ' ' + PB.dates.weekday(day.date) + (marking && day.marked ? ' · 正在看' : ''), rows: trendRows(day)
           };
         }),
@@ -553,7 +573,8 @@
         me.fetch);
       me.drawFetch();
       var legend = [];
-      if (info.partial) legend.push({ cls: 'bg-accent faded', label: '还没结算完的日子(比如今天), 数还会变' });
+      if (parts && series.preTotal != null) legend.push({ cls: 'bg-vol', label: '开盘以后成交的' }, { cls: 'bg-pre', label: '开盘前成交的(盘前)' });
+      if (info.partial) legend.push({ cls: (metric === 'market' ? 'bg-vol' : 'bg-accent') + ' faded', label: '还没结算完的日子(比如今天), 数还会变' });
       if (marking) legend.push({ cls: 'bg-mark', label: '正在看的日子' });
       PB.clear(body);
       body.appendChild(facts);

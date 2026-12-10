@@ -312,10 +312,10 @@
   };
 
   // ---------- 柱状(以 0 为基线, 正的朝上负的朝下) ----------
-  // options: { items: [{ label, value, cls, head, rows, marked, keep }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
+  // options: { items: [{ label, value, cls, head, rows, marked, keep, part, partCls }], height, yFormat, tone: 'sign' | 类名, labels: true 在柱顶标数值,
   //            labelMin: 柱位窄于这么多像素就不标数值, xLabels: 'all' | 'sparse' | 'none', labelWidth: 横轴一个标签至少占几像素(默认 64),
   //            labelEnd: true 横轴标签隔几个标一个时从最后一根数起, guide: 在这个数的高度画一条虚线(比如平均), onClick(item) }
-  // marked 的柱位垫一块浅底色(比如"正在看的日子")
+  // marked 的柱位垫一块浅底色(比如"正在看的日子"); part: 柱子里从底下算起的一部分(朝上的柱子才有), 用 partCls(默认 fill-pre)另画一段
   function barPath(x, y0, y1, width) {
     var radius = Math.min(4, width / 2, Math.abs(y1 - y0)), up = y1 < y0, r = up ? -radius : radius;
     return 'M' + x + ' ' + y0 + 'V' + (y1 - r) + 'Q' + x + ' ' + y1 + ' ' + (x + radius) + ' ' + y1 +
@@ -350,10 +350,22 @@
       items.forEach(function (item, index) {
         var x = left + band * index + (band - barW) / 2, y = py(item.value);
         var cls = item.cls || (options.tone === 'sign' || !options.tone ? (item.value >= 0 ? 'fill-gain' : 'fill-loss') : options.tone);
-        var bar = null;
+        var bar = null, part = null;
         if (item.value !== 0) {
           bar = s('path', { class: cls, d: barPath(+x.toFixed(2), zero, +y.toFixed(2), +barW.toFixed(2)) });
           svg.appendChild(bar);
+        }
+        // 柱子里的一部分(比如成交额里开盘前成交的): 从底下叠一段别的颜色, 和上面那段之间空 2px; 整根都是的就整根换色
+        if (item.part > 0 && item.value > 0) {
+          var partY = py(Math.min(item.part, item.value)), partCls = item.partCls || 'fill-pre';
+          if (item.part >= item.value || zero - partY < 3) {
+            part = s('path', { class: partCls, d: barPath(+x.toFixed(2), zero, +Math.min(partY, zero - 1).toFixed(2), +barW.toFixed(2)) });
+            if (item.part >= item.value && bar) { svg.removeChild(bar); bar = null; }
+          } else {
+            part = s('rect', { class: partCls, x: +x.toFixed(2), y: +partY.toFixed(2), width: +barW.toFixed(2), height: +(zero - partY).toFixed(2) });
+          }
+          svg.appendChild(part);
+          if (bar && zero - partY >= 3) svg.appendChild(s('line', { class: 'bar-sep', x1: +x.toFixed(2), x2: +(x + barW).toFixed(2), y1: +partY.toFixed(2), y2: +partY.toFixed(2) }));
         }
         if (options.labels && item.text && band >= (options.labelMin || 0)) {
           svg.appendChild(s('text', { class: 'label-strong', x: x + barW / 2, y: (item.value >= 0 ? y - 5 : y + 13), 'text-anchor': 'middle' }, item.text));
@@ -367,11 +379,12 @@
         var hit = s('rect', { class: 'hit', x: left + band * index, y: top, width: band, height: plotH, tabindex: options.onClick ? 0 : null, 'data-keep': item.keep || null });
         function show(event) {
           if (bar) bar.classList.add('bar-hover');
+          if (part) part.classList.add('bar-hover');
           var rows = item.rows || [{ label: options.name || '数值', value: (options.valueFormat || yFormat)(item.value) }];
           if (event.type === 'focus' || event.clientX == null) { tip.showAt(hit, item.head || item.label, rows); return; }
           tip.show(event.clientX, event.clientY, item.head || item.label, rows);
         }
-        function hide() { if (bar) bar.classList.remove('bar-hover'); tip.hide(); }
+        function hide() { if (bar) bar.classList.remove('bar-hover'); if (part) part.classList.remove('bar-hover'); tip.hide(); }
         hit.addEventListener('pointermove', show);
         hit.addEventListener('pointerleave', hide);
         if (options.onClick) {

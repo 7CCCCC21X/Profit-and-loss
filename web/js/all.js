@@ -172,34 +172,49 @@
   }
 
   // ---------- 各个市场的概况 ----------
-  // 各个市场的排法: 成交额、地址数、平台净收; 一样的按成交额、再按看板里的先后
+  // 一个市场的成交额: 市场成交额(每笔成交只算吃单一侧, 和排行榜的"市场成交额"一样); 看板没给(旧版)时退回各地址的成交额加起来
+  function marketVolume(item) { return item.market != null ? item.market : item.volume; }
+  // 其中开盘前成交的占多少(只算有分段成交额的轮次); 看板没给的是 null
+  function preShare(item) { return item.pre != null && item.preBase > 0 ? item.pre / item.preBase : null; }
+  // 各个市场的排法: 成交额、盘前成交额、地址数、平台净收; 一样的按成交额、再按看板里的先后
   var MARKET_SORTERS = {
-    volume: function (item) { return item.volume; }, addresses: function (item) { return item.addresses; }, net: function (item) { return item.fees - item.rebates; }
+    volume: marketVolume, pre: function (item) { return item.pre || 0; },
+    addresses: function (item) { return item.addresses; }, net: function (item) { return item.fees - item.rebates; }
   };
   function marketsCard(reply, ctx) {
     var markets = (reply.markets || []).map(function (item, index) { return Object.assign({ index: index }, item); });
     var busy = markets.filter(function (item) { return item.addresses > 0 || item.settled > 0; });
     var quiet = markets.filter(function (item) { return !(item.addresses > 0 || item.settled > 0); });
-    var top = Math.max.apply(null, busy.map(function (item) { return item.volume; }).concat([1]));
-    var total = PB.sum(busy, function (item) { return item.volume; });
+    var top = Math.max.apply(null, busy.map(marketVolume).concat([1]));
+    var total = PB.sum(busy, marketVolume), hasPre = busy.some(function (item) { return item.pre != null; });
     var body = h('div'), tableBox = h('div');
     function sorted() {
       var pick = MARKET_SORTERS[state.marketSort.key] || MARKET_SORTERS.volume, sign = state.marketSort.dir === 'asc' ? 1 : -1;
-      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || b.volume - a.volume || a.index - b.index; });
+      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || marketVolume(b) - marketVolume(a) || a.index - b.index; });
+    }
+    // 其中盘前: 金额和占这个市场成交额的多少
+    function preCell(item, small) {
+      if (item.pre == null) return h('span', { class: 'muted' }, '–');
+      var share = fmt.pct(preShare(item), 1);
+      return small ? h('div', { class: 'note' }, '盘前 ' + fmt.usd(item.pre, 0) + ' · ' + share)
+        : h('span', { class: 'nowrap' }, fmt.usd(item.pre, 0), ' ', h('span', { class: 'muted' }, share));
     }
     function paintTable() {
       var list = sorted(), shown = state.marketsAll ? list : list.slice(0, MARKETS_SHOWN);
-      var narrow = ui.narrowScreen();       // 手机上只留 名次 / 市场 / 成交额 / 占比, 不用横着滑
+      var narrow = ui.narrowScreen();       // 手机上只留 名次 / 市场 / 成交额(下面一小行写盘前) / 占比, 不用横着滑
       PB.clear(tableBox).appendChild(ui.table({
         columns: [
           { key: 'place', title: '#', tip: '按现在的排法排第几', cell: function (item) { return fmt.int(list.indexOf(item) + 1); } },
           { key: 'label', title: '市场', align: 'left', cls: 'left', cell: function (item) {
             return h('a', { class: 'link', href: boardHref(item.series, ctx), title: '打开' + item.label + '的排行榜' }, item.label);
           } },
-          { key: 'volume', title: '成交额', sort: true, cell: function (item) {
-            return h('span', { class: 'nowrap' }, ui.mini(item.volume / top, 'bg-vol'), ' ', fmt.usd(item.volume, 0));
+          { key: 'volume', title: '成交额', sort: true, tip: '市场成交额: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样', cell: function (item) {
+            var line = h('span', { class: 'nowrap' }, ui.mini(marketVolume(item) / top, 'bg-vol'), ' ', fmt.usd(marketVolume(item), 0));
+            return narrow && hasPre ? h('div', null, line, preCell(item, true)) : line;
           } },
-          { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: function (item) { return fmt.pct(total ? item.volume / total : null, 1); } },
+          narrow || !hasPre ? null : { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这个市场成交额的多少',
+            cell: function (item) { return preCell(item, false); } },
+          { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: function (item) { return fmt.pct(total ? marketVolume(item) / total : null, 1); } },
           narrow ? null : { key: 'addresses', title: '地址', sort: true, tip: '有成交的地址', cell: function (item) { return fmt.int(item.addresses); } },
           narrow ? null : { key: 'net', title: '平台净收', sort: true, tip: '手续费 − 挂单返佣', cell: function (item) { return fmt.usd(item.fees - item.rebates); } },
           narrow ? null : { key: 'rounds', title: '已结算 / 已收盘', tip: '已经结算(拉下来)的轮次 / 到现在已经收盘的轮次', cell: function (item) {
@@ -248,7 +263,7 @@
       body.appendChild(h('p', { class: 'note' }, '还有 ' + quiet.length + ' 个市场所选日期没有成交(美股、亚洲个股只在开市时有轮次; 刚加上的市场后台还在拉) ', toggle));
       body.appendChild(names);
     }
-    return ui.card('各个市场的成交额', '默认成交额大的在前, 点表头换排法 · 点市场名打开它的排行榜', body);
+    return ui.card('各个市场的成交额', '每笔成交只算一次(吃单一侧) · 默认成交额大的在前, 点表头换排法 · 点市场名打开它的排行榜', body);
   }
 
   // ---------- 全部市场的榜单 ----------
@@ -364,11 +379,19 @@
   function summary(rows, reply) {
     var won = rows.filter(function (row) { return row.pnl > 0; }).length, lost = rows.filter(function (row) { return row.pnl < 0; }).length;
     var markets = reply.markets || [];
-    var volume = PB.sum(markets, function (item) { return item.volume; }), net = PB.sum(markets, function (item) { return item.fees - item.rebates; });
+    var volume = PB.sum(markets, marketVolume), net = PB.sum(markets, function (item) { return item.fees - item.rebates; });
     var active = markets.filter(function (item) { return item.addresses > 0; }).length;
+    // 其中开盘前成交的(看板给了才有): 占多少只算有分段成交额的轮次
+    var withPre = markets.filter(function (item) { return item.pre != null; });
+    var pre = PB.sum(withPre, function (item) { return item.pre; }), preBase = PB.sum(withPre, function (item) { return item.preBase || 0; });
+    var preShareAll = preBase > 0 ? pre / preBase : null, busy = active + ' / ' + markets.length + ' 个市场有成交';
     return h('div', { class: 'kpis' },
       ui.kpi('有成交的地址', fmt.int(rows.length), won + ' 个赚 · ' + lost + ' 个亏'),
-      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), active + ' / ' + markets.length + ' 个市场有成交'),
+      // 下面一行写其中开盘前成交的(和排行榜的"市场成交额"一样); 几个市场有成交挪到鼠标停上去看(下面各个市场的表里也有)
+      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {
+        title: '所有市场的市场成交额加起来: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样; ' + busy +
+          (withPre.length ? '。其中开盘前成交的 ' + fmt.usd(pre) + ' USDT, 占 ' + fmt.pct(preShareAll, 1) + ': 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了' : '')
+      }),
       ui.kpi('平台净收(USDT)', fmt.usd(net), '手续费 − 挂单返佣, 所有市场合计'),
       ui.kpi('玩了不止一个市场', fmt.int(rows.filter(function (row) { return row.markets.length > 1; }).length) + ' 个地址', '在下面的榜单里可以只看它们'));
   }

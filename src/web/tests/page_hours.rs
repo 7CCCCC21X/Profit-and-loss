@@ -27,19 +27,21 @@ const DAY_HOURS: &str = r#"
     });
 "#;
 
-/// 北京时间 12 月 3 日: 0 点两轮(一轮 Down 赢)、5 点两轮(一轮平局)、12 点一轮(没记下成交额和手续费)、23 点一轮, 还有一轮没开出来。
-/// 页面加出来的每个钟点(轮数、成交额、手续费、地址数、笔数、Up 赢、Down 赢)要和看板算的一模一样; 没记下的数两边都当 0。
+/// 北京时间 12 月 3 日: 0 点两轮(一轮 Down 赢, 它唯一的一笔在开盘前成交)、5 点两轮(一轮平局)、12 点一轮(没记下成交额、手续费和
+/// 每一段的成交额)、23 点一轮, 还有一轮没开出来。页面加出来的每个钟点(轮数、成交额、手续费、地址数、笔数、Up 赢、Down 赢、
+/// 开盘前成交的)要和看板算的一模一样; 没记下的数两边都当 0。
 #[test]
 fn the_page_puts_rounds_into_hours_like_the_board() {
     let bench = Bench::new("page-hours");
     settle(&bench.cache, MIDNIGHT, &Trade::default());
-    settle(&bench.cache, MIDNIGHT + 300, &Trade { winner: Some("Down"), buyer: ME2, outcome: DOWN, price: "0.4", shares: "37", ..Trade::default() });
+    settle(&bench.cache, MIDNIGHT + 300, &Trade { winner: Some("Down"), buyer: ME2, outcome: DOWN, price: "0.4", shares: "37", second: -20, ..Trade::default() });
     settle(&bench.cache, MIDNIGHT + 5 * 3600 + 600, &Trade { buyer: OTHER2, price: "0.93", shares: "1234.5", ..Trade::default() });
     settle(&bench.cache, MIDNIGHT + 5 * 3600 + 900, &Trade { winner: Some("tie"), buyer: STRANGER, ..Trade::default() });
     settle(&bench.cache, MIDNIGHT + 23 * 3600 + 3300, &Trade { buyer: ME2, shares: "8", ..Trade::default() });
-    let mut blank = settle(&bench.cache, MIDNIGHT + 12 * 3600, &Trade::default());
+    let mut blank = settle(&bench.cache, MIDNIGHT + 12 * 3600, &Trade { second: -30, ..Trade::default() });
     blank.meta.insert("volume".into(), Value::Null);
     blank.meta.insert("fees".into(), Value::Null);
+    blank.meta.insert("flow".into(), Value::Null);
     bench.cache.save_round(&blank, (MIDNIGHT + 12 * 3600 + 400) as f64).unwrap();
     bench.cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 1200, State::Missing), (MIDNIGHT + 2000) as f64).unwrap(); // 没开出来
     let engine = bench.engine();
@@ -58,7 +60,11 @@ fn the_page_puts_rounds_into_hours_like_the_board() {
     let column = |name: &str| HOUR_FIELDS.iter().position(|field| *field == name).unwrap();
     let pick = |hour: usize, name: &str| hours[hour][column(name)].as_i64().unwrap();
     assert_eq!([pick(0, "rounds"), pick(5, "rounds"), pick(23, "rounds"), pick(12, "rounds"), pick(13, "rounds")], [2, 2, 1, 1, 0]);
-    assert_eq!([pick(12, "volume"), pick(12, "fees"), pick(12, "up")], [0, 0, 1]);
+    assert_eq!([pick(12, "volume"), pick(12, "fees"), pick(12, "up"), pick(12, "pre")], [0, 0, 1, 0]);
+    // 开盘前成交的: 0 点那一轮开盘前 20 秒的 37 份 @0.4; 别的都在开盘以后
+    assert_eq!([pick(0, "pre"), pick(5, "pre"), pick(23, "pre")], [usd("14.8"), 0, 0]);
+    // 没记下每一段成交额的那一轮不算: 开盘前的是另外 5 轮的
+    assert_eq!(json!([totals["pre"], totals["preRounds"], totals["settled"]]), json!([usd("14.8"), 5, 6]));
     assert_eq!([pick(0, "up"), pick(0, "down"), pick(5, "up"), pick(5, "down")], [1, 1, 1, 0]); // 平局两边都不算
     assert!(pick(5, "volume") > pick(0, "volume") && pick(0, "fees") > 0 && pick(5, "accounts") >= 2, "{found}");
 }
@@ -158,6 +164,44 @@ fn hours_over_several_days() {
     assert_eq!(none["hours"].as_array().unwrap().len(), 24);
     assert_eq!(found["long"], 1);
     assert_eq!(found["slow"], json!([1, 0]));
+}
+
+/// 每个钟点里开盘前成交的: 和成交额一样算 —— 看近几天的是收齐了的日子平均每天多少(没收齐的不算进平均), 一天都没收齐的按有的数算;
+/// 每天、几天合起来各开盘前成交了多少。看板没给开盘前的(旧版回答的 hourFields 里没有 pre): 都当 0, 页面不画那一段。
+#[test]
+fn pre_open_volume_by_hour() {
+    let body = r#"
+        const fields = ['rounds', 'volume', 'fees', 'accounts', 'events', 'up', 'down', 'pre'];
+        const cell = (rounds, volume, pre) => [rounds, volume, 0, rounds, rounds, rounds, 0, pre];
+        const hours = (cells) => Array.from({ length: 24 }, (_, hour) => cells[hour] || cell(0, 0, 0));
+        const days = [
+          { date: '2026-12-01', state: 'done', complete: true, hours: hours({ 0: cell(12, 100, 10), 1: cell(12, 300, 0) }) },
+          { date: '2026-12-02', state: 'partial', complete: false, hours: hours({ 0: cell(12, 500, 90), 1: cell(5, 900, 300), 2: cell(4, 80, 20) }) }
+        ];
+        const view = PB.calc.hourView(days, fields, 12);
+        const old = PB.calc.hourView(days.map((day) => Object.assign({}, day, { hours: day.hours.map((row) => row.slice(0, 7)) })), fields.slice(0, 7), 12);
+        output({
+          hours: view.hours.slice(0, 3).map((sum) => [sum.hour, sum.value, sum.preValue, sum.pre, sum.finishedPre]),
+          days: view.days.map((row) => [row.date, row.total, row.pre]),
+          facts: [view.hasPre, view.total, view.pre],
+          old: [old.hasPre, old.pre, old.hours[0].preValue, old.hours[0].value]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    // [钟点, 平均每天, 其中开盘前的(平均每天), 开盘前合计, 收齐了的开盘前合计]
+    assert_eq!(
+        found["hours"],
+        json!([
+            [0, 300, 50, 100, 100],      // 两天都收齐了: (10 + 90) / 2
+            [1, 300, 0, 300, 0],         // 12 月 2 日这个钟点只结算了 5 轮: 不算进平均, 只按 12 月 1 日的
+            [2, 80, 20, 20, 0],          // 一天都没收齐: 按有的数算
+        ])
+    );
+    assert_eq!(found["days"], json!([["2026-12-01", 400, 10], ["2026-12-02", 1480, 410]]));
+    assert_eq!(found["facts"], json!([true, 1880, 420]));
+    assert_eq!(found["old"], json!([false, 0, 0, 300]));
 }
 
 /// 热力图分 5 档: 收齐了的格子里最少的是 1 档、最多的是 5 档, 中间均分; 没收齐的比最少的还少也算 1 档;

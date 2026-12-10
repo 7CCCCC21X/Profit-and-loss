@@ -1505,6 +1505,25 @@
     daysActive: function (row) { return row[PB.R.daysActive] == null ? 1 : row[PB.R.daysActive]; }
   };
 
+  // 一轮的市场成交额里开盘前成交的(flow 第一格: 开盘前那一段, 每笔只算吃单一侧, 和这一轮的成交额一样算); 没有分段成交额的是 null
+  calc.preOf = function (round) {
+    var flow = round[PB.D.flow];
+    return flow && flow.length && flow[0] != null ? flow[0] : null;
+  };
+  // 几轮加起来的开盘前成交额: pre, 是几轮的(preRounds), 这几轮的市场成交额(preBase, 算占比用; 都有分段成交额的时候就是全部的)
+  calc.preSum = function (rounds) {
+    var out = { pre: 0, preRounds: 0, preBase: 0 };
+    rounds.forEach(function (round) {
+      var pre = calc.preOf(round);
+      if (pre == null) return;
+      out.pre += pre;
+      out.preRounds++;
+      out.preBase += round[PB.D.volume] || 0;
+    });
+    out.preShare = out.preBase > 0 ? out.pre / out.preBase : null;
+    return out;
+  };
+
   calc.summary = function (rows, rounds) {
     var R = PB.R, D = PB.D, out = {
       accounts: rows.length, winners: 0, losers: 0, volume: 0, maker: 0, fees: 0, rebates: 0, net: 0, gain: 0,
@@ -1529,23 +1548,29 @@
       if (win === 0) out.up++; else if (win === 1) out.down++; else out.tie++;
       out.roundVolume += rounds[k][D.volume] || 0;
     }
+    // 市场成交额里开盘前成交的: pre、preRounds(有分段成交额的轮数)、preShare(占这几轮的市场成交额多少)
+    var pre = calc.preSum(rounds);
+    out.pre = pre.pre;
+    out.preRounds = pre.preRounds;
+    out.preShare = pre.preShare;
     return out;
   };
 
   // 一天里全体地址的合计(和看板 /api/totals 给的每一天一样), 快照里用
   calc.dayTotals = function (day) {
-    var sum = calc.summary(day.rows, []);
+    var sum = calc.summary(day.rows, []), pre = calc.preSum(day.rounds);
     return {
       date: day.date, slots: day.slots, settled: day.settled, missing: day.missing.length, complete: day.complete,
       accounts: sum.accounts, pnl: sum.net, fees: sum.fees, rebates: sum.rebates, volume: sum.volume, maker: sum.maker,
-      hours: calc.dayHours(day)
+      pre: pre.pre, preRounds: pre.preRounds, hours: calc.dayHours(day)
     };
   };
 
   // ---------- 每小时成交额 ----------
   // 一天里每个钟点一行(0 点到 23 点), 各列和看板 /api/totals 每一天的 hours 一样:
-  // 已结算的轮数、市场成交额(每笔成交只算吃单一侧)、手续费、地址数(每一轮的加起来)、成交笔数、Up 赢几轮、Down 赢几轮
-  calc.HOUR_FIELDS = ['rounds', 'volume', 'fees', 'accounts', 'events', 'up', 'down'];
+  // 已结算的轮数、市场成交额(每笔成交只算吃单一侧)、手续费、地址数(每一轮的加起来)、成交笔数、Up 赢几轮、Down 赢几轮、
+  // 市场成交额里开盘前成交的(后来加的, 放在最后)
+  calc.HOUR_FIELDS = ['rounds', 'volume', 'fees', 'accounts', 'events', 'up', 'down', 'pre'];
   // 某个时刻是几点(看板的时区)。offset 是那一天零点的偏移, 夏令时切换的那天按 PB.offsetAt 逐个时刻改正
   calc.hourOf = function (seconds, offset) {
     var local = seconds + PB.offsetAt(seconds, offset);
@@ -1555,7 +1580,7 @@
   calc.dayHours = function (day) {
     var D = PB.D, hours = [];
     if (!day.rounds.length) return hours;
-    for (var hour = 0; hour < 24; hour++) hours.push([0, 0, 0, 0, 0, 0, 0]);
+    for (var hour = 0; hour < 24; hour++) hours.push([0, 0, 0, 0, 0, 0, 0, 0]);
     day.rounds.forEach(function (round) {
       var cell = hours[calc.hourOf(round[D.start], day.utcOffset)], win = round[D.win];
       cell[0]++;
@@ -1564,6 +1589,7 @@
       cell[3] += round[D.accounts] || 0;
       cell[4] += round[D.events] || 0;
       if (win === 0) cell[5]++; else if (win === 1) cell[6]++;
+      cell[7] += calc.preOf(round) || 0;
     });
     return hours;
   };
@@ -1582,24 +1608,27 @@
   // 每个钟点的成交额。days: [{ date, state, complete, hours, marked }](hours 每一行的各列是 fields); perHour: 一个小时几轮。
   // 一个钟点"收齐了": 那一天结算完了, 或者这个钟点的轮次都结算了。平均每天只算收齐了的(今天还没到、正在进行的钟点不算进去)。
   // 返回 {
-  //   days: 每天一行 { date, state, marked, total(这一天的成交额), cells: 24 格, 没有数据的是 null, 有的是 { hour, rounds, volume, fees, accounts, events, up, down, finished } },
-  //   hours: 24 个钟点 { hour, 各项的合计(volume 等, 有数据的都算), seen(有数据的天数), days(收齐了的天数), finished(收齐了的成交额),
-  //                    value(平均每天: 收齐了的; 一天都没收齐的按有的数算), partial(一天都没收齐) },
-  //   counted(有数据的天数), pending(还在算的天数), total(成交额合计), mean(各钟点平均每天的平均), top(平均每天最多的三个钟点),
-  //   low(最少的钟点), ranked(有收齐数据的钟点数), scale({ low, high }: 收齐了的格子里最少、最多的成交额, 热力图按它分深浅)
+  //   days: 每天一行 { date, state, marked, total(这一天的成交额), pre(其中开盘前的), cells: 24 格, 没有数据的是 null,
+  //                    有的是 { hour, rounds, volume, fees, accounts, events, up, down, pre, finished } },
+  //   hours: 24 个钟点 { hour, 各项的合计(volume、pre 等, 有数据的都算), seen(有数据的天数), days(收齐了的天数), finished(收齐了的成交额),
+  //                    value(平均每天: 收齐了的; 一天都没收齐的按有的数算), partial(一天都没收齐), preValue(value 里开盘前的, 一样算) },
+  //   counted(有数据的天数), pending(还在算的天数), total(成交额合计), pre(其中开盘前的), hasPre(看板给了开盘前的成交额),
+  //   mean(各钟点平均每天的平均), top(平均每天最多的三个钟点), low(最少的钟点), ranked(有收齐数据的钟点数),
+  //   scale({ low, high }: 收齐了的格子里最少、最多的成交额, 热力图按它分深浅)
   // }
-  var HOUR_SUMS = ['volume', 'rounds', 'events', 'accounts', 'fees', 'up', 'down'];
+  var HOUR_SUMS = ['volume', 'rounds', 'events', 'accounts', 'fees', 'up', 'down', 'pre'];
   calc.hourView = function (days, fields, perHour) {
     var at = {}, hours = [], low = Infinity, high = -Infinity;
-    var out = { days: [], hours: hours, counted: 0, pending: 0, errors: 0, total: 0, mean: null, top: [], low: null, ranked: 0, scale: null };
+    var out = { days: [], hours: hours, counted: 0, pending: 0, errors: 0, total: 0, pre: 0, hasPre: fields.indexOf('pre') >= 0,
+      mean: null, top: [], low: null, ranked: 0, scale: null };
     fields.forEach(function (name, index) { at[name] = index; });
     for (var hour = 0; hour < 24; hour++) {
-      var blank = { hour: hour, seen: 0, days: 0, finished: 0 };
+      var blank = { hour: hour, seen: 0, days: 0, finished: 0, finishedPre: 0 };
       HOUR_SUMS.forEach(function (key) { blank[key] = 0; });
       hours.push(blank);
     }
     days.forEach(function (day) {
-      var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, cells: [] };
+      var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, pre: 0, cells: [] };
       out.days.push(row);
       if (day.state === 'pending') out.pending++;
       if (day.state === 'error') out.errors++;
@@ -1617,11 +1646,14 @@
           if (cell.finished) {
             sum.days++;
             sum.finished += cell.volume;
+            sum.finishedPre += cell.pre;
             low = Math.min(low, cell.volume);
             high = Math.max(high, cell.volume);
           }
           row.total += cell.volume;
+          row.pre += cell.pre;
           out.total += cell.volume;
+          out.pre += cell.pre;
         }
         row.cells.push(cell);
       }
@@ -1629,6 +1661,7 @@
     hours.forEach(function (sum) {
       sum.partial = !sum.days && sum.seen > 0;
       sum.value = sum.days ? sum.finished / sum.days : sum.seen ? sum.volume / sum.seen : 0;
+      sum.preValue = sum.days ? sum.finishedPre / sum.days : sum.seen ? sum.pre / sum.seen : 0;
     });
     var ranked = hours.filter(function (sum) { return sum.days > 0; });
     out.ranked = ranked.length;
@@ -1921,6 +1954,12 @@
         item.net = 0 - day.pnl;
         item.market = day.volume - day.maker;          // 每笔成交只算吃单一侧, 同"市场成交额"
         item.share = item.market > 0 ? item.net / item.market : null;
+        // 市场成交额里开盘前成交的(看板给了才有): 是几轮的、占多少
+        if (day.pre != null) {
+          item.pre = day.pre;
+          item.preRounds = day.preRounds;
+          item.preShare = item.market > 0 ? day.pre / item.market : null;
+        }
         item.fees = day.fees;
         item.rebates = day.rebates;
         item.accounts = day.accounts;
@@ -1958,6 +1997,13 @@
     } else {
       out.total = counted.length ? total(counted, metric) : null;
       out.average = complete.length ? total(complete, metric) / complete.length : null;
+    }
+    if (metric === 'market') {
+      // 成交额里开盘前成交的: 每天一个(没有的日子是 null), 合计和占合计的多少(只算有开盘前成交额的日子)
+      var withPre = counted.filter(function (day) { return day.pre != null; }), base = total(withPre, 'market');
+      out.parts = days.map(function (day) { return (day.state === 'done' || day.state === 'partial') && day.pre != null ? day.pre : null; });
+      out.preTotal = withPre.length ? total(withPre, 'pre') : null;
+      out.preShare = base > 0 ? out.preTotal / base : null;
     }
     return out;
   };

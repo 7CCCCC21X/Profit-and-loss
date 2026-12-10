@@ -14,7 +14,8 @@ fn sample_day() -> (Value, Value) {
     let bench = Bench::new("page-totals");
     settle(&bench.cache, MIDNIGHT, &Trade::default());
     settle(&bench.cache, MIDNIGHT + 300, &Trade { winner: Some("Down"), ..Trade::default() });
-    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, outcome: DOWN, price: "0.4", shares: "37", ..Trade::default() });
+    // 这一笔在开盘前 45 秒成交(早早挂着的单被吃了)
+    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, outcome: DOWN, price: "0.4", shares: "37", second: -45, ..Trade::default() });
     settle(&bench.cache, MIDNIGHT + 900, &Trade { buyer: OTHER2, price: "0.93", shares: "1234.5", ..Trade::default() });
     bench.cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 1200, State::Missing), (MIDNIGHT + 2000) as f64).unwrap(); // 这一轮没开出来
     let engine = bench.engine();
@@ -27,6 +28,8 @@ fn sample_day() -> (Value, Value) {
 fn the_page_adds_up_a_day_like_the_board() {
     let (raw, totals) = sample_day();
     assert!(totals["fees"].as_i64().unwrap() > 0 && totals["accounts"] == 4 && totals["missing"] == 1, "{totals}");
+    // 开盘前成交的: 只有开盘前 45 秒那一笔(37 份 @0.4), 四轮都有每一段的成交额
+    assert_eq!(json!([totals["pre"], totals["preRounds"]]), json!([usd("14.8"), 4]));
     assert_eq!(totals["hours"].as_array().unwrap().len(), 24);
     let body = r#"
         PB.R = {}; PB.D = {};
@@ -38,6 +41,58 @@ fn the_page_adds_up_a_day_like_the_board() {
         return;
     };
     assert_eq!(found, totals);
+}
+
+/// 排行榜"市场成交额"卡片下面一行写其中开盘前成交的: 所选日子各轮开盘前那一段加起来; 没有每一段成交额的轮次不算,
+/// 占多少也只按有的那几轮算(都有的时候就是占市场成交额的多少)。
+#[test]
+fn the_board_summary_counts_pre_open_volume() {
+    let body = r#"
+        PB.D = { win: 0, volume: 1, flow: 2 };
+        const rounds = [[0, 100, [10, 50, 40]], [1, 200, [0, 100, 100]], [0, 300, null], [2, 400, []]];
+        const sum = PB.calc.summary([], rounds), none = PB.calc.summary([], []);
+        output({ sum: [sum.pre, sum.preRounds, sum.preShare, sum.roundVolume, sum.up, sum.down, sum.tie], none: [none.pre, none.preRounds, none.preShare],
+                 each: rounds.map(PB.calc.preOf) });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["sum"], json!([10, 2, 10.0 / 300.0, 1000, 2, 1, 1]));
+    assert_eq!(found["none"], json!([0, 0, null]));
+    assert_eq!(found["each"], json!([10, 0, null, null]));
+}
+
+/// 走势图的"成交额": 每天的市场成交额里开盘前成交的(看板给了才有; 旧版没给的日子不写), 叠在柱子底下;
+/// 合计里写其中盘前多少、占多少(只算有开盘前成交额的日子)。别的几项不叠。
+#[test]
+fn the_trend_shows_pre_open_volume() {
+    let body = r#"
+        const day = (date, volume, maker, pre) => Object.assign(
+          { date, slots: 288, settled: 288, missing: 0, complete: true, accounts: 7, pnl: -1000000, fees: 3000000, rebates: 400000, volume, maker },
+          pre == null ? {} : { pre, preRounds: 288 });
+        const reply = { end: '2026-12-04', pending: 1, days: [
+          day('2026-12-01', 900000000, 400000000, 50000000),
+          day('2026-12-02', 300000000, 100000000),
+          day('2026-12-03', 200000000, 100000000, 0),
+          { date: '2026-12-04', pending: true }
+        ] };
+        const info = PB.calc.platformDays(reply, []);
+        const series = PB.calc.trendSeries(info.days, 'market');
+        output({
+          days: info.days.map((item) => [item.pre === undefined ? 'none' : item.pre, item.preRounds === undefined ? 'none' : item.preRounds, item.preShare === undefined ? 'none' : item.preShare]),
+          series: [series.parts, series.preTotal, series.preShare],
+          net: [PB.calc.trendSeries(info.days, 'net').parts === undefined, PB.calc.trendSeries(info.days, 'net').preTotal === undefined],
+          old: (() => { const only = PB.calc.trendSeries(PB.calc.platformDays({ days: [day('2026-12-02', 300000000, 100000000)] }).days, 'market'); return [only.parts, only.preTotal, only.preShare]; })()
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["days"], json!([[50000000, 288, 0.1], ["none", "none", "none"], [0, 288, 0], ["none", "none", "none"]]));
+    // 合计只算有开盘前成交额的两天: 50 ÷ (500 + 100)
+    assert_eq!(found["series"], json!([[50000000, null, 0, null], 50000000, 50.0 / 600.0]));
+    assert_eq!(found["net"], json!([true, true]));
+    assert_eq!(found["old"], json!([[null], null, null]));
 }
 
 /// 走势图上的每一天: 平台净收是全体净盈亏取负; 还在算的、读不出来的、快照里没有的、一轮都没结算的分开说;
@@ -219,7 +274,13 @@ fn page_glue_for_the_platform_fee_card_and_trend_is_in_place() {
             "var end = PB.data.trendEnd(range.end, PB.today(), TREND_DAYS), dates = PB.dates.list(end, TREND_DAYS);",
             "var info = PB.calc.platformDays(reply, range.dates), metric = trendMetric, series = calc.trendSeries(info.days, metric);",
             "date: day.date, label: PB.dates.short(day.date), value: series.values[index] || 0, marked: marking && day.marked,",
-            "cls: day.state === 'partial' ? 'fill-accent bar-partial' : 'fill-accent',",
+            // 成交额是紫色, 底下叠一段开盘前成交的(青绿); 别的几项是蓝色; 还没结算完的日子两段都画淡
+            "var tone = metric === 'market' ? 'fill-vol' : 'fill-accent', parts = metric === 'market' ? series.parts : null;",
+            "cls: tone + partial, part: parts ? parts[index] : null, partCls: 'fill-pre' + partial,",
+            "if (parts && series.preTotal != null) legend.push({ cls: 'bg-vol', label: '开盘以后成交的' }, { cls: 'bg-pre', label: '开盘前成交的(盘前)' });",
+            // 市场成交额那张卡片: 下面一行是其中开盘前成交的
+            "ui.kpi('市场成交额', fmt.compact(sum.marketVolume), marketNote(sum), { title: marketTitle(sum, range.rounds.length) }),",
+            "return sum.preRounds ? '盘前 ' + fmt.compact(sum.pre) + ' · 占 ' + fmt.pct(sum.preShare, 1) : '每笔成交只算一次(吃单一侧)';",
             "onClick: function (item) { PB.setSpan({ end: item.date, days: 1 }); }",
             "onRow: function (day) { PB.setSpan({ end: day.date, days: 1 }); }",
             // 还有日子没算完: 过一会儿再要; 换了页面、图被换掉了就不要了
@@ -235,9 +296,22 @@ fn page_glue_for_the_platform_fee_card_and_trend_is_in_place() {
         &[
             "if (item.marked) svg.appendChild(s('rect', { class: 'bar-mark', x: left + band * index, y: top, width: band, height: plotH }));",
             "(options.labelEnd ? items.length - 1 - index : index) % every === 0",
+            // 柱子里的一部分(开盘前成交的)从底下叠一段, 和上面那段之间空 2px; 整根都是的就整根换色
+            "if (item.part > 0 && item.value > 0) {",
+            "if (item.part >= item.value && bar) { svg.removeChild(bar); bar = null; }",
+            "if (bar && zero - partY >= 3) svg.appendChild(s('line', { class: 'bar-sep',",
         ],
     );
-    expect("app.css", &[".chart .bar-mark { fill: var(--surface-2); }", ".bar-partial { opacity: 0.45; }", ".legend.trend-legend { margin-top: 6px; }"]);
+    expect(
+        "app.css",
+        &[
+            ".chart .bar-mark { fill: var(--surface-2); }",
+            ".bar-partial { opacity: 0.45; }",
+            ".legend.trend-legend { margin-top: 6px; }",
+            ".fill-pre { fill: var(--series-3); } .bg-pre { background: var(--series-3); }",
+            ".chart .bar-sep { stroke: var(--surface); stroke-width: 2; pointer-events: none; }",
+        ],
+    );
     for file in ["js/board.js", "js/charts.js"] {
         let text = embedded(file);
         assert!(!text.contains("innerHTML") && !text.contains("insertAdjacentHTML") && !text.contains("outerHTML"), "{file}");

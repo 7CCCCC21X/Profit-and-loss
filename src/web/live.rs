@@ -605,6 +605,7 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
         "flow": {},
         "taker": [0, 0, 0, 0],
         "volume": 0,
+        "pre": 0,
         "fills": [],
         "path": [],
     });
@@ -634,6 +635,8 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
     }
     info.insert("flow".into(), json!(flow));
     info.insert("volume".into(), json!(micro(&Dec::sum(&book.path_volume))?));
+    // 其中开盘前成交的(开盘前那一段; 下一轮还没开盘时就是全部)
+    info.insert("pre".into(), json!(micro(&book.path_volume[0])?));
     let mut taker = [0i64; 4]; // 吃单一侧: 买 a, 买 b, 卖 a, 卖 b(USDT) —— 看主动成交在推哪一边
     for fill in target.fills.iter().filter(|fill| !fill.is_maker) {
         taker[if fill.buying { 0 } else { 2 } + fill.side] += fill.usd;

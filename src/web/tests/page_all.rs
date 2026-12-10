@@ -205,7 +205,13 @@ fn page_glue_for_volume_ranking_is_in_place() {
     let all = embedded("js/all.js");
     for line in [
         "    marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false, minVolume: 0, autoVolume: false };",
-        "      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || b.volume - a.volume || a.index - b.index; });",
+        "      return busy.slice().sort(function (a, b) { return sign * (pick(a) - pick(b)) || marketVolume(b) - marketVolume(a) || a.index - b.index; });",
+        // 各个市场的成交额是市场成交额(每笔成交只算一次, 和排行榜一样), 看板没给时退回各地址的加起来; 旁边是其中开盘前成交的
+        "  function marketVolume(item) { return item.market != null ? item.market : item.volume; }",
+        "  function preShare(item) { return item.pre != null && item.preBase > 0 ? item.pre / item.preBase : null; }",
+        "          narrow || !hasPre ? null : { key: 'pre', title: '其中盘前', sort: true,",
+        "            return narrow && hasPre ? h('div', null, line, preCell(item, true)) : line;",
+        "      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {",
         "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },",
         "      var ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};",
         "      stack.appendChild(marketsCard(reply, ctx));\n      stack.appendChild(boardCard(rows, reply, ctx));",

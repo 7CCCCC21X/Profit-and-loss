@@ -72,6 +72,8 @@
       h('div', { class: 'live-facts' },
         fact(PB.marketSymbol() + ' 开盘价', round.startPrice == null ? '–' : fmt.num(round.startPrice, 2)),
         fact('成交额', fmt.compact(round.volume || 0)),
+        // 其中开盘前成交的(看板给了才有; 还没开盘的下一轮全是开盘前的, 不另写)
+        round.pre != null && round.volume > 0 && round.pre < round.volume ? fact('其中盘前', fmt.compact(round.pre)) : null,
         fact('地址', fmt.int(round.accounts)),
         fact('笔数', fmt.int(round.events)))));
   }

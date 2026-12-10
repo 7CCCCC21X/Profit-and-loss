@@ -33,8 +33,9 @@ fn add_quarter(kit: &mut Kit) {
         lab: Arc::new(Lab::new(common, false, kit.lines.log())),
         rebate_rate: rate(),
     });
-    // 15 分钟的市场这一天只结算了一轮(第一个市场有两轮)
-    let mut result = settle_events_every(&bench.cache, MIDNIGHT + 900, round_events(MIDNIGHT + 900, &Trade::default()), 900);
+    // 15 分钟的市场这一天只结算了一轮(第一个市场有两轮); 这一轮唯一的一笔在开盘前 2 分钟成交(早早挂着的单被吃了)
+    let early = Trade { second: -120, ..Trade::default() };
+    let mut result = settle_events_every(&bench.cache, MIDNIGHT + 900, round_events(MIDNIGHT + 900, &early), 900);
     bench.cache.delete_rounds(SERIES, &[MIDNIGHT + 900]).unwrap(); // 上面那一轮是按第一个市场存的: 挪到 15 分钟的市场
     result.series = QUARTER.into();
     bench.cache.save_round(&result, (MIDNIGHT + 1900) as f64).unwrap();
@@ -266,6 +267,23 @@ fn the_overall_board_adds_every_market_up_by_address() {
     // 每个市场: 多少个地址、合计的成交额
     let first_market = &overall["markets"][0];
     assert_eq!(first_market["addresses"], json!(rows.iter().filter(|row| row[9].as_array().unwrap().iter().any(|item| item[0] == 0)).count()));
+    // 市场成交额(每笔成交只算吃单一侧) = 各轮的成交额加起来; 其中开盘前成交的 = 各轮开盘前那一段加起来。
+    // volume 还是各地址的成交额加起来(一笔成交买卖两边各算一次), 以前的意思不变
+    for (index, series) in [SERIES, QUARTER].iter().enumerate() {
+        let day = board.get_json(&format!("/api/day?date=2026-12-03&series={series}"));
+        let fields: Vec<&str> = day["roundFields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+        let (volume_at, flow_at) = (fields.iter().position(|name| *name == "volume").unwrap(), fields.iter().position(|name| *name == "flow").unwrap());
+        let rounds = day["rounds"].as_array().unwrap();
+        let market: i64 = rounds.iter().map(|round| round[volume_at].as_i64().unwrap()).sum();
+        let pre: i64 = rounds.iter().map(|round| round[flow_at][0].as_i64().unwrap()).sum();
+        assert_eq!(pick(&overall["markets"][index], &["market", "pre", "preRounds", "preBase"]), json!([market, pre, rounds.len(), market]), "{series}");
+        assert_eq!(overall["markets"][index]["volume"], json!(2 * market), "{series}: 测试里每笔成交两边一样多");
+    }
+    // 第一个市场的两轮都在开盘以后成交; 15 分钟的那一轮唯一的一笔在开盘前(50 USDT)
+    assert_eq!(each(&overall["markets"], |item| pick(item, &["market", "pre"])), json!([[usd("100"), 0], [usd("50"), usd("50")]]));
+    // 几天合起来: 各天的加在一起(别的日子没有数据)
+    let span = board.get_json("/api/overall?end=2026-12-04&days=3");
+    assert_eq!(each(&span["markets"], |item| pick(item, &["market", "pre", "preRounds"])), json!([[usd("100"), 0, 2], [usd("50"), usd("50"), 1]]));
 
     // 只要一个地址: 一行, 排第几
     let mine = board.get_json(&format!("/api/overall?end=2026-12-03&days=1&address={}", ME.to_uppercase().replace("0X", "0x")));
