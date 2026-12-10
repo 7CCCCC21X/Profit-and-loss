@@ -19,7 +19,10 @@ use crate::error::{Error, Res};
 use crate::rounds::{f, fetch_pairs, l, p, record_volume, same_trades, Stats};
 
 use super::engine::Engine;
-use super::{guarded, level_fields, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, PAIR_SUMS, VERSUS_BATCH, VERSUS_RETRY, VERSUS_WAIT};
+use super::{
+    guarded, level_fields, locked, meeting_fields, round_peer_fields, versus_fields, Log, Out, SharedApi, LEVEL_EV_FIELDS, PAIR_SUMS, VERSUS_BATCH,
+    VERSUS_RETRY, VERSUS_WAIT,
+};
 
 /// 问对手方时另外要什么: 按价位的账(地址页"按价位的盈亏"、一轮的价位明细)。
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,6 +36,148 @@ pub struct Want {
 }
 
 type Slot = (String, i64);
+
+/// "预期对实际"(按五五开)里一轮的一边: 份数、花了多少、结算时值多少(都按整份、USDT 算, 不是百万分之一)。
+#[derive(Clone, Copy, Debug, Default)]
+struct EvLeg {
+    shares: f64,
+    usd: f64,
+    worth: f64,
+}
+
+impl EvLeg {
+    fn add(&mut self, other: EvLeg) {
+        self.shares += other.shares;
+        self.usd += other.usd;
+        self.worth += other.worth;
+    }
+
+    /// 均价(一份花了多少); 没有份数的是 0
+    fn price(&self) -> f64 {
+        if self.shares > EV_EPS {
+            self.usd / self.shares
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 份数小于这个当作没有
+const EV_EPS: f64 = 1e-6;
+
+/// 几轮加起来的"预期对实际"(和 huice 的"预挂按价格档位"一样算): 一轮当一次抛硬币, 在 p 买的一份按五五开值 0.5 − p;
+/// 两边都买的配成对, 不管结果每对都拿 1(盈亏是对数 × (1 − 两边的均价)), 没有风险; 多出来的那一边是押方向。
+/// 所以一轮的方差是 (Up 份数 − Down 份数)² ÷ 4。
+#[derive(Clone, Copy, Debug, Default)]
+struct EvSums {
+    rounds: i64,
+    shares: f64,
+    usd: f64,
+    worth: f64,
+    /// Σ 每一轮 (Up 份数 − Down 份数)²
+    sq: f64,
+    /// 两边都成交的轮数, 和配成对那部分的盈亏
+    both: i64,
+    hedged: f64,
+    /// 只成交一边(两边都成交但不一样多的, 算多出来的那部分)、而且分出了输赢的轮数, 其中多的那边赢了的轮数, 那部分的盈亏
+    one: i64,
+    won: i64,
+    excess: f64,
+}
+
+impl EvSums {
+    /// 加上一轮: legs 是这一轮(在这个价位, 或者各价位合计)Up、Down 两边各买了多少。
+    fn window(&mut self, legs: [EvLeg; 2]) {
+        let [up, down] = legs;
+        if up.shares + down.shares <= EV_EPS {
+            return;
+        }
+        self.rounds += 1;
+        self.shares += up.shares + down.shares;
+        self.usd += up.usd + down.usd;
+        self.worth += up.worth + down.worth;
+        self.sq += (up.shares - down.shares).powi(2);
+        let mut hedged = 0.0;
+        if up.shares > EV_EPS && down.shares > EV_EPS {
+            hedged = up.shares.min(down.shares) * (1.0 - up.price() - down.price());
+            self.both += 1;
+            self.hedged += hedged;
+        }
+        if (up.shares - down.shares).abs() > EV_EPS {
+            // 多的那一边押对了没有: 押对的一份值 1, 押错的 0; 平局(一份值 0.5)分不出输赢, 不算
+            let heavy = if up.shares > down.shares { up } else { down };
+            let payout = heavy.worth / heavy.shares;
+            if !(0.001..0.999).contains(&payout) {
+                self.one += 1;
+                if payout >= 0.999 {
+                    self.won += 1;
+                }
+                self.excess += (up.worth + down.worth - up.usd - down.usd) - hedged;
+            }
+        }
+    }
+
+    /// 写进回答的一行(各列见 LEVEL_EV_FIELDS): 金额、份数换回百万分之一
+    fn row(&self, price: i64, side: i64) -> Value {
+        let micro = |value: f64| (value * 1e6).round() as i64;
+        json!([
+            price,
+            side,
+            self.rounds,
+            micro(self.shares),
+            micro(self.usd),
+            micro(self.worth),
+            (self.sq * 100.0).round() / 100.0,
+            self.both,
+            micro(self.hedged),
+            self.one,
+            self.won,
+            micro(self.excess)
+        ])
+    }
+}
+
+/// 一个地址这几轮按价位的账里只算买入的"预期对实际": 不分方向(每个价位一行: 同一轮在这个价位 Up、Down 都买了的配成对)、
+/// 分 Up / Down(每个价位每个方向一行, 一边一边单算)和各价位合计(一轮里所有价位的 Up、Down 加起来配对)。
+/// maker_only: 只算它挂着的单被人吃到的那部分(同一个价位上挂单、吃单一份的价钱一样, 结算时一份值的也一样, 按份数分开)。
+fn level_ev(levels: &IndexMap<i64, Vec<Vec<i64>>>, maker_only: bool) -> Value {
+    let mut merged: BTreeMap<Reverse<i64>, EvSums> = BTreeMap::new();
+    let mut split: BTreeMap<(Reverse<i64>, i64), EvSums> = BTreeMap::new();
+    let mut total = EvSums::default();
+    for rows in levels.values() {
+        let mut by_price: BTreeMap<i64, [EvLeg; 2]> = BTreeMap::new();
+        for row in rows {
+            if row.len() <= l::TAKER || row[l::BUY] != 1 || !(0..=1).contains(&row[l::SIDE]) || row[l::SHARES] <= 0 {
+                continue;
+            }
+            let kept = if maker_only { (row[l::SHARES] - row[l::TAKER]).max(0) } else { row[l::SHARES] };
+            if kept <= 0 {
+                continue;
+            }
+            let scale = kept as f64 / row[l::SHARES] as f64;
+            let leg = EvLeg { shares: kept as f64 / 1e6, usd: row[l::USD] as f64 * scale / 1e6, worth: row[l::WORTH] as f64 * scale / 1e6 };
+            by_price.entry(row[l::PRICE]).or_default()[row[l::SIDE] as usize].add(leg);
+        }
+        let mut round = [EvLeg::default(); 2];
+        for (price, legs) in &by_price {
+            merged.entry(Reverse(*price)).or_default().window(*legs);
+            for side in 0..2 {
+                if legs[side].shares > EV_EPS {
+                    let mut single = [EvLeg::default(); 2];
+                    single[side] = legs[side];
+                    split.entry((Reverse(*price), side as i64)).or_default().window(single);
+                }
+                round[side].add(legs[side]);
+            }
+        }
+        total.window(round);
+    }
+    json!({
+        "merged": merged.iter().map(|(Reverse(price), sums)| sums.row(*price, -1)).collect::<Vec<_>>(),
+        "split": split.iter().map(|((Reverse(price), side), sums)| sums.row(*price, *side)).collect::<Vec<_>>(),
+        "total": total.row(-1, -1),
+    })
+}
 
 /// 对手 × 钟点的热力图: 一天里成交额最大的这么多个对手(不算它自己), 每个钟点各算一份
 pub const HOURLY_PEERS: usize = 30;
@@ -404,6 +549,8 @@ impl Versus {
                 .collect();
             // 不分方向时的轮数: [价位, 买卖, 轮数]
             info["levelRounds"] = merged.into_iter().map(|((Reverse(price), Reverse(buy)), rounds)| json!([price, buy, rounds])).collect();
+            // 预期对实际(按五五开, 只算买入的): 全部买入的, 和只算挂单被吃到的
+            info["levelEv"] = json!({"fields": LEVEL_EV_FIELDS, "all": level_ev(&levels, false), "maker": level_ev(&levels, true)});
             if want.levels_only && only.is_none() {
                 info["rows"] = Value::Null;
                 return Ok(info);

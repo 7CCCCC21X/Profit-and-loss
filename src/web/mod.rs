@@ -204,6 +204,11 @@ pub fn round_peer_fields() -> Vec<&'static str> {
     fields
 }
 
+/// 按价位的"预期对实际"(按五五开, 只算买入的; 见 versus.rs 的 level_ev)每一行的各列: 价位(千分之一)、方向(不分方向的和合计是 −1)、
+/// 有成交的轮数、份数、花了多少、结算时值多少(这三项百万分之一)、Σ 每一轮(Up 份数 − Down 份数)²(整份的平方, 带小数)、
+/// 两边都成交的轮数、配成对那部分的盈亏、只成交一边(含两边不等时多出的)而且分出输赢的轮数、其中那一边赢的轮数、那部分的盈亏(百万分之一)
+pub const LEVEL_EV_FIELDS: [&str; 12] = ["price", "side", "rounds", "shares", "usd", "worth", "sq", "both", "hedged", "one", "won", "excess"];
+
 /// 按价位的账(几轮合起来): 价位、方向、买卖、有这个价位的轮数, 后面是 LEVEL_FIELDS 里可以相加的几项
 pub fn level_fields() -> Vec<&'static str> {
     let mut fields = crate::rounds::LEVEL_FIELDS[..crate::rounds::l::FILLS].to_vec();

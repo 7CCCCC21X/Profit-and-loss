@@ -672,6 +672,83 @@
     );
     return ui.table({ columns: columns, rows: rows, sort: onSort ? { key: levelView.sort, dir: levelView.dir } : null, onSort: onSort || null });
   }
+  // ---------- 预期对实际(按五五开, 只算买入的; 和 huice 的"预挂按价格档位"一样算) ----------
+  // 全部买入还是只算挂单被吃到的、按哪一列排(记着: 换日期、重画都照旧)
+  var evView = { scope: 'all', sort: 'price', dir: 'desc' };
+  var EV_SORT = {
+    price: function (row) { return row.price; }, rounds: function (row) { return row.rounds; }, shares: function (row) { return row.shares; },
+    per: function (row) { return row.perPnl; }, ev: function (row) { return row.ev; }, pnl: function (row) { return row.pnl; },
+    diff: function (row) { return row.diff; }, both: function (row) { return row.both ? row.hedged : null; }, one: function (row) { return row.winRate; }
+  };
+  function evColumns(merge) {
+    var columns = [
+      { key: 'price', title: '档位', sort: true, align: 'left', cls: 'left num', tip: '成交的价钱 × 平均每次(一轮一个方向)成交多少份', cell: function (row) {
+        return h('span', { class: 'nowrap' }, calc.levelPrice(row.price), row.size ? h('span', { class: 'muted' }, ' × ' + fmt.usd(row.size, 0)) : null);
+      } }
+    ];
+    if (!merge) columns.push({ key: 'side', title: '方向', align: 'left', cls: 'left', cell: function (row) { return ui.side(row.side); } });
+    columns.push(
+      { key: 'rounds', title: '有成交', sort: true, tip: '在几轮里在这个档位成交过', cell: function (row) { return fmt.int(row.rounds) + ' 轮'; } },
+      { key: 'shares', title: '份数', sort: true, cell: function (row) { return fmt.usd(row.shares, 0); } },
+      { key: 'per', title: '每份: 预期 → 实际', sort: true, tip: '一份按五五开值 0.5 − 均价; 实际 = 盈亏 ÷ 份数(按实际排)', cell: function (row) {
+        return h('span', { class: 'nowrap' }, calc.cents(row.perEv) + ' → ' + calc.cents(row.perPnl));
+      } },
+      { key: 'ev', title: '预期', sort: true, tip: '按五五开: 份数 × (0.5 − 均价)', cell: function (row) { return ui.pnl(row.ev); } },
+      { key: 'pnl', title: '实际', sort: true, tip: '结算时值多少 − 花了多少(不含手续费和返佣)', cell: function (row) { return ui.pnl(row.pnl); } },
+      { key: 'diff', title: '实际 − 预期(偏离)', sort: true, tip: '偏离几个 σ: 一轮当一次抛硬币, 方差 = (这一轮 Up 份数 − Down 份数)² ÷ 4, 配成对的没有风险; ±2σ 以内算运气', cell: function (row) {
+        return h('span', { class: 'nowrap' }, ui.pnl(row.diff), h('span', { class: 'muted' }, ' (' + calc.sigmaText(row.z) + ')'));
+      } }
+    );
+    if (merge) {
+      columns.push({ key: 'both', title: '两边都成交', sort: true, tip: '这一轮 Up、Down 都在这个档位成交的轮数, 和配成对那部分的盈亏(不管结果每对拿 1)', cell: function (row) {
+        return row.both ? h('span', { class: 'nowrap' }, fmt.int(row.both) + ' 轮 ', ui.pnl(row.hedged)) : h('span', { class: 'muted' }, '–');
+      } });
+    }
+    columns.push({ key: 'one', title: '只成交一边: 那边赢', sort: true, tip: '只成交一边(含两边不等时多出的)的轮数里, 成交的那边赢了几轮; 按均价买, 赢的要超过均价那么多才赚(0.45 买要赢 45%)。按赢的比例排',
+      cell: function (row) {
+        return row.one ? h('span', { class: 'nowrap' }, fmt.int(row.won) + '/' + fmt.int(row.one), h('span', { class: 'muted' }, '(' + fmt.pct(row.winRate, 0) + ', 保本 ' + fmt.pct(row.avg, 0) + ')'))
+          : h('span', { class: 'muted' }, '–');
+      } });
+    return columns;
+  }
+  // list: 几天的回答; merge: 不分方向; repaint: 换了算哪些、排法以后重画整张卡片。看板没给(旧版)的返回 null
+  function evBlock(list, merge, repaint) {
+    var data = calc.levelEv(list, evView.scope, merge);
+    if (!data.found) return null;
+    var box = h('div', { class: 'level-ev' });
+    var scope = ui.seg([
+      { value: 'all', label: '全部买入' },
+      { value: 'maker', label: '只算挂单成交的', title: '只算它挂着的单被人吃到的(挂单成交), 不算它主动吃单买的: 看它"挂的档位"' }
+    ], evView.scope, function (value) { evView.scope = value; repaint(); }, '算哪些买入');
+    box.appendChild(h('div', { class: 'ev-head' }, h('h3', null, '预期对实际(按五五开)'), scope));
+    var t = data.total;
+    if (!t.rounds) {
+      box.appendChild(h('p', { class: 'note' }, evView.scope === 'maker' ? '这几轮里它没有挂着的买单被人吃到(买入都是它主动吃单的)。' : '这几轮里它没有买入。'));
+      return box;
+    }
+    var verdict = calc.evVerdict(t);
+    box.appendChild(h('dl', { class: 'ev-facts' },
+      h('dt', null, '预期对实际'),
+      h('dd', null, '按五五开预期 ', ui.pnl(t.ev), ', 实际 ', ui.pnl(t.pnl), ', 差 ', ui.pnl(t.diff), t.z != null ? ' (偏离 ' + calc.sigmaText(t.z) + ')' : ''),
+      h('dt', null, '差在哪'),
+      h('dd', null, '两边都成交 ' + fmt.int(t.both) + ' 轮(配成对的部分) ', ui.pnl(t.hedged),
+        ' · 只成交一边(含两边不等时多出的) ' + fmt.int(t.one) + ' 轮, 那边赢 ' + fmt.int(t.won) + ' 轮(' + fmt.pct(t.winRate, 0) + ') ', ui.pnl(t.excess)),
+      verdict ? h('dt', null, '怎么看') : null,
+      verdict ? h('dd', { class: verdict.kind === 'low' ? 'loss' : verdict.kind === 'high' ? 'gain' : null }, verdict.text) : null));
+    var rows = calc.sortBy(data.rows, EV_SORT[evView.sort] || EV_SORT.price, evView.dir, function (row) { return row.price; });
+    box.appendChild(ui.table({
+      columns: evColumns(merge), rows: rows, sort: { key: evView.sort, dir: evView.dir },
+      onSort: function (key) {
+        if (evView.sort === key) evView.dir = evView.dir === 'desc' ? 'asc' : 'desc';
+        else { evView.sort = key; evView.dir = 'desc'; }
+        repaint();
+      }
+    }));
+    box.appendChild(h('p', { class: 'note' }, '一轮当一次抛硬币: 在 p 买的一份按五五开值 0.5 − p(0.45 买的一份值 +5¢); 同一轮两边都买的配成对, 不管结果每对拿 1, 没有风险, ' +
+      '偏离只看多出来押方向的那部分(和 huice 的"预挂按价格档位"一样算)。只算买入的, 不含手续费和返佣; 卖出的见下面的明细。'));
+    return box;
+  }
+
   // 一句话: 哪些价位接的(买入的)赚、哪些亏, 各写盈亏(大的在前, 各列前几个; 手机上少列几个)
   var VERDICT_SHOWN = { wide: 6, narrow: 3 };
   function levelVerdict(buys, sells) {
@@ -784,6 +861,12 @@
       }, '方向分不分开');
       body.appendChild(h('div', { class: 'toolbar' }, mode, h('span', { class: 'spacer' }),
         h('span', { class: 'note' }, '价位是它成交的价格; 买入的盈亏 = 结算时值 − 花了多少')));
+      // 预期对实际(按五五开): 每个档位接的单比抛硬币好还是差(下面两张表都跟着上面分不分方向)
+      var ev = evBlock(list, levelView.merge, function () { ui.keepFocus(body, paint); });
+      if (ev) {
+        body.appendChild(ev);
+        body.appendChild(h('h3', { class: 'level-detail-head' }, '每个价位的明细(含卖出)'));
+      }
       body.appendChild(levelTable(rows, levelView.merge, function (key) {
         if (levelView.sort === key) levelView.dir = levelView.dir === 'desc' ? 'asc' : 'desc';
         else { levelView.sort = key; levelView.dir = 'desc'; }

@@ -2735,6 +2735,67 @@
   };
 
   // 价位写成 0.49(整分的写两位, 不是整分的写三位: 0.485)
+  // 按价位的"预期对实际"(按五五开, 只算买入的; 看板按天算好的 levelEv, 各列见它的 fields): 几天合起来。
+  // scope: 'all' 全部买入的 / 'maker' 只算挂单被吃到的; merge: 不分方向(每个价位一行) / 分 Up / Down(每个价位每个方向一行)。
+  // 每一行和合计: rounds 有成交的轮数, shares / usd / worth(百万分之一), pnl 实际 = worth − usd, ev 预期 = 0.5 × shares − usd
+  // (一轮当一次抛硬币, 在 p 买的一份值 0.5 − p), diff = pnl − ev, sigma = 0.5 × √Σ(Up − Down)²(配成对的没有风险; 百万分之一 USDT),
+  // z = diff ÷ sigma, avg 均价, perEv / perPnl 每份的预期 / 实际(USDT), size 平均每次(一轮一个方向)成交多少份(百万分之一),
+  // both / hedged 两边都成交的轮数和配成对那部分的盈亏, one / won / excess 只成交一边(含两边不等时多出的)而且分出输赢的轮数、
+  // 其中那一边赢的轮数、那部分的盈亏。found: 看板给了(旧看板没有)
+  calc.LEVEL_EV_SUMS = ['rounds', 'shares', 'usd', 'worth', 'sq', 'both', 'hedged', 'one', 'won', 'excess'];
+  calc.levelEv = function (replies, scope, merge) {
+    var rows = new Map(), sides = new Map(), found = false;
+    function blank() { var out = {}; calc.LEVEL_EV_SUMS.forEach(function (key) { out[key] = 0; }); return out; }
+    var total = Object.assign(blank(), { price: null, side: null });
+    (replies || []).forEach(function (reply) {
+      var ev = reply && reply.levelEv, part = ev && ev[scope];
+      if (!part || !ev.fields) return;
+      found = true;
+      var at = {};
+      ev.fields.forEach(function (name, index) { at[name] = index; });
+      function add(target, cells) { calc.LEVEL_EV_SUMS.forEach(function (key) { target[key] += cells[at[key]] || 0; }); }
+      function keyOf(cells) { return merge ? String(cells[at.price]) : cells[at.price] + ':' + cells[at.side]; }
+      ((merge ? part.merged : part.split) || []).forEach(function (cells) {
+        var key = keyOf(cells);
+        if (!rows.has(key)) rows.set(key, Object.assign(blank(), { price: cells[at.price] / 1000, side: merge ? null : cells[at.side] }));
+        add(rows.get(key), cells);
+      });
+      // 一轮一个方向算一次: 平均每次成交多少份
+      (part.split || []).forEach(function (cells) { var key = keyOf(cells); sides.set(key, (sides.get(key) || 0) + (cells[at.rounds] || 0)); });
+      if (part.total) add(total, part.total);
+    });
+    function finish(item, times) {
+      item.pnl = item.worth - item.usd;
+      item.ev = item.shares / 2 - item.usd;
+      item.diff = item.pnl - item.ev;
+      item.sigma = Math.sqrt(item.sq) / 2 * PB.MICRO;
+      item.z = item.sigma > 0 ? item.diff / item.sigma : null;
+      item.avg = item.shares > 0 ? item.usd / item.shares : null;
+      item.perEv = item.shares > 0 ? item.ev / item.shares : null;
+      item.perPnl = item.shares > 0 ? item.pnl / item.shares : null;
+      item.size = times > 0 ? item.shares / times : null;
+      item.winRate = item.one > 0 ? item.won / item.one : null;
+      return item;
+    }
+    var list = Array.from(rows.entries()).map(function (entry) { return finish(entry[1], sides.get(entry[0]) || 0); });
+    list.sort(function (a, b) { return b.price - a.price || (a.side || 0) - (b.side || 0); });
+    return { found: found, rows: list, total: finish(total, 0) };
+  };
+  // 偏离几个 σ 的说法(和 huice 一样): −2σ 以下、+2σ 以上不像运气; 中间的还在运气范围内
+  calc.evVerdict = function (total) {
+    var fmt = PB.fmt;
+    if (!total || !total.rounds) return null;
+    if (!(total.sigma > 0)) return { kind: 'flat', text: '这些轮次都是两边配得正好的对子, 没有押方向的部分: 赚的是 1 减去两边的价钱' };
+    var z = total.z, sig = calc.sigmaText(z);
+    if (z <= -2) return { kind: 'low', text: '实际比五五开的预期少 ' + fmt.usd(-total.diff) + '(偏离 ' + sig + '): 不像运气, 看下面是哪几个档位亏的' };
+    if (z >= 2) return { kind: 'high', text: '实际比五五开的预期多 ' + fmt.usd(total.diff) + '(偏离 ' + sig + '): 不像运气, 接到的单比抛硬币好' };
+    return { kind: 'luck', text: '实际和五五开的预期差 ' + fmt.signed(total.diff) + ', 偏离 ' + sig + ', 还在运气范围内(±2σ)' +
+      (total.rounds < 30 ? '; 有成交的不到 30 轮, 样本少' : '') };
+  };
+  calc.sigmaText = function (z) { return z == null || !isFinite(z) ? '–' : (z >= 0 ? '+' : '−') + Math.abs(z).toFixed(1) + 'σ'; };
+  // 每份多少: +5.0¢ 这样(1 USDT = 100¢)
+  calc.cents = function (value) { return value == null || !isFinite(value) ? '–' : (value >= 0 ? '+' : '−') + Math.abs(value * 100).toFixed(1) + '¢'; };
+
   calc.levelPrice = function (price) {
     var milli = Math.round(price * 1000);
     return milli % 10 === 0 ? (milli / 1000).toFixed(2) : (milli / 1000).toFixed(3);

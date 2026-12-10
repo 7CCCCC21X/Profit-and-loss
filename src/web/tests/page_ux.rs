@@ -1,7 +1,7 @@
 //! 体验审查里的几处: 导出写明有数据的天数、文件名带着市场; 方向榜的押中 / 有效次数和门槛; 对手方后退回来表格还在;
 //! "回到策略"回到策略页本身; 策略页的统计范围记在标签页里。第二批: 按名字找地址、排行榜首屏、表头吸顶这些写法。全是造的数据。
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::page::{embedded, page, run_node, script_file};
 
@@ -381,6 +381,85 @@ fn price_levels_on_the_page() {
     assert_eq!(found["empty"], json!([[], [], []]));
 }
 
+/// 按价位的"预期对实际"(按五五开): 看板按天算好的(levelEv)几天合起来 —— 预期 = 0.5 × 份数 − 花了多少, 偏离几个 σ
+/// (σ = 0.5 × √Σ(Up − Down)²), 每份的预期 / 实际, 平均每次(一轮一个方向)成交多少份, 两边都成交、只成交一边; 不分方向 / 分 Up、Down;
+/// 只算挂单被吃到的; 旧看板没给的认得出来; 结论的说法(±2σ 以内算运气)。
+#[test]
+fn expected_against_actual_on_the_page() {
+    let body = r#"
+        const M = 1e6, fields = ['price', 'side', 'rounds', 'shares', 'usd', 'worth', 'sq', 'both', 'hedged', 'one', 'won', 'excess'];
+        // 第一天和服务端测试里的一样; 第二天只有一轮: 0.45 两边各 30 份, Down 赢(配成 30 对 +3)
+        const day1 = { levelEv: { fields, all: {
+            merged: [[600, -1, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M], [500, -1, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0],
+              [450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
+            split: [[600, 0, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M], [500, 0, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0],
+              [450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M],
+              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
+            total: [-1, -1, 5, 440 * M, 222.6 * M, 260 * M, 52000, 2, 4 * M, 4, 2, 33.4 * M] },
+          maker: {
+            merged: [[450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
+            split: [[450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M],
+              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
+            total: [-1, -1, 3, 140 * M, 62.6 * M, 60 * M, 2000, 2, 4 * M, 2, 1, -6.6 * M] } } };
+        const both = { merged: [[450, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0]],
+          split: [[450, 0, 1, 30 * M, 13.5 * M, 0, 900, 0, 0, 1, 0, -13.5 * M], [450, 1, 1, 30 * M, 13.5 * M, 30 * M, 900, 0, 0, 1, 1, 16.5 * M]],
+          total: [-1, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0] };
+        const day2 = { levelEv: { fields, all: both, maker: both } };
+        const round = (value, digits) => value == null ? null : Math.round(value * Math.pow(10, digits)) / Math.pow(10, digits);
+        const pick = (row) => [row.price == null ? null : PB.calc.levelPrice(row.price), row.side, row.rounds, row.shares / M, round(row.pnl / M, 4), round(row.ev / M, 4),
+          round(row.diff / M, 4), round(row.sigma / M, 4), round(row.z, 4), round(row.perEv, 4), round(row.perPnl, 4), row.size == null ? null : round(row.size / M, 4),
+          row.both, round(row.hedged / M, 4), row.one, row.won, round(row.winRate, 4)];
+        const merged = PB.calc.levelEv([day1, day2], 'all', true), split = PB.calc.levelEv([day1, day2], 'all', false), maker = PB.calc.levelEv([day1, day2], 'maker', true);
+        const verdict = (z, diff, rounds, sigma) => PB.calc.evVerdict({ z, diff: diff * M, rounds, sigma: sigma == null ? 1 : sigma });
+        output({
+          merged: merged.rows.map(pick), total: pick(merged.total), found: merged.found,
+          split: split.rows.map(pick), maker: pick(maker.total),
+          old: PB.calc.levelEv([{ levels: [] }, null], 'all', true),
+          verdicts: [PB.calc.evVerdict(merged.total), verdict(-2.34, -150, 40), verdict(2.1, 80, 40), verdict(0.5, 0, 0), verdict(null, 0, 3, 0)],
+          cents: [PB.calc.cents(0.05), PB.calc.cents(-0.44), PB.calc.cents(0), PB.calc.cents(null)],
+          sigma: [PB.calc.sigmaText(0.3508), PB.calc.sigmaText(-2.04), PB.calc.sigmaText(null)]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    // [价位, 方向, 轮数, 份数, 实际, 预期, 实际 − 预期, σ, 偏离几个 σ, 每份预期, 每份实际, 平均每次成交多少份, 两边都成交几轮, 配对的盈亏, 只成交一边几轮, 赢了几轮, 赢的比例]
+    assert_eq!(
+        found["merged"],
+        json!([
+            ["0.60", null, 1, 100, 40, -10, 50, 50, 1, -0.1, 0.4, 100, 0, 0, 1, 1, 1],
+            ["0.50", null, 2, 200, 0, 0, 0, 70.7107, 0, 0, 0, 100, 0, 0, 2, 1, 0.5],
+            // 两天合起来: 0.45 一共 3 轮(两边各成交 6 次: 平均每次 26.67 份), 配成对的 3 轮 +7, 多出来押方向的 1 轮赢
+            ["0.45", null, 3, 160, 18, 8, 10, 10, 1, 0.05, 0.1125, 26.6667, 3, 7, 1, 1, 1],
+            ["0.44", null, 1, 40, -17.6, 2.4, -20, 20, -1, 0.06, -0.44, 40, 0, 0, 1, 0, 0],
+        ])
+    );
+    assert_eq!(found["total"], json!([null, null, 6, 500, 40.4, 0.4, 40, 114.0175, 0.3508, 0.0008, 0.0808, null, 3, 7, 4, 2, 0.5]));
+    assert_eq!(found["found"], true);
+    assert_eq!(
+        found["split"],
+        json!([
+            ["0.60", 0, 1, 100, 40, -10, 50, 50, 1, -0.1, 0.4, 100, 0, 0, 1, 1, 1],
+            ["0.50", 0, 2, 200, 0, 0, 0, 70.7107, 0, 0, 0, 100, 0, 0, 2, 1, 0.5],
+            ["0.45", 0, 3, 90, 19.5, 4.5, 15, 25.9808, 0.5774, 0.05, 0.2167, 30, 0, 0, 3, 2, 0.6667],
+            ["0.45", 1, 3, 70, -1.5, 3.5, -5, 21.7945, -0.2294, 0.05, -0.0214, 23.3333, 0, 0, 3, 1, 0.3333],
+            ["0.44", 0, 1, 40, -17.6, 2.4, -20, 20, -1, 0.06, -0.44, 40, 0, 0, 1, 0, 0],
+        ]),
+        "分 Up / Down: 每个价位每个方向一行, 价高的在前、Up 在前"
+    );
+    // 只算挂单被吃到的: 第一天吃单买的两轮不算
+    assert_eq!(found["maker"], json!([null, null, 4, 200, 0.4, 10.4, -10, 22.3607, -0.4472, 0.052, 0.002, null, 3, 7, 2, 1, 0.5]));
+    assert_eq!(json!([found["old"]["found"], found["old"]["rows"], found["old"]["total"]["rounds"]]), json!([false, [], 0]), "旧看板没给: 认得出来, 页面不画");
+    let verdicts: Vec<Value> = found["verdicts"].as_array().unwrap().iter().map(|item| json!([item["kind"], item["text"]])).collect();
+    assert_eq!(verdicts[0], json!(["luck", "实际和五五开的预期差 +40.00, 偏离 +0.4σ, 还在运气范围内(±2σ); 有成交的不到 30 轮, 样本少"]));
+    assert_eq!(verdicts[1], json!(["low", "实际比五五开的预期少 150.00(偏离 −2.3σ): 不像运气, 看下面是哪几个档位亏的"]));
+    assert_eq!(verdicts[2], json!(["high", "实际比五五开的预期多 80.00(偏离 +2.1σ): 不像运气, 接到的单比抛硬币好"]));
+    assert_eq!(found["verdicts"][3], Value::Null, "一轮都没有: 不说");
+    assert_eq!(verdicts[4][0], json!("flat"), "两边都配得正好(σ 是 0): 没有押方向的部分");
+    assert_eq!(found["cents"], json!(["+5.0¢", "−44.0¢", "+0.0¢", "–"]));
+    assert_eq!(found["sigma"], json!(["+0.4σ", "−2.0σ", "–"]));
+}
+
 /// 按价位的盈亏这几处的写法(界面另用无头浏览器实际走过)。
 #[test]
 fn page_glue_for_price_levels_is_in_place() {
@@ -396,6 +475,22 @@ fn page_glue_for_price_levels_is_in_place() {
     assert!(!address.contains("innerHTML"));
     let data = embedded("js/data.js");
     assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));"));
+    // 预期对实际(按五五开): 在分不分方向那一排下面、明细表上面; 看板没给(旧版)就不画; 全部买入 / 只算挂单成交的; 每一列都能升降序
+    for line in [
+        "      var ev = evBlock(list, levelView.merge, function () { ui.keepFocus(body, paint); });",
+        "        body.appendChild(h('h3', { class: 'level-detail-head' }, '每个价位的明细(含卖出)'));",
+        "    var data = calc.levelEv(list, evView.scope, merge);",
+        "    if (!data.found) return null;",
+        "      { value: 'maker', label: '只算挂单成交的', title: '只算它挂着的单被人吃到的(挂单成交), 不算它主动吃单买的: 看它\"挂的档位\"' }",
+        "    var rows = calc.sortBy(data.rows, EV_SORT[evView.sort] || EV_SORT.price, evView.dir, function (row) { return row.price; });",
+        "        if (evView.sort === key) evView.dir = evView.dir === 'desc' ? 'asc' : 'desc';",
+    ] {
+        assert!(address.contains(line), "address.js 里没有这一句: {line}");
+    }
+    let mode_at = address.find("      body.appendChild(h('div', { class: 'toolbar' }, mode, h('span', { class: 'spacer' }),").unwrap();
+    let ev_at = address.find("      var ev = evBlock(list, levelView.merge,").unwrap();
+    let table_at = address.find("      body.appendChild(levelTable(rows, levelView.merge, function (key) {").unwrap();
+    assert!(mode_at < ev_at && ev_at < table_at, "预期对实际在分不分方向那一排下面、明细表上面");
 }
 
 /// 按价位的卡片上面先给结论(接了赚钱的价位 / 接了亏钱的价位, 卖出的另算), 再是按价位的盈亏分布图(只算买入的, 价从低到高);

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::support::*;
 use crate::rounds::p;
 use crate::web::versus::{Versus, Want};
-use crate::web::{level_fields, meeting_fields, round_peer_fields, versus_fields, SharedApi, VERSUS_RETRY};
+use crate::web::{level_fields, meeting_fields, round_peer_fields, versus_fields, SharedApi, LEVEL_EV_FIELDS, VERSUS_RETRY};
 
 /// ME 在第一轮(7 号市场)的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。
 fn pair_events(winner: Option<&'static str>) -> Vec<Value> {
@@ -510,6 +510,78 @@ fn price_levels_of_a_round_and_a_day() {
     assert_eq!(edge(&day["levels"], 2, 6, 7), usd("91") - usd("50"));
     assert_eq!(day["levelsCovered"], board.day(ME)["covered"], "和对手方那边算的是同一批轮次");
     assert_eq!(desk.count("/orders/matches"), 2);
+}
+
+/// ME 挂着买单(挂单方), 被别人买另一个方向的单吃到(一个买 Up、一个买 Down 撮合): 吃单的不收手续费, 好算。
+fn maker_buy(start: i64, winner: &'static str, outcome: i64, shares: &str, price: &str, taker: &str, seconds_before: i64) -> Value {
+    let other = if outcome == UP { DOWN } else { UP };
+    let rest = (d("1") - d(price)).to_string();
+    make_match_at(
+        make_market(market_id_of(start), start, Some(winner)),
+        leg(taker, "buy", other, shares, &rest, &d("0")),
+        vec![free(ME, "buy", outcome, shares, price)],
+        &iso(start - seconds_before),
+    )
+}
+
+/// 按价位的"预期对实际"(按五五开, 和 huice 的"预挂按价格档位"一样算, 只算买入的): 一轮当一次抛硬币, 在 p 买的一份值 0.5 − p;
+/// 一轮的方差按 (Up 份数 − Down 份数)²(配成对的不算); 两边都成交的配成对那部分的盈亏, 只成交一边(含两边不等时多出的)的
+/// 那边赢没赢、那部分的盈亏。不分方向(每个价位)、分 Up / Down、各价位合计; 全部买入的和只算挂单被吃到的。
+#[test]
+fn expected_against_actual_by_price_level() {
+    let mut desk = Desk::new("versus-level-ev");
+    // 原来的两轮: 0 点 Up 赢, ME 吃单买了 Up 100 @0.60、100 @0.50(还卖了一些, 不算); 0:05 Down 赢, ME 吃单买 Up 100 @0.50
+    // A 轮 Up 赢: 两边各挂 30 份 @0.45 都被吃到 —— 配成 30 对, 不管结果每对拿 1
+    let a = MIDNIGHT + 600;
+    desk.add_round(a, vec![maker_buy(a, "Up", UP, "30", "0.45", OTHER, 30), maker_buy(a, "Up", DOWN, "30", "0.45", OTHER2, 20)]);
+    // B 轮 Down 赢: 只有 Up 40 @0.44 被吃到, 押错了
+    let b = MIDNIGHT + 900;
+    desk.add_round(b, vec![maker_buy(b, "Down", UP, "40", "0.44", OTHER, 25)]);
+    // C 轮 Up 赢: Up 30、Down 10 @0.45 —— 配成 10 对, 多出来的 20 份 Up 押对了
+    let c = MIDNIGHT + 1200;
+    desk.add_round(c, vec![maker_buy(c, "Up", UP, "30", "0.45", OTHER, 40), maker_buy(c, "Up", DOWN, "10", "0.45", OTHER2, 10)]);
+    let board = desk.versus();
+    let day = board.levels(ME, false);
+    assert_eq!(json!([day["rounds"], day["levelsDone"]]), json!([5, 5]));
+    let ev = &day["levelEv"];
+    assert_eq!(ev["fields"], json!(LEVEL_EV_FIELDS));
+    // 价位, 方向(不分方向的是 −1), 轮数, 份数, 花了, 值多少, Σ(Up − Down)², 两边都成交的轮数、配对的盈亏, 只成交一边的轮数、赢了几轮、那部分的盈亏
+    assert_eq!(
+        ev["all"]["merged"],
+        json!([
+            [600, -1, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40")],
+            [500, -1, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0],
+            // A 轮 30 对 × (1 − 0.45 − 0.45) = 3, C 轮 10 对 = 1; C 轮多出的 20 份 Up 赢: (30 − 18) − 1 = 11
+            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11")],
+            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+        ])
+    );
+    // 分 Up / Down: 每个价位每个方向单算, 都是只成交一边
+    assert_eq!(
+        ev["all"]["split"],
+        json!([
+            [600, 0, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40")],
+            [500, 0, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0],
+            [450, 0, 2, usd("60"), usd("27"), usd("60"), 1800.0, 0, 0, 2, 2, usd("33")],
+            [450, 1, 2, usd("40"), usd("18"), 0, 1000.0, 0, 0, 2, 0, -usd("18")],
+            [440, 0, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+        ])
+    );
+    // 合计: 一轮里各价位的 Up、Down 加起来配对。0 点那轮 Up 200 份(花 110)押对 +90, 0:05 那轮 −50, B 轮 −17.6, C 轮多出的 +11, 配对 3 + 1
+    assert_eq!(ev["all"]["total"], json!([-1, -1, 5, usd("440"), usd("222.6"), usd("260"), 52000.0, 2, usd("4"), 4, 2, usd("33.4")]));
+    // 只算挂单被吃到的: 0 点、0:05 那两轮是吃单买的, 不算
+    assert_eq!(
+        ev["maker"]["merged"],
+        json!([
+            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11")],
+            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+        ])
+    );
+    assert_eq!(ev["maker"]["total"], json!([-1, -1, 3, usd("140"), usd("62.6"), usd("60"), 2000.0, 2, usd("4"), 2, 1, -usd("6.6")]));
+    // 各部分加起来就是实际的盈亏(值多少 − 花了多少)
+    let total = &ev["all"]["total"];
+    let at = |name: &str| LEVEL_EV_FIELDS.iter().position(|field| *field == name).unwrap();
+    assert_eq!(total[at("hedged")].as_i64().unwrap() + total[at("excess")].as_i64().unwrap(), total[at("worth")].as_i64().unwrap() - total[at("usd")].as_i64().unwrap());
 }
 
 /// 以前的版本拉过的对手方数据没有按价位的账: 问价位时重新拉一次(以后就有了); 只看缓存(peek)的不拉; 只问对手方的照旧不拉。

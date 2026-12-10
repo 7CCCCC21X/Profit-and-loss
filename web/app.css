@@ -620,6 +620,16 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .levels-card .toolbar { padding: 6px 0 4px; }
 .level-verdict { margin: 6px 0 4px; line-height: 1.7; font-variant-numeric: tabular-nums; }
 .level-chart { margin-top: 4px; }
+/* 按价位卡片里的"预期对实际(按五五开)": 标题和"全部买入 / 只算挂单成交的"一行, 下面两行摘要 + 结论, 再是档位表 */
+.level-ev { margin: 10px 0 6px; }
+.level-ev .ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 6px; }
+.level-ev .ev-head h3, .level-detail-head { font-size: 14px; margin: 0; }
+.level-detail-head { margin: 14px 0 4px; }
+.level-ev .ev-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 8px; font-size: 13px; line-height: 1.6;
+  font-variant-numeric: tabular-nums; }
+.level-ev .ev-facts dt { color: var(--text-2); }
+.level-ev .ev-facts dd { margin: 0; min-width: 0; }
+@media (max-width: 480px) { .level-ev .ev-facts { grid-template-columns: 1fr; gap: 0 0; } .level-ev .ev-facts dd { margin-bottom: 6px; } }
 .round-part { padding: 8px 0 4px; }
 .round-levels .note { margin: 6px 0; }
 /* 决定这一类的几条里对上了的(判断依据表收起来时外面也看得到); 判断依据表收在"查看全部 N 项判断依据"里 */
