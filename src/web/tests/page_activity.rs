@@ -176,13 +176,18 @@ fn platform_and_local_activity_summaries() {
           from: '2026-11-22', to: '2026-12-03',
           dates: ['2026-11-22', '2026-11-25', '2026-11-26', '2026-11-27', '2026-12-03']
         });
+        const zero = PB.calc.platformActivity({
+          state: 'done', days: 30, since: '2026-11-04', windowSince: '2026-11-04', until: '2026-12-03',
+          allTime: true, covered: 30, dates: [], firstDate: null
+        }, null, '2026-12-03');
         output({
           streak,
           veteran: [veteran.active, veteran.covered, veteran.allTime, veteran.canExpand, veteran.streak, veteran.recent7, veteran.last],
           young: [young.active, young.covered, young.allTime, young.canExpand, young.since, young.streak],
           wide: [wide.active, wide.covered, wide.canExpand, wide.recent30],
           offline: [offline.state, offline.active, offline.covered, offline.total],
-          local: [local.active, local.covered, local.streak, local.first, local.last]
+          local: [local.active, local.covered, local.streak, local.first, local.last],
+          zero: [zero.allTime, zero.firstDate]
         });
     "#;
     let Some(found) = run_node(&page(body), &json!({})) else {
@@ -194,6 +199,7 @@ fn platform_and_local_activity_summaries() {
     assert_eq!(found["wide"], json!([4, 90, false, 2]));
     assert_eq!(found["offline"], json!(["offline", 2, 10, 30]));
     assert_eq!(found["local"], json!([5, 12, 3, "2026-11-22", "2026-12-03"]));
+    assert_eq!(found["zero"], json!([false, null]));
 }
 
 #[test]

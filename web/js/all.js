@@ -294,8 +294,9 @@
     // 一下换成按成交额、按 ROI 排(点表头也行; 再点一次倒过来)
     var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },
       { value: 'roi', label: '按 ROI', title: '按 ROI(净盈亏 ÷ 投入)从高到低; 顺带只排成交额 ' + fmt.int(ROI_MIN_VOLUME) + ' 以上的(小额碰对一两次的不算), 门槛可以在右边改' }], state.sort.key, function (value) {
+      if (state.sort.key === value && state.sort.dir === 'desc') return;
       setSort(value, 'desc');
-    }, '按什么排');
+    }, '按什么排', true);
     // 成交额的门槛: 不到的不排(名次也不算它们)
     var least = ui.select(VOLUME_STEPS.map(function (amount) {
       return { value: amount, label: amount ? '成交额 ≥ ' + (amount >= 10000 ? amount / 10000 + ' 万' : fmt.int(amount)) : '成交额不限' };

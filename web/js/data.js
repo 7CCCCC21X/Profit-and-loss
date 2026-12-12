@@ -1962,9 +1962,9 @@
     var windowSince = (platform && platform.windowSince) || (platform && platform.since) || (until ? PB.dates.add(until, -(days - 1)) : '');
     var rawDates = Array.from(new Set((platform && platform.dates) || [])).sort();
     var knownFirst = firstDate || (platform && platform.firstDate) || null;
-    var allTime = !!(platform && platform.allTime) ||
-      !!(knownFirst && windowSince && until && knownFirst >= windowSince && knownFirst <= until && (!rawDates.length || knownFirst <= rawDates[0]));
-    var since = allTime && knownFirst && knownFirst > windowSince ? knownFirst : ((platform && platform.since) || windowSince);
+    var allTime = !!knownFirst && (!!(platform && platform.allTime) ||
+      !!(windowSince && until && knownFirst >= windowSince && knownFirst <= until && (!rawDates.length || knownFirst <= rawDates[0])));
+    var since = allTime && knownFirst > windowSince ? knownFirst : ((platform && platform.since) || windowSince);
     var dates = rawDates.filter(function (day) { return (!since || day >= since) && (!until || day <= until); });
     var span = since && until ? Math.max(1, calc.daysBetween(since, until) + 1) : days;
     var covered = state === 'done' ? span : Math.min(span, (platform && platform.covered) || 0);
@@ -1974,7 +1974,7 @@
     var recent7 = cut7 ? dates.filter(function (day) { return day >= cut7; }).length : 0;
     var recent30 = cut30 ? dates.filter(function (day) { return day >= cut30; }).length : 0;
     return {
-      state: state, days: days, since: since, until: until, allTime: allTime,
+      state: state, days: days, since: since, until: until, allTime: allTime, firstDate: knownFirst,
       active: active, covered: covered, total: span,
       rate: covered > 0 ? active / covered : null,
       streak: calc.dateStreak(dates),

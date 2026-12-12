@@ -563,7 +563,7 @@
           function (value) { PB.setTieScope(value); close(); }, '平局提醒看哪些市场')));
       }
       // 服务端 Telegram 机器人平局提醒(关闭网页后后台依然会推)
-      var tgBox = h('div', { class: 'tg-settings' }), tgToken = 0;
+      var tgBox = h('div', { class: 'tg-settings' }), tgToken = 0, testToken = 0;
       function drawTg(tg) {
         PB.clear(tgBox);
         if (!tg || !tg.configured) {
@@ -606,17 +606,17 @@
         }
         var testBtn = h('button', { class: 'btn small', type: 'button', title: '立刻向已配置的 Telegram 会话发一条测试消息' }, '发测试消息');
         testBtn.addEventListener('click', function () {
-          var mine = ++tgToken;
+          var mine = ++testToken;
           testBtn.disabled = true;
           testBtn.textContent = '发送中…';
           PB.source.testTelegram().then(function (reply) {
-            if (mine !== tgToken) return;
+            if (mine !== testToken) return;
             if (reply && reply.status) PB.meta.telegram = reply.status;
-            if (tgBox.isConnected) drawTg(PB.meta.telegram);
+            if (tgBox.isConnected && testBtn.isConnected) drawTg(PB.meta.telegram);
             PB.toast(reply && reply.warning ? '部分会话发送成功(' + reply.delivered + '/' + reply.total + '): ' + reply.warning : 'Telegram 测试消息已发送');
           }, function (error) {
-            if (mine !== tgToken) return;
-            if (tgBox.isConnected) { testBtn.disabled = false; testBtn.textContent = '发测试消息'; }
+            if (mine !== testToken) return;
+            if (tgBox.isConnected && testBtn.isConnected) { testBtn.disabled = false; testBtn.textContent = '发测试消息'; }
             PB.toast((error && error.message) || '发送失败', 'bad', 8000);
           });
         });
@@ -1172,7 +1172,7 @@
   // 平局记录: 各个市场最近几天每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
   var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
   PB.openTieLog = function (days) {
-    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null;
+    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null, tgRefreshed = false;
     var body = h('div', { class: 'tie-log' });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', function () { ui.closeModal(); });
@@ -1193,12 +1193,25 @@
         bar.appendChild(ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], tieScope(),
           function (value) { PB.setTieScope(value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场'));
       }
-      var tg = PB.meta.telegram;
-      if (tg && tg.configured) {
+      if (PB.meta.online) {
         bar.appendChild(h('span', { class: 'spacer' }));
-        bar.appendChild(h('span', { class: 'chip ' + (tg.lastError ? 'bad' : tg.enabled ? 'ok' : ''),
-          title: tg.lastError ? '最近发送失败: ' + tg.lastError : '服务端 Telegram 平局提醒(可在右上角"设置"里管理或发测试消息)' },
-          h('span', { class: 'dot' }), tg.enabled ? 'TG 提醒已开启' : 'TG 提醒已暂停'));
+        var tgSlot = h('span', { class: 'tg-chip-slot' });
+        bar.appendChild(tgSlot);
+        function paintTgChip(tg) {
+          PB.clear(tgSlot);
+          if (!tg || !tg.configured) return;
+          tgSlot.appendChild(h('span', { class: 'chip ' + (tg.lastError ? 'bad' : tg.enabled ? 'ok' : ''),
+            title: tg.lastError ? '最近发送失败: ' + tg.lastError : '服务端 Telegram 平局提醒(可在右上角"设置"里管理或发测试消息)' },
+            h('span', { class: 'dot' }), tg.enabled ? 'TG 提醒已开启' : 'TG 提醒已暂停'));
+        }
+        paintTgChip(PB.meta.telegram);
+        if (!tgRefreshed) {
+          tgRefreshed = true;
+          PB.source.telegram().then(function (fresh) {
+            PB.meta.telegram = fresh;
+            if (tgSlot.isConnected) paintTgChip(fresh);
+          }, function () {});
+        }
       }
       body.appendChild(bar);
       var total = daysList.reduce(function (sum, day) { return sum + day.ties; }, 0);
@@ -1275,6 +1288,7 @@
   });
 
   document.addEventListener('visibilitychange', function () {
+    if (!started || !PB.meta) return;
     if (!document.hidden && !PB.meta.snapshot) {
       clearTimeout(statusTimer);
       PB.data.refreshStatus().catch(function () {}).then(pollStatus);

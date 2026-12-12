@@ -342,9 +342,9 @@
         current = { reply: reply, rows: parts.rows, unchecked: parts.unchecked };
         show();
       }, function (error) {
+        if (mine !== asked || !body.isConnected) return;
         var msg = (error && error.message) || '请求失败';
         PB.toast('读取全部地址失败: ' + msg, 'bad');
-        if (mine !== asked) return;
         status.textContent = '没能数出来: ' + msg;
       });
     }

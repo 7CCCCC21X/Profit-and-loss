@@ -590,3 +590,15 @@ fn any_api_can_be_listed_page_by_page() {
     assert_eq!(items.unwrap(), vec![json!({"n": 1.5, "big": 18446744073709551615u64, "s": "涨\"\\\n"}), json!(2), json!([3])]);
     assert_eq!(pages, vec![(1, 2), (2, 1)]);
 }
+
+#[test]
+fn throttled_get_aborts_without_http_call_when_stopped() {
+    let sent: Sent = Arc::default();
+    let http = FakeHttp { responses: Mutex::new(vec![ok(json!([]), None)].into()), sent: sent.clone() };
+    let throttle = Arc::new(Throttle::new(5).with_clock(|| 0.0, |_| {}));
+    throttle.stop();
+    let throttled = Throttled { inner: http, throttle };
+    let err = throttled.get("https://api.example.invalid/v1/orders/matches", &[], 5.0).unwrap_err();
+    assert_eq!(err, "请求已取消");
+    assert!(sent.lock().unwrap().is_empty(), "停止后不应再触发真实 HTTP 请求");
+}

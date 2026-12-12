@@ -322,7 +322,7 @@ struct AnalyzedMarket<'a> {
     raw: &'a MarketTies,
     interval: i64,
     streak: usize,
-    run: usize,
+    starts: HashSet<i64>,
 }
 
 /// 一次检测发现的需要推送的新平局。
@@ -365,21 +365,17 @@ fn prepare_snap<'a>(snap: &'a TieSnapshot, scope: TieScope) -> Option<PreparedSn
                 streak += 1;
             }
         }
-        let (mut run, mut cur, mut prev) = (0usize, 0usize, None::<i64>);
         for tie in &market.ties {
             let end = tie.start + interval;
             if end <= since {
                 continue;
             }
-            cur = if prev.is_some_and(|p| tie.start - p == interval) { cur + 1 } else { 1 };
-            prev = Some(tie.start);
-            run = run.max(cur);
             let labels = by_end.entry(end).or_default();
             if !labels.contains(&market.label.as_str()) {
                 labels.push(market.label.as_str());
             }
         }
-        analyzed.push(AnalyzedMarket { raw: market, interval, streak, run });
+        analyzed.push(AnalyzedMarket { raw: market, interval, streak, starts });
     }
     Some(PreparedSnap { analyzed, by_end, fresh_floor })
 }
@@ -426,7 +422,13 @@ fn format_alert_for_chat(
         .collect();
     together.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let bad = !together.is_empty() || groups.iter().any(|(m, _)| m.streak >= 2 || m.run >= 2);
+    let fresh_consecutive = groups.iter().any(|(m, mine)| {
+        m.streak >= 2
+            || mine
+                .iter()
+                .any(|t| m.starts.contains(&(t.start - m.interval)) || m.starts.contains(&(t.start + m.interval)))
+    });
+    let bad = !together.is_empty() || fresh_consecutive;
     let mut lines: Vec<String> = Vec::new();
     if bad {
         lines.push("🚨 <b>疑似价格源异常 · 平局提醒</b>".into());
@@ -620,6 +622,8 @@ struct TgState {
     scope: TieScope,
     /// 启动(或切换范围)时先扫描一次现有缓存记入 delivered, 不补发旧平局
     primed: bool,
+    /// 每次开关或切换监控范围递增, 防止在途探测把旧状态写回或跨范围发送
+    epoch: u64,
     /// 建立基线时刻(Unix 秒): 快探测只盯这一刻之后才收盘的轮次
     started_at: f64,
     /// (series, start) -> 快探测状态(等待重试 / 已出结果或过期放弃)
@@ -681,6 +685,7 @@ impl TelegramNotifier {
                 enabled,
                 scope,
                 primed: false,
+                epoch: 0,
                 started_at: 0.0,
                 probed: HashMap::new(),
                 probe_blocked_until: 0.0,
@@ -750,6 +755,9 @@ impl TelegramNotifier {
         {
             let mut state = locked(&self.state);
             if let Some(on) = enabled {
+                if on != state.enabled {
+                    state.epoch = state.epoch.wrapping_add(1);
+                }
                 if on && !state.enabled {
                     state.primed = false;
                     state.probed.clear();
@@ -759,6 +767,7 @@ impl TelegramNotifier {
             }
             if let Some(next_scope) = scope {
                 if next_scope != state.scope {
+                    state.epoch = state.epoch.wrapping_add(1);
                     state.scope = next_scope;
                     state.primed = false;
                     state.probed.clear();
@@ -844,10 +853,10 @@ impl TelegramNotifier {
         }))
     }
 
-    fn scope_allows(scope: TieScope, series: &str) -> bool {
+    fn scope_allows(scope: TieScope, has_crypto: bool, series: &str) -> bool {
         match scope {
-            TieScope::All => true,
-            TieScope::Crypto => super::app::market_asset(series).1 == "crypto",
+            TieScope::Crypto if has_crypto => super::app::market_asset(series).1 == "crypto",
+            _ => true,
         }
     }
 
@@ -867,13 +876,14 @@ impl TelegramNotifier {
         }
         let scope = state.scope;
         let started_at = state.started_at;
+        let has_crypto = sources.iter().any(|src| super::app::market_asset(&src.engine.series).1 == "crypto");
         let mut due_soon = |target: f64| {
             let gap = target - now;
             wait = if gap <= 0.0 { wait.min(0.05) } else { wait.min((gap + 0.02).max(0.05)) };
         };
         for src in sources {
             let series = &src.engine.series;
-            if !Self::scope_allows(scope, series) {
+            if !Self::scope_allows(scope, has_crypto, series) {
                 continue;
             }
             let interval = if src.engine.interval > 0 { src.engine.interval } else { 300 };
@@ -905,13 +915,14 @@ impl TelegramNotifier {
     }
 
     /// 直接探测刚收盘但尚未入库的轮次 `/categories/{slug}`, 发现平局立刻写入 `early_ties`, 不等 `/orders/matches` 同步。
-    fn probe_closed(&self, sources: &[TieSource], now: f64, in_db: &HashSet<(String, i64)>) {
+    fn probe_closed(&self, sources: &[TieSource], now: f64, in_db: &HashSet<(String, i64)>, run_epoch: u64) {
         let (Some(api), Some(config)) = (&self.api, &self.config) else {
             return;
         };
+        let has_crypto = sources.iter().any(|src| super::app::market_asset(&src.engine.series).1 == "crypto");
         let targets: Vec<(String, i64, i64)> = {
             let mut state = locked(&self.state);
-            if !state.enabled || !state.primed || now < state.probe_blocked_until {
+            if state.epoch != run_epoch || !state.enabled || !state.primed || now < state.probe_blocked_until {
                 return;
             }
             let scope = state.scope;
@@ -920,7 +931,7 @@ impl TelegramNotifier {
             let mut seen_keys: HashSet<(String, i64)> = HashSet::new();
             for src in sources {
                 let series = &src.engine.series;
-                if !Self::scope_allows(scope, series) {
+                if !Self::scope_allows(scope, has_crypto, series) {
                     continue;
                 }
                 let interval = if src.engine.interval > 0 { src.engine.interval } else { 300 };
@@ -973,7 +984,9 @@ impl TelegramNotifier {
                         let Some((series, start, end)) = targets.get(idx) else {
                             break;
                         };
-                        out.push((series.clone(), *start, *end, probe_category(api.as_ref(), series, *start)));
+                        let outcome = guarded(|| probe_category(api.as_ref(), series, *start))
+                            .unwrap_or_else(|detail| ProbeOutcome::Transient(format!("快探测异常: {detail}")));
+                        out.push((series.clone(), *start, *end, outcome));
                     }
                     out
                 }));
@@ -987,14 +1000,19 @@ impl TelegramNotifier {
             merged
         });
 
+        // 网络请求与失败退避可能持续数秒甚至数十秒, 重试计划基于请求完成后的时钟计算, 避免退避失效导致 50ms 空转
+        let finished = sources.first().map_or(now, |src| src.engine.now()).max(now);
         let mut first_err: Option<String> = None;
         let mut hit_auth: Option<String> = None;
         {
             let mut state = locked(&self.state);
+            if state.epoch != run_epoch || !state.enabled || !state.primed {
+                return;
+            }
             for (series, start, end, outcome) in results {
                 let key = (series, start);
                 let end_f = end as f64;
-                let age = (now - end_f).max(0.0);
+                let age = (finished - end_f).max(0.0);
                 match outcome {
                     ProbeOutcome::Tie(sp, ep) => {
                         state.probed.insert(key.clone(), ProbeMark::Done);
@@ -1010,7 +1028,7 @@ impl TelegramNotifier {
                             state.probed.insert(key, ProbeMark::Done);
                         } else {
                             let step = if age < 30.0 { FAST_RETRY_EARLY } else { FAST_RETRY_LATE };
-                            state.probed.insert(key, ProbeMark::Retry(now + step));
+                            state.probed.insert(key, ProbeMark::Retry(finished + step));
                         }
                     }
                     ProbeOutcome::Transient(msg) => {
@@ -1020,19 +1038,19 @@ impl TelegramNotifier {
                         if age >= FAST_PROBE_WINDOW {
                             state.probed.insert(key, ProbeMark::Done);
                         } else {
-                            state.probed.insert(key, ProbeMark::Retry(now + FAST_ERR_RETRY));
+                            state.probed.insert(key, ProbeMark::Retry(finished + FAST_ERR_RETRY));
                         }
                     }
                     ProbeOutcome::AuthError(msg) => {
                         if hit_auth.is_none() {
                             hit_auth = Some(msg);
                         }
-                        state.probed.insert(key, ProbeMark::Retry(now + FAST_AUTH_COOL));
+                        state.probed.insert(key, ProbeMark::Retry(finished + FAST_AUTH_COOL));
                     }
                 }
             }
             if hit_auth.is_some() {
-                state.probe_blocked_until = now + FAST_AUTH_COOL;
+                state.probe_blocked_until = finished + FAST_AUTH_COOL;
             }
         }
         if let Some(msg) = hit_auth {
@@ -1093,7 +1111,7 @@ impl TelegramNotifier {
             .flat_map(|m| m.ties.iter().map(move |t| (m.series.clone(), t.start)))
             .collect();
 
-        let (was_primed, should_probe) = {
+        let (was_primed, should_probe, run_epoch) = {
             let mut state = locked(&self.state);
             // 定期清理 48 小时以前的去重/快探测记录与已过期/已入库的早鸟平局
             state.delivered.retain(|_, end_ts| *end_ts >= now_i64 - SEEN_KEEP);
@@ -1110,18 +1128,33 @@ impl TelegramNotifier {
                         }
                     }
                 }
+                for ((series, start), (_, _, end)) in std::mem::take(&mut state.early_ties) {
+                    for chat_idx in 0..config.chats.len() {
+                        state.delivered.insert((series.clone(), start, chat_idx), end);
+                    }
+                }
                 state.primed = true;
                 state.started_at = snap.now;
             }
-            (was_primed, was_primed && state.enabled)
+            (was_primed, was_primed && state.enabled, state.epoch)
         };
 
-        if should_probe {
-            self.probe_closed(sources, snap.now, &in_db);
+        if !was_primed {
+            return Ok(0);
         }
-        let early_snapshot = locked(&self.state).early_ties.clone();
 
-        // 把还没写进 SQLite 的早鸟平局并入当前视图(启动建基线时跳过旧早鸟; 正常运行发现的新早鸟保留)
+        if should_probe {
+            self.probe_closed(sources, snap.now, &in_db, run_epoch);
+        }
+        let (early_snapshot, scope, delivered_snapshot) = {
+            let state = locked(&self.state);
+            if state.epoch != run_epoch || !state.primed || !state.enabled {
+                return Ok(0);
+            }
+            (state.early_ties.clone(), state.scope, state.delivered.clone())
+        };
+
+        // 把还没写进 SQLite 的早鸟平局并入当前视图
         if !early_snapshot.is_empty() {
             for ((series, start), (sp, ep, end_ts)) in &early_snapshot {
                 if *end_ts < fresh_floor || in_db.contains(&(series.clone(), *start)) {
@@ -1135,19 +1168,6 @@ impl TelegramNotifier {
                 }
             }
         }
-
-        if !was_primed && early_snapshot.is_empty() {
-            return Ok(0);
-        }
-
-        let (enabled, scope, delivered_snapshot) = {
-            let state = locked(&self.state);
-            if !state.enabled {
-                return Ok(0);
-            }
-            (state.enabled, state.scope, state.delivered.clone())
-        };
-        let _ = enabled;
         let Some(prepared) = prepare_snap(&snap, scope) else {
             return Ok(0);
         };

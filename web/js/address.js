@@ -127,8 +127,9 @@
       if (named !== current) PB.rename(address, name.value).then(function (saved) { if (saved) PB.toast(named ? '备注名已保存' : '备注名已清除'); });
       if (watched) {
         if (text !== (item.note || '')) {
-          PB.watch.update(address, { note: text });
-          if (named === current) PB.toast(text ? '观察备注已保存' : '观察备注已清除');
+          PB.watch.update(address, { note: text }).then(function (ok) {
+            if (ok && named === current) PB.toast(text ? '观察备注已保存' : '观察备注已清除');
+          });
         }
       }
       else if (join.checked) {
@@ -808,7 +809,7 @@
     // peek: 只看缓存里有的(打开页面时); 不然去拉还没有的(点了"拉取"以后, 拉全了的日子不再问)
     function ask(peek) {
       return PB.mapLimit(range.dates, 3, function (date) {
-        if (!card.isConnected && body.parentNode) return Promise.resolve();
+        if (!card.isConnected) return Promise.resolve();
         var known = replies[date];
         if (!peek && known && !known.failedRequest && !missing(known)) return Promise.resolve(known);
         return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {
@@ -829,7 +830,7 @@
       });
     }
     function paint() {
-      if (!card.isConnected && body.parentNode) return;
+      if (!card.isConnected) return;
       var list = range.dates.map(function (date) { return replies[date]; }).filter(Boolean);
       var rounds = PB.sum(list, function (reply) { return reply.rounds || 0; }), done = PB.sum(list, function (reply) { return reply.levelsDone || 0; });
       var left = PB.sum(list, missing), online = list.some(function (reply) { return reply.online; });
@@ -888,7 +889,7 @@
         ' · 差的 ', ui.pnl(pnl - edges), ' 是手续费和返佣(有的手续费按份额收, 按结算时的价值算)。'));
       PB.charts.flush();
     }
-    ask(true).then(paint);
+    Promise.resolve().then(function () { if (card.isConnected) ask(true).then(paint); });
     return card;
   }
 
@@ -1116,15 +1117,16 @@
       var platform = answer && answer.platform;
       var info = calc.platformActivity(platform, firstDate, (answer && answer.today) || PB.today());
       var kind = info.state;
-      platLabel.textContent = kind === 'done' && info.allTime ? '累计活跃天数' : '近 ' + info.days + ' 天活跃';
+      var exactAllTime = !!(info.allTime && info.firstDate);
+      platLabel.textContent = kind === 'done' && exactAllTime ? '累计活跃天数' : '近 ' + info.days + ' 天活跃';
       if (kind === 'done') {
         platValue.appendChild(document.createTextNode(fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天'));
-        var parts = [info.allTime ? 'Predict 全平台(自 ' + PB.dates.short(info.since) + ' 首笔起)' : 'Predict 全平台'];
+        var parts = [exactAllTime ? 'Predict 全平台(自 ' + PB.dates.short(info.since) + ' 首笔起)' : 'Predict 全平台'];
         if (!info.active) parts.push('这 ' + info.covered + ' 天没有成交');
         else {
           parts.push('活跃率 ' + fmt.pct(info.rate, 0));
-          if (!info.allTime && info.days >= 30 && info.days < 90) parts.push('近 7 天 ' + info.recent7 + '/' + info.recent7Base + ' 天');
-          else if (!info.allTime && info.days >= 90) parts.push('近 30 天 ' + info.recent30 + '/30 天');
+          if (!exactAllTime && info.days >= 30 && info.days < 90) parts.push('近 7 天 ' + info.recent7 + '/' + info.recent7Base + ' 天');
+          else if (!exactAllTime && info.days >= 90) parts.push('近 30 天 ' + info.recent30 + '/30 天');
           if (info.streak > 1) parts.push('最长连着 ' + info.streak + ' 天');
         }
         platNote.appendChild(document.createTextNode(parts.join(' · ')));
@@ -1164,7 +1166,7 @@
       }
     }
 
-    function paintLocal(answer) {
+    function paintLocal(answer, timedOut) {
       PB.clear(mktValue);
       PB.clear(mktNote);
       var loc = calc.localActivity(answer && answer.local);
@@ -1181,8 +1183,16 @@
         return;
       }
       if (!loc.covered) {
-        mktValue.appendChild(document.createTextNode(loc.pending > 0 ? '…' : '–'));
-        mktNote.appendChild(document.createTextNode(loc.pending > 0 ? '正在统计本地已缓存的 ' + loc.pending + ' 天…' : '本地还没有 ' + PB.marketLabel() + ' 的已结算缓存'));
+        mktValue.appendChild(document.createTextNode(loc.pending > 0 && !timedOut ? '…' : '–'));
+        mktNote.appendChild(document.createTextNode(loc.pending > 0
+          ? (timedOut ? '整理超时(仍有 ' + loc.pending + ' 天未统计完)' : '正在统计本地已缓存的 ' + loc.pending + ' 天…')
+          : '本地还没有 ' + PB.marketLabel() + ' 的已结算缓存'));
+        if (timedOut && loc.pending > 0) {
+          var retryHead = h('button', { type: 'button', class: 'link account-again' }, '重试');
+          retryHead.addEventListener('click', function () { load(days, true); });
+          mktNote.appendChild(document.createTextNode(' · '));
+          mktNote.appendChild(retryHead);
+        }
         return;
       }
       mktValue.appendChild(document.createTextNode(fmt.int(loc.active) + ' / ' + fmt.int(loc.covered) + ' 天'));
@@ -1192,9 +1202,15 @@
         var parts = [(PB.meta.snapshot ? '快照内 ' : '本地缓存 ') + PB.dates.short(loc.from) + ' ~ ' + PB.dates.short(loc.to)];
         parts.push('活跃率 ' + fmt.pct(loc.rate, 0));
         if (loc.streak > 1) parts.push('最长连着 ' + loc.streak + ' 天');
-        if (loc.pending > 0) parts.push('另有 ' + loc.pending + ' 天整理中…');
+        if (loc.pending > 0) parts.push(timedOut ? '另有 ' + loc.pending + ' 天整理超时' : '另有 ' + loc.pending + ' 天整理中…');
         else if (span > 1 && view.covered > 0 && view.covered !== loc.covered) parts.push('所选 ' + span + ' 天里 ' + view.active + '/' + view.covered + ' 天');
         mktNote.appendChild(document.createTextNode(parts.join(' · ')));
+        if (timedOut && loc.pending > 0) {
+          var retryPart = h('button', { type: 'button', class: 'link account-again' }, '重试');
+          retryPart.addEventListener('click', function () { load(days, true); });
+          mktNote.appendChild(document.createTextNode(' · '));
+          mktNote.appendChild(retryPart);
+        }
       }
       mktTile.title = PB.marketLabel() + (PB.meta.snapshot ? ' 快照内共 ' : ' 本地已缓存全部 ') + loc.covered + ' 天(' + loc.from + ' ~ ' + loc.to + ')里有 ' + loc.active + ' 天有成交' +
         (loc.first ? ', 最早 ' + loc.first + '、最近 ' + loc.last : '') + '。不受顶部所选日期限制。';
@@ -1212,16 +1228,17 @@
         PB.data.activity(address, days, isForce).then(function (answer) {
           if (!platTile.isConnected || run !== seq) return;
           latest = answer;
-          paintLocal(answer);
           var platState = answer && answer.platform && answer.platform.state;
           var waitPlat = ACCOUNT_AGAIN[platState];
           var waitLocal = answer && answer.local && answer.local.pending > 0 ? 1000 : 0;
           var wait = waitPlat || waitLocal;
           if (wait && ++tries > ACCOUNT_TRIES) {
+            paintLocal(answer, waitLocal > 0);
             if (waitPlat) paintPlatform(Object.assign({}, answer, { platform: Object.assign({}, answer.platform, { state: 'slow' }) }));
             else paintPlatform(answer);
             return;
           }
+          paintLocal(answer, false);
           paintPlatform(answer);
           if (wait) poll = window.setTimeout(function () { if (platTile.isConnected && run === seq) ask(false); }, document.hidden ? Math.max(wait, 4000) : wait);
         }, function (error) {
@@ -1229,7 +1246,7 @@
           var msg = (error && error.message) || String(error);
           latest = { platform: { state: 'failed', days: days, error: msg }, local: null };
           paintPlatform(latest);
-          paintLocal(latest);
+          paintLocal(latest, false);
         });
       }
       ask(force);
@@ -1942,6 +1959,7 @@
           picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
         main.disabled = !!picked && !picked.length;
         main.addEventListener('click', function () {
+          picked = filtering() ? pickRounds(range, rounds) : null;
           if (picked) exportRounds(address, range, picked, true, detail.failed);
           else exportRounds(address, range, rounds, false, detail.failed);
         });

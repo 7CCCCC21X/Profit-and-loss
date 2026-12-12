@@ -665,3 +665,137 @@ fn fast_category_probe_pushes_ties_without_trade_records_and_dedups_with_sync() 
     assert_eq!(api.path_count(&eth_next_path), 1, "401 should cool down for 60s");
 }
 
+#[test]
+fn fast_probe_covers_non_crypto_fallback_post_http_clock_epoch_and_no_stale_run_escalation() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, RwLock};
+    use serde_json::{json, Value};
+
+    use crate::api::ApiError;
+    use crate::client::{Api, HttpReply, Query};
+    use crate::clock::round_slug;
+    use crate::web::engine::Engine;
+    use crate::web::flags::Poster;
+    use crate::web::telegram::{TelegramConfig, TelegramNotifier, TieScope};
+    use crate::web::ties::TieSource;
+    use crate::web::SharedApi;
+
+    struct SlowClockProbeApi {
+        clock: FakeClock,
+        advance_on_get: Mutex<f64>,
+        categories: RwLock<HashMap<String, Value>>,
+    }
+
+    impl Api for SlowClockProbeApi {
+        fn get(&self, path: &str, _query: &Query) -> Result<Value, ApiError> {
+            let step = *self.advance_on_get.lock().unwrap();
+            if step > 0.0 {
+                self.clock.advance(step);
+            }
+            if let Some(slug) = path.strip_prefix("/categories/") {
+                return match self.categories.read().unwrap().get(slug) {
+                    Some(cat) => Ok(json!({"data": cat.clone()})),
+                    None => Err(ApiError { status: 404, message: "not found".into(), reset: None }),
+                };
+            }
+            Err(ApiError { status: 404, message: "unexpected".into(), reset: None })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturePoster(Arc<Mutex<Vec<Value>>>);
+
+    impl CapturePoster {
+        fn sent(&self) -> Vec<Value> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Poster for CapturePoster {
+        fn post(&self, _url: &str, body: &[u8], _headers: &[(&str, &str)], _timeout: f64) -> Result<HttpReply, String> {
+            self.0.lock().unwrap().push(serde_json::from_slice(body).unwrap());
+            answer(json!({"ok": true, "result": {"message_id": 1}}))
+        }
+    }
+
+    // 1) 只有非加密货币市场时 TieScope::Crypto 自动回退全部市场; 且慢接口推进时钟后按请求结束时间安排重试
+    let bench = Bench::new("tg-non-crypto-fallback");
+    let clock = FakeClock::new((MIDNIGHT + 900 - 5) as f64);
+    let xau = Arc::new(Engine::new(bench.cache.clone(), XAU, shanghai(), 900, 0, clock.clock()));
+    let sources = vec![TieSource { engine: xau, label: "黄金 15 分钟".into() }];
+    let slug_0 = round_slug(XAU, MIDNIGHT);
+    let mut cats = HashMap::new();
+    cats.insert(
+        slug_0.clone(),
+        json!({"slug": slug_0, "markets": [market(MarketSpec { id: 3001, start: MIDNIGHT, winner: None, series: XAU, status: None })]}),
+    );
+    let api = Arc::new(SlowClockProbeApi {
+        clock: clock.clone(),
+        advance_on_get: Mutex::new(4.0),
+        categories: RwLock::new(cats),
+    });
+    let poster = CapturePoster::default();
+    let cfg = TelegramConfig::from_inputs(Some(SECRET_TOKEN), Some("-1001"), Some("crypto"), None, None)
+        .unwrap()
+        .unwrap();
+    let tg = TelegramNotifier::new(
+        Some(cfg),
+        Some(Arc::new(poster.clone())),
+        Some(api.clone() as SharedApi),
+        shanghai(),
+        XAU.into(),
+        1,
+        Lines::default().log(),
+    );
+
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    clock.set((MIDNIGHT + 900) as f64 + 1.2);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    // 请求期间 clock 推进了 4s, next_wait 仍应是 ~1.5s(而不是按请求前时间算成 0.05s 死循环)
+    let wait = tg.next_wait(&sources);
+    assert!((1.3..=1.7).contains(&wait), "expected post-HTTP retry ~1.5s, got {wait}");
+
+    *api.advance_on_get.lock().unwrap() = 0.0;
+    let mut xau_tie = market(MarketSpec { id: 3001, start: MIDNIGHT, winner: Some("tie"), series: XAU, status: None });
+    xau_tie["variantData"] = json!({"startPrice": 2650.0, "endPrice": 2650.0});
+    api.categories.write().unwrap().insert(slug_0.clone(), json!({"slug": slug_0, "markets": [xau_tie]}));
+    clock.advance(1.6);
+    assert_eq!(tg.check_now(&sources).unwrap(), 1, "TieScope::Crypto 无 crypto 时快探测也应触发并推送");
+    assert!(poster.sent()[0]["text"].as_str().unwrap().contains("黄金 15 分钟"));
+
+    // 2) 暂停并重开时提前记下的 early_ties 应随重建立基线被吸收, 不得泄漏推送
+    tg.update(Some(false), None).unwrap();
+    tg.note_early_tie(XAU, MIDNIGHT + 900, 900, Some(2651.0), Some(2651.0));
+    tg.update(Some(true), Some(TieScope::All)).unwrap();
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(poster.sent().len(), 1);
+
+    // 3) 40 分钟前的连平历史已结束, 之后单轮平局只按普通平局提醒, 不误报"疑似价格源异常"
+    let bench2 = Bench::new("tg-no-stale-run");
+    let t_base = MIDNIGHT + 11 * 3600;
+    bench2.clock.set((t_base + 50 * 60 + 10) as f64); // 11:50:10
+    settle_in(&bench2.cache, SERIES, 300, t_base, "tie", 98000.0, 98000.0);
+    settle_in(&bench2.cache, SERIES, 300, t_base + 300, "tie", 98000.0, 98000.0);
+    let btc = Arc::new(Engine::new(bench2.cache.clone(), SERIES, shanghai(), 300, 0, bench2.clock.clock()));
+    let btc_sources = vec![TieSource { engine: btc, label: "BTC 5 分钟".into() }];
+    let poster2 = CapturePoster::default();
+    let cfg2 = TelegramConfig::from_inputs(Some(SECRET_TOKEN), Some("-1002"), Some("crypto"), None, None)
+        .unwrap()
+        .unwrap();
+    let tg2 = TelegramNotifier::new(
+        Some(cfg2),
+        Some(Arc::new(poster2.clone())),
+        None,
+        shanghai(),
+        SERIES.into(),
+        1,
+        Lines::default().log(),
+    );
+    assert_eq!(tg2.check_now(&btc_sources).unwrap(), 0); // 基线记下 11:00 与 11:05 两轮旧连平
+    settle_in(&bench2.cache, SERIES, 300, t_base + 45 * 60, "tie", 98100.0, 98100.0); // 11:45 孤立单次平局
+    assert_eq!(tg2.check_now(&btc_sources).unwrap(), 1);
+    let body = poster2.sent()[0]["text"].as_str().unwrap().to_string();
+    assert!(body.contains("平局提醒") && !body.contains("疑似价格源异常"), "不应受 40 分钟前旧连平误升级: {body}");
+}
+

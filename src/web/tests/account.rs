@@ -569,3 +569,64 @@ fn the_activity_endpoint_returns_platform_and_multi_day_local_history() {
     assert_eq!(off["local"]["covered"], 4);
     assert_eq!(off["local"]["dates"], json!(["2026-11-30", "2026-12-03"]));
 }
+
+#[test]
+fn zero_trade_cached_account_is_not_all_time_and_contiguous_gap_honors_budget() {
+    use std::time::{Duration, Instant};
+
+    let bench = Bench::new("activity-zero-and-budget");
+    let ms = |back_days: i64, offset_ms: i64| (MIDNIGHT - back_days * 86400) * 1000 + offset_ms;
+
+    // 1) 从未成交地址走 24h 负缓存时, allTime 必须为 false, firstDate 为 null
+    let mut times = Vec::new();
+    for back in 0..6 {
+        for n in 0..60 {
+            times.push(ms(back, 60_000 + n * 1000));
+        }
+    }
+    struct SlowGapApi {
+        api: FakeApi,
+        delay: Mutex<Duration>,
+        calls: AtomicUsize,
+    }
+    impl Api for SlowGapApi {
+        fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let wait = *self.delay.lock().unwrap();
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            self.api.get(path, query)
+        }
+    }
+    let slow = Arc::new(SlowGapApi {
+        api: FakeApi::new().trades(OTHER, &times),
+        delay: Mutex::new(Duration::ZERO),
+        calls: AtomicUsize::new(0),
+    });
+    let accounts = Accounts::new(bench.engine(), Some(slow.clone() as SharedApi));
+    let _ = accounts.lookup(ME).unwrap();
+    let zero = accounts.activity(ME, 30).unwrap();
+    assert_eq!(zero["state"], "done");
+    assert_eq!(zero["allTime"], false);
+    assert_eq!(zero["firstDate"], Value::Null);
+    assert_eq!(zero["covered"], 30);
+    assert_eq!(zero["dates"], json!([]));
+
+    // 2) 单个连续缺口里若多次翻页超过 2.5s 预算, 立即交回 pending 并保存已核实完的天数
+    *slow.delay.lock().unwrap() = Duration::from_millis(750);
+    slow.calls.store(0, Ordering::SeqCst);
+    let started = Instant::now();
+    let partial = accounts.activity(OTHER, 10).unwrap();
+    let elapsed = started.elapsed();
+    let covered = partial["covered"].as_u64().unwrap();
+    assert_eq!(partial["state"], "pending");
+    assert!((3..10).contains(&covered), "应保存部分连续天数而不是全部跑完: {partial}");
+    assert!(slow.calls.load(Ordering::SeqCst) <= 5 && elapsed < Duration::from_secs(5), "calls/elapsed exceeded budget: {elapsed:?}");
+
+    *slow.delay.lock().unwrap() = Duration::ZERO;
+    let done = accounts.activity(OTHER, 10).unwrap();
+    assert_eq!(done["state"], "done");
+    assert_eq!(done["covered"], 10);
+    assert_eq!(done["dates"].as_array().unwrap().len(), 6);
+}

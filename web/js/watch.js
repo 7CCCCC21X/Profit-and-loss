@@ -216,6 +216,7 @@
         box.disabled = !entry.row && !box.checked;
         if (!entry.row && box.checked) box.title = '所选日期没有成交, 点一下取消占用对比名额';
         box.addEventListener('change', function () { if (toggleCompare(entry.address)) onCompare(); else box.checked = false; });
+        if (!entry.row) box.addEventListener('change', function () { if (!box.checked) { box.disabled = true; box.title = ''; } });
         return box;
       } },
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) {

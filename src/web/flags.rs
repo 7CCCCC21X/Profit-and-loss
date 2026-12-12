@@ -255,8 +255,7 @@ impl ApiUsers {
                 human: Arc::new(human),
                 imported: import_latest.map(|at| (at, import_count)),
             };
-            let ver_after = self.cache.flags_version();
-            *locked(&self.summary_cache) = Some((ver_after, std::time::Instant::now(), data.clone()));
+            *locked(&self.summary_cache) = Some((ver, std::time::Instant::now(), data.clone()));
             data
         };
         let (state, reason) = self.state();

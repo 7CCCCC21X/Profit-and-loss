@@ -722,6 +722,18 @@ impl App {
         still_valid.then_some(entry.1)
     }
 
+    fn overall_sigs(&self, dates: &[Date]) -> Option<Vec<Vec<String>>> {
+        let mut sigs = Vec::with_capacity(self.markets.len());
+        for market in &self.markets {
+            let infos = market.engine.day_infos(dates).ok()?;
+            if infos.len() != dates.len() {
+                return None;
+            }
+            sigs.push(infos.into_iter().map(|info| info.signature).collect());
+        }
+        Some(sigs)
+    }
+
     /// 汇总页整份响应(无单一地址过滤): 用各市场日期签名校验缓存, 并单飞压缩成 gzip 字节流。
     pub fn overall_gzip(&self, end: Date, count: usize, wait: f64) -> Out<Arc<Vec<u8>>> {
         let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
@@ -733,30 +745,21 @@ impl App {
         if let Some(hit) = self.cached_overall(&key, &dates) {
             return Ok(hit);
         }
+        let sigs_before = self.overall_sigs(&dates);
         let data = self.overall(end, count, None, wait)?;
         let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
         let complete = data["pending"].as_u64() == Some(0)
             && !data["markets"].as_array().is_some_and(|ms| ms.iter().any(|m| m["failed"].as_u64().unwrap_or(0) > 0));
         if complete {
-            let mut sigs = Vec::with_capacity(self.markets.len());
-            let mut ok = true;
-            for market in &self.markets {
-                match market.engine.day_infos(&dates) {
-                    Ok(infos) if infos.len() == dates.len() => {
-                        sigs.push(infos.into_iter().map(|info| info.signature).collect());
+            let sigs_after = self.overall_sigs(&dates);
+            if let (Some(before), Some(after)) = (sigs_before, sigs_after) {
+                if before == after && after.len() == self.markets.len() {
+                    let mut cache = locked(&self.overall_cache);
+                    if cache.len() >= 8 {
+                        cache.shift_remove_index(0);
                     }
-                    _ => {
-                        ok = false;
-                        break;
-                    }
+                    cache.insert(key, CachedOverall { sigs: Arc::new(after), packed: packed.clone() });
                 }
-            }
-            if ok && sigs.len() == self.markets.len() {
-                let mut cache = locked(&self.overall_cache);
-                if cache.len() >= 8 {
-                    cache.shift_remove_index(0);
-                }
-                cache.insert(key, CachedOverall { sigs: Arc::new(sigs), packed: packed.clone() });
             }
         }
         Ok(packed)

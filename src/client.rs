@@ -247,6 +247,10 @@ pub fn yielding<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+pub fn is_yielding() -> bool {
+    YIELDING.with(std::cell::Cell::get)
+}
+
 /// 进程启动以来过了多少秒(只用来算间隔)。
 fn monotonic() -> f64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -359,6 +363,9 @@ pub struct Throttled<H: Http> {
 impl<H: Http> Http for Throttled<H> {
     fn get(&self, url: &str, headers: &[(&str, String)], timeout: f64) -> Result<HttpReply, String> {
         self.throttle.before(url);
+        if self.throttle.stop.is_stopped() {
+            return Err("请求已取消".into());
+        }
         let reply = self.inner.get(url, headers, timeout)?;
         self.throttle.after(url, &reply);
         Ok(reply)

@@ -1076,10 +1076,17 @@ fn run_strategies(
             }
         });
         drop(senders);
+        let mut panicked = false;
         for handle in handles {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                panicked = true;
+            }
         }
-        visit_res
+        visit_res?;
+        if panicked {
+            return Err(Failure("策略计算线程意外中断".into()));
+        }
+        Ok(())
     })?;
     Ok((reports, stale_frames))
 }

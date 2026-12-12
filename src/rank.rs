@@ -499,6 +499,7 @@ pub fn sync_rounds_tracking(
     let halt = AtomicBool::new(false); // 让还在跑的线程停下: 出错、中断或外面要求停止时置位
     let next = AtomicUsize::new(0);
     let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+    let yield_mode = crate::client::is_yielding();
     let (sender, receiver) = mpsc::channel::<(i64, Res<RoundResult>)>();
 
     std::thread::scope(|scope| {
@@ -506,17 +507,20 @@ pub fn sync_rounds_tracking(
             let sender = sender.clone();
             let (halt, next) = (&halt, &next);
             scope.spawn(move || {
-                // 和原先 Python版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
-                dec::set_precision(dec::THREAD_PREC);
-                while !halt.load(Ordering::Relaxed) {
-                    let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    let result = fetch_round(job.api, job.series, start, job.rebate_rate, Some(halt), job.interval);
-                    if sender.send((start, result)).is_err() {
-                        break;
+                let run = || {
+                    // 和原先 Python版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
+                    dec::set_precision(dec::THREAD_PREC);
+                    while !halt.load(Ordering::Relaxed) {
+                        let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let result = fetch_round(job.api, job.series, start, job.rebate_rate, Some(halt), job.interval);
+                        if sender.send((start, result)).is_err() {
+                            break;
+                        }
                     }
-                }
+                };
+                if yield_mode { crate::client::yielding(run) } else { run() }
             });
         }
         drop(sender);

@@ -645,7 +645,7 @@ impl Cache {
             for chunk in starts.chunks(400) {
                 let marks = vec!["?"; chunk.len()].join(",");
                 let mut query = db
-                    .prepare_cached(&format!(
+                    .prepare(&format!(
                         "SELECT start FROM rounds WHERE series = ? AND version = ? AND start IN ({marks})"
                     ))
                     .map_err(db_error)?;

@@ -381,12 +381,14 @@
     return card;
   };
 
-  ui.seg = function (options, current, onChange, label) {
+  ui.seg = function (options, current, onChange, label, reclick) {
     var box = h('div', { class: 'seg', role: 'group', 'aria-label': label || null });
     options.forEach(function (option) {
       var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null, 'data-value': String(option.value) }, option.label);
       button.addEventListener('click', function () {
-        if (button.getAttribute('aria-pressed') === 'true') return;
+        if (!reclick) {
+          if (button.getAttribute('aria-pressed') === 'true') return;
+        }
         // 先自己标出选了哪个: 调用方只重画受影响的那一块的话, 这一排按钮(和它上面的焦点)原样留着
         Array.prototype.forEach.call(box.children, function (other) { other.setAttribute('aria-pressed', other === button ? 'true' : 'false'); });
         onChange(option.value);
@@ -747,6 +749,9 @@
     if (!openPopover.button.isConnected) { closePopover(); return; }
     var panel = openPopover.node, edge = openPopover.button.getBoundingClientRect();
     var roomW = document.documentElement.clientWidth, roomH = window.innerHeight || document.documentElement.clientHeight;
+    var topbar = document.querySelector('.topbar');
+    var minTop = topbar && !topbar.contains(openPopover.button) ? topbar.getBoundingClientRect().bottom : 0;
+    if (edge.bottom <= minTop || edge.top >= roomH) { closePopover(); return; }
     var width = panel.offsetWidth, height = panel.offsetHeight;
     var left = openPopover.align === 'left' ? edge.left : edge.right - width;
     if (left < 8) left = edge.left;
@@ -787,12 +792,14 @@
     button.addEventListener('click', function () {
       if (openPopover && openPopover.button === button) { closePopover(); return; }
       closePopover();
-      var panel = h('div', { class: 'popover fixed-pop' });
+      var panel = h('div', { class: 'popover fixed-pop', tabindex: '-1' });
       build(panel, closePopover);
       document.body.appendChild(panel);
       button.setAttribute('aria-expanded', 'true');
       openPopover = { node: panel, button: button, align: align };
       placePopover();
+      var first = panel.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]');
+      (first || panel).focus({ preventScroll: true });
     });
     return anchor;
   };

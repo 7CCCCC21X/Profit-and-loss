@@ -27,16 +27,16 @@
   function label(address) { return PB.nameOf(address) || fmt.short(address); }
 
   // ---------- 取数: 一天一天地问, 每天问到拉完为止; 拉完一天就先按拉完的这几天把结果画出来 ----------
-  function stopped(current) { return current.dead || (current.host && !current.host.isConnected); }
+  function stopped(current) { return current.dead || current.paused || (current.host && !current.host.isConnected); }
   function announce(current, part) { if (current === job && painter) painter(part); }
-  function fetchDay(current, date) {
-    if (stopped(current)) { current.running = false; return Promise.resolve(); }
+  function fetchDay(current, date, run) {
+    if (stopped(current) || current.runId !== run) return Promise.resolve();
     return PB.source.versus(date, current.address, { brief: true }).then(function (reply) {
-      if (stopped(current)) { current.running = false; return null; }
+      if (stopped(current) || current.runId !== run) return null;
       current.progress[date] = reply;
       if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问(页面藏到后台时放慢频率)
         announce(current, 'progress');
-        return pause(document.hidden ? 1500 : 250).then(function () { return fetchDay(current, date); });
+        return pause(document.hidden ? 1500 : 250).then(function () { return fetchDay(current, date, run); });
       }
       current.replies[date] = reply;
       announce(current, 'progress');
@@ -45,21 +45,24 @@
   }
   // 依次拉 dates 里的这几天。哪一天出了错只记下这一天, 接着拉后面的; 拉完的那几天照样算, 之后"重试"只拉没拉下来的
   function pull(current, dates) {
+    current.paused = false;
     current.running = true;
+    var run = ++current.runId;
     return dates.reduce(function (chain, date) {
       return chain.then(function () {
-        if (stopped(current)) return null;
-        return fetchDay(current, date).then(function () {
-          if (stopped(current)) return;
+        if (stopped(current) || current.runId !== run) return null;
+        return fetchDay(current, date, run).then(function () {
+          if (stopped(current) || current.runId !== run) return;
           current.merged = merge(current);
           announce(current, 'day');
         }, function (error) {
-          if (stopped(current)) return;
+          if (stopped(current) || current.runId !== run) return;
           current.failed[date] = (error && error.message) || String(error);
           announce(current, 'progress');
         });
       });
     }, Promise.resolve()).then(function () {
+      if (current.runId !== run) return;
       current.running = false;
       if (current.dead) return;
       current.merged = merge(current);
@@ -69,6 +72,7 @@
   function missingDays(current) { return current.dates.filter(function (date) { return !current.replies[date]; }); }
   function retryMissing(current) {
     if (current.running || current.dead) return;
+    current.paused = false;
     var dates = missingDays(current);
     dates.forEach(function (date) { delete current.progress[date]; delete current.failed[date]; });
     pull(current, dates);
@@ -78,6 +82,7 @@
   // 别的日子不动; 问的时候这几天先接着显示现在的结果
   function retryFailedRounds(current) {
     if (current.running || current.dead) return;
+    current.paused = false;
     var dates = current.dates.filter(function (date) { var reply = current.replies[date]; return reply && reply.failed > 0; });
     if (!dates.length) return;
     dates.forEach(function (date) {
@@ -167,7 +172,7 @@
     if (previous) previous.dead = true;
     var current = job = {
       key: address.toLowerCase() + '|' + range.key, address: address, dates: dates, range: range,
-      progress: {}, replies: {}, failed: {}, running: true, dead: false,
+      progress: {}, replies: {}, failed: {}, running: true, dead: false, paused: false, runId: 0,
       // 同一个地址、同样的日期重新查时(比如今天又结算了几轮), 还没重新拉到的那几天先接着用上一次查到的
       earlier: same ? Object.assign({}, previous.earlier, previous.replies) : {},
       merged: null
@@ -252,8 +257,9 @@
         : null;
       var cancel = h('button', { class: 'btn small', type: 'button', title: '停止继续拉取, 保留已经拉完的日子' }, '停止');
       cancel.addEventListener('click', function () {
-        current.dead = true;
+        current.paused = true;
         current.running = false;
+        current.runId += 1;
         current.merged = merge(current);
         announce(current, 'all');
       });
@@ -272,8 +278,12 @@
       button.addEventListener('click', function () { retryMissing(current); });
       return button;
     }
+    var unpulled = missingDays(current).filter(function (date) { return !current.failed[date]; });
     if (!merged || !merged.total.days) {        // 一天也没拉下来
-      holder.appendChild(h('section', { class: 'card' }, ui.empty('没能查出来', failedDays.length ? current.failed[failedDays[0]] : '', retryButton('重试', 'btn'))));
+      var halted = current.paused && !failedDays.length;
+      holder.appendChild(h('section', { class: 'card' }, ui.empty(halted ? '已停止拉取' : '没能查出来',
+        failedDays.length ? current.failed[failedDays[0]] : (halted ? '还没有拉完任何一天, 点下面可以继续拉取。' : ''),
+        retryButton(halted ? '继续拉取' : '重试', 'btn'))));
       return;
     }
     var total = merged.total, notes = [];
@@ -283,6 +293,11 @@
         failedDays.map(PB.dates.short).join('、') + '(' + current.failed[failedDays[0]] + ')。' +
           (stale.length === failedDays.length ? '下面这几天用的是上一次查到的。' : stale.length ? '下面的数字不含其中 ' + (failedDays.length - stale.length) + ' 天, 其余的用的是上一次查到的。' : '下面的数字不含这几天, 其余 ' + total.days + ' 天的照常算。'),
         retryButton('重试这 ' + failedDays.length + ' 天', 'btn small')));
+    }
+    if (unpulled.length) {
+      notes.push(h('div', { class: 'banner', 'data-part': 'paused-days' }, h('strong', null, '拉取未完成 · 还有 ' + unpulled.length + ' 天没拉'),
+        '下面的数字只包含已拉完的 ' + total.days + ' 天。',
+        retryButton('继续拉取这 ' + unpulled.length + ' 天', 'btn small')));
     }
     if (total.failed > 0) {
       var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
@@ -613,29 +628,33 @@
       return '只画了下面表格筛出来的对手(' + parts.join(' · ') + ')';
     }
     var flowKey = '';
-    function syncFlow() {
+    function syncFlow(force) {
       if (!flowView || !self.merged) return;
       var key = [state.filter, state.kind, state.query.trim()].join('|');
-      if (key === flowKey) return;
+      if (!force && key === flowKey) return;
       flowKey = key;
       flowView.update(flowRows(flowPick(self.merged)), flowNote());
+    }
+    function paintSidePanels(merged) {
+      var others = merged.rows.filter(function (item) { return !item.self; });
+      var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; });
+      var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
+      PB.clear(notable).appendChild(notableCard(merged, current, range));
+      PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
+        rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手'),
+        rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手')));
+      return winners.slice(0, RANK_SHOWN).concat(losers.slice(0, RANK_SHOWN)).map(function (item) { return item.address; });
     }
     self.update = function (merged) {
       self.merged = merged;
       var others = merged.rows.filter(function (item) { return !item.self; });
       PB.data.wantFlags(others.slice(0, 80).map(function (item) { return item.address; }));     // 成交额靠前的对手都查一下是不是 API 用户
-      var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; });
-      var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
-      PB.data.wantNames(winners.slice(0, RANK_SHOWN).concat(losers.slice(0, RANK_SHOWN)).map(function (item) { return item.address; }));
+      PB.data.wantNames(paintSidePanels(merged));
       PB.clear(kpis).appendChild(drawKpis(merged, range));
       paintFlow(merged);
-      PB.clear(notable).appendChild(notableCard(merged, current, range));
       var hoursCard = peerHoursCard(merged, current, range);
       PB.clear(hoursBox);
       if (hoursCard) hoursBox.appendChild(hoursCard);
-      PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
-        rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手'),
-        rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手')));
       paintKinds();
       count.textContent = '共 ' + fmt.int(merged.rows.length) + ' 个 · 点一行看逐轮的往来';
       redrawTable();
@@ -643,8 +662,9 @@
     self.refreshFlags = function () {
       if (!self.merged) return;
       PB.clear(kpis).appendChild(drawKpis(self.merged, range));
+      paintSidePanels(self.merged);
       redrawTable();
-      if (flowView && (state.filter === 'api' || state.filter === 'human')) syncFlow();
+      if (flowView && (state.filter === 'api' || state.filter === 'human')) syncFlow(true);
     };
     return self;
   }
@@ -1024,6 +1044,10 @@
       PB.data.wantNames([address]);
       var current = job && job.key === address.toLowerCase() + '|' + range.key ? job : startJob(address, range);
       current.host = box;
+      if (!current.running && !current.paused && !current.dead) {
+        var left = missingDays(current).filter(function (date) { return !current.failed[date]; });
+        if (left.length) pull(current, missingDays(current));
+      }
       var progress = h('div', { class: 'stack' }), result = h('div', { class: 'stack' });
       box.appendChild(progress);
       box.appendChild(result);

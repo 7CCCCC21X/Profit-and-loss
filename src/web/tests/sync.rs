@@ -888,3 +888,34 @@ fn a_crash_while_fetching_ends_the_job_with_an_error() {
     assert_eq!(states, ["error", "done"]);
     assert_eq!(bench.cache.cached_starts(SERIES, &[MIDNIGHT]).unwrap(), HashSet::from([MIDNIGHT]));
 }
+
+#[test]
+fn sync_rounds_tracking_propagates_yielding_into_worker_threads() {
+    let bench = Bench::new("sync-yield-workers");
+    let flags: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let seen = flags.clone();
+    let api = Hooked::new(
+        FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)).round(MIDNIGHT + 300, usual(MIDNIGHT + 300)),
+        move |_| {
+            seen.lock().unwrap().push(crate::client::is_yielding());
+        },
+    );
+    let engine = bench.engine();
+    let rebate = rate();
+    let job = crate::rank::Sync {
+        cache: &engine.cache,
+        api: api.as_ref(),
+        series: &engine.series,
+        rebate_rate: &rebate,
+        interval: engine.interval,
+        now_ts: engine.now(),
+        workers: 2,
+    };
+    let report = crate::client::yielding(|| {
+        crate::rank::sync_rounds_tracking(&job, &[MIDNIGHT, MIDNIGHT + 300], None, None, None, None).unwrap()
+    });
+    assert_eq!(report.fetched, 2);
+    let recorded = flags.lock().unwrap();
+    assert!(!recorded.is_empty());
+    assert!(recorded.iter().all(|v| *v), "子工作线程必须继承 client::yielding 状态: {recorded:?}");
+}

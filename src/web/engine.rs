@@ -1184,7 +1184,9 @@ impl Engine {
         if !may_compute {
             return Ok(None);
         }
-        let (_, payload) = self.day_payload(day)?;
+        let (signature, payload) = self.day_payload(day)?;
+        let mut info = if signature == info.signature { info } else { self.day_info(day).unwrap_or(info) };
+        info.signature = signature;
         let raw = gunzip(&payload).map_err(Fail::internal)?;
         let parsed: PeopleDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let parsed_rounds = parsed.rounds;

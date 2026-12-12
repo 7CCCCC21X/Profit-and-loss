@@ -133,6 +133,7 @@ fn contiguous_gaps(missing: &[Date]) -> Vec<(Date, Date)> {
 /// 如果一页装不下且全在同一天(高频地址), 改成每天只要一笔, 看到某一天有成交就直接跳到这一天零点以前,
 /// 跳过当天剩余成交。`to` 是今天(或更晚)时上界取 `min(now_ms + 1, (to + 1) 零点)`, 避免跨午夜边界越界。
 /// 中途出错时把已经核实完的那些天随错误一起交回, 下次不用重复问。
+#[cfg(test)]
 pub fn active_days_between(
     api: &dyn Api,
     address: &str,
@@ -142,8 +143,21 @@ pub fn active_days_between(
     today: Date,
     now_ms: i64,
 ) -> Result<Vec<(Date, bool)>, (Vec<(Date, bool)>, ApiError)> {
+    active_days_between_until(api, address, zone, from, to, today, now_ms, None).map(|(days, _)| days)
+}
+
+fn active_days_between_until(
+    api: &dyn Api,
+    address: &str,
+    zone: &Zone,
+    from: Date,
+    to: Date,
+    today: Date,
+    now_ms: i64,
+    deadline: Option<Instant>,
+) -> Result<(Vec<(Date, bool)>, bool), (Vec<(Date, bool)>, ApiError)> {
     if from > to {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let span = date_span(from, to);
     let start_ms = day_start_ms(zone, from);
@@ -155,7 +169,7 @@ pub fn active_days_between(
         cap_ms.unwrap_or_else(|| now_ms.saturating_add(1))
     };
     if end_ms <= start_ms {
-        return Ok(span.into_iter().map(|day| (day, false)).collect());
+        return Ok((span.into_iter().map(|day| (day, false)).collect(), false));
     }
     let mut done: BTreeMap<Date, bool> = BTreeMap::new();
     let mut found: HashSet<Date> = HashSet::new();
@@ -170,7 +184,10 @@ pub fn active_days_between(
         }
     };
 
-    for _ in 0..max_steps {
+    for step in 0..max_steps {
+        if step > 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Ok((done.into_iter().collect(), true));
+        }
         let after = (start_ms > 0).then(|| start_ms - 1);
         let times = match trade_times(api, address, after, cursor, batch) {
             Ok(times) => times,
@@ -196,7 +213,7 @@ pub fn active_days_between(
         }
         if times.len() < batch || hit_before {
             finish_span(&mut done, from, upper, &found);
-            return Ok(done.into_iter().collect());
+            return Ok((done.into_iter().collect(), false));
         }
         let (Some(oldest), Some(newest)) = (valid_min, valid_max) else {
             // 整页都在 cursor 以后(接口排序/过滤异常): 不要把这段误记成没成交
@@ -212,7 +229,7 @@ pub fn active_days_between(
         let next_cursor = day_start_ms(zone, oldest_day);
         if oldest_day <= from || next_cursor <= start_ms {
             finish_span(&mut done, from, oldest_day, &found);
-            return Ok(done.into_iter().collect());
+            return Ok((done.into_iter().collect(), false));
         }
         if next_cursor >= cursor {
             return Err((done.into_iter().collect(), ApiError::network("接口返回的成交时间没有往前推进")));
@@ -223,7 +240,7 @@ pub fn active_days_between(
             _ => break,
         };
     }
-    Ok(done.into_iter().collect())
+    Ok((done.into_iter().collect(), false))
 }
 
 #[derive(Default)]
@@ -374,7 +391,7 @@ impl Accounts {
                     "since": since.to_string(),
                     "windowSince": since.to_string(),
                     "until": today.to_string(),
-                    "allTime": true,
+                    "allTime": false,
                     "covered": date_span(since, today).len(),
                     "dates": [],
                     "checked": checked,
@@ -489,23 +506,26 @@ impl Accounts {
         };
 
         let began = Instant::now();
+        let deadline = began + std::time::Duration::from_secs_f64(ACTIVITY_FETCH_BUDGET);
         let gaps = contiguous_gaps(&missing);
         let mut trouble: Option<ApiError> = None;
         let mut timed_out = false;
         let gap_count = gaps.len();
         for (idx, (gap_from, gap_to)) in gaps.into_iter().rev().enumerate() {
-            if idx > 0 && began.elapsed().as_secs_f64() >= ACTIVITY_FETCH_BUDGET {
+            if idx > 0 && Instant::now() >= deadline {
                 timed_out = true;
                 break;
             }
             let now_now = self.engine.now();
-            match active_days_between(api.as_ref(), &key, zone, gap_from, gap_to, today, (now_now * 1000.0) as i64) {
-                Ok(entries) => {
-                    cache.save_account_activity(&key, tz, &entries, now_now)?;
-                    for (day, active) in entries {
-                        known.insert(day, (active, now_now as i64));
+            match active_days_between_until(api.as_ref(), &key, zone, gap_from, gap_to, today, (now_now * 1000.0) as i64, Some(deadline)) {
+                Ok((entries, hit_budget)) => {
+                    if !entries.is_empty() {
+                        cache.save_account_activity(&key, tz, &entries, now_now)?;
+                        for (day, active) in entries {
+                            known.insert(day, (active, now_now as i64));
+                        }
                     }
-                    if idx + 1 < gap_count && began.elapsed().as_secs_f64() >= ACTIVITY_FETCH_BUDGET {
+                    if hit_budget || (idx + 1 < gap_count && Instant::now() >= deadline) {
                         timed_out = true;
                         break;
                     }
