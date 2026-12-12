@@ -1697,16 +1697,16 @@
   var HOUR_SUMS = ['volume', 'rounds', 'events', 'accounts', 'fees', 'up', 'down', 'pre'];
   calc.hourView = function (days, fields, perHour) {
     var at = {}, hours = [], low = Infinity, high = -Infinity;
-    var out = { days: [], hours: hours, counted: 0, pending: 0, errors: 0, total: 0, pre: 0, hasPre: fields.indexOf('pre') >= 0,
+    var out = { days: [], hours: hours, counted: 0, pending: 0, errors: 0, total: 0, pre: 0, tie: 0, hasPre: fields.indexOf('pre') >= 0,
       mean: null, top: [], low: null, ranked: 0, scale: null };
     fields.forEach(function (name, index) { at[name] = index; });
     for (var hour = 0; hour < 24; hour++) {
-      var blank = { hour: hour, seen: 0, days: 0, finished: 0, finishedPre: 0 };
+      var blank = { hour: hour, seen: 0, days: 0, finished: 0, finishedPre: 0, tie: 0 };
       HOUR_SUMS.forEach(function (key) { blank[key] = 0; });
       hours.push(blank);
     }
     days.forEach(function (day) {
-      var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, pre: 0, cells: [] };
+      var row = { date: day.date, state: day.state, marked: !!day.marked, total: 0, pre: 0, tie: 0, cells: [] };
       out.days.push(row);
       if (day.state === 'pending') out.pending++;
       if (day.state === 'error') out.errors++;
@@ -1717,9 +1717,11 @@
         if (source && source[at.rounds] > 0) {
           cell = { hour: hour };
           HOUR_SUMS.forEach(function (key) { cell[key] = source[at[key]] || 0; });
+          cell.tie = Math.max(0, cell.rounds - cell.up - cell.down);
           cell.finished = !!day.complete || cell.rounds >= perHour;
           var sum = hours[hour];
           HOUR_SUMS.forEach(function (key) { sum[key] += cell[key]; });
+          sum.tie += cell.tie;
           sum.seen++;
           if (cell.finished) {
             sum.days++;
@@ -1730,8 +1732,10 @@
           }
           row.total += cell.volume;
           row.pre += cell.pre;
+          row.tie += cell.tie;
           out.total += cell.volume;
           out.pre += cell.pre;
+          out.tie += cell.tie;
         }
         row.cells.push(cell);
       }

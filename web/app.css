@@ -19,6 +19,7 @@
   --red: #dc3c3d;
   --green-text: #006c10;    /* 文字用的盈/亏色 */
   --red-text: #c62f30;
+  --tie-text: #b46900;
   --neutral: #9a9a9a;
   --accent: #257de0;
   --vol: #6a4ce2;           /* 成交额(和涨跌无关, 不用蓝橙): 紫; 低于平均的浅一些 */
@@ -63,6 +64,7 @@
     --series-4: #e5a910;
     --green-text: #46c860;
     --red-text: #f26c6b;
+    --tie-text: #f2b824;
     --neutral: #6f7785;
     --accent: #3894f5;
     --vol: #9887ef;
@@ -101,6 +103,7 @@
   --series-4: #e5a910;
   --green-text: #46c860;
   --red-text: #f26c6b;
+  --tie-text: #f2b824;
   --neutral: #6f7785;
   --accent: #3894f5;
   --vol: #9887ef;
@@ -472,8 +475,9 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 :where(.tip .tip-key i) { background: var(--neutral); }
 
 /* ---------- 轮次地图 ---------- */
-/* 一行一个小时: 小时 | 每一轮一格 | 这个小时涨几轮、跌几轮。每行几格由页面设(--per-hour) */
+/* 一行一个小时: 小时 | 每一轮一格 | 这个小时涨几轮、跌几轮(有平局时加平局几轮)。每行几格由页面设(--per-hour) */
 .daymap { --per-hour: 12; display: grid; grid-template-columns: 26px repeat(var(--per-hour), minmax(0, 1fr)) 64px; gap: 2px; max-width: 660px; }
+.daymap.has-tie { grid-template-columns: 26px repeat(var(--per-hour), minmax(0, 1fr)) 88px; }
 .daymap .hour { grid-column: 1; font-size: 11px; color: var(--text-2); display: flex; align-items: center; font-variant-numeric: tabular-nums; }
 .daymap .head { font-size: 11px; color: var(--text-2); text-align: center; }
 .daymap .sum { grid-column: -2; display: flex; align-items: center; justify-content: flex-end; gap: 3px; font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -486,9 +490,10 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 /* 标出连续时: 没标的格子变浅(还看得出涨跌), 标出的那几段保持原色, 每段第一格写着连续几轮 */
 .daymap.focus .cell.up:not(.on) { background: color-mix(in srgb, var(--up) 32%, var(--surface)); }
 .daymap.focus .cell.down:not(.on) { background: color-mix(in srgb, var(--down) 32%, var(--surface)); }
-.daymap.focus .cell.tie { background: color-mix(in srgb, var(--neutral) 32%, var(--surface)); }
+.daymap.focus .cell.tie { background: color-mix(in srgb, var(--neutral) 48%, var(--surface)); }
 .daymap.focus .cell.up:not(.on):hover { background: var(--up); }
 .daymap.focus .cell.down:not(.on):hover { background: var(--down); }
+.daymap.focus .cell.tie:hover { background: var(--neutral); }
 .daymap .cell .run-len {
   position: absolute; left: 2px; top: 2px; bottom: 2px; min-width: 14px; padding: 0 3px; border-radius: 2px;
   background: var(--surface); color: var(--text); font-size: 10px; font-weight: 650; line-height: 14px; text-align: center;
@@ -523,6 +528,7 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 .chart .candle.up { fill: var(--up); }
 .chart .candle.down { fill: var(--down); }
 .chart .candle.tie { fill: var(--neutral); }
+.chart .tie-pin { fill: var(--series-4); stroke: var(--surface); stroke-width: 1; pointer-events: none; }
 .chart .candle.dim { opacity: var(--candle-dim); }
 .chart .candle.sel { stroke: var(--text); stroke-width: 1.5; opacity: 1; }
 .chart .candle, .chart .run-band, .chart .hour-band, .chart .now-line, .chart .now-text, .chart .run-label { pointer-events: none; }
@@ -552,6 +558,9 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
   text-decoration: underline dotted; text-decoration-thickness: 1px; text-underline-offset: 5px;
 }
 .kpi .value button.jump:hover { text-decoration-style: solid; }
+.kpi.kpi-tie { border-left: 3px solid var(--series-4); }
+.kpi .value button.jump.tie-jump { color: var(--tie-text); font-size: 16px; }
+.tie-num { color: var(--tie-text); font-weight: 650; }
 .hours { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 2px; }
 .hours .cell { height: 26px; border-radius: 3px; background: var(--surface-2); }
 .hours .tick { font-size: 10px; color: var(--text-2); text-align: center; }
@@ -1025,6 +1034,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .rangebar .group { gap: 4px; }
   /* 手机上轮次地图的格子窄: 小时和涨跌数那两栏也收窄 */
   .daymap { grid-template-columns: 20px repeat(var(--per-hour), minmax(0, 1fr)) 44px; }
+  .daymap.has-tie { grid-template-columns: 20px repeat(var(--per-hour), minmax(0, 1fr)) 62px; }
   .daymap .head { font-size: 9px; }
   .daymap .sum { font-size: 10px; gap: 2px; }
   .daymap .sum i { width: 5px; height: 5px; margin-left: 3px; }

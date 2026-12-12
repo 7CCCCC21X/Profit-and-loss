@@ -392,3 +392,47 @@ fn page_glue_for_the_hourly_volume_card_is_in_place() {
     let text = embedded("js/rounds.js");
     assert!(!text.contains("innerHTML") && !text.contains("insertAdjacentHTML") && !text.contains("outerHTML"));
 }
+
+/// 轮次复盘页的平局次数统计: hourView 按格子/钟点/每天/总计精确算出平局轮数, 并在 KPI、轮次地图、逐小时明细和轮次表筛选里可见。
+#[test]
+fn tie_counts_in_hour_view_and_rounds_page() {
+    let body = r#"
+        const fields = ['rounds', 'volume', 'fees', 'accounts', 'events', 'up', 'down', 'pre'];
+        const cell = (rounds, up, down, volume) => [rounds, volume, 0, rounds, rounds, up, down, 0];
+        const hours = (cells) => Array.from({ length: 24 }, (_, hour) => cells[hour] || cell(0, 0, 0, 0));
+        const days = [
+          { date: '2026-12-01', state: 'done', complete: true, hours: hours({ 0: cell(12, 5, 5, 100), 1: cell(12, 6, 6, 200) }) },
+          { date: '2026-12-02', state: 'partial', complete: false, marked: true, hours: hours({ 0: cell(5, 2, 2, 50), 2: cell(3, 0, 0, 30) }) }
+        ];
+        const view = PB.calc.hourView(days, fields, 12);
+        output({
+          totalTie: view.tie,
+          dayTies: view.days.map((d) => [d.date, d.tie]),
+          hourTies: [0, 1, 2, 3].map((h) => view.hours[h].tie),
+          cellTies: [view.days[0].cells[0].tie, view.days[0].cells[1].tie, view.days[1].cells[0].tie, view.days[1].cells[2].tie]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["totalTie"], 6);
+    assert_eq!(found["dayTies"], json!([["2026-12-01", 2], ["2026-12-02", 4]]));
+    assert_eq!(found["hourTies"], json!([3, 0, 3, 0]));
+    assert_eq!(found["cellTies"], json!([2, 0, 1, 3]));
+
+    let rounds = embedded("js/rounds.js");
+    for needle in [
+        "ui.kpi('Up : Down · 平局'",
+        "jump tie-jump",
+        "hasTie ? '涨 · 跌 · 平' : '涨 · 跌'",
+        "{ cls: 'bg-neutral', label: '平局 ' + fmt.int(stats.tie) }",
+        "{ key: 'tie', title: '平局', sort: true",
+        "if (state.result === 'tie') rows = rows.filter(function (r) { return r[D.win] === 2; });",
+        "seg.classList.add('result-seg');",
+    ] {
+        assert!(rounds.contains(needle), "rounds.js 缺少平局展示/筛选逻辑: {needle}");
+    }
+    let css = embedded("app.css");
+    assert_eq!(css.matches("--tie-text:").count(), 3, "--tie-text 需要在浅色与两处深色主题下都定义");
+}
+

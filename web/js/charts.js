@@ -517,13 +517,18 @@
         if (x - half < 0 || x + half > width) return;      // 最右边那一刻(第二天的 00:00)写不下就不写
         svg.appendChild(s('text', { x: x, y: height - 6, 'text-anchor': 'middle' }, text));
       });
-      // 每一轮一根: 开盘价到收盘价(一样的话画成 1 像素高的一道); 标出了几段时, 别的轮次淡下去
+      // 每一轮一根: 开盘价到收盘价(平局开收盘同价时画加粗横杠并加圆点标出, 避免淹没在 288 根里); 标出了几段时, 别的轮次淡下去
       var candleAt = {};
       options.items.forEach(function (item, index) {
         if (!item) return;
-        var y1 = py(item.open), y2 = py(item.close), y = Math.min(y1, y2), tall = Math.max(1, Math.abs(y2 - y1));
+        var y1 = py(item.open), y2 = py(item.close), spanY = Math.abs(y2 - y1), isTie = item.cls === 'tie';
+        var tall = Math.max(isTie ? 3 : 1, spanY);
+        var y = isTie && spanY < 3 ? y1 - 1.5 : Math.min(y1, y2);
         var cls = 'candle ' + item.cls + (bands.length && !faint && !inBand.has(index) ? ' dim' : '');
         candleAt[index] = svg.appendChild(s('rect', { class: cls, x: (mid(index) - bodyW / 2).toFixed(2), y: y.toFixed(2), width: bodyW.toFixed(2), height: tall.toFixed(2) }));
+        if (isTie) {
+          svg.appendChild(s('circle', { class: 'tie-pin', cx: mid(index).toFixed(2), cy: y1.toFixed(2), r: Math.max(2.4, Math.min(3.4, bodyW * 0.65)).toFixed(2) }));
+        }
       });
       // 下面一条: 标记的地址每一轮的盈亏
       if (lane) {
