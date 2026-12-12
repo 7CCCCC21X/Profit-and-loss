@@ -20,7 +20,8 @@ use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
 use super::sync::{Settings, Syncer};
-use super::ties::Ties;
+use super::telegram::{TelegramConfig, TelegramNotifier};
+use super::ties::{TieSource, Ties};
 use super::remarks::Remarks;
 use super::versus::Versus;
 use super::watch::Watchlist;
@@ -62,6 +63,10 @@ pub struct Parts {
     pub lab: Arc<Lab>,
     /// 别的市场(看板同时管几个市场时), 按页面上排的先后
     pub more: Vec<MarketParts>,
+    /// Telegram 平局提醒配置(未配置时为 `None`)
+    pub telegram: Option<TelegramConfig>,
+    /// Telegram 推送用的 HTTP 客户端(测试里换成假的)
+    pub tg_poster: Option<Arc<dyn Poster>>,
 }
 
 /// 认得的标的: 系列名开头那一段 -> (页面上的名字, 分组)。币种照写, 别的写中文(和 huice 的预挂卡片一样)。
@@ -420,6 +425,8 @@ pub struct App {
     address_lock: Mutex<()>,
     /// 各个市场最近判了平局的轮次(平局提醒用, 见 [`App::recent_ties`])
     pub ties: Ties,
+    /// 平局 Telegram 机器人提醒
+    pub telegram: Arc<TelegramNotifier>,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -427,7 +434,7 @@ pub struct App {
 
 impl App {
     pub fn new(parts: Parts) -> App {
-        let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab, more } = parts;
+        let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab, more, telegram, tg_poster } = parts;
         let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
         let several = !more.is_empty();
         let mut markets = Vec::with_capacity(1 + more.len());
@@ -446,6 +453,14 @@ impl App {
             None => None,
         };
         let flags = Arc::new(ApiUsers::new(engine.cache.clone(), engine.clock.clone(), check, poster, log.clone()));
+        let telegram = Arc::new(TelegramNotifier::new(
+            telegram,
+            tg_poster,
+            engine.zone.clone(),
+            engine.series.clone(),
+            markets.len(),
+            log.clone(),
+        ));
         App {
             engine,
             markets,
@@ -459,6 +474,7 @@ impl App {
             accounts,
             address_lock: Mutex::new(()),
             ties: Ties::default(),
+            telegram,
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }
@@ -666,6 +682,10 @@ impl App {
             market.lab.start();
         }
         self.flags.start();
+        if self.api.is_some() && self.telegram.is_configured() {
+            let sources: Vec<TieSource> = self.markets.iter().map(TieSource::from_market).collect();
+            self.telegram.start(sources);
+        }
         let tidy = self.tidy.clone();
         launch(
             "predict-tidy",
@@ -682,6 +702,7 @@ impl App {
             market.stop();
         }
         self.flags.stop();
+        self.telegram.stop();
         self.tidy.stop();
     }
 
@@ -718,6 +739,7 @@ impl App {
             "apiCheck": self.flags.enabled,     // 会不会自动去查"是不是 API 用户"
             "graphql": GRAPHQL_URL,
             "lab": {"managed": market.lab.record, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
+            "telegram": self.telegram.status(),
         })
     }
 

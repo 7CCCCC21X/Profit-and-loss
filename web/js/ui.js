@@ -363,7 +363,7 @@
 
   ui.kpi = function (label, value, note, options) {
     options = options || {};
-    return h('div', { class: 'kpi', title: options.title || null },
+    return h('div', { class: 'kpi' + (options.cls ? ' ' + options.cls : ''), title: options.title || null },
       h('div', { class: 'label' }, label),
       h('div', { class: 'value ' + (options.tone || '') }, value),
       note ? h('div', { class: 'note' }, note) : null);
@@ -741,6 +741,23 @@
 
   // ---------- 浮层 ----------
   var openPopover = null;
+  function placePopover() {
+    if (!openPopover) return;
+    if (!openPopover.button.isConnected) { closePopover(); return; }
+    var panel = openPopover.node, edge = openPopover.button.getBoundingClientRect();
+    var roomW = document.documentElement.clientWidth, roomH = window.innerHeight || document.documentElement.clientHeight;
+    var width = panel.offsetWidth, height = panel.offsetHeight;
+    var left = openPopover.align === 'left' ? edge.left : edge.right - width;
+    if (left < 8) left = edge.left;
+    left = Math.max(8, Math.min(left, roomW - 8 - width));
+    // 默认摆在按钮下面; 下面放不下且上面空间更大时自动翻到上面, 不被窗口底边裁掉
+    var below = roomH - edge.bottom - 14, above = edge.top - 14;
+    var top = below >= height || below >= above ? edge.bottom + 6 : Math.max(8, edge.top - 6 - height);
+    var maxH = Math.max(140, Math.min(560, below >= height || below >= above ? Math.max(160, roomH - top - 8) : Math.max(160, edge.top - 14)));
+    panel.style.left = Math.round(left) + 'px';
+    panel.style.top = Math.round(top) + 'px';
+    panel.style.maxHeight = Math.round(maxH) + 'px';
+  }
   function closePopover() {
     if (openPopover) {
       // 焦点在浮层里(用键盘在里面操作, 或者从里面打开了弹窗): 还给打开它的那个按钮 —— 不然浮层一拿掉焦点就掉到正文上,
@@ -756,8 +773,12 @@
   document.addEventListener('click', function (event) {
     if (openPopover && !openPopover.node.contains(event.target) && !openPopover.button.contains(event.target)) closePopover();
   });
+  document.addEventListener('scroll', function (event) {
+    if (openPopover && !openPopover.node.contains(event.target)) placePopover();
+  }, { capture: true, passive: true });
+  window.addEventListener('resize', placePopover);
   document.addEventListener('keydown', function (event) { if (event.key === 'Escape') { closePopover(); ui.closeModal(); hideCard(); } });
-  // 点按钮弹出一个小面板; build(panel, close) 往里面填内容
+  // 点按钮弹出一个小面板(挂在 body 上用 fixed 定位, 不被 .card.flush 的 overflow: hidden 裁掉); build(panel, close) 往里面填内容
   ui.popover = function (button, build, align) {
     var anchor = h('span', { class: 'anchor' }, button);
     button.setAttribute('aria-haspopup', 'true');
@@ -765,18 +786,12 @@
     button.addEventListener('click', function () {
       if (openPopover && openPopover.button === button) { closePopover(); return; }
       closePopover();
-      var panel = h('div', { class: 'popover' });
-      panel.style.top = 'calc(100% + 6px)';
+      var panel = h('div', { class: 'popover fixed-pop' });
       build(panel, closePopover);
-      anchor.appendChild(panel);
-      // 默认和按钮的右边对齐(align 为 left 时和左边对齐); 会伸出屏幕就往回挪
-      var edge = anchor.getBoundingClientRect(), width = panel.offsetWidth, room = document.documentElement.clientWidth;
-      var left = align === 'left' ? edge.left : edge.right - width;
-      if (left < 8) left = edge.left;
-      left = Math.max(8, Math.min(left, room - 8 - width));
-      panel.style.left = Math.round(left - edge.left) + 'px';
+      document.body.appendChild(panel);
       button.setAttribute('aria-expanded', 'true');
-      openPopover = { node: panel, button: button };
+      openPopover = { node: panel, button: button, align: align };
+      placePopover();
     });
     return anchor;
   };

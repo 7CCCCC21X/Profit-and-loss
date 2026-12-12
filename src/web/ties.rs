@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::clock;
 
 use super::app::{market_asset, Market};
+use super::engine::Engine;
 use super::{locked, Out};
 
 /// 最多看几天
@@ -25,6 +26,105 @@ pub const TIE_DAY_FIELDS: [&str; 2] = ["settled", "ties"];
 pub const TIE_FIELDS: [&str; 3] = ["start", "startPrice", "endPrice"];
 /// 算好的回答几秒内直接用(每个开着的页面都在定时问)
 const FRESH: f64 = 2.0;
+
+/// 一个市场用于查询平局的轻量句柄(后台 Telegram 提醒线程也能直接持有, 不循环引用 App)。
+#[derive(Clone)]
+pub struct TieSource {
+    pub engine: Arc<Engine>,
+    pub label: String,
+}
+
+impl TieSource {
+    pub fn from_market(market: &Market) -> TieSource {
+        TieSource { engine: market.engine.clone(), label: market.label.clone() }
+    }
+}
+
+/// 一轮平局记录。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TieRound {
+    pub start: i64,
+    pub start_price: Option<f64>,
+    pub end_price: Option<f64>,
+}
+
+/// 一个市场最近几天的结算和平局汇总。
+#[derive(Clone, Debug)]
+pub struct MarketTies {
+    pub series: String,
+    pub label: String,
+    pub group: &'static str,
+    pub interval: i64,
+    pub latest: Option<i64>,
+    pub days: Vec<[i64; 2]>,
+    pub ties: Vec<TieRound>,
+}
+
+/// 全部市场最近几天的平局快照。
+#[derive(Clone, Debug)]
+pub struct TieSnapshot {
+    pub now: f64,
+    pub today: Date,
+    pub dates: Vec<Date>,
+    pub markets: Vec<MarketTies>,
+}
+
+/// 从本地缓存收集各市场最近 `days` 天的结算和平局轮次(不请求外部接口)。
+pub fn collect_ties(sources: &[TieSource], days: usize) -> Out<TieSnapshot> {
+    let Some(primary) = sources.first().map(|source| &source.engine) else {
+        return Ok(TieSnapshot { now: 0.0, today: Date::constant(1970, 1, 1), dates: Vec::new(), markets: Vec::new() });
+    };
+    let today = primary.today();
+    let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| clock::shift_date(today, -back)).collect();
+    let mut list = Vec::with_capacity(sources.len());
+    for source in sources {
+        let engine = &source.engine;
+        // 每一天的第一轮和最后一轮(开始时间); 这一天没有轮次是 None
+        let mut spans: Vec<Option<(i64, i64)>> = Vec::with_capacity(dates.len());
+        for day in &dates {
+            let slots = engine.slots(*day)?;
+            spans.push(slots.first().copied().zip(slots.last().copied()));
+        }
+        let mut daily = vec![[0i64; 2]; dates.len()];
+        let (mut ties, mut latest) = (Vec::new(), None::<i64>);
+        let first = spans.iter().flatten().map(|span| span.0).min();
+        let last = spans.iter().flatten().map(|span| span.1).max();
+        if let (Some(first), Some(last)) = (first, last) {
+            let mut at = 0;
+            for (start, meta) in engine.cache.settled_ties(&engine.series, first, last)? {
+                // 轮次从早到晚, 日子也从早到晚: 往后找它落在哪一天
+                while at < spans.len() && spans[at].is_none_or(|(_, end)| start > end) {
+                    at += 1;
+                }
+                let Some(Some((day_first, _))) = spans.get(at) else {
+                    break;
+                };
+                if start < *day_first {
+                    continue;
+                }
+                latest = Some(start);
+                daily[at][0] += 1;
+                if let Some(meta) = meta {
+                    daily[at][1] += 1;
+                    let meta: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
+                    let price = |key: &str| meta.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
+                    ties.push(TieRound { start, start_price: price("startPrice"), end_price: price("endPrice") });
+                }
+            }
+        }
+        let (_, group) = market_asset(&engine.series);
+        list.push(MarketTies {
+            series: engine.series.clone(),
+            label: source.label.clone(),
+            group,
+            interval: engine.interval,
+            latest,
+            days: daily,
+            ties,
+        });
+    }
+    Ok(TieSnapshot { now: primary.now(), today, dates, markets: list })
+}
 
 #[derive(Default)]
 pub struct Ties {
@@ -46,62 +146,35 @@ impl Ties {
             }
         }
         let began = Instant::now();
-        let Some(primary) = markets.first().map(|market| &market.engine) else {
+        if markets.is_empty() {
             return Ok(Arc::new(json!({"markets": []})));
-        };
-        let today = primary.today();
-        let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| clock::shift_date(today, -back)).collect();
-        let mut list = Vec::with_capacity(markets.len());
-        for market in markets {
-            let engine = &market.engine;
-            // 每一天的第一轮和最后一轮(开始时间); 这一天没有轮次是 None
-            let mut spans: Vec<Option<(i64, i64)>> = Vec::with_capacity(dates.len());
-            for day in &dates {
-                let slots = engine.slots(*day)?;
-                spans.push(slots.first().copied().zip(slots.last().copied()));
-            }
-            let mut daily = vec![[0i64; 2]; dates.len()];
-            let (mut ties, mut latest) = (Vec::new(), None::<i64>);
-            let first = spans.iter().flatten().map(|span| span.0).min();
-            let last = spans.iter().flatten().map(|span| span.1).max();
-            if let (Some(first), Some(last)) = (first, last) {
-                let mut at = 0;
-                for (start, meta) in engine.cache.settled_ties(&engine.series, first, last)? {
-                    // 轮次从早到晚, 日子也从早到晚: 往后找它落在哪一天
-                    while at < spans.len() && spans[at].is_none_or(|(_, end)| start > end) {
-                        at += 1;
-                    }
-                    let Some(Some((day_first, _))) = spans.get(at) else {
-                        break;
-                    };
-                    if start < *day_first {
-                        continue;
-                    }
-                    latest = Some(start);
-                    daily[at][0] += 1;
-                    if let Some(meta) = meta {
-                        daily[at][1] += 1;
-                        let meta: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
-                        let price = |key: &str| meta.get(key).filter(|value| value.is_number()).cloned().unwrap_or(Value::Null);
-                        ties.push(json!([start, price("startPrice"), price("endPrice")]));
-                    }
-                }
-            }
-            let (_, group) = market_asset(&engine.series);
-            list.push(json!({
-                "series": engine.series,
-                "label": market.label,
-                "group": group,
-                "interval": engine.interval,
-                "latest": latest,
-                "days": daily,
-                "ties": ties,
-            }));
         }
+        let sources: Vec<TieSource> = markets.iter().map(TieSource::from_market).collect();
+        let snap = collect_ties(&sources, days)?;
+        let list: Vec<Value> = snap
+            .markets
+            .iter()
+            .map(|market| {
+                let ties: Vec<Value> = market
+                    .ties
+                    .iter()
+                    .map(|tie| json!([tie.start, tie.start_price, tie.end_price]))
+                    .collect();
+                json!({
+                    "series": market.series,
+                    "label": market.label,
+                    "group": market.group,
+                    "interval": market.interval,
+                    "latest": market.latest,
+                    "days": market.days,
+                    "ties": ties,
+                })
+            })
+            .collect();
         let data = Arc::new(json!({
-            "now": primary.now(),
-            "today": today.to_string(),
-            "dates": dates.iter().map(|day| day.to_string()).collect::<Vec<_>>(),
+            "now": snap.now,
+            "today": snap.today.to_string(),
+            "dates": snap.dates.iter().map(|day| day.to_string()).collect::<Vec<_>>(),
             "dayFields": TIE_DAY_FIELDS,
             "tieFields": TIE_FIELDS,
             "markets": list,

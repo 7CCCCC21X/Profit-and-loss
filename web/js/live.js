@@ -31,18 +31,30 @@
   }
 
   // ---------- 倒计时(每秒走一下, 不用等数据) ----------
-  function tick() {
-    if (!parts || !parts.box.isConnected) { clearInterval(timer); timer = null; return; }
+  function countdownText(left) {
+    var total = Math.max(0, Math.floor(left));
+    if (total >= 3600) {
+      var hours = Math.floor(total / 3600), mins = Math.floor((total % 3600) / 60), secs = total % 60;
+      return hours + ':' + PB.pad(mins) + ':' + PB.pad(secs);
+    }
+    return Math.floor(total / 60) + ':' + PB.pad(total % 60);
+  }
+  function roundLabel(start, end, offset, interval) {
+    if (interval >= 86400) return fmt.dateTime(start, offset) + '–' + fmt.dateTime(end, offset);
+    return fmt.clock(start, offset) + '–' + fmt.clock(end, offset);
+  }
+  function tick(initial) {
+    if (!parts || (!initial && !parts.box.isConnected)) { clearInterval(timer); timer = null; return; }
     var round = latest && latest.round;
     if (!round) return;
     var left = round.end - PB.now(), interval = latest.interval || PB.meta.interval;
     if (left > 0) {
-      parts.clock.textContent = Math.floor(left / 60) + ':' + PB.pad(Math.floor(left % 60));
+      parts.clock.textContent = countdownText(left);
       parts.bar.style.width = PB.clamp((1 - left / interval) * 100, 0, 100).toFixed(1) + '%';
     } else {
       parts.clock.textContent = '已收盘';
       parts.bar.style.width = '100%';
-      if (Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
+      if (!initial && Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
     }
     var stamp = PB.calc.liveStamp(latest, PB.now());
     parts.stamp.textContent = stamp.text;
@@ -53,7 +65,7 @@
   // ---------- 各块 ----------
   // 顶上一行: 这一轮(和走了多少的细条)、距收盘、Up 的最新成交价、几个数。一眼看清现在是什么情况, 别的都在下面
   function drawHero(data) {
-    var round = data.round, offset = PB.meta.utcOffset || 0, hero = PB.clear(parts.hero);
+    var round = data.round, offset = PB.meta.utcOffset || 0, interval = data.interval || PB.meta.interval, hero = PB.clear(parts.hero);
     var price = round.price, has = price != null;
     parts.clock = h('b', { class: 'num live-big' }, '');
     parts.bar = h('i');
@@ -61,7 +73,7 @@
     function fact(label, value) { return h('span', null, label + ' ', h('b', { class: 'num' }, value)); }
     hero.appendChild(h('div', { class: 'live-status' },
       h('div', { class: 'live-round' },
-        h('h2', null, fmt.clock(round.start, offset) + '–' + fmt.clock(round.end, offset) + ' 这一轮'),
+        h('h2', null, roundLabel(round.start, round.end, offset, interval) + ' 这一轮'),
         h('div', { class: 'sub' }, round.title || ''),
         h('div', { class: 'countdown', title: '这一轮已经过去了多少' }, parts.bar)),
       h('div', { class: 'live-stat' }, h('div', { class: 'label' }, '距收盘'), parts.clock),
@@ -71,9 +83,9 @@
           h('span', { class: 'muted' }, has ? '≈ ' + fmt.pct(price, 0) + ' 收涨 · Down ' + (1 - price).toFixed(3) : '还没有成交'))),
       h('div', { class: 'live-facts' },
         fact(PB.marketSymbol() + ' 开盘价', round.startPrice == null ? '–' : fmt.num(round.startPrice, 2)),
-        fact('成交额', fmt.compact(round.volume || 0)),
+        fact('成交额', fmt.compact(round.volume || 0) + ' USDT'),
         // 其中开盘前成交的(看板给了才有; 还没开盘的下一轮全是开盘前的, 不另写)
-        round.pre != null && round.volume > 0 && round.pre < round.volume ? fact('其中盘前', fmt.compact(round.pre)) : null,
+        round.pre != null && round.volume > 0 && round.pre < round.volume ? fact('其中盘前', fmt.compact(round.pre) + ' USDT') : null,
         fact('地址', fmt.int(round.accounts)),
         fact('笔数', fmt.int(round.events)))));
   }
@@ -538,17 +550,18 @@
     parts.bookSide.textContent = 'USDT 市价买入 ' + sideName + ':';
     parts.bookHit.textContent = PB.calc.sweepText(hit, ask, digits, doubtful);
 
-    // 档位: 卖盘在上(离成交价最近的在最下面), 买盘在下
+    // 档位: 卖盘在上(离成交价最近的在最下面), 买盘在下; 实际挂单不足 count 档时不塞空行, 免得上方留一大片空白把买盘挤出首屏
     var count = book.rows, shown = function (levels) { return PB.sum(levels.slice(0, count), function (level) { return level[1]; }); };
     var top = Math.max(shown(bids), shown(asks));
+    var askRows = Math.min(count, Math.max(asks.length, 1)), bidRows = Math.min(count, Math.max(bids.length, 1));
     var ladder = h('div', { class: 'ladder' },
-      h('div', { class: 'ladder-head' }, h('span', null, sideName + ' 价格'), h('span', null, '份数'), h('span', { title: '价格 × 份数' }, '金额'), h('span', { title: '从最优价到这一档一共多少份; 底色的长度就是它' }, '累计份数')),
-      ladderRows(asks, 'ask', count, top, digits).reverse(),
+      h('div', { class: 'ladder-head' }, h('span', null, sideName + ' 价格'), h('span', null, '份数'), h('span', { title: '价格 × 份数(USDT)' }, '金额(USDT)'), h('span', { title: '从最优价到这一档一共多少份; 底色的长度就是它' }, '累计份数')),
+      ladderRows(asks, 'ask', askRows, top, digits).reverse(),
       h('div', { class: 'ladder-mid' },
         h('span', null, '中间价 ', h('b', { class: 'num' }, mid == null ? '–' : mid.toFixed(3))),
         h('span', null, '价差 ', h('b', { class: 'num' }, spread == null ? '–' : spread.toFixed(digits))),
         h('span', null, '市场给 ' + sideName + ' 的概率 ≈ ', h('b', { class: 'num' }, mid == null ? '–' : fmt.pct(mid, 0)))),
-      ladderRows(bids, 'bid', count, top, digits));
+      ladderRows(bids, 'bid', bidRows, top, digits));
     box.appendChild(ladder);
     var more = h('button', { class: 'link', type: 'button' }, count > 10 ? '只显示 10 档' : '显示 20 档');
     more.addEventListener('click', function () { book.rows = count > 10 ? 10 : 20; saveBook(); drawBook(true); });
@@ -632,7 +645,7 @@
         before ? PB.link('/round/' + before, { class: 'link' }, '去看 ' + fmt.clock(before, offset) + ' 那一轮(结算后约一分钟可看)→') : null));
       return;
     }
-    var title = fmt.clock(prev.start, offset) + '–' + fmt.clock(prev.end, offset);
+    var title = roundLabel(prev.start, prev.end, offset, data.interval || PB.meta.interval);
     box.appendChild(h('div', { class: 'card-head' },
       h('span', null, title + ' ', prev.win == null ? h('span', { class: 'muted' }, '等待结算') : ui.side(prev.win, (prev.win === 0 ? 'Up' : prev.win === 1 ? 'Down' : '平局') + (prev.win === 2 ? '' : ' 赢'))),
       PB.link('/round/' + prev.start, { class: 'link' }, '看这一轮的全部地址 →')));
@@ -659,7 +672,7 @@
     }));
   }
 
-  function fill(data) {
+  function fill(data, initial) {
     latest = data;
     var chip = parts.chip;
     if (!data) { chip.className = 'chip bad'; parts.stamp.textContent = '连不上看板服务, 正在重试…'; return; }
@@ -681,7 +694,7 @@
     drawPrev(data);
     drawSmart(data);
     PB.charts.flush();
-    tick();
+    tick(initial);
   }
 
   PB.on('live', function (data) {
@@ -769,7 +782,9 @@
       }
       drawTabs();
       // 两栏各自往下排(不互相撑高); 手机上合成一栏, 按 走势 → 订单簿 → 钱往哪边走 → 观察的地址 → 成交动态 排(见 .live-cols)
-      var chartCard = ui.card('Up 的价格走势', '每 5 秒一个点, 是这段时间里的成交均价; 可以当成"市场认为收涨的概率"', parts.chart);
+      var chartInterval = (data && data.interval) || PB.meta.interval || 300;
+      var chartSub = chartInterval >= 3600 ? '按时间段统计的成交均价; 可以当成"市场认为收涨的概率"' : '每 5 秒一个点, 是这段时间里的成交均价; 可以当成"市场认为收涨的概率"';
+      var chartCard = ui.card('Up 的价格走势', chartSub, parts.chart);
       var flowsCard = ui.card('钱往哪边走', '这一轮到现在为止(USDT)', parts.flows);
       var who = whoCard(), bookBox = bookCard();
       var fillsCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', { title: '每一笔下面写着它是和谁成交的' }, '成交动态'), tabs), parts.fills);
@@ -777,7 +792,7 @@
       parts.box.appendChild(h('div', { class: 'cols-main live-cols' },
         h('div', { class: 'stack' }, chartCard, flowsCard, who),
         h('div', { class: 'stack' }, bookBox, fillsCard)));
-      fill(data);
+      fill(data, true);
       if (!timer) timer = setInterval(tick, 1000);
       bookKey = '';
       drawBook(true);

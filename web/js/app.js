@@ -112,6 +112,7 @@
     while (key && came[key] && steps < 60) {
       var from = came[key];
       steps++;
+      if (from.view === route.view && from.arg === route.arg && from.view !== view) { key = from.key; continue; }
       if (from.view !== view) break;
       if (!from.arg) { window.history.go(-steps); return; }
       key = from.key;
@@ -138,8 +139,10 @@
     if ('days' in patch) span.days = patch.days;
   }
   PB.setSpan = function (patch) {
+    var from = { key: entryKey, view: route.view, arg: route.arg };
     applySpan(patch);
     syncHash();
+    if (entryKey && entryKey !== from.key) came[entryKey] = from;
     render({});
   };
   PB.span = function () { return { end: endDate(), days: span.days }; };
@@ -160,9 +163,10 @@
     var app = PB.clear(document.getElementById('app'));
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
     var narrow = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);      // 手机上框窄, 提示写短些
+    var compact = !!(window.matchMedia && window.matchMedia('(max-width: 480px)').matches);
     // 组合框(读屏软件按标准的"输入框 + 候选列表"念): 候选列表开着时 aria-expanded, 方向键选到的那一个用 aria-activedescendant 指着
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: narrow ? '搜地址/备注' : '粘贴地址, 或搜昵称 / 备注名  ( / )', 'aria-label': '查找地址',
-      title: '按 / 可以直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: compact ? '搜地址' : narrow ? '搜地址/备注' : '搜地址、昵称或备注 ( / )', 'aria-label': '查找地址',
+      title: '粘贴完整地址, 或搜平台昵称 / 备注名; 按 / 可直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
     function isDark() {
@@ -177,10 +181,11 @@
     nodes.themeButton = themeButton;
     nodes.isDark = isDark;
     var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、API 用户标记、导出快照' }, '设置');
+    nodes.routeBar = h('div', { class: 'route-bar', 'aria-hidden': 'true' });
     app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
       drawBrand(),
       nodes.nav,
-      h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings)))));
+      h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings))), nodes.routeBar));
     nodes.banner = h('div');
     nodes.rangebar = h('div', { class: 'rangebar' });
     nodes.view = h('main', { class: 'view', id: 'view' });
@@ -205,6 +210,8 @@
       pick.disabled = true;
       window.location.assign(marketUrl(value, markets[0].series));
     });
+    // 浏览器后退命中 bfcache 时恢复下拉框可用状态与当前选中市场
+    window.addEventListener('pageshow', function () { pick.disabled = false; pick.value = current; });
     return h('div', { class: 'brand' },
       PB.link('/board', { class: 'brand-home', title: '回到排行榜', 'aria-label': PB.marketLabel() + ' 排行榜' }, h('span', { class: 'brand-mark' })),
       pick, h('small', null, '盈亏看板'), tag);
@@ -229,6 +236,11 @@
   function marketUrl(series, first) {
     var target = (PB.meta.markets || []).filter(function (item) { return item.series === series; })[0] || {};
     var view = route.view, arg = view === 'address' || view === 'versus' ? route.arg : '', end = span.end, days = span.days;
+    // 在"全部市场"点顶栏切换具体市场: 进了某地址就去那个市场看该地址, 否则去该市场的排行榜
+    if (view === 'all') {
+      if (PB.isAddress(route.arg)) { view = 'address'; arg = route.arg; }
+      else { view = 'board'; arg = ''; }
+    }
     // 单轮复盘: 一轮一样长的市场(BTC 5 分钟 ↔ ETH 5 分钟)打开同一时刻的那一轮; 不一样长的, 打开那一天的轮次复盘
     // (以前带着单轮的页面名、丢了是哪一轮, 落在"没有这一轮")
     if (view === 'round') {
@@ -383,9 +395,10 @@
     }
     bar.appendChild(h('span', { class: 'chip ' + (behind.dates.length ? '' : 'ok'), title: '所选日期里已经结算并统计进来的轮数' },
       h('span', { class: 'dot' }), '已结算 ' + fmt.int(settled) + ' / ' + fmt.int(total) + ' 轮'));
-    // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮
+    // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了或者包含过去的日期(比如日涨跌市场一天只有 1 轮)就给按钮
     if (behind.dates.length && PB.meta.online && !running) {
-      if (behind.lag > 3) {
+      var hasPast = behind.dates.some(function (date) { return date < today; });
+      if (behind.lag > 3 || hasPast) {
         bar.appendChild(button('拉取数据', '把所选日期里还没缓存的轮次拉下来(一整天大约需要几分钟)', false, function () {
           PB.data.fetchDays(behind.dates);
         }, 'primary'));
@@ -549,6 +562,60 @@
         left.appendChild(h('div', { class: 'row tie-scope' }, ui.seg([{ value: 'crypto', label: '只看 ' + cryptoNames() }, { value: 'all', label: '全部市场' }], tieScope(),
           function (value) { PB.setTieScope(value); close(); }, '平局提醒看哪些市场')));
       }
+      // 服务端 Telegram 机器人平局提醒(关闭网页后后台依然会推)
+      var tgBox = h('div', { class: 'tg-settings' });
+      function drawTg(tg) {
+        PB.clear(tgBox);
+        if (!tg || !tg.configured) {
+          tgBox.appendChild(h('p', { class: 'note tg-hint' }, 'Telegram 机器人推送未配置(设 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID 后启用, 关掉网页也会推送)。'));
+          return;
+        }
+        var tgToggle = h('input', { type: 'checkbox' });
+        tgToggle.checked = !!tg.enabled;
+        tgToggle.addEventListener('change', function () {
+          tgToggle.disabled = true;
+          PB.source.setTelegram({ enabled: tgToggle.checked }).then(function (next) {
+            PB.meta.telegram = next;
+            if (tgBox.isConnected) drawTg(next);
+            PB.toast(next.enabled ? '已开启 Telegram 平局提醒' : '已暂停 Telegram 平局提醒');
+          }, function (error) {
+            tgToggle.disabled = false;
+            tgToggle.checked = !tgToggle.checked;
+            PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
+          });
+        });
+        tgBox.appendChild(h('label', { title: '看板后台监控新结算平局并通过 Telegram 机器人推送(关闭网页照常生效)' }, tgToggle, '平局时发 Telegram 机器人消息'));
+        if (severalMarkets() && cryptoNames()) {
+          tgBox.appendChild(h('div', { class: 'row tie-scope' }, ui.seg([{ value: 'crypto', label: '只看 ' + cryptoNames() }, { value: 'all', label: '全部市场' }], tg.scope === 'all' ? 'all' : 'crypto',
+            function (value) {
+              PB.source.setTelegram({ scope: value }).then(function (next) {
+                PB.meta.telegram = next;
+                if (tgBox.isConnected) drawTg(next);
+                PB.toast('Telegram 平局提醒范围已改为' + (value === 'all' ? '全部市场' : cryptoNames() + ' 的市场'));
+              }, function (error) { PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad'); });
+            }, 'Telegram 平局提醒范围')));
+        }
+        var testBtn = h('button', { class: 'btn small', type: 'button', title: '立刻向已配置的 Telegram 会话发一条测试消息' }, '发测试消息');
+        testBtn.addEventListener('click', function () {
+          testBtn.disabled = true;
+          testBtn.textContent = '发送中…';
+          PB.source.testTelegram().then(function (reply) {
+            if (reply && reply.status) PB.meta.telegram = reply.status;
+            if (tgBox.isConnected) drawTg(PB.meta.telegram);
+            PB.toast(reply && reply.warning ? '部分会话发送成功(' + reply.delivered + '/' + reply.total + '): ' + reply.warning : 'Telegram 测试消息已发送');
+          }, function (error) {
+            if (tgBox.isConnected) { testBtn.disabled = false; testBtn.textContent = '发测试消息'; }
+            PB.toast((error && error.message) || '发送失败', 'bad', 8000);
+          });
+        });
+        var metaBits = [(tg.chats || 0) + ' 个会话', '已推 ' + fmt.int(tg.sent || 0) + ' 次'];
+        if (tg.lastSentAt) metaBits.push('最近 ' + fmt.dateTime(Math.round(tg.lastSentAt), PB.meta.utcOffset || 0));
+        tgBox.appendChild(h('div', { class: 'row tg-actions' }, testBtn, h('span', { class: 'note tg-meta' }, metaBits.join(' · '))));
+        if (tg.lastError) tgBox.appendChild(h('p', { class: 'note loss tg-meta' }, '最近失败: ' + tg.lastError));
+      }
+      drawTg(PB.meta.telegram);
+      PB.source.telegram().then(function (fresh) { PB.meta.telegram = fresh; if (tgBox.isConnected) drawTg(fresh); }, function () {});
+      left.appendChild(tgBox);
     }
     if (!PB.meta.snapshot) {
       if (!PB.meta.online) left.appendChild(h('h3', null, '平局'));
@@ -775,6 +842,13 @@
       Object.keys(reasons).map(function (reason) { return reasons[reason].join('、') + ' 读取失败(' + reason + ')'; }).join(' · ') +
       ' · 下面的合计、排名和导出的 CSV 只算读到的日子 ', retry);
   }
+  var barTimer = null;
+  function loadingBar(on) {
+    clearTimeout(barTimer);
+    if (!nodes.routeBar) return;
+    if (!on) { nodes.routeBar.classList.remove('on'); return; }
+    barTimer = setTimeout(function () { if (nodes.routeBar) nodes.routeBar.classList.add('on'); }, 120);
+  }
   function place(view, data, ctx) {
     var fresh = document.createDocumentFragment(), holder = h('div'), note = coverage(view, data);
     if (note) fresh.appendChild(note);
@@ -783,6 +857,7 @@
     PB.clear(nodes.view).appendChild(fresh);
     nodes.view.classList.remove('is-loading');
     nodes.view.inert = false;
+    loadingBar(false);
     PB.charts.flush();
   }
   function showError(error, token) {
@@ -792,6 +867,7 @@
     PB.clear(nodes.view).appendChild(h('div', { class: 'card' }, ui.empty('没能加载出来', error && error.message ? error.message : String(error), retry)));
     nodes.view.classList.remove('is-loading');
     nodes.view.inert = false;
+    loadingBar(false);
     if (window.console) console.error(error);
   }
   // 滚回记着的位置(后退、前进回到看过的记录)。有的块是紧跟着才画出来的(比如用现成数据的走势图), 那一下上面变高,
@@ -822,6 +898,7 @@
     drawRangebar();
     document.title = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';
     nodes.view.classList.add('is-loading');
+    loadingBar(true);
     // 新的一页还没到: 还显示着的旧页面点不到, 键盘也进不去(不然等着地址 B 的时候, 还能用 Tab 打开旧地址 A 的备注框)
     nodes.view.inert = true;
     pendingRefresh = false;
@@ -890,8 +967,9 @@
     PB.store.set('flag-guide-hint', Date.now());
     PB.toast('predict.fun 现在不让自动查"是不是 API 用户"。可以自己查了再导入: 右上角"设置" → "怎么查? 看引导"', '', 12000);
   });
-  // 观察列表变了: 等输入框的焦点落定再重画, 免得把正在填的输入框换掉
+  // 观察列表变了: 观察列表页整页更新; 地址页只局部重画页头(刚改的观察备注、星标立刻生效, 不冲掉下面正在拉的数据)
   PB.on('watch', function () {
+    if (route.view === 'address') { repaint(); return; }
     if (route.view !== 'watch') return;
     setTimeout(function () { if (route.view === 'watch') softRefresh(); }, 60);
   });
@@ -1097,6 +1175,13 @@
       if (severalMarkets() && cryptoNames()) {
         bar.appendChild(ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], tieScope(),
           function (value) { PB.setTieScope(value); load(); }, '看哪些市场'));
+      }
+      var tg = PB.meta.telegram;
+      if (tg && tg.configured) {
+        bar.appendChild(h('span', { class: 'spacer' }));
+        bar.appendChild(h('span', { class: 'chip ' + (tg.lastError ? 'bad' : tg.enabled ? 'ok' : ''),
+          title: tg.lastError ? '最近发送失败: ' + tg.lastError : '服务端 Telegram 平局提醒(可在右上角"设置"里管理或发测试消息)' },
+          h('span', { class: 'dot' }), tg.enabled ? 'TG 提醒已开启' : 'TG 提醒已暂停'));
       }
       body.appendChild(bar);
       var total = daysList.reduce(function (sum, day) { return sum + day.ties; }, 0);

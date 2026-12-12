@@ -867,9 +867,10 @@
     if (thinCover) item('覆盖', '这段时间应有 ' + fmt.int(info.expected) + ' 轮, 只拿到 ' + fmt.int(total) + ' 轮的结果(' + fmt.pct(total / info.expected, 0) + '), 下面的结论只代表这一部分' +
       (PB.meta.online && !PB.meta.snapshot ? '; 到排行榜补拉缺的天再来看更准' : '') + '。');
     var upRate = decided ? stats.up / decided : null;
-    // 涨跌各几成只说方向: 一半对一半不等于押一边一定不赚 —— 赚不赚还要看买的价格和手续费(见下面"常见打法")
+    // 涨跌各几成只说方向: 样本不足时直接说明样本太少, 不下"和一半差不多"的结论; 样本够且接近一半时说明还要看价格和手续费
     item('涨跌', 'Up 赢了 ' + fmt.pct(stats.up / total, 1) + '、Down 赢了 ' + fmt.pct(stats.down / total, 1) + (stats.ties ? '(平局 ' + stats.ties + ' 轮)' : '') + '。' +
-      (offHalf(upRate, decided) ? '偏 ' + (upRate > 0.5 ? 'Up' : 'Down') + ', 按这么多轮算不太像运气。'
+      (decided < ENOUGH ? '样本太少(仅 ' + fmt.int(decided) + ' 轮分出胜负, 不足 ' + ENOUGH + ' 轮), 看不出是否偏向哪一边。'
+        : offHalf(upRate, decided) ? '偏 ' + (upRate > 0.5 ? 'Up' : 'Down') + ', 按这么多轮算不太像运气。'
         : '和一半差不多: 单看结果哪边都不占便宜; 押一边赚不赚, 还要看买的价格和手续费(见下面的打法)。'));
     // 多早能看出结果: 只拿样本够(20 轮以上)的段; 每段写上准的比例、轮数和领先一边的均价。两段以上才说趋势, 按第一段和最后一段的实际数说
     var buckets = [0, 2, 6, 9, 10].filter(function (bucket) { return stats.lead[bucket] && stats.lead[bucket].n >= 20; });

@@ -9,18 +9,23 @@
 //! 查到的第一笔成交不会再变, 永久存在缓存里; 一笔成交都没有的过一天可以再查。离线时只读缓存。
 //! 以前的版本在最后一页装不下时就停了, 报的可能晚了不到一小时: 这样的旧结果联网时再核实一次(一般一个请求)。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use jiff::civil::Date;
 use serde_json::{json, Value};
 
 use crate::api::ApiError;
 use crate::cache::FirstTrade;
 use crate::client::{Api, Query};
+use crate::clock::{shift_date, Zone};
 use crate::rounds::event_seconds;
 
 use super::engine::Engine;
-use super::{locked, Out, SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY, ACCOUNT_STEPS, ACCOUNT_STEP_MS};
+use super::{
+    locked, Out, SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY, ACCOUNT_STEPS, ACCOUNT_STEP_MS,
+    ACCOUNT_TODAY_TTL,
+};
 
 /// 某个时刻以前(不含)这个地址最新的那几笔成交的时间(Unix 毫秒), 新的在前; `after` 给了的话只要它以后(不含)的。
 fn trade_times(api: &dyn Api, address: &str, after: Option<i64>, before: i64, count: usize) -> Result<Vec<i64>, ApiError> {
@@ -87,15 +92,147 @@ pub fn recheck_first_trade(api: &dyn Api, address: &str, rough: i64) -> Result<i
     first_between(api, address, rough.saturating_sub(ACCOUNT_STEP_MS).max(0), rough)
 }
 
-#[derive(Default)]
-struct State {
-    /// 正在查的地址(小写)
-    flying: HashSet<String>,
-    /// 没查成的地址 -> (什么时候可以再查, 原因)
-    failed: HashMap<String, (f64, String)>,
+/// 某一天零点在 `zone` 里对应的 Unix 毫秒。
+fn day_start_ms(zone: &Zone, day: Date) -> i64 {
+    zone.day_start_plus(day, 0).unwrap_or(0).div_euclid(1000)
 }
 
-/// 查各个地址的第一笔成交, 查到的存进缓存。
+/// `[from, to]`(含两端)之间的每一天, 按日期先后。
+fn date_span(from: Date, to: Date) -> Vec<Date> {
+    let mut out = Vec::new();
+    let mut day = from;
+    while day <= to {
+        out.push(day);
+        match shift_date(day, 1) {
+            Some(next) => day = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// 把排序好的缺口日期合并成连续区间 `[(起, 止), ...]`。
+fn contiguous_gaps(missing: &[Date]) -> Vec<(Date, Date)> {
+    let mut gaps: Vec<(Date, Date)> = Vec::new();
+    for &day in missing {
+        match gaps.last_mut() {
+            Some((_, end)) if shift_date(*end, 1) == Some(day) => *end = day,
+            _ => gaps.push((day, day)),
+        }
+    }
+    gaps
+}
+
+/// 查一个地址在 Predict 上 `[from, to]`(按 `zone` 算, 含两端)每一天有没有成交。
+///
+/// 成交接口按时间从新到旧给: 先一次要 `ACCOUNT_LAST_PAGE` 笔(成交少的地址一次就查完全部日子);
+/// 如果一页装不下且全在同一天(高频地址), 改成每天只要一笔, 看到某一天有成交就直接跳到这一天零点以前,
+/// 跳过当天剩余成交。`to` 是今天(或更晚)时上界取 `now_ms + 1`, 否则取 `to + 1` 的零点。
+/// 中途出错时把已经核实完的那些天随错误一起交回, 下次不用重复问。
+pub fn active_days_between(
+    api: &dyn Api,
+    address: &str,
+    zone: &Zone,
+    from: Date,
+    to: Date,
+    today: Date,
+    now_ms: i64,
+) -> Result<Vec<(Date, bool)>, (Vec<(Date, bool)>, ApiError)> {
+    if from > to {
+        return Ok(Vec::new());
+    }
+    let span = date_span(from, to);
+    let start_ms = day_start_ms(zone, from);
+    let end_ms = if to >= today {
+        now_ms.saturating_add(1)
+    } else {
+        shift_date(to, 1).map(|next| day_start_ms(zone, next)).unwrap_or(now_ms.saturating_add(1))
+    };
+    if end_ms <= start_ms {
+        return Ok(span.into_iter().map(|day| (day, false)).collect());
+    }
+    let mut done: BTreeMap<Date, bool> = BTreeMap::new();
+    let mut found: HashSet<Date> = HashSet::new();
+    let mut cursor = end_ms;
+    let mut upper = to;
+    let mut batch = if from == to { 1 } else { ACCOUNT_LAST_PAGE };
+    let max_steps = span.len().saturating_add(5);
+
+    let finish_span = |done: &mut BTreeMap<Date, bool>, lo: Date, hi: Date, found: &HashSet<Date>| {
+        for day in date_span(lo, hi) {
+            done.insert(day, found.contains(&day));
+        }
+    };
+
+    for _ in 0..max_steps {
+        let after = (start_ms > 0).then(|| start_ms - 1);
+        let times = match trade_times(api, address, after, cursor, batch) {
+            Ok(times) => times,
+            Err(err) => return Err((done.into_iter().collect(), err)),
+        };
+        let mut valid_min: Option<i64> = None;
+        let mut valid_max: Option<i64> = None;
+        let mut hit_before = false;
+        for &at in &times {
+            if at < start_ms {
+                hit_before = true;
+                continue;
+            }
+            if at >= cursor {
+                continue;
+            }
+            valid_min = Some(valid_min.map_or(at, |cur| cur.min(at)));
+            valid_max = Some(valid_max.map_or(at, |cur| cur.max(at)));
+            let day = zone.date_of(at.saturating_mul(1000));
+            if day >= from && day <= upper {
+                found.insert(day);
+            }
+        }
+        if times.len() < batch || hit_before {
+            finish_span(&mut done, from, upper, &found);
+            return Ok(done.into_iter().collect());
+        }
+        let (Some(oldest), Some(newest)) = (valid_min, valid_max) else {
+            // 整页都在 cursor 以后(接口排序/过滤异常): 不要把这段误记成没成交
+            return Err((done.into_iter().collect(), ApiError::network("接口返回的成交时间超出查询区间")));
+        };
+        let oldest_day = zone.date_of(oldest.saturating_mul(1000)).clamp(from, upper);
+        let newest_day = zone.date_of(newest.saturating_mul(1000)).clamp(from, upper);
+        if oldest_day == newest_day {
+            batch = 1;
+        }
+        // oldest_day 已经确认有成交, (oldest_day, upper] 之间的成交已经全拿完, 这一段彻底定准
+        finish_span(&mut done, oldest_day, upper, &found);
+        let next_cursor = day_start_ms(zone, oldest_day);
+        if oldest_day <= from || next_cursor <= start_ms {
+            finish_span(&mut done, from, oldest_day, &found);
+            return Ok(done.into_iter().collect());
+        }
+        if next_cursor >= cursor {
+            return Err((done.into_iter().collect(), ApiError::network("接口返回的成交时间没有往前推进")));
+        }
+        cursor = next_cursor;
+        upper = match shift_date(oldest_day, -1) {
+            Some(prev) if prev >= from => prev,
+            _ => break,
+        };
+    }
+    Ok(done.into_iter().collect())
+}
+
+#[derive(Default)]
+struct State {
+    /// 正在查第一笔成交的地址(小写)
+    flying: HashSet<String>,
+    /// 没查成第一笔成交的地址 -> (什么时候可以再查, 原因)
+    failed: HashMap<String, (f64, String)>,
+    /// 正在查全平台活跃天数的地址(小写)
+    activity_flying: HashSet<String>,
+    /// 没查成全平台活跃天数的地址 -> (什么时候可以再查, 原因)
+    activity_failed: HashMap<String, (f64, String)>,
+}
+
+/// 查各个地址的第一笔成交及近期全平台活跃天数, 查到的存进缓存。
 pub struct Accounts {
     engine: Arc<Engine>,
     /// `None`: 离线, 只读缓存
@@ -112,6 +249,17 @@ struct Flight<'a> {
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         locked(self.state).flying.remove(&self.key);
+    }
+}
+
+struct ActivityFlight<'a> {
+    state: &'a Mutex<State>,
+    key: String,
+}
+
+impl Drop for ActivityFlight<'_> {
+    fn drop(&mut self) {
+        locked(self.state).activity_flying.remove(&self.key);
     }
 }
 
@@ -185,6 +333,155 @@ impl Accounts {
                 let reason = format!("接口错误: {err}");
                 locked(&self.state).failed.insert(key.clone(), (self.engine.now() + ACCOUNT_RETRY, reason.clone()));
                 Ok(or_rough(json!({"address": key, "state": "failed", "error": reason, "retry": ACCOUNT_RETRY})))
+            }
+        }
+    }
+
+    /// 一个地址在 Predict 上(全部市场)最近 `days` 天里哪些天有成交。
+    ///
+    /// 过去的日子核对过一次就永久存进缓存; 今天有成交的当天也不再问, 今天没成交的过 [`ACCOUNT_TODAY_TTL`] 秒再问。
+    /// 已经知道准确第一笔成交日期的, 更早的日子不用问接口。
+    /// 返回 `{"state", "days", "since", "until", "covered", "dates", "checked", "firstDate", "error"?, "retry"?}`。
+    pub fn activity(&self, address: &str, days: usize) -> Out<Value> {
+        let days = days.max(1);
+        let key = address.to_lowercase();
+        let cache = &self.engine.cache;
+        let zone = &self.engine.zone;
+        let tz = zone.label.as_str();
+        let now = self.engine.now();
+        let today = self.engine.today();
+        let since = shift_date(today, -(days as i64 - 1)).unwrap_or(today);
+
+        // 已经查准了第一笔成交日期且落在窗口内时, 有效区间从首次成交那天起算(不把建号前算进分母或离线覆盖天数);
+        // 还没核实的旧结果(rough)可能晚了不到一小时(最多跨午夜), 留一天余量
+        let first_cached = cache.get_first_trade(&key)?;
+        let first_exact_day = first_cached
+            .as_ref()
+            .filter(|found| found.exact)
+            .and_then(|found| found.first)
+            .map(|ms| zone.date_of(ms.saturating_mul(1000)));
+        let all_time = first_exact_day.is_some_and(|first_day| first_day >= since && first_day <= today);
+        let effective_since = match first_exact_day {
+            Some(first_day) if first_day > since && first_day <= today => first_day,
+            _ => since,
+        };
+        let rough_floor = first_cached
+            .as_ref()
+            .filter(|found| !found.exact)
+            .and_then(|found| found.first)
+            .and_then(|ms| shift_date(zone.date_of(ms.saturating_mul(1000)), -1));
+
+        let cached = cache.get_account_activity(&key, tz, effective_since, today)?;
+        let mut known: BTreeMap<Date, (bool, i64)> = BTreeMap::new();
+        let mut missing: Vec<Date> = Vec::new();
+        for day in date_span(effective_since, today) {
+            if let Some(&(active, checked)) = cached.get(&day) {
+                let fresh = day < today || active || (now as i64).saturating_sub(checked) < ACCOUNT_TODAY_TTL;
+                if fresh {
+                    known.insert(day, (active, checked));
+                    continue;
+                }
+            }
+            if rough_floor.is_some_and(|floor| day < floor) {
+                continue;
+            }
+            missing.push(day);
+        }
+
+        let build = |state: &str, known: &BTreeMap<Date, (bool, i64)>, error: Option<String>, retry: Option<f64>| {
+            let mut merged = known.clone();
+            // 离线、失败、排队时, 今天过期的缓存也照样算进已有覆盖里(但 state 仍如实标明不是最新)
+            if state != "done" {
+                for (&day, &val) in &cached {
+                    merged.entry(day).or_insert(val);
+                }
+            } else if let Some(floor) = rough_floor {
+                let checked = first_cached.as_ref().map(|found| found.checked).unwrap_or(now as i64);
+                for day in date_span(effective_since, today) {
+                    if day < floor {
+                        merged.entry(day).or_insert((false, checked));
+                    }
+                }
+            }
+            let dates: Vec<String> = merged.iter().filter(|(_, (active, _))| *active).map(|(day, _)| day.to_string()).collect();
+            let checked = merged.values().map(|(_, at)| *at).max();
+            let mut out = json!({
+                "state": state,
+                "days": days,
+                "since": effective_since.to_string(),
+                "windowSince": since.to_string(),
+                "until": today.to_string(),
+                "allTime": all_time,
+                "covered": merged.len(),
+                "dates": dates,
+                "checked": checked,
+                "firstDate": first_exact_day.map(|day| day.to_string()),
+            });
+            if let Some(error) = error {
+                out["error"] = Value::String(error);
+            }
+            if let Some(retry) = retry {
+                out["retry"] = json!(retry);
+            }
+            out
+        };
+
+        if missing.is_empty() {
+            return Ok(build("done", &known, None, None));
+        }
+        let Some(api) = &self.api else {
+            return Ok(build("offline", &known, None, None));
+        };
+        let flight = {
+            let mut state = locked(&self.state);
+            if state.activity_flying.contains(&key) {
+                return Ok(build("pending", &known, None, None));
+            }
+            if let Some((retry_at, reason)) = state.activity_failed.get(&key).filter(|(retry_at, _)| *retry_at > now) {
+                return Ok(build("failed", &known, Some(reason.clone()), Some((retry_at - now).ceil())));
+            }
+            if state.activity_flying.len() >= ACCOUNT_LOOKUPS {
+                return Ok(build("busy", &known, None, None));
+            }
+            state.activity_flying.insert(key.clone());
+            ActivityFlight { state: &self.state, key: key.clone() }
+        };
+
+        let gaps = contiguous_gaps(&missing);
+        let mut trouble: Option<ApiError> = None;
+        for (gap_from, gap_to) in gaps.into_iter().rev() {
+            let now_now = self.engine.now();
+            match active_days_between(api.as_ref(), &key, zone, gap_from, gap_to, today, (now_now * 1000.0) as i64) {
+                Ok(entries) => {
+                    cache.save_account_activity(&key, tz, &entries, now_now)?;
+                    for (day, active) in entries {
+                        known.insert(day, (active, now_now as i64));
+                    }
+                }
+                Err((partial, err)) => {
+                    if !partial.is_empty() {
+                        let _ = cache.save_account_activity(&key, tz, &partial, now_now);
+                        for (day, active) in partial {
+                            known.insert(day, (active, now_now as i64));
+                        }
+                    }
+                    trouble = Some(err);
+                    break;
+                }
+            }
+        }
+        drop(flight);
+        match trouble {
+            None => {
+                locked(&self.state).activity_failed.remove(&key);
+                Ok(build("done", &known, None, None))
+            }
+            Some(err) => {
+                let reason = format!("接口错误: {err}");
+                locked(&self.state)
+                    .activity_failed
+                    .insert(key.clone(), (self.engine.now() + ACCOUNT_RETRY, reason.clone()));
+                Ok(build("failed", &known, Some(reason), Some(ACCOUNT_RETRY)))
             }
         }
     }

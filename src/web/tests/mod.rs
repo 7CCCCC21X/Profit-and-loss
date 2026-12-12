@@ -39,6 +39,7 @@ mod site;
 mod snapshot;
 mod support;
 mod sync;
+mod telegram;
 mod ties;
 mod totals;
 mod versus;

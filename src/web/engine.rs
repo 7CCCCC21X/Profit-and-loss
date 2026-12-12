@@ -1,8 +1,9 @@
 //! 数据: 按天汇总、地址明细、单轮明细。只读缓存, 不发网络请求; 多个线程可以同时用。
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use indexmap::IndexMap;
 use jiff::civil::Date;
@@ -18,8 +19,8 @@ use crate::rank::day_slots;
 use crate::rounds::{add_record, f, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
 use super::{
-    gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, PAIR_LOW, ROUND_FIELDS, SMART_COUNT,
-    STYLE_FIELDS, TAKER_SLACK,
+    gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, MAX_ADDRESS_DAYS, PAIR_LOW, ROUND_FIELDS,
+    SMART_COUNT, STYLE_FIELDS, TAKER_SLACK,
 };
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
@@ -868,6 +869,8 @@ pub struct Engine {
     rounds_cache: Mutex<HashMap<Date, DayRounds>>,
     /// 每天每个地址一行(汇总页用, 连同这一天的概况)
     people_cache: Mutex<HashMap<Date, DayPeople>>,
+    /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
+    active_cache: Mutex<HashMap<Date, (String, Arc<HashSet<String>>)>>,
 }
 
 impl Engine {
@@ -887,6 +890,7 @@ impl Engine {
             totals_cache: Mutex::default(),
             rounds_cache: Mutex::default(),
             people_cache: Mutex::default(),
+            active_cache: Mutex::default(),
         }
     }
 
@@ -1218,6 +1222,91 @@ impl Engine {
             }
         }
         (seen, failed, counted)
+    }
+
+    /// 某一天排行榜里出现过的全部地址(小写)。`may_compute` 为 false 时只读内存缓存, 没算过的返回 `None`。
+    fn day_active(&self, day: Date, info: &DayInfo, may_compute: bool) -> Out<Option<Arc<HashSet<String>>>> {
+        if let Some((sig, set)) = locked(&self.active_cache).get(&day) {
+            if *sig == info.signature {
+                return Ok(Some(set.clone()));
+            }
+        }
+        if let Some(known) = locked(&self.people_cache).get(&day).filter(|known| known.info.signature == info.signature) {
+            let set = Arc::new(known.rows.iter().map(|row| row.address.to_ascii_lowercase()).collect::<HashSet<_>>());
+            let mut cache = locked(&self.active_cache);
+            if cache.len() > 150 {
+                cache.clear();
+            }
+            cache.insert(day, (known.info.signature.clone(), set.clone()));
+            return Ok(Some(set));
+        }
+        if !may_compute {
+            return Ok(None);
+        }
+        let (signature, payload) = self.day_payload(day)?;
+        let raw = gunzip(&payload).map_err(Fail::internal)?;
+        let slim: SlimDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
+        let set = Arc::new(slim.rows.into_iter().filter_map(|row| row.address.map(|addr| addr.to_ascii_lowercase())).collect::<HashSet<_>>());
+        let mut cache = locked(&self.active_cache);
+        if cache.len() > 150 {
+            cache.clear();
+        }
+        cache.insert(day, (signature, set.clone()));
+        Ok(Some(set))
+    }
+
+    /// 一个地址在这个市场全部本地已缓存日子(最多 `MAX_ADDRESS_DAYS` 天)里的活跃情况。
+    /// 不受页面顶部选了几天(比如只看今天)的限制; 还没算过按天汇总的日子最多现算 `wait` 秒, 剩下的记在 `pending` 里。
+    pub fn address_history(&self, address: &str, wait: f64) -> Out<Value> {
+        let key = address.to_ascii_lowercase();
+        let began = Instant::now();
+        let mut computed = false;
+        let days = self.available_days(MAX_ADDRESS_DAYS as i64)?;
+        let (mut covered, mut pending, mut failed) = (0usize, 0usize, 0usize);
+        let (mut from, mut to): (Option<Date>, Option<Date>) = (None, None);
+        let mut dates: Vec<Date> = Vec::new();
+        // 从最近往早算: 未汇总的日子多时先把近几天的算出来
+        for &day in days.iter().rev() {
+            let info = match self.day_info(day) {
+                Ok(info) if info.settled == 0 => continue,
+                Ok(info) => info,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            let mut attempt = || -> Out<Option<Arc<HashSet<String>>>> {
+                let found = self.day_active(day, &info, false)?;
+                if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
+                    return Ok(found);
+                }
+                computed = true;
+                self.day_active(day, &info, true)
+            };
+            match attempt() {
+                Ok(Some(set)) => {
+                    covered += 1;
+                    from = Some(from.map_or(day, |first| first.min(day)));
+                    to = Some(to.map_or(day, |last| last.max(day)));
+                    if set.contains(&key) {
+                        dates.push(day);
+                    }
+                }
+                Ok(None) => pending += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        dates.sort_unstable();
+        Ok(json!({
+            "series": self.series,
+            "covered": covered,
+            "total": covered + pending,
+            "pending": pending,
+            "failed": failed,
+            "from": from.map(|day| day.to_string()),
+            "to": to.map(|day| day.to_string()),
+            "dates": dates.into_iter().map(|day| day.to_string()).collect::<Vec<_>>(),
+        }))
     }
 
     // -- 地址明细 ----------------------------------------------------------- //

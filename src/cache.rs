@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use indexmap::IndexMap;
+use jiff::civil::Date;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{Map, Value};
 
@@ -122,6 +123,16 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS first_trade_exact (
         address TEXT PRIMARY KEY,
         first_trade INTEGER NOT NULL
+    );
+    -- 一个地址在 Predict 上某一天(按看板时区)有没有成交: 已过去的日子存一次就不再问接口;
+    -- 今天有成交的当天也不再问, 今天没成交的过一会儿再问。单独一张表, 旧版本不受影响
+    CREATE TABLE IF NOT EXISTS account_activity (
+        address TEXT NOT NULL,
+        tz TEXT NOT NULL,
+        day TEXT NOT NULL,
+        active INTEGER NOT NULL,
+        checked_at INTEGER NOT NULL,
+        PRIMARY KEY (address, tz, day)
     );
 ";
 
@@ -998,6 +1009,46 @@ impl Cache {
         let db = self.db();
         db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).unwrap();
         db.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]).unwrap();
+    }
+
+    /// 某个地址在 Predict 上 `[since, until]` 之间(按看板时区 `tz`)已经核对过的日子: 日期 -> (有没有成交, 核对时间)。
+    pub fn get_account_activity(&self, address: &str, tz: &str, since: Date, until: Date) -> Res<HashMap<Date, (bool, i64)>> {
+        let db = self.db();
+        let mut query = db
+            .prepare_cached("SELECT day, active, checked_at FROM account_activity WHERE address = ? AND tz = ? AND day BETWEEN ? AND ?")
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![address.to_lowercase(), tz, since.to_string(), until.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            })
+            .map_err(db_error)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (day_text, active, checked) = row.map_err(db_error)?;
+            if let Ok(day) = day_text.parse::<Date>() {
+                out.insert(day, (active != 0, checked));
+            }
+        }
+        Ok(out)
+    }
+
+    /// 记下某个地址在 Predict 上若干天(按看板时区 `tz`)有没有成交, 地址存成小写。
+    pub fn save_account_activity(&self, address: &str, tz: &str, entries: &[(Date, bool)], now: f64) -> Res<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let key = address.to_lowercase();
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        {
+            let mut insert = batch.prepare("INSERT OR REPLACE INTO account_activity VALUES (?, ?, ?, ?, ?)").map_err(db_error)?;
+            for (day, active) in entries {
+                insert
+                    .execute(params![key, tz, day.to_string(), i64::from(*active), now as i64])
+                    .map_err(db_error)?;
+            }
+        }
+        batch.commit().map_err(db_error)
     }
 
     // -- 退出登录时作废的登录凭证(网页看板用) --------------------------------- //

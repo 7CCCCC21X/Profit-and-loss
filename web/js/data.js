@@ -79,6 +79,10 @@
       live: function () { return request('/api/live'); },
       // 平局提醒: 看板管的各个市场到今天为止 days 天判了平局的轮次, 每天结算了几轮、平了几轮(和看的是哪个市场无关)
       ties: function (days) { return request('/api/ties?days=' + days); },
+      // Telegram 平局提醒: 查状态、切换开关/范围、发测试消息(凭据只留在看板服务端)
+      telegram: function () { return request('/api/telegram'); },
+      setTelegram: function (patch) { return post('/api/telegram', patch); },
+      testTelegram: function () { return post('/api/telegram', { action: 'test' }); },
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -94,6 +98,8 @@
       flags: function () { return request('/api/flags'); },
       // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似); 看板服务没查过的当场去查, 要几秒
       account: function (address) { return request('/api/account?address=' + address); },
+      // 一个地址的真实活跃天数(Predict 全平台近 days 天 + 当前市场本地已缓存全部天数), 不受顶部所选日期限制
+      activity: function (address, days) { return request('/api/activity?address=' + address + '&days=' + (days || 30)); },
       // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
       lab: function (name, params) {
         var query = Object.keys(params || {}).filter(function (key) { return params[key] != null && params[key] !== ''; })
@@ -201,6 +207,9 @@
       },
       // 快照里没带平局记录(设置里也不给打开)
       ties: function () { return Promise.reject(new Error('离线快照里没有平局记录, 运行 predict web 可以看')); },
+      telegram: function () { return ok({ configured: false, enabled: false, scope: 'crypto', chats: 0, sent: 0, lastSentAt: null, lastError: null }); },
+      setTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能修改 Telegram 提醒')); },
+      testTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能发送 Telegram 测试消息')); },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },
@@ -223,6 +232,22 @@
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },
+      activity: function (address, days) {
+        var key = address.toLowerCase(), covered = 0, dates = [], from = null, to = null;
+        Object.keys(blob.days || {}).sort().forEach(function (date) {
+          var raw = blob.days[date];
+          if (!raw || !raw.rounds || !raw.rounds.length) return;
+          covered++;
+          if (!from) from = date;
+          to = date;
+          if ((raw.rows || []).some(function (row) { return row[0] && row[0].toLowerCase() === key; })) dates.push(date);
+        });
+        return ok({
+          address: key, tz: blob.meta.timezone, today: blob.status.today, days: days || 30,
+          platform: { state: 'snapshot', days: days || 30, covered: 0, dates: [] },
+          local: { series: blob.meta.series, covered: covered, total: covered, pending: 0, failed: 0, from: from, to: to, dates: dates }
+        });
+      },
       lookupFlags: function () { return ok({ flags: {}, pending: 0, state: 'off', reason: '' }); },
       saveFlags: function () { return Promise.reject(new Error('快照是离线文件, 不能保存')); },
       checkScript: function () { return Promise.reject(new Error('快照是离线文件, 里面没有带查询代码。请运行 predict web。')); }
@@ -727,6 +752,27 @@
     });
   };
 
+  // 一个地址的真实活跃天数(Predict 全平台近 days 天 + 当前市场本地已缓存全部天数);
+  // 已完成且本地没有 pending 的缓存一分钟, 切换地址/重画页时直接用
+  var activityKnown = new Map();
+  var ACTIVITY_CACHE_MS = 60 * 1000;
+  data.activity = function (address, days, force) {
+    var span = days || 30, addr = address.toLowerCase();
+    var series = (PB.meta && PB.meta.series) || '', today = PB.today ? PB.today() : '';
+    var key = addr + '|' + span + '|' + today + '|' + series;
+    var cached = !force && activityKnown.get(key);
+    if (cached && Date.now() - cached.at < ACTIVITY_CACHE_MS) return Promise.resolve(cached.answer);
+    return PB.source.activity(addr, span).then(function (answer) {
+      var ready = answer && answer.platform && (answer.platform.state === 'done' || answer.platform.state === 'snapshot') &&
+        !(answer.local && answer.local.pending > 0);
+      if (ready) {
+        if (activityKnown.size > 200) activityKnown.clear();
+        activityKnown.set(key, { at: Date.now(), answer: answer });
+      }
+      return answer;
+    });
+  };
+
   // ---------- 是不是 API 用户 ----------
   // PB.flags: 小写地址 -> 1 是 API 用户 / 0 不是 / 2 平台上查不到这个账户; 没查过的地址不在里面。
   // 标记来自 predict.fun 网站自己的接口: 先由看板服务慢慢查; 它被网站拒绝时, 改由这个页面自己去问;
@@ -772,10 +818,19 @@
     PB.flagInfo.known = summary.known || 0;
     // 用户导入的结果: { at: 最近一次导入的时间(秒), count: 现在有几个地址的标记是导入来的 }; 没导入过(或旧版看板)是 null
     PB.flagInfo.imported = summary.imported || null;
-    (summary.api || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 1); });
+    var fresh = false;
+    function put(address, value) {
+      var lower = address.toLowerCase();
+      if (PB.flags.get(lower) !== value) fresh = true;
+      PB.flags.set(lower, value);
+      flagWaiting.delete(lower);
+      flagNone.delete(lower);
+    }
+    (summary.api || []).forEach(function (address) { put(address, 1); });
     // 看板查明不是 API 用户的(旧版看板不给这一项): 排行榜"只看非 API"刷新以后也筛得出来
-    (summary.human || []).forEach(function (address) { PB.flags.set(address.toLowerCase(), 0); });
-    Object.keys(summary.all || {}).forEach(function (key) { PB.flags.set(key.toLowerCase(), summary.all[key]); });
+    (summary.human || []).forEach(function (address) { put(address, 0); });
+    Object.keys(summary.all || {}).forEach(function (key) { put(key, summary.all[key]); });
+    if (fresh) PB.emit('flags');
   };
   // 页面上出现过、但还不知道是不是 API 用户的地址, 最近出现的在前(给"复制待查地址"用)
   data.unknownFlags = function () {
@@ -1885,6 +1940,68 @@
     return out;
   };
 
+  // 一组排序(或未排序)的 ISO 日期里, 最长连续自然日天数
+  calc.dateStreak = function (dates) {
+    if (!dates || !dates.length) return 0;
+    var sorted = Array.from(new Set(dates)).sort(), best = 0, run = 0, prev = null;
+    sorted.forEach(function (day) {
+      run = prev && PB.dates.add(prev, 1) === day ? run + 1 : 1;
+      if (run > best) best = run;
+      prev = day;
+    });
+    return best;
+  };
+
+  // Predict 全平台活跃天数摘要: 结合 /api/activity 的 platform 与已确认的首次交易日期 firstDate(rough 时不传)。
+  // 若首次交易日期落在窗口内, 自动按"自首次交易起"计算分母(allTime = true), 避免把建号前的空日子算进去
+  calc.platformActivity = function (platform, firstDate, today) {
+    var state = (platform && platform.state) || 'failed';
+    var days = (platform && platform.days) || 30;
+    var until = (platform && platform.until) || today || '';
+    var windowSince = (platform && platform.windowSince) || (platform && platform.since) || (until ? PB.dates.add(until, -(days - 1)) : '');
+    var rawDates = Array.from(new Set((platform && platform.dates) || [])).sort();
+    var knownFirst = firstDate || (platform && platform.firstDate) || null;
+    var allTime = !!(platform && platform.allTime) ||
+      !!(knownFirst && windowSince && until && knownFirst >= windowSince && knownFirst <= until && (!rawDates.length || knownFirst <= rawDates[0]));
+    var since = allTime && knownFirst && knownFirst > windowSince ? knownFirst : ((platform && platform.since) || windowSince);
+    var dates = rawDates.filter(function (day) { return (!since || day >= since) && (!until || day <= until); });
+    var span = since && until ? Math.max(1, calc.daysBetween(since, until) + 1) : days;
+    var covered = state === 'done' ? span : Math.min(span, (platform && platform.covered) || 0);
+    var active = dates.length;
+    var cut7 = until ? PB.dates.add(until, -6) : '';
+    var cut30 = until ? PB.dates.add(until, -29) : '';
+    var recent7 = cut7 ? dates.filter(function (day) { return day >= cut7; }).length : 0;
+    var recent30 = cut30 ? dates.filter(function (day) { return day >= cut30; }).length : 0;
+    return {
+      state: state, days: days, since: since, until: until, allTime: allTime,
+      active: active, covered: covered, total: span,
+      rate: covered > 0 ? active / covered : null,
+      streak: calc.dateStreak(dates),
+      recent7: recent7, recent7Base: Math.min(7, span),
+      recent30: recent30,
+      first: dates.length ? dates[0] : null,
+      last: dates.length ? dates[dates.length - 1] : null,
+      canExpand: !allTime && days < 90,
+      checked: platform && platform.checked != null ? platform.checked : null,
+      error: platform && platform.error, retry: platform && platform.retry
+    };
+  };
+
+  // 当前市场本地缓存全部天数的活跃摘要(/api/activity 的 local)
+  calc.localActivity = function (local) {
+    if (!local) return null;
+    var dates = Array.from(new Set(local.dates || [])).sort();
+    var covered = local.covered || 0, active = dates.length;
+    return {
+      series: local.series || '', covered: covered, total: local.total != null ? local.total : covered,
+      pending: local.pending || 0, failed: local.failed || 0,
+      active: active, rate: covered > 0 ? active / covered : null,
+      streak: calc.dateStreak(dates),
+      from: local.from || null, to: local.to || null,
+      first: dates.length ? dates[0] : null, last: dates.length ? dates[dates.length - 1] : null
+    };
+  };
+
   // 一天里的"连续": 时间上紧挨着、结果相同(都是 Up 赢或都是 Down 赢)的轮次连成一段, 按时间排。
   // 平局、没开出来的、还没结算或没拉到的轮次把它断开: 中间缺了一轮就不知道到底连没连上, 不往一起算。
   // 返回 { list: [{ win, from, to, length }], longest: { up, down }(最长连涨、连跌几轮), of: Map(开始时间 -> 所在的那一段) }
@@ -2720,7 +2837,8 @@
     fresh.forEach(function (tie) { ends.set(tie.end, (ends.get(tie.end) || 0) + 1); });
     var together = [];
     ends.forEach(function (count) { if (count > 1) together.push(count); });
-    var bad = together.length > 0 || groups.some(function (group) { return group.market.streak >= 2 || group.market.run >= 2; });
+    var withEarlier = ((view && view.together) || []).some(function (group) { return ends.has(group.end); });
+    var bad = together.length > 0 || withEarlier || groups.some(function (group) { return group.market.streak >= 2 || group.market.run >= 2; });
     var parts = groups.map(function (group) {
       var market = group.market, ties = group.ties, last = ties[ties.length - 1];
       if (market.streak >= 2) return market.label + '连着 ' + market.streak + ' 轮平局(最近一轮 ' + calc.tieSpan(last) + ')';

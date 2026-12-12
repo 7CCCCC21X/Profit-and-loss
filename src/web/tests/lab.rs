@@ -54,6 +54,8 @@ fn site(bench: &Bench, lab: Arc<Lab>) -> Site {
         poster: None,
         lab,
         more: Vec::new(),
+        telegram: None,
+        tg_poster: None,
     });
     Site::new(Arc::new(app), Gate::open(), false)
 }

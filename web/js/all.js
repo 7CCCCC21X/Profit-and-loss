@@ -110,7 +110,12 @@
         if (!holder.isConnected) return;
         paint(calc.overallDaily(one), one);
         if (one.pending && tries++ < POLL_TRIES) setTimeout(function () { if (holder.isConnected) ask(); }, POLL_MS);
-      }, function (error) { if (holder.isConnected) PB.clear(holder).appendChild(h('p', { class: 'note loss' }, '没读出来: ' + error.message)); });
+      }, function (error) {
+        if (!holder.isConnected) return;
+        var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+        retry.addEventListener('click', function () { tries = 0; PB.clear(holder).appendChild(h('p', { class: 'note', role: 'status' }, '正在读它每一天的…')); ask(); });
+        PB.clear(holder).appendChild(h('p', { class: 'note loss', role: 'status' }, '没读出来: ' + ((error && error.message) || '请求失败') + ' ', retry));
+      });
     }
     function paint(days, one) {
       PB.clear(holder);
@@ -174,12 +179,14 @@
   // ---------- 各个市场的概况 ----------
   // 一个市场的成交额: 市场成交额(每笔成交只算吃单一侧, 和排行榜的"市场成交额"一样); 看板没给(旧版)时退回各地址的成交额加起来
   function marketVolume(item) { return item.market != null ? item.market : item.volume; }
+  // 平台净收手续费: 所有地址的净盈亏加起来取负(和排行榜的"平台净收手续费"同口径, 按结算价值计); 旧版没给 pnl 时退回手续费 − 返佣
+  function marketNet(item) { return item.pnl != null ? 0 - item.pnl : item.fees - item.rebates; }
   // 其中开盘前成交的占多少(只算有分段成交额的轮次); 看板没给的是 null
   function preShare(item) { return item.pre != null && item.preBase > 0 ? item.pre / item.preBase : null; }
   // 各个市场的排法: 成交额、盘前成交额、地址数、平台净收; 一样的按成交额、再按看板里的先后
   var MARKET_SORTERS = {
     volume: marketVolume, pre: function (item) { return item.pre || 0; },
-    addresses: function (item) { return item.addresses; }, net: function (item) { return item.fees - item.rebates; }
+    addresses: function (item) { return item.addresses; }, net: marketNet
   };
   function marketsCard(reply, ctx) {
     var markets = (reply.markets || []).map(function (item, index) { return Object.assign({ index: index }, item); });
@@ -220,10 +227,11 @@
             cell: function (item) { return preCell(item, compact); } } : null,
           compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText },
           narrow ? null : { key: 'addresses', title: '地址', sort: true, tip: '有成交的地址', cell: function (item) { return fmt.int(item.addresses); } },
-          narrow ? null : { key: 'net', title: '平台净收', sort: true, tip: '手续费 − 挂单返佣', cell: function (item) { return fmt.usd(item.fees - item.rebates); } },
-          narrow ? null : { key: 'rounds', title: '已结算 / 已收盘', tip: '已经结算(拉下来)的轮次 / 到现在已经收盘的轮次', cell: function (item) {
-            var behind = item.ended - item.settled - item.missing;
-            return h('span', { class: behind > 0 ? 'muted' : '' }, fmt.int(item.settled) + ' / ' + fmt.int(item.ended));
+          narrow ? null : { key: 'net', title: '平台净收', sort: true, tip: '全体地址净盈亏取负(按结算价值计, 已扣返佣, 与排行榜同口径)', cell: function (item) { return fmt.usd(marketNet(item)); } },
+          narrow ? null : { key: 'rounds', title: '已结算 / 已收盘', tip: '已经结算(拉下来)的轮次 / 实际开盘并已收盘的轮次(不含休市未开盘的)', cell: function (item) {
+            var expected = Math.max(item.settled, item.ended - (item.missing || 0));
+            var behind = expected - item.settled;
+            return h('span', { class: behind > 0 ? 'muted' : '' }, fmt.int(item.settled) + ' / ' + fmt.int(expected));
           } },
           narrow ? null : { key: 'state', title: '', align: 'left', cls: 'left', cell: function (item) {
             if (item.pending) return h('span', { class: 'chip busy' }, '正在整理…');
@@ -274,12 +282,14 @@
   function boardCard(rows, reply, ctx) {
     var markets = reply.markets || [];
     var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、备注名、昵称', value: state.query, 'aria-label': '在榜单里搜地址、备注名、昵称' });
-    var scope = ui.seg([{ value: 'all', label: '全部地址' }, { value: 'multi', label: '玩了 2 个市场以上' }], state.scope, function (value) {
+    var scope = ui.seg([{ value: 'all', label: '全部地址' }, { value: 'multi', label: '玩了 2 个市场以上' }, { value: 'watch', label: '观察列表' }], state.scope, function (value) {
       state.scope = value; state.pager.page = 1; paint();
-    }, '只看玩了几个市场以上的');
+    }, '只看哪一类地址');
     var options = [{ value: '', label: '所有市场' }].concat(markets.map(function (item, index) {
       return { value: String(index), label: item.label + (item.addresses ? '(' + item.addresses + ')' : '') };
     }).filter(function (option, index) { return markets[index].addresses > 0; }));
+    // 换日期后原来选的市场如果当天没有成交, 自动切回"所有市场", 避免看起来选着所有市场却锁死空表
+    if (state.market !== '' && !options.some(function (option) { return option.value === state.market; })) state.market = '';
     var only = ui.select(options, state.market, function (value) { state.market = value; state.pager.page = 1; paint(); }, '只看玩过某个市场的地址');
     // 一下换成按成交额、按 ROI 排(点表头也行; 再点一次倒过来)
     var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },
@@ -307,10 +317,12 @@
       var text = state.query.toLowerCase(), market = state.market === '' ? null : +state.market;
       return rows.filter(function (row) {
         if (state.scope === 'multi' && row.markets.length < 2) return false;
+        if (state.scope === 'watch' && !PB.watch.has(row.address)) return false;
         if (market != null && !row.markets.some(function (item) { return item.index === market; })) return false;
         if (!text) return true;
-        var name = PB.nameOf(row.address) || '';
-        return row.address.toLowerCase().indexOf(text) >= 0 || name.toLowerCase().indexOf(text) >= 0;
+        // 备注名和平台昵称都参与搜索, 不因起了备注名就搜不到原昵称
+        var names = PB.nameText ? PB.nameText(row.address) : (PB.nameOf(row.address) || '');
+        return row.address.toLowerCase().indexOf(text) >= 0 || names.toLowerCase().indexOf(text) >= 0;
       });
     }
     function paint() {
@@ -323,6 +335,8 @@
         button.setAttribute('aria-pressed', button.getAttribute('data-value') === state.sort.key ? 'true' : 'false');
       });
       if (card) card.querySelector('.card-head h2').textContent = boardTitle();
+      var pages = Math.max(1, Math.ceil(list.length / state.pager.size));
+      if (state.pager.page > pages) state.pager.page = pages;
       var page = list.slice((state.pager.page - 1) * state.pager.size, state.pager.page * state.pager.size);
       PB.data.wantNames(page.map(function (row) { return row.address; }));
       PB.clear(box);
@@ -383,7 +397,7 @@
   function summary(rows, reply) {
     var won = rows.filter(function (row) { return row.pnl > 0; }).length, lost = rows.filter(function (row) { return row.pnl < 0; }).length;
     var markets = reply.markets || [];
-    var volume = PB.sum(markets, marketVolume), net = PB.sum(markets, function (item) { return item.fees - item.rebates; });
+    var volume = PB.sum(markets, marketVolume), net = PB.sum(markets, marketNet);
     var active = markets.filter(function (item) { return item.addresses > 0; }).length;
     // 其中开盘前成交的(看板给了才有): 占多少只算有分段成交额的轮次
     var withPre = markets.filter(function (item) { return item.pre != null; });
@@ -396,7 +410,9 @@
         title: '所有市场的市场成交额加起来: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样; ' + busy +
           (withPre.length ? '。其中开盘前成交的 ' + fmt.usd(pre) + ' USDT, 占 ' + fmt.pct(preShareAll, 1) + ': 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了' : '')
       }),
-      ui.kpi('平台净收(USDT)', fmt.usd(net), '手续费 − 挂单返佣, 所有市场合计'),
+      ui.kpi('平台净收(USDT)', fmt.usd(net), volume > 0 ? '约占总成交额 ' + fmt.pct(net / volume, 2) + ' · 所有市场合计' : '全体净盈亏取负, 所有市场合计', {
+        title: '所有市场全体地址净盈亏加起来再取负(按结算价值计, 已扣返佣), 与排行榜的"平台净收手续费"同口径'
+      }),
       ui.kpi('玩了不止一个市场', fmt.int(rows.filter(function (row) { return row.markets.length > 1; }).length) + ' 个地址', '在下面的榜单里可以只看它们'));
   }
 

@@ -125,7 +125,12 @@
       var named = PB.data.tidyName(name.value), text = note.value.trim();
       ui.closeModal();
       if (named !== current) PB.rename(address, name.value).then(function (saved) { if (saved) PB.toast(named ? '备注名已保存' : '备注名已清除'); });
-      if (watched) { if (text !== (item.note || '')) PB.watch.update(address, { note: text }); }
+      if (watched) {
+        if (text !== (item.note || '')) {
+          PB.watch.update(address, { note: text });
+          if (named === current) PB.toast(text ? '观察备注已保存' : '观察备注已清除');
+        }
+      }
       else if (join.checked) PB.watch.add(address, '', text);
     }
     save.addEventListener('click', finish);
@@ -806,13 +811,14 @@
         });
       }));
     }
-    function pull() {
-      if (!card.isConnected) return;
+    function pull(resume) {
+      if (!card.isConnected || (!resume && pulling)) return;
       pulling = true;
+      paint();
       ask(false).then(function () {
         if (!card.isConnected) return;
         var waiting = range.dates.some(function (date) { return replies[date] && replies[date].pending > 0; });
-        if (waiting && tries++ < LEVEL_TRIES) { paint(); setTimeout(pull, 500); return; }
+        if (waiting && tries++ < LEVEL_TRIES) { paint(); setTimeout(function () { pull(true); }, 500); return; }
         pulling = false;
         paint();
       });
@@ -955,8 +961,8 @@
   };
   // 手机上没有鼠标停留的提示: 这句直接写在格子里
   var ACCOUNT_BASIS = '按第一笔成交算, 不是注册日期';
-  function accountTile(address) {
-    var value = h('div', { class: 'value' }, '…'), note = h('div', { class: 'note' }, '正在查它在 Predict 上的第一笔成交…');
+  function accountTile(address, onAccount) {
+    var value = h('div', { class: 'value num' }, '…'), note = h('div', { class: 'note' }, '正在查它在 Predict 上的第一笔成交…');
     var tile = h('div', { class: 'kpi account-tile', title: 'Predict 的接口不给注册日期, 这里是它在 Predict 上(所有市场)的第一笔成交' },
       h('div', { class: 'label' }, '首次交易'), value, note);
     var tries = 0, ticking = null;
@@ -989,6 +995,7 @@
           ' · ' + ACCOUNT_BASIS + (answer.rough ? ' · 以前查的, 可能晚了不到 1 小时, 下次打开会核实' : '')));
         tile.title = '它在 Predict 上(所有市场)的第一笔成交: ' + date + ' ' + fmt.clock(answer.firstTrade, PB.meta.utcOffset) + '(' + PB.meta.timezone +
           ')。Predict 的接口不给注册日期, 拿第一笔成交当"注册了多久"的近似';
+        if (onAccount) onAccount({ state: 'done', firstDate: answer.rough ? null : date, rough: !!answer.rough });
       } else if (kind === 'slow') {
         value.appendChild(document.createTextNode('没查完'));
         note.appendChild(againButton(0));
@@ -999,6 +1006,7 @@
       } else if (ACCOUNT_NOTES[kind]) {
         value.appendChild(document.createTextNode('–'));
         note.appendChild(document.createTextNode(ACCOUNT_NOTES[kind] + (kind === 'none' ? '(一天以后会再查)' : '')));
+        if (onAccount) onAccount({ state: kind, firstDate: null, rough: false });
       } else {
         var reason = (answer && answer.error) || '查询失败';
         value.appendChild(document.createTextNode('没查到'));
@@ -1023,22 +1031,196 @@
   }
   // 连着几个钟点: 21:00–24:00、23:00–02:00
   function windowSpan(slot) { return PB.pad(slot.from) + ':00–' + (slot.to === 0 ? '24' : PB.pad(slot.to)) + ':00'; }
-  function activityTiles(view, span, rounds) {
+
+  // 真实活跃天数(两个格子, 都不受顶部日期筛选"今天/近几天"的限制):
+  // 1) Predict 全平台活跃天数(近 30 天 / 自首次交易起 / 可展开查近 90 天)
+  // 2) 当前市场本地已缓存的全部天数里它有成交的天数
+  var ACTIVITY_DEFAULT_DAYS = 30;
+  var ACTIVITY_EXPAND_DAYS = 90;
+  function activityHistoryTiles(address, view, span) {
+    var platLabel = h('div', { class: 'label' }, '近 ' + ACTIVITY_DEFAULT_DAYS + ' 天活跃');
+    var platValue = h('div', { class: 'value num' }, '…');
+    var platNote = h('div', { class: 'note' }, '正在查 Predict 全平台活跃天数…');
+    var platTile = h('div', { class: 'kpi account-tile', title: '它在 Predict 全平台(所有市场)最近一段时间的真实活跃天数, 不受顶部日期范围限制' },
+      platLabel, platValue, platNote);
+
+    var mktLabel = h('div', { class: 'label' }, PB.marketLabel() + ' 活跃');
+    var mktValue = h('div', { class: 'value num' }, '…');
+    var mktNote = h('div', { class: 'note' }, '正在统计本地已缓存的全部天数…');
+    var mktTile = h('div', { class: 'kpi account-tile', title: '当前市场(' + PB.marketLabel() + ')本地已缓存的全部天数里, 它有成交的天数(不受顶部日期范围限制)' },
+      mktLabel, mktValue, mktNote);
+
+    var days = ACTIVITY_DEFAULT_DAYS, seq = 0, tries = 0, ticking = null, poll = null;
+    var latest = null, firstDate = null, accountState = null;
+
+    function stopTimers() {
+      if (ticking) { window.clearInterval(ticking); ticking = null; }
+      if (poll) { window.clearTimeout(poll); poll = null; }
+    }
+    function retryButton(wait) {
+      var btn = h('button', { type: 'button', class: 'link account-again' }, '再查一次');
+      btn.addEventListener('click', function () { load(days, true); });
+      var left = Math.ceil(+wait || 0);
+      function tick() {
+        if (!btn.isConnected && ticking) { window.clearInterval(ticking); ticking = null; return; }
+        btn.disabled = left > 0;
+        btn.textContent = left > 0 ? left + ' 秒后可以再查' : '再查一次';
+        if (left <= 0 && ticking) { window.clearInterval(ticking); ticking = null; }
+        left--;
+      }
+      if (left > 0) { tick(); ticking = window.setInterval(tick, 1000); }
+      return btn;
+    }
+    function spanButton(target, text) {
+      var btn = h('button', { type: 'button', class: 'link account-again' }, text);
+      btn.addEventListener('click', function () { load(target, false); });
+      return btn;
+    }
+
+    function paintPlatform(answer) {
+      if (ticking) { window.clearInterval(ticking); ticking = null; }
+      PB.clear(platValue);
+      PB.clear(platNote);
+      platNote.removeAttribute('title');
+      var platform = answer && answer.platform;
+      var info = calc.platformActivity(platform, firstDate, (answer && answer.today) || PB.today());
+      var kind = info.state;
+      platLabel.textContent = kind === 'done' && info.allTime ? '累计活跃天数' : '近 ' + info.days + ' 天活跃';
+      if (kind === 'done') {
+        platValue.appendChild(document.createTextNode(fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天'));
+        var parts = [info.allTime ? 'Predict 全平台(自 ' + PB.dates.short(info.since) + ' 首笔起)' : 'Predict 全平台'];
+        if (!info.active) parts.push('这 ' + info.covered + ' 天没有成交');
+        else {
+          parts.push('活跃率 ' + fmt.pct(info.rate, 0));
+          if (!info.allTime && info.days >= 30 && info.days < 90) parts.push('近 7 天 ' + info.recent7 + '/' + info.recent7Base + ' 天');
+          else if (!info.allTime && info.days >= 90) parts.push('近 30 天 ' + info.recent30 + '/30 天');
+          if (info.streak > 1) parts.push('最长连着 ' + info.streak + ' 天');
+        }
+        platNote.appendChild(document.createTextNode(parts.join(' · ')));
+        if (info.canExpand && accountState !== 'none') {
+          platNote.appendChild(document.createTextNode(' · '));
+          platNote.appendChild(spanButton(ACTIVITY_EXPAND_DAYS, '查近 ' + ACTIVITY_EXPAND_DAYS + ' 天'));
+        } else if (info.days > ACTIVITY_DEFAULT_DAYS) {
+          platNote.appendChild(document.createTextNode(' · '));
+          platNote.appendChild(spanButton(ACTIVITY_DEFAULT_DAYS, '切回 ' + ACTIVITY_DEFAULT_DAYS + ' 天'));
+        }
+        platTile.title = '它在 Predict 全平台(所有市场) ' + info.since + ' ~ ' + info.until + ' 共 ' + info.covered + ' 天里, 有 ' + info.active + ' 天发生过成交(' + PB.meta.timezone + ')' +
+          (info.last ? ', 最近成交日 ' + info.last : '') + '。不受顶部日期筛选限制。';
+      } else if (kind === 'slow') {
+        platValue.appendChild(document.createTextNode(info.covered > 0 ? fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天' : '没查完'));
+        platNote.appendChild(retryButton(0));
+        platNote.appendChild(document.createTextNode(' · 等了一分多钟还没查完'));
+      } else if (ACCOUNT_AGAIN[kind]) {
+        platValue.appendChild(document.createTextNode(info.covered > 0 ? fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天' : '…'));
+        platNote.appendChild(document.createTextNode(kind === 'busy' ? '同时在查的地址多, 稍等…' : '正在查 Predict 全平台近 ' + info.days + ' 天活跃天数…'));
+      } else if (kind === 'snapshot') {
+        platValue.appendChild(document.createTextNode('–'));
+        platNote.appendChild(document.createTextNode('离线快照里查不了 Predict 全平台, 请在看板里看'));
+      } else if (kind === 'offline') {
+        if (info.covered > 0) {
+          platValue.appendChild(document.createTextNode(fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天'));
+          platNote.appendChild(document.createTextNode('离线读缓存(已核对 ' + info.covered + ' / ' + info.total + ' 天 · 活跃率 ' + fmt.pct(info.rate, 0) + ')'));
+        } else {
+          platValue.appendChild(document.createTextNode('–'));
+          platNote.appendChild(document.createTextNode('离线运行(只读缓存), 查不了 Predict 全平台'));
+        }
+      } else {
+        var reason = info.error || '查询失败';
+        platValue.appendChild(document.createTextNode(info.covered > 0 ? fmt.int(info.active) + ' / ' + fmt.int(info.covered) + ' 天' : '没查到'));
+        platNote.appendChild(retryButton(info.retry));
+        platNote.appendChild(document.createTextNode(' · ' + (info.covered > 0 ? '已核对 ' + info.covered + '/' + info.total + ' 天 · ' : '') + reason));
+        platNote.title = reason;
+      }
+    }
+
+    function paintLocal(answer) {
+      PB.clear(mktValue);
+      PB.clear(mktNote);
+      var loc = calc.localActivity(answer && answer.local);
+      if (!loc) {
+        // 退回所选区间(如老版服务端或请求报错), 明确标明只算所选天数
+        mktValue.appendChild(document.createTextNode(view.covered ? fmt.int(view.active) + ' / ' + fmt.int(view.covered) + ' 天' : '–'));
+        mktNote.appendChild(document.createTextNode(view.covered ? '仅统计所选 ' + span + ' 天(活跃率 ' + fmt.pct(view.active / view.covered, 0) + ')' : '所选日期还没有数据'));
+        return;
+      }
+      if (!loc.covered) {
+        mktValue.appendChild(document.createTextNode(loc.pending > 0 ? '…' : '–'));
+        mktNote.appendChild(document.createTextNode(loc.pending > 0 ? '正在统计本地已缓存的 ' + loc.pending + ' 天…' : '本地还没有 ' + PB.marketLabel() + ' 的已结算缓存'));
+        return;
+      }
+      mktValue.appendChild(document.createTextNode(fmt.int(loc.active) + ' / ' + fmt.int(loc.covered) + ' 天'));
+      if (loc.covered === 1 && !loc.pending) {
+        mktNote.appendChild(document.createTextNode((PB.meta.snapshot ? '快照仅含 1 天(' : '本地仅缓存 1 天(') + PB.dates.short(loc.from) + '), 补拉历史日期后自动累计'));
+      } else {
+        var parts = [(PB.meta.snapshot ? '快照内 ' : '本地缓存 ') + PB.dates.short(loc.from) + ' ~ ' + PB.dates.short(loc.to)];
+        parts.push('活跃率 ' + fmt.pct(loc.rate, 0));
+        if (loc.streak > 1) parts.push('最长连着 ' + loc.streak + ' 天');
+        if (loc.pending > 0) parts.push('另有 ' + loc.pending + ' 天整理中…');
+        else if (span > 1 && view.covered > 0 && view.covered !== loc.covered) parts.push('所选 ' + span + ' 天里 ' + view.active + '/' + view.covered + ' 天');
+        mktNote.appendChild(document.createTextNode(parts.join(' · ')));
+      }
+      mktTile.title = PB.marketLabel() + (PB.meta.snapshot ? ' 快照内共 ' : ' 本地已缓存全部 ') + loc.covered + ' 天(' + loc.from + ' ~ ' + loc.to + ')里有 ' + loc.active + ' 天有成交' +
+        (loc.first ? ', 最早 ' + loc.first + '、最近 ' + loc.last : '') + '。不受顶部所选日期限制。';
+    }
+
+    function load(targetDays, force) {
+      stopTimers();
+      days = targetDays;
+      tries = 0;
+      var run = ++seq;
+      platLabel.textContent = '近 ' + days + ' 天活跃';
+      PB.clear(platValue).appendChild(document.createTextNode('…'));
+      PB.clear(platNote).appendChild(document.createTextNode('正在查 Predict 全平台近 ' + days + ' 天活跃天数…'));
+      function ask(isForce) {
+        PB.data.activity(address, days, isForce).then(function (answer) {
+          if (!platTile.isConnected || run !== seq) return;
+          latest = answer;
+          paintLocal(answer);
+          var platState = answer && answer.platform && answer.platform.state;
+          var waitPlat = ACCOUNT_AGAIN[platState];
+          var waitLocal = answer && answer.local && answer.local.pending > 0 ? 1000 : 0;
+          var wait = waitPlat || waitLocal;
+          if (wait && ++tries > ACCOUNT_TRIES) {
+            if (waitPlat) paintPlatform(Object.assign({}, answer, { platform: Object.assign({}, answer.platform, { state: 'slow' }) }));
+            else paintPlatform(answer);
+            return;
+          }
+          paintPlatform(answer);
+          if (wait) poll = window.setTimeout(function () { ask(false); }, wait);
+        }, function (error) {
+          if (!platTile.isConnected || run !== seq) return;
+          var msg = (error && error.message) || String(error);
+          latest = { platform: { state: 'failed', days: days, error: msg }, local: null };
+          paintPlatform(latest);
+          paintLocal(latest);
+        });
+      }
+      ask(force);
+    }
+
+    load(ACTIVITY_DEFAULT_DAYS, false);
+    return {
+      tiles: [platTile, mktTile],
+      onAccount: function (info) {
+        if (!info) return;
+        accountState = info.state || accountState;
+        if (info.firstDate) firstDate = info.firstDate;
+        if (latest && platTile.isConnected) paintPlatform(latest);
+      }
+    };
+  }
+
+  function hoursTile(view, span, range, rounds) {
     var busy = view.busiest == null ? null : view.days[view.busiest], weekly = span >= 7;
-    var daysNote = view.covered ? '活跃率 ' + fmt.pct(view.active / view.covered, 0) + (view.streak > 1 ? ' · 最长连着 ' + view.streak + ' 天' : '') : '所选日期还没有数据';
-    var hoursNote = !rounds ? '快照里没带逐轮明细' : !view.window ? '没有成交' :
-      view.activeHours >= 22 ? '几乎全天都在(有成交的钟点 ' + view.activeHours + ' 个)' :
-        '占 ' + fmt.pct(view.window.share, 0) + ' 的轮次 · 有成交的钟点 ' + view.activeHours + ' 个';
-    return [
-      ui.kpi('活跃天数', view.active + ' / ' + view.covered + ' 天', daysNote, {
-        title: '所选日期里有数据的 ' + view.covered + ' 天, 它有成交的天数' + (view.covered < span ? '(另有 ' + (span - view.covered) + ' 天还没有数据)' : '')
-      }),
-      ui.kpi('最活跃的一天', weekly && busy ? busy.name : '–',
-        !weekly ? '选 7 天以上才看得出' : busy ? '每个' + busy.name + '平均 ' + fmt.num(busy.mean, busy.mean < 10 ? 1 : 0) + ' 轮 · 来了 ' + busy.active + '/' + busy.covered + ' 次' : '没有成交',
-        { title: '按星期几算: 平均每个这一天(有数据的)几轮, 一样多的看来得天数' }),
-      ui.kpi('最活跃的时段', view.window ? windowSpan(view.window) : '–', hoursNote,
-        { title: '连着 ' + calc.WINDOW + ' 个钟点里轮次最多的一段(按每一轮开始的时刻, ' + PB.meta.timezone + ')' })
-    ];
+    var label = span === 1 ? (range.dates[0] === PB.today() ? '今日最活跃时段' : '当天最活跃时段') : '最活跃的时段';
+    var scope = span === 1 ? (range.dates[0] === PB.today() ? '今日所选' : '所选当天') : '所选 ' + span + ' 天';
+    var note = !rounds ? '快照里没带逐轮明细' : !view.window ? scope + '没有成交' :
+      scope + (weekly && busy ? ' · 最活跃 ' + busy.name + '(均 ' + fmt.num(busy.mean, busy.mean < 10 ? 1 : 0) + ' 轮)' : '') +
+      (view.activeHours >= 22 ? ' · 几乎全天(' + view.activeHours + ' 个钟点)' : ' · 占 ' + fmt.pct(view.window.share, 0) + ' 轮次(' + view.activeHours + ' 个钟点)');
+    return ui.kpi(label, view.window ? windowSpan(view.window) : '–', note, {
+      cls: 'account-tile',
+      title: '按所选日期里 ' + PB.marketLabel() + ' 每一轮开始的时刻(' + PB.meta.timezone + ')统计: 连着 ' + calc.WINDOW + ' 个钟点里轮次最多的一段'
+    });
   }
   // 按星期几一行(周一在上): 来了几天、几轮、平均每天几轮(带比例条)、成交额、净盈亏、胜率; 最活跃的那一天标出来
   function weekdayTable(view) {
@@ -1100,12 +1282,14 @@
       h('span', null, '点一格: 下面的明细只看那个星期几的那个小时'));
   }
   // 整张卡片。rounds: 逐轮明细(快照里没带时是 null); onCell(day, hour): 点了星期几 × 钟点的一格。
-  // 返回 { card, show() }: 只看的钟点变了, show() 重画下半部分(焦点留在原来那个按钮上); "首次交易"那一格不重画
+  // 返回 { card, show() }: 只看的钟点变了, show() 重画下半部分(焦点留在原来那个按钮上); 上面 4 个指标格不重画
   function drawActivity(address, range, rounds, onCell) {
     var view = calc.activity(address.toLowerCase(), range.days, rounds);
     var span = range.dates.length, weekly = span >= 7, detail = h('div');
-    var sub = '活跃按所选日期里的 ' + PB.marketLabel() + ' 轮次算(' + PB.meta.timezone + ')' + (weekly && view.cells && view.window ? ' · 点格子, 下面的明细只看那个星期几的那个小时' : '');
-    var tiles = [accountTile(address)].concat(activityTiles(view, span, rounds));
+    var sub = '首次交易与全平台活跃按 Predict 全部市场算; 本市场活跃按本地全部缓存算(' + PB.meta.timezone + ')' +
+      (weekly && view.cells && view.window ? ' · 点格子, 下面的明细只看那个星期几的那个小时' : '');
+    var history = activityHistoryTiles(address, view, span);
+    var tiles = [accountTile(address, history.onAccount)].concat(history.tiles, [hoursTile(view, span, range, rounds)]);
     var card = ui.card('账号与活跃', sub, h('div', { class: 'kpis' }, tiles), detail);
     var FOCUSABLE = 'button, summary, [tabindex]';
     function show() {
@@ -1114,10 +1298,11 @@
       if (!weekly) {
         var wider = PB.meta.snapshot ? null : h('button', { type: 'button', class: 'btn small' }, '看近 30 天');
         if (wider) wider.addEventListener('click', function () { PB.setSpan({ days: 30 }); });
-        detail.appendChild(h('div', { class: 'trend-facts activity-facts' }, h('span', null, '要看它星期几最活跃, 日期范围选 7 天以上'), wider));
+        detail.appendChild(h('div', { class: 'trend-facts activity-facts' }, h('span', null, '要看它星期几最活跃和星期 × 钟点分布, 日期范围选 7 天以上'), wider));
       } else if (view.active) {
         var facts = h('div', { class: 'trend-facts activity-facts' },
-          h('span', null, '第一次来 ', h('b', null, PB.dates.short(view.first)), ' · 最近一次 ', h('b', null, PB.dates.short(view.last))));
+          h('span', null, '所选 ' + span + ' 天(' + PB.marketLabel() + ')活跃 ', h('b', null, view.active + ' / ' + view.covered + ' 天'),
+            ' · 区间内最早 ', h('b', null, PB.dates.short(view.first)), ' · 最近 ', h('b', null, PB.dates.short(view.last))));
         if (view.quiet.length) facts.appendChild(h('span', null, '一次都没来: ', h('b', null, view.quiet.map(function (day) { return calc.WEEKDAYS[day]; }).join('、'))));
         detail.appendChild(facts);
         detail.appendChild(weekdayTable(view));
@@ -1593,9 +1778,17 @@
       '有 ' + failed.length + ' 天的逐轮明细没读出来(' + dates + ': ' + failed[0].error + '), 下面的曲线、每小时盈亏和明细不含这几天 ', again));
   }
 
+  var headSlot = null;          // 地址页顶栏容器: 改备注名、观察备注、查到昵称/API 标记时只局部重画页头, 不冲掉下面正在拉的价位卡片
   PB.views.address = {
     title: '地址详情',
     usesRange: true,
+    repaint: function () {
+      if (!headSlot || !headSlot.node.isConnected) return false;
+      ui.keepFocus(headSlot.node, function () {
+        PB.clear(headSlot.node).appendChild(drawHead(headSlot.address, headSlot.range));
+      });
+      return true;
+    },
     load: function (ctx) {
       return PB.data.range(ctx.end, ctx.days).then(function (range) {
         if (!PB.isAddress(ctx.arg)) return { range: range, address: null };
@@ -1611,6 +1804,7 @@
     draw: function (root, data, ctx) {
       var range = data.range;
       PB.currentRange = range;
+      headSlot = null;
       if (!data.address) {
         root.appendChild(h('div', { class: 'card' }, ui.empty('这不是一个地址', '地址应当是 0x 开头、后面 40 位十六进制字符。', PB.link('/board', { class: 'btn' }, '回排行榜'))));
         return;
@@ -1619,7 +1813,9 @@
       if (state.address !== address.toLowerCase()) state = fresh(address.toLowerCase(), state.size);
       if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, hourScope: 'all', page: 1 });
       var box = h('div', { class: 'stack' });
-      root.appendChild(drawHead(address, range));
+      var headWrap = h('div', null, drawHead(address, range));
+      headSlot = { node: headWrap, address: address, range: range };
+      root.appendChild(headWrap);
       root.appendChild(box);
       if (!row) {
         box.appendChild(h('div', { class: 'card' }, ui.empty(range.label() + ' 没有它的成交',

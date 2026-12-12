@@ -13,10 +13,15 @@
   }
 
   form.addEventListener('submit', function () {
-    // 地址栏里 # 后面记着原来要看的是哪一页(看板的页面都是这么记的): 交表单时带上它,
-    // 登录后浏览器回到首页时会原样留着它, 也就回到了原来要看的那一页。它只在浏览器里用, 不会发给看板服务。
+    // 地址栏里 ?market= 记着市场、# 后面记着原来要看的是哪一页: 交表单时一起带上,
+    // 登录后回到原来那个市场、原来那一页。hash 只在浏览器里用, 不会发给看板服务。
     var hash = window.location.hash || '';
-    if (hash.length > 1 && hash.length < 2000) form.setAttribute('action', '/login' + hash);
+    var search = window.location.search || '';
+    var market = '';
+    var match = /[?&]market=([a-zA-Z0-9_-]{1,64})/.exec(search);
+    if (match) market = '?market=' + encodeURIComponent(match[1]);
+    var target = '/login' + market + (hash.length > 1 && hash.length < 2000 ? hash : '');
+    if (target !== '/login') form.setAttribute('action', target);
     if (button) { button.disabled = true; button.textContent = '正在登录…'; }
   });
 

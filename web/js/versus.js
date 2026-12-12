@@ -27,11 +27,12 @@
   function label(address) { return PB.nameOf(address) || fmt.short(address); }
 
   // ---------- 取数: 一天一天地问, 每天问到拉完为止; 拉完一天就先按拉完的这几天把结果画出来 ----------
+  function stopped(current) { return current.dead || (current.host && !current.host.isConnected); }
   function announce(current, part) { if (current === job && painter) painter(part); }
   function fetchDay(current, date) {
-    if (current.dead) return Promise.resolve();
+    if (stopped(current)) { current.running = false; return Promise.resolve(); }
     return PB.source.versus(date, current.address, { brief: true }).then(function (reply) {
-      if (current.dead) return null;
+      if (stopped(current)) { current.running = false; return null; }
       current.progress[date] = reply;
       if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问
         announce(current, 'progress');
@@ -47,20 +48,20 @@
     current.running = true;
     return dates.reduce(function (chain, date) {
       return chain.then(function () {
-        if (current.dead) return null;
+        if (stopped(current)) return null;
         return fetchDay(current, date).then(function () {
-          if (current.dead) return;
+          if (stopped(current)) return;
           current.merged = merge(current);
           announce(current, 'day');
         }, function (error) {
-          if (current.dead) return;
+          if (stopped(current)) return;
           current.failed[date] = (error && error.message) || String(error);
           announce(current, 'progress');
         });
       });
     }, Promise.resolve()).then(function () {
-      if (current.dead) return;
       current.running = false;
+      if (current.dead) return;
       current.merged = merge(current);
       announce(current, 'all');
     });
@@ -249,10 +250,18 @@
       var partial = merged && merged.rows.length && current.dates.length > 1
         ? (merged.total.stale ? '下面先显示上一次查到的, 每拉完一天换上新的' : '下面先按拉完的 ' + fresh + ' 天算, 每拉完一天更新一次')
         : null;
+      var cancel = h('button', { class: 'btn small', type: 'button', title: '停止继续拉取, 保留已经拉完的日子' }, '停止');
+      cancel.addEventListener('click', function () {
+        current.dead = true;
+        current.running = false;
+        current.merged = merge(current);
+        announce(current, 'all');
+      });
       holder.appendChild(h('section', { class: 'card' }, h('div', { class: 'progress', role: 'status' },
-        h('div', null, h('b', null, merged ? '正在更新…' : '正在拉取它的成交…'),
-          h('span', { class: 'muted' }, ' ' + (working ? PB.dates.short(working) + ' · ' : '') + '已完成 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮' +
-            (current.dates.length > 1 ? ' · 第 ' + position + ' / ' + current.dates.length + ' 天' : ''))),
+        h('div', { class: 'addr-row' }, h('b', null, merged ? '正在更新…' : '正在拉取它的成交…'),
+          h('span', { class: 'muted' }, (working ? PB.dates.short(working) + ' · ' : '') + '已完成 ' + fmt.int(done) + ' / ' + fmt.int(rounds) + ' 轮' +
+            (current.dates.length > 1 ? ' · 第 ' + position + ' / ' + current.dates.length + ' 天' : '')),
+          h('span', { class: 'spacer' }), cancel),
         h('div', { class: 'track' }, h('i', { style: { width: Math.max(3, fraction * 100).toFixed(1) + '%' } })),
         partial ? h('div', { class: 'note', 'data-part': 'partial' }, partial) : null,
         h('div', { class: 'note' }, '第一次查一个地址要把它参与过的轮次逐个拉一遍(成交多的地址一天要十几秒到半分钟), 查过的会存下来, 下次直接看。'))));
@@ -998,6 +1007,7 @@
       remember(address);
       PB.data.wantNames([address]);
       var current = job && job.key === address.toLowerCase() + '|' + range.key ? job : startJob(address, range);
+      current.host = box;
       var progress = h('div', { class: 'stack' }), result = h('div', { class: 'stack' });
       box.appendChild(progress);
       box.appendChild(result);

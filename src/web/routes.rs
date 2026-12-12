@@ -12,8 +12,8 @@ use super::lab::{book_request, BOOK_TIMEOUT};
 use super::ties::{MAX_TIE_DAYS, TIE_DAYS};
 use super::watch::Saved;
 use super::{
-    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS,
-    MAX_OVERALL_DAYS, MAX_TOTAL_DAYS, TOTALS_WAIT,
+    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, ACCOUNT_ACTIVE_DAYS,
+    ACCOUNT_ACTIVE_MAX_DAYS, ACTIVITY_LOCAL_WAIT, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS, MAX_OVERALL_DAYS, MAX_TOTAL_DAYS, TOTALS_WAIT,
 };
 
 fn json_reply(data: &Value) -> Reply {
@@ -86,8 +86,8 @@ fn route(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
 pub const LOGIN_MESSAGE_SLOT: &str = "<!--message-->";
 
 /// 让浏览器改去看板里的另一个地址。交完表单之后用: 这样刷新页面不会把表单再交一遍。
-fn redirect(target: &'static str) -> Reply {
-    Reply { extra: vec![("Location", target.to_string())], ..Reply::new(303, Vec::new(), "text/plain; charset=utf-8") }
+fn redirect(target: impl Into<String>) -> Reply {
+    Reply { extra: vec![("Location", target.into())], ..Reply::new(303, Vec::new(), "text/plain; charset=utf-8") }
 }
 
 /// 登录页: 只有一个密码框。`why`: 上一次没登录成的原因(交完表单被送回 `/?login=wrong` 这样的地址)。
@@ -128,11 +128,20 @@ fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
         .find(|(name, _)| *name == "password")
         .map(|(_, value)| unquote(&value.replace('+', " ")))
         .unwrap_or_default();
+    let (_, query) = split_target(&request.target);
+    let market_raw = given(&query, "market");
+    let kept_market = (!market_raw.is_empty() && site.app.markets.iter().any(|m| m.series() == market_raw)).then_some(market_raw);
+    let dest = |why: Option<&str>| match (why, kept_market) {
+        (None, None) => "/".to_string(),
+        (None, Some(m)) => format!("/?market={m}"),
+        (Some(w), None) => format!("/?login={w}"),
+        (Some(w), Some(m)) => format!("/?login={w}&market={m}"),
+    };
     // 这个浏览器以前登录成功过的话, 它输错的次数单独算(见 Gate::try_password)
     let device = site.gate.known_device(request);
     Ok(match site.gate.try_password(&password, device.as_deref()) {
         Login::Granted => {
-            let mut reply = redirect("/");
+            let mut reply = redirect(dest(None));
             let secure = site.gate.over_https(request);
             if let Some(cookie) = site.gate.session_cookie(site.app.engine.now() as i64, secure) {
                 reply.extra.push(("Set-Cookie", cookie));
@@ -143,7 +152,7 @@ fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
             }
             reply
         }
-        Login::Wrong => redirect("/?login=wrong"),
+        Login::Wrong => redirect(dest(Some("wrong"))),
         Login::Busy { first } => {
             if first {
                 (site.app.log)(&format!(
@@ -151,7 +160,7 @@ fn login(site: &Site, exchange: &mut Exchange) -> Out<Reply> {
                     site.gate.login_window, site.gate.login_tries
                 ));
             }
-            redirect("/?login=busy")
+            redirect(dest(Some("busy")))
         }
     })
 }
@@ -237,6 +246,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             return Ok(json_reply(&*app.recent_ties(count as usize)?));
         }
+        // Telegram 平局提醒状态(不暴露 Bot Token 或完整 chat_id)
+        "telegram" => app.telegram.status(),
         "day" => {
             let day = parse_iso_day(given(query, "date"))?;
             if too_late(site, day) {
@@ -317,6 +328,30 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 return Err(Fail::bad(WRONG_ADDRESS));
             }
             app.accounts.lookup(address)?
+        }
+        // 一个地址的真实活跃天数: Predict 全平台最近 days 天(默认 30, 最多 90) + 当前市场本地缓存全部天数, 不受页面顶部日期范围限制
+        "activity" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            let count = match given(query, "days") {
+                "" => ACCOUNT_ACTIVE_DAYS as i64,
+                text => py::parse_int(text).ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {ACCOUNT_ACTIVE_MAX_DAYS} 天")))?,
+            };
+            if !(1..=ACCOUNT_ACTIVE_MAX_DAYS as i64).contains(&count) {
+                return Err(Fail::bad(format!("days 应当是 1 ~ {ACCOUNT_ACTIVE_MAX_DAYS} 天")));
+            }
+            let local = market()?.engine.address_history(address, ACTIVITY_LOCAL_WAIT)?;
+            let platform = app.accounts.activity(address, count as usize)?;
+            json!({
+                "address": address.to_lowercase(),
+                "tz": app.engine.zone.label,
+                "today": app.engine.today().to_string(),
+                "days": count,
+                "platform": platform,
+                "local": local,
+            })
         }
         "names" => json!({"names": app.engine.cache.all_names()?}),
         "watchlist" => {
@@ -419,7 +454,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
-    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags") && !(name == "logout" && site.gate.locked()) {
+    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram") && !(name == "logout" && site.gate.locked()) {
         return Err(Fail::not_found("没有这个接口"));
     }
     let body = exchange.read_json(&site.gate)?;
@@ -469,6 +504,30 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         }
         // 拉哪个市场的: 地址里的 series(不给就是第一个市场)
         "sync" => json!({"job": app.market(given(query, "series"))?.sync(parse_iso_day_value(field("date"))?)?}),
+        // Telegram 平局提醒: {"action": "test"} 发测试消息; {"enabled": bool, "scope": "crypto"|"all"} 切换开关或监控范围
+        "telegram" => {
+            let Some(fields) = body.as_object() else {
+                return Err(Fail::bad("请求体应当是一个对象"));
+            };
+            if field("action").as_str() == Some("test") {
+                app.telegram.send_test(app.engine.now())?
+            } else {
+                let enabled = match fields.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(on)) => Some(*on),
+                    _ => return Err(Fail::bad("enabled 应当是 true 或 false")),
+                };
+                let scope = match fields.get("scope") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(super::telegram::TieScope::parse(text).map_err(Fail::bad)?),
+                    _ => return Err(Fail::bad("scope 应当是 crypto 或 all")),
+                };
+                if enabled.is_none() && scope.is_none() {
+                    return Err(Fail::bad("请指定 action: \"test\"、enabled 或 scope"));
+                }
+                app.telegram.update(enabled, scope)?
+            }
+        }
         // addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果
         _ => {
             let Some(fields) = body.as_object() else {

@@ -13,8 +13,9 @@ use super::support::*;
 use crate::api::ApiError;
 use crate::cache::FirstTrade;
 use crate::client::{Api, Query};
-use crate::web::account::{first_trade, recheck_first_trade, Accounts};
-use crate::web::{SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY};
+use crate::clock::{resolve_zone, shift_date};
+use crate::web::account::{active_days_between, first_trade, recheck_first_trade, Accounts};
+use crate::web::{SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY, ACCOUNT_TODAY_TTL};
 
 /// 应答里的那句说明(没有就是空的)。
 fn error_of(answer: &Value) -> &str {
@@ -336,4 +337,235 @@ fn the_account_endpoint_checks_the_address() {
     }
     let offline = Board::offline("account-http-offline");
     assert_eq!(offline.get_json(&format!("/api/account?address={ME}")), json!({"address": ME, "state": "offline"}));
+}
+
+#[test]
+fn active_days_scans_sparse_and_busy_accounts_across_timezones() {
+    let zone = resolve_zone("Asia/Shanghai").unwrap();
+    let today = day(); // 2026-12-03
+    let from = shift_date(today, -29).unwrap(); // 2026-11-04
+    let ms = |back_days: i64, offset_ms: i64| (MIDNIGHT - back_days * 86400) * 1000 + offset_ms;
+
+    // 稀疏地址(30 天内只成交 5 笔, 落在 3 天): 一个请求直接查完
+    let sparse = FakeApi::new().trades(
+        ME,
+        &[
+            ms(0, 3_600_000),  // 12-03 01:00
+            ms(0, 7_200_000),  // 12-03 02:00
+            ms(5, 1_000_000),  // 11-28
+            ms(20, 5_000_000), // 11-13
+            ms(29, 0),         // 11-04 00:00:00.000 (窗口起点边界)
+        ],
+    );
+    let got = active_days_between(&sparse, ME, &zone, from, today, today, now_ms()).unwrap();
+    let active: Vec<String> = got.iter().filter(|(_, ok)| *ok).map(|(d, _)| d.to_string()).collect();
+    assert_eq!(got.len(), 30);
+    assert_eq!(active, vec!["2026-11-04", "2026-11-13", "2026-11-28", "2026-12-03"]);
+    assert_eq!(asked(&sparse), 1);
+
+    // 高频机器人(10 个交易日每天 80 笔, 共 800 笔): 命中单日满页后切到 first=1 按天跳过, 请求数 <= 12
+    let mut busy_times = Vec::new();
+    for back in [0, 1, 2, 4, 7, 10, 15, 20, 25, 28] {
+        for n in 0..80 {
+            busy_times.push(ms(back, 60_000 + n * 1000));
+        }
+    }
+    let busy = FakeApi::new().trades(ME, &busy_times);
+    let got = active_days_between(&busy, ME, &zone, from, today, today, now_ms()).unwrap();
+    let active: Vec<String> = got.iter().filter(|(_, ok)| *ok).map(|(d, _)| d.to_string()).collect();
+    assert_eq!(active.len(), 10);
+    assert!(asked(&busy) <= 12, "高频地址问了 {} 次", asked(&busy));
+
+    // 跨北京时间午夜边界: 12-02 23:59:59.999 (+08) 和 12-03 00:00:00.000 (+08) 分属两天
+    let midnight_ms = MIDNIGHT * 1000;
+    let edge = FakeApi::new().trades(ME, &[midnight_ms - 1, midnight_ms]);
+    let got = active_days_between(&edge, ME, &zone, shift_date(today, -2).unwrap(), today, today, now_ms()).unwrap();
+    let active: Vec<String> = got.iter().filter(|(_, ok)| *ok).map(|(d, _)| d.to_string()).collect();
+    assert_eq!(active, vec!["2026-12-02", "2026-12-03"]);
+}
+
+#[test]
+fn activity_caches_past_days_incrementally_and_respects_first_trade() {
+    let ms = |back_days: i64, offset_ms: i64| (MIDNIGHT - back_days * 86400) * 1000 + offset_ms;
+    // ME: 过去 90 天里分散在多天成交(含今天); OTHER: 今天没成交、过去有成交; ME2: 刚建号 5 天
+    let me_trades = vec![ms(75, 1000), ms(45, 1000), ms(12, 1000), ms(2, 1000), ms(1, 1000), ms(0, 3_600_000)];
+    let other_trades = vec![ms(10, 1000), ms(3, 1000)];
+    let new_trades = vec![ms(5, 1000), ms(2, 1000), ms(0, 3_600_000)];
+    let desk = Desk::new(
+        "activity-cache",
+        FakeApi::new().trades(ME, &me_trades).trades(OTHER, &other_trades).trades(ME2, &new_trades),
+    );
+
+    // 首次查近 30 天: 拿到 4 个活跃日, 再查直接读缓存(0 次新请求)
+    let first = desk.accounts.activity(ME, 30).unwrap();
+    assert_eq!(first["state"], "done");
+    assert_eq!(first["covered"], 30);
+    assert_eq!(first["dates"], json!(["2026-11-21", "2026-12-01", "2026-12-02", "2026-12-03"]));
+    let asked_30 = desk.asked();
+    assert_eq!(asked_30, 1);
+    assert_eq!(desk.accounts.activity(ME, 30).unwrap()["dates"], first["dates"]);
+    assert_eq!(desk.asked(), asked_30);
+
+    // 展开查近 90 天: 只补查更早的 60 天, 不重复问已缓存的 30 天
+    let expanded = desk.accounts.activity(ME, 90).unwrap();
+    assert_eq!(expanded["state"], "done");
+    assert_eq!(expanded["covered"], 90);
+    assert_eq!(expanded["dates"].as_array().unwrap().len(), 6);
+    assert_eq!(desk.asked(), asked_30 + 1);
+
+    // 今天没成交的地址: TTL 内读缓存, 过 TTL 后只用 1 次请求刷新今天
+    let idle = desk.accounts.activity(OTHER, 30).unwrap();
+    assert_eq!(idle["dates"], json!(["2026-11-23", "2026-11-30"]));
+    let before_ttl = desk.asked();
+    desk.bench.clock.advance((ACCOUNT_TODAY_TTL - 5) as f64);
+    assert_eq!(desk.accounts.activity(OTHER, 30).unwrap()["dates"], idle["dates"]);
+    assert_eq!(desk.asked(), before_ttl);
+    desk.bench.clock.advance(10.0);
+    // 今天新增了一笔成交
+    desk.api.0.write().unwrap().trades.get_mut(&OTHER.to_lowercase()).unwrap().push(ms(0, 7_200_000));
+    let refreshed = desk.accounts.activity(OTHER, 30).unwrap();
+    assert_eq!(refreshed["dates"], json!(["2026-11-23", "2026-11-30", "2026-12-03"]));
+    assert_eq!(desk.asked(), before_ttl + 1);
+
+    // 已知精确首次交易在 5 天前的年轻账号: allTime = true, 有效区间 6 天, 离线只读缓存
+    desk.lookup(ME2);
+    let before_new = desk.asked();
+    let young = desk.accounts.activity(ME2, 30).unwrap();
+    assert_eq!(young["state"], "done");
+    assert_eq!(young["allTime"], true);
+    assert_eq!(young["since"], "2026-11-28");
+    assert_eq!(young["covered"], 6);
+    assert_eq!(young["dates"], json!(["2026-11-28", "2026-12-01", "2026-12-03"]));
+    assert_eq!(desk.asked(), before_new + 1);
+
+    // 推进到次日: 只查新的一天(1 次请求), 历史日子全命中缓存
+    desk.bench.clock.advance(86400.0);
+    let before_next_day = desk.asked();
+    let next_day = desk.accounts.activity(ME, 30).unwrap();
+    assert_eq!(next_day["until"], "2026-12-04");
+    assert_eq!(desk.asked(), before_next_day + 1);
+
+    // 离线读缓存: 已核对的 ME2 保留缓存日期, 没查过的地址返回 offline + covered=0
+    let offline = Accounts::new(desk.bench.engine(), None);
+    let off_young = offline.activity(ME2, 30).unwrap();
+    assert_eq!(off_young["state"], "offline");
+    assert_eq!(off_young["dates"], json!(["2026-11-28", "2026-12-01", "2026-12-03"]));
+    let off_unknown = offline.activity("0x9999999999999999999999999999999999999999", 30).unwrap();
+    assert_eq!(pick(&off_unknown, &["state", "covered"]), json!(["offline", 0]));
+}
+
+/// 前 `allow` 次请求放行, 之后返回 503(可切换开关恢复): 测试中途失败保留部分进度与冷却。
+struct Flaky {
+    api: FakeApi,
+    allow: AtomicUsize,
+    calls: AtomicUsize,
+    fail: Mutex<bool>,
+}
+
+impl Api for Flaky {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if *self.fail.lock().unwrap() && n >= self.allow.load(Ordering::SeqCst) {
+            return Err(ApiError { status: 503, message: "临时故障".into(), reset: None });
+        }
+        self.api.get(path, query)
+    }
+}
+
+#[test]
+fn activity_saves_partial_progress_on_failure_and_respects_cooldown() {
+    let bench = Bench::new("activity-partial");
+    let ms = |back_days: i64, offset_ms: i64| (MIDNIGHT - back_days * 86400) * 1000 + offset_ms;
+    // 连续 4 天每天 60 笔, 需要多次请求才能扫完
+    let mut times = Vec::new();
+    for back in 0..4 {
+        for n in 0..60 {
+            times.push(ms(back, 60_000 + n * 1000));
+        }
+    }
+    let flaky = Arc::new(Flaky {
+        api: FakeApi::new().trades(ME, &times),
+        allow: AtomicUsize::new(2),
+        calls: AtomicUsize::new(0),
+        fail: Mutex::new(true),
+    });
+    let accounts = Accounts::new(bench.engine(), Some(flaky.clone() as SharedApi));
+    let failed = accounts.activity(ME, 10).unwrap();
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["retry"], json!(ACCOUNT_RETRY));
+    // 前 2 次成功扫出的 12-03 和 12-02 已经落盘保存
+    assert_eq!(failed["dates"], json!(["2026-12-02", "2026-12-03"]));
+    assert_eq!(failed["covered"], 2);
+
+    // 冷却期内不再发请求, 照样带上已核对的 2 天
+    let calls = flaky.calls.load(Ordering::SeqCst);
+    bench.clock.advance(20.0);
+    let cooling = accounts.activity(ME, 10).unwrap();
+    assert_eq!(cooling["state"], "failed");
+    assert_eq!(cooling["dates"], json!(["2026-12-02", "2026-12-03"]));
+    assert_eq!(flaky.calls.load(Ordering::SeqCst), calls);
+
+    // 过冷却期恢复后, 补完剩余日子(不再重查 12-03、12-02)
+    *flaky.fail.lock().unwrap() = false;
+    bench.clock.advance(ACCOUNT_RETRY);
+    let recovered = accounts.activity(ME, 10).unwrap();
+    assert_eq!(recovered["state"], "done");
+    assert_eq!(recovered["covered"], 10);
+    assert_eq!(recovered["dates"], json!(["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]));
+}
+
+#[test]
+fn the_activity_endpoint_returns_platform_and_multi_day_local_history() {
+    let ms = |back_days: i64, offset_ms: i64| (MIDNIGHT - back_days * 86400) * 1000 + offset_ms;
+    // Predict 全平台最近 30 天有 6 天活跃(含别的市场)
+    let api = FakeApi::new().trades(
+        ME,
+        &[ms(20, 1000), ms(14, 1000), ms(8, 1000), ms(4, 1000), ms(2, 1000), ms(0, 3_600_000)],
+    );
+    let board = Board::online("activity-http", api);
+    // 本地当前市场缓存了 5 天(11-29 ~ 12-03): ME 在其中 3 天有成交(今天、2 天前、4 天前), 另外 2 天是 OTHER 成交
+    for back in 0..5 {
+        let start = MIDNIGHT - back * 86400 + 3600;
+        let buyer = if back == 0 || back == 2 || back == 4 { ME } else { OTHER };
+        settle_events(&board.bench.cache, start, round_events(start, &Trade { buyer, ..Trade::default() }));
+    }
+
+    let answer = board.get_json(&format!("/api/activity?address={}", recased(ME)));
+    assert_eq!(answer["address"], ME);
+    assert_eq!(answer["days"], 30);
+    assert_eq!(answer["platform"]["state"], "done");
+    assert_eq!(answer["platform"]["covered"], 30);
+    assert_eq!(
+        answer["platform"]["dates"],
+        json!(["2026-11-13", "2026-11-19", "2026-11-25", "2026-11-29", "2026-12-01", "2026-12-03"])
+    );
+    // 本地活跃天数涵盖全部 5 天缓存, 不是只算今天的 1 天
+    assert_eq!(answer["local"]["covered"], 5);
+    assert_eq!(answer["local"]["pending"], 0);
+    assert_eq!(answer["local"]["from"], "2026-11-29");
+    assert_eq!(answer["local"]["to"], "2026-12-03");
+    assert_eq!(answer["local"]["dates"], json!(["2026-11-29", "2026-12-01", "2026-12-03"]));
+
+    // 参数校验
+    for bad in [
+        "/api/activity",
+        "/api/activity?address=0x123",
+        &format!("/api/activity?address={ME}&days=0"),
+        &format!("/api/activity?address={ME}&days=91"),
+        &format!("/api/activity?address={ME}&days=abc"),
+    ] {
+        board.ask("GET", bad).expect(400);
+    }
+
+    // 离线模式下 platform 标 offline, 但 local 仍准确返回本地多天缓存
+    let offline = Board::offline("activity-http-offline");
+    for back in 0..4 {
+        let start = MIDNIGHT - back * 86400 + 3600;
+        let buyer = if back == 0 || back == 3 { ME } else { OTHER };
+        settle_events(&offline.bench.cache, start, round_events(start, &Trade { buyer, ..Trade::default() }));
+    }
+    let off = offline.get_json(&format!("/api/activity?address={ME}"));
+    assert_eq!(off["platform"]["state"], "offline");
+    assert_eq!(off["local"]["covered"], 4);
+    assert_eq!(off["local"]["dates"], json!(["2026-11-30", "2026-12-03"]));
 }

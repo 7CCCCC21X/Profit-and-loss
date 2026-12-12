@@ -52,6 +52,8 @@ fn plain_app(bench: &Bench) -> Arc<App> {
         poster: None,
         lab: Arc::new(Lab::new(common, false, log)),
         more: Vec::new(),
+        telegram: None,
+        tg_poster: None,
     }))
 }
 

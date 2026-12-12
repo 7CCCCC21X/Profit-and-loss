@@ -367,6 +367,18 @@ struct WebArgs {
     /// 页面文件(HTML / CSS / JS)从这个目录读, 而不是用打进程序里的那一份; 改页面的时候用
     #[arg(long, value_name = "DIR")]
     web_dir: Option<PathBuf>,
+    /// 平局提醒 Telegram Bot Token; 建议改用环境变量 PREDICT_TG_BOT_TOKEN 或 .env, 避免留在命令历史里
+    #[arg(long = "tg-bot-token", value_name = "TOKEN")]
+    tg_bot_token: Option<String>,
+    /// 平局提醒 Telegram 接收会话 ID(多个用逗号分隔, 群话题用 chat_id:thread_id), 也可设环境变量 PREDICT_TG_CHAT_ID
+    #[arg(long = "tg-chat-id", value_name = "ID", allow_hyphen_values = true)]
+    tg_chat_id: Option<String>,
+    /// 平局 Telegram 提醒监控范围: crypto(默认, 仅加密货币) 或 all(全部市场), 也可设环境变量 PREDICT_TG_TIE_SCOPE
+    #[arg(long = "tg-tie-scope", value_name = "SCOPE")]
+    tg_tie_scope: Option<String>,
+    /// 自定义 Telegram Bot API 地址(默认 https://api.telegram.org), 也可设环境变量 PREDICT_TG_API_BASE
+    #[arg(long = "tg-api-base", value_name = "URL", hide = true)]
+    tg_api_base: Option<String>,
 }
 
 /// 读一个环境变量(测试里换成假的)。
@@ -402,6 +414,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
     let listed = env(web::http::PUBLIC_URL_ENV).unwrap_or_default().replace(',', " ");
     let mut public_urls = args.public_url.clone();
     public_urls.extend(listed.split(crate::py::is_space).filter(|url| !url.is_empty()).map(String::from));
+    let given = |text: Option<String>| text.map(|text| crate::py::strip(&text).to_string()).filter(|text| !text.is_empty());
     web::run::Options {
         host: args.host.clone(),
         port: args.port,
@@ -432,6 +445,10 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         // 密码只从环境变量里读: 不做成命令行选项, 免得留在命令历史和进程列表里
         password: env(web::http::PASSWORD_ENV),
         no_password: args.no_password || switched_on(env(web::http::NO_PASSWORD_ENV)),
+        tg_bot_token: given(args.tg_bot_token.clone()).or_else(|| given(env(web::telegram::TG_TOKEN_ENV))),
+        tg_chat_id: given(args.tg_chat_id.clone()).or_else(|| given(env(web::telegram::TG_CHAT_ID_ENV))),
+        tg_tie_scope: given(args.tg_tie_scope.clone()).or_else(|| given(env(web::telegram::TG_SCOPE_ENV))),
+        tg_api_base: given(args.tg_api_base.clone()).or_else(|| given(env(web::telegram::TG_API_BASE_ENV))),
     }
 }
 

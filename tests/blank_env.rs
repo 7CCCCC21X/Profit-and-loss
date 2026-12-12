@@ -31,6 +31,10 @@ fn blank_settings_count_as_unset() {
         "PREDICT_PUBLIC_URL",
         "PREDICT_WEB_PASSWORD",
         "PREDICT_WEB_NO_PASSWORD",
+        "PREDICT_TG_BOT_TOKEN",
+        "PREDICT_TG_CHAT_ID",
+        "PREDICT_TG_TIE_SCOPE",
+        "PREDICT_TG_API_BASE",
     ];
     for name in names {
         for blank in ["", " ", "\t "] {

@@ -67,6 +67,14 @@ pub struct Options {
     pub password: Option<String>,
     /// 对外开放又没设访问密码时也照样启动(前面另有访问控制)
     pub no_password: bool,
+    /// 平局 Telegram 提醒 Bot Token(环境变量 PREDICT_TG_BOT_TOKEN)
+    pub tg_bot_token: Option<String>,
+    /// 平局 Telegram 提醒接收会话 ID(环境变量 PREDICT_TG_CHAT_ID)
+    pub tg_chat_id: Option<String>,
+    /// 平局 Telegram 提醒范围: crypto / all(环境变量 PREDICT_TG_TIE_SCOPE)
+    pub tg_tie_scope: Option<String>,
+    /// 自定义 Telegram Bot API 地址(环境变量 PREDICT_TG_API_BASE)
+    pub tg_api_base: Option<String>,
 }
 
 impl Default for Options {
@@ -100,6 +108,10 @@ impl Default for Options {
             web_dir: None,
             password: None,
             no_password: false,
+            tg_bot_token: None,
+            tg_chat_id: None,
+            tg_tie_scope: None,
+            tg_api_base: None,
         }
     }
 }
@@ -371,6 +383,18 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         Some(folder) => Assets::Folder(folder.clone()),
         None => Assets::Embedded,
     };
+    let telegram = if options.offline || options.export.is_some() {
+        None
+    } else {
+        super::telegram::TelegramConfig::from_inputs(
+            options.tg_bot_token.as_deref(),
+            options.tg_chat_id.as_deref(),
+            options.tg_tie_scope.as_deref(),
+            options.tg_api_base.as_deref(),
+            options.public_urls.first().map(String::as_str),
+        )
+        .map_err(Error::usage)?
+    };
     Ok(App::new(Parts {
         engine,
         watchlist,
@@ -386,6 +410,8 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         poster: None,
         lab,
         more,
+        telegram,
+        tg_poster: None,
     }))
 }
 
@@ -514,6 +540,16 @@ pub fn run(options: &Options) -> Result<(), Halt> {
         log(&format!("后台在录{which}订单簿(相当于 predict book record), 存到 {}; \"策略\"页面里看", primary.lab.store_path().display()));
     } else if options.record {
         log("[注意] 要求了录订单簿, 但没法录: 没有 API Key 或处于离线模式");
+    }
+    if app.telegram.is_configured() {
+        let tg = app.telegram.status();
+        let chats = tg["chats"].as_u64().unwrap_or(0);
+        let scope_label = if tg["scope"].as_str() == Some("all") { "全部市场" } else { "加密货币市场" };
+        if app.api.is_some() {
+            log(&format!("平局 Telegram 机器人提醒已开启: 监控{scope_label} · {chats} 个接收会话(可在网页设置里暂停或发测试消息)"));
+        } else {
+            log("[注意] 已配置 Telegram 平局提醒, 但看板处于离线模式/无 API Key: 不会自动推送新平局");
+        }
     }
     let gate = &server.site.gate;
     if !gate.allowed_origins.is_empty() {

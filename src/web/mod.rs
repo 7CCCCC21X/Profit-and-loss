@@ -28,6 +28,7 @@ pub mod routes;
 pub mod run;
 pub mod snapshot;
 pub mod sync;
+pub mod telegram;
 pub mod ties;
 pub mod versus;
 pub mod watch;
@@ -126,6 +127,14 @@ pub const ACCOUNT_NONE_TTL: i64 = 86400;
 pub const ACCOUNT_RETRY: f64 = 60.0;
 /// 同时最多查几个地址的第一笔成交
 pub const ACCOUNT_LOOKUPS: usize = 2;
+/// 账号页默认查这个地址在 Predict 上最近多少天里哪些天有成交
+pub const ACCOUNT_ACTIVE_DAYS: usize = 30;
+/// 账号页最多查最近多少天(页面上点"查近 90 天")
+pub const ACCOUNT_ACTIVE_MAX_DAYS: usize = 90;
+/// 今天还没查到成交时, 缓存多久(秒)后再去问 Predict
+pub const ACCOUNT_TODAY_TTL: i64 = 60;
+/// 统计一个地址在本地缓存里有哪些天活跃, 一次请求最多现算几秒
+pub const ACTIVITY_LOCAL_WAIT: f64 = 1.5;
 
 /// 一轮的概况, 顺序即按天汇总里 rounds 每一行的顺序
 pub const ROUND_FIELDS: [&str; 18] = [

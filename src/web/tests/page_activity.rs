@@ -141,6 +141,61 @@ fn first_trade_day_and_age() {
     assert_eq!(found["between"], json!([629, 0, 2]));
 }
 
+/// 全平台与本地缓存活跃天数汇总: 连续天数、老账号 30/90 天窗口、年轻账号按首次交易起算(allTime)、离线缓存与本地多天缓存。
+#[test]
+fn platform_and_local_activity_summaries() {
+    let body = r#"
+        PB.meta = { timezone: 'Asia/Shanghai', utcOffset: 8 * 3600 };
+        const streak = [
+          PB.calc.dateStreak([]),
+          PB.calc.dateStreak(['2026-12-03']),
+          PB.calc.dateStreak(['2026-12-03', '2026-12-01', '2026-12-02', '2026-12-02', '2026-11-28'])
+        ];
+        // 老账号(首次交易早于 30 天前): 按近 30 天算, 允许展开查近 90 天
+        const veteran = PB.calc.platformActivity({
+          state: 'done', days: 30, since: '2026-11-04', windowSince: '2026-11-04', until: '2026-12-03',
+          covered: 30, dates: ['2026-11-05', '2026-11-28', '2026-11-29', '2026-11-30', '2026-12-02', '2026-12-03']
+        }, '2026-06-01', '2026-12-03');
+        // 年轻账号(首次交易在 30 天窗口内, 即使 /api/activity 尚未拿到 firstDate): 收到 firstDate 后自动按首次交易起算
+        const young = PB.calc.platformActivity({
+          state: 'done', days: 30, since: '2026-11-04', windowSince: '2026-11-04', until: '2026-12-03',
+          covered: 30, dates: ['2026-11-29', '2026-12-01', '2026-12-03']
+        }, '2026-11-29', '2026-12-03');
+        // 已展开到 90 天: 不再提示展开, 同时统计近 30 天
+        const wide = PB.calc.platformActivity({
+          state: 'done', days: 90, since: '2026-09-05', windowSince: '2026-09-05', until: '2026-12-03',
+          covered: 90, dates: ['2026-09-10', '2026-10-15', '2026-11-20', '2026-12-03']
+        }, '2026-06-01', '2026-12-03');
+        // 离线仅核对过 10 天
+        const offline = PB.calc.platformActivity({
+          state: 'offline', days: 30, since: '2026-11-04', windowSince: '2026-11-04', until: '2026-12-03',
+          covered: 10, dates: ['2026-12-01', '2026-12-02']
+        }, null, '2026-12-03');
+        const local = PB.calc.localActivity({
+          series: 'btc-updown-5m', covered: 12, total: 12, pending: 0, failed: 0,
+          from: '2026-11-22', to: '2026-12-03',
+          dates: ['2026-11-22', '2026-11-25', '2026-11-26', '2026-11-27', '2026-12-03']
+        });
+        output({
+          streak,
+          veteran: [veteran.active, veteran.covered, veteran.allTime, veteran.canExpand, veteran.streak, veteran.recent7, veteran.last],
+          young: [young.active, young.covered, young.allTime, young.canExpand, young.since, young.streak],
+          wide: [wide.active, wide.covered, wide.canExpand, wide.recent30],
+          offline: [offline.state, offline.active, offline.covered, offline.total],
+          local: [local.active, local.covered, local.streak, local.first, local.last]
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["streak"], json!([0, 1, 3]));
+    assert_eq!(found["veteran"], json!([6, 30, false, true, 3, 5, "2026-12-03"]));
+    assert_eq!(found["young"], json!([3, 5, true, false, "2026-11-29", 1]));
+    assert_eq!(found["wide"], json!([4, 90, false, 2]));
+    assert_eq!(found["offline"], json!(["offline", 2, 10, 30]));
+    assert_eq!(found["local"], json!([5, 12, 3, "2026-11-22", "2026-12-03"]));
+}
+
 #[test]
 fn page_glue_for_activity_is_in_place() {
     let expect = |file: &str, lines: &[&str]| {
@@ -154,8 +209,11 @@ fn page_glue_for_activity_is_in_place() {
         "js/data.js",
         &[
             "      account: function (address) { return request('/api/account?address=' + address); },",
+            "      activity: function (address, days) { return request('/api/activity?address=' + address + '&days=' + (days || 30)); },",
             "      account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },",
             "      if (answer && answer.state === 'done' && !answer.rough) accountsKnown.set(key, answer);",
+            "  calc.platformActivity = function (platform, firstDate, today) {",
+            "  calc.localActivity = function (local) {",
         ],
     );
     expect(
@@ -164,6 +222,7 @@ fn page_glue_for_activity_is_in_place() {
             "      var activity = drawActivity(address, range, rounds, pickSlot);",
             "      box.appendChild(targets.activity = activity.card);",
             "    var view = calc.activity(address.toLowerCase(), range.days, rounds);",
+            "    var history = activityHistoryTiles(address, view, span);",
             "    if (state.hourDay != null && calc.weekdayIndex(item.date) !== state.hourDay) return false;",
             "        if (!tile.isConnected) return;     // 已经换到别的页面了",
             "        if (wait && ++tries > ACCOUNT_TRIES) { show({ state: 'slow' }); return; }",

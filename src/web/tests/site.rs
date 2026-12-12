@@ -496,6 +496,8 @@ pub fn parts(bench: &Bench, watchlist: Watchlist, api: Option<Arc<FakeApi>>, gra
         poster: Some(Box::new(graph.clone())),
         lab: Arc::new(Lab::new(common, false, log)),
         more: Vec::new(),
+        telegram: None,
+        tg_poster: None,
     }
 }
 

@@ -132,7 +132,7 @@
       { key: 'perRound', title: '每轮盈亏', tip: '净盈亏 ÷ 轮数', value: calc.perRound, cell: function (r) { var v = calc.perRound(r); return v == null ? '–' : ui.pnl(v); } },
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', tip: '买入金额里 Up 和 Down 各占多少; 按 Up 的占比排序', value: calc.upShare, cell: function (r) { return ui.leanBar(r[R.buy_a], r[R.buy_b]); } },
       { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
-      { key: 'last', title: '最近活跃', tip: '最后一次成交所在的轮次', value: function (r) { return r[R.last]; }, cell: function (r) {
+      { key: 'last', title: '最近活跃', tip: '所选日期内最后一次成交所在的轮次', value: function (r) { return r[R.last]; }, cell: function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       } }
@@ -263,8 +263,8 @@
   function wideOverview() { return !!(window.matchMedia && window.matchMedia('(min-width: 1101px)').matches); }
   // 盈亏分布: 点一根柱子, 下面的榜单只看这一档(再点一次看全部); 正在看的那一档垫一块底色
   function drawDistribution(range) {
-    // 宽屏上和"谁在赚钱"并排: 画高一点, 卡片里不留一大块空白。图是进了页面才画的: 先把高度占住, 画出来时下面的内容不跳
-    var tall = wideOverview() ? 320 : 190;
+    // 宽屏上和"谁在赚钱"并排: 高度与右侧表格齐平, 避免把排行榜压到第二屏。图是进了页面才画的: 先把高度占住, 画出来时下面的内容不跳
+    var tall = wideOverview() ? 220 : 175;
     var hist = calc.histogram(range.rows), chart = h('div', { style: { 'min-height': tall + 'px' } });
     var card = ui.card('盈亏分布', '按净盈亏(USDT)分档的地址数' + (hist.flat ? ' · 另有 ' + fmt.int(hist.flat) + ' 个不赚不亏' : '') + ' · 点柱子, 榜单只看这一档', chart);
     function show() {
@@ -576,7 +576,7 @@
       // 成交额是紫色(和别处的成交额一样), 底下叠一段开盘前成交的; 别的几项是蓝色
       var tone = metric === 'market' ? 'fill-vol' : 'fill-accent', parts = metric === 'market' ? series.parts : null;
       PB.charts.bars(chart, {
-        label: TREND[metric].title, height: 200, yFormat: TREND[metric].axis, labelEnd: true,
+        label: TREND[metric].title, height: 165, yFormat: TREND[metric].axis, labelEnd: true,
         items: info.days.map(function (day, index) {
           var partial = day.state === 'partial' ? ' bar-partial' : '';
           return {
@@ -799,7 +799,7 @@
       root.appendChild(h('div', { class: 'stack' }, overviewBox(range, sum, drawKpis(range, sum))));
 
       var holder = h('div');
-      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: state.query, 'aria-label': '搜索地址' });
+      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址/昵称/备注', value: state.query, 'aria-label': '搜索地址' });
       search.addEventListener('input', PB.debounce(function () {
         if (!live() || state.query === search.value) return;
         state.query = search.value;
@@ -855,6 +855,7 @@
         api: ui.select([{ value: 'all', label: 'API 用户不限' }, { value: 'api', label: '只看 API 用户' }, { value: 'human', label: '只看非 API' }],
           state.api, function (value) { change({ api: value }); }, '是不是 API 用户(只认已经查明的)')
       };
+      controls.preset.classList.add('presets-seg');
       // 手机上第二行的筛选条件收在"筛选"后面(宽屏上一直摆着, 这个按钮不出现): 打开排行榜第一屏能看到榜单;
       // 生效中的条件照样在下面一行列着(可以点 × 去掉)
       var foldButton = h('button', { class: 'btn filters-toggle', type: 'button', 'aria-controls': 'board-filters' });

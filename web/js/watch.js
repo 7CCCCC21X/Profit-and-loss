@@ -210,7 +210,9 @@
       { key: 'compare', title: '对比', align: 'center', cls: 'center', tip: '勾上的地址会画进上面的对比曲线(最多 ' + SLOTS.length + ' 个)', cell: function (entry) {
         var box = h('input', { type: 'checkbox', 'aria-label': '对比这个地址' });
         box.checked = !!compared(entry.address);
-        box.disabled = !entry.row;
+        // 已经勾上的即使这一天没有成交也允许取消, 避免换日期后占满 4 个名额卡死
+        box.disabled = !entry.row && !box.checked;
+        if (!entry.row && box.checked) box.title = '所选日期没有成交, 点一下取消占用对比名额';
         box.addEventListener('change', function () { if (toggleCompare(entry.address)) onCompare(); else box.checked = false; });
         return box;
       } },
@@ -231,7 +233,7 @@
       { key: 'trend', title: range.multi ? '每日盈亏' : '累计盈亏', align: 'center', cls: 'center', tip: range.multi ? '所选日期里每天的盈亏' : '当天每一轮结算后的累计盈亏', cell: function (entry) {
         return trendCell(range, entry);
       } },
-      metric('last', '最近活跃', '最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
+      metric('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       })
@@ -250,11 +252,11 @@
     return list;
   }
 
-  function drawCompare(range, rows, retry) {
-    var interval = PB.meta.interval, chosen = [], loading = 0, failed = null;
+  function drawCompare(range, rows, retry, onClear) {
+    var interval = PB.meta.interval, chosen = [], loading = 0, failed = null, inactive = 0;
     state.compare.forEach(function (entry) {
       var row = rows.filter(function (item) { return item.key === entry.key; })[0];
-      if (!row || !row.row) return;
+      if (!row || !row.row) { inactive++; return; }
       if (row.error) { failed = row.error; return; }
       if (row.rounds === undefined) { loading++; return; }
       if (row.rounds && row.rounds.length) chosen.push({ entry: entry, row: row });
@@ -264,9 +266,15 @@
       again = h('button', { class: 'btn small', type: 'button', 'data-keep': 'retry' }, '重试');
       again.addEventListener('click', retry);
     }
+    var clearIdle = null;
+    if (inactive && onClear) {
+      clearIdle = h('button', { class: 'btn small', type: 'button' }, '清空无成交的对比项(' + inactive + ')');
+      clearIdle.addEventListener('click', onClear);
+    }
     if (!chosen.length) {
       if (loading) return ui.card('对比', '累计盈亏曲线', h('p', { class: 'note', role: 'status' }, '正在读取要对比的 ' + loading + ' 个地址的逐轮记录…'));
       if (failed) return ui.card('对比', '累计盈亏曲线', ui.empty('逐轮记录没读出来', failed, again));
+      if (inactive) return ui.card('对比', '累计盈亏曲线', ui.empty('已选的 ' + inactive + ' 个对比地址在所选日期没有成交', '可在下表取消勾选或清空后重新选择(最多 ' + SLOTS.length + ' 个)。', clearIdle));
       return ui.card('对比', '累计盈亏曲线', ui.empty('勾选要对比的地址', '在下面的表格里勾上"对比", 最多 ' + SLOTS.length + ' 个。'));
     }
     var offset = range.offsetFor(range.days.length ? range.days[range.days.length - 1].first : 0);
@@ -283,6 +291,7 @@
     });
     return ui.card('对比', '累计盈亏(USDT), 每一轮结算后更新',
       ui.legend(series.map(function (item) { return { cls: 'bg-' + item.cls, label: item.name, line: true }; })), chart,
+      inactive && clearIdle ? h('p', { class: 'note' }, '另有 ' + inactive + ' 个已选地址在所选日期没有成交 ', clearIdle) : null,
       loading ? h('p', { class: 'note', role: 'status' }, '还有 ' + loading + ' 个地址的逐轮记录在读, 读到了加进来…') : null,
       failed ? h('p', { class: 'note' }, h('span', { class: 'loss' }, '有地址的逐轮记录没读出来(' + failed + ') '), again) : null);
   }
@@ -402,8 +411,15 @@
       var compareBox = h('div');
       box.appendChild(compareBox);
       // 对比图是逐轮记录回来以后才画的(不在整页重画里): 画完自己让图表按宽度画出来
+      function clearIdleCompare() {
+        var activeKeys = new Set(active.map(function (entry) { return entry.key; }));
+        state.compare = state.compare.filter(function (entry) { return activeKeys.has(entry.key); });
+        state.touched = true;
+        drawTable();
+        paintCompare();
+      }
       function paintCompare() {
-        ui.keepFocus(compareBox, function () { PB.clear(compareBox).appendChild(drawCompare(range, rows, retryRounds)); });
+        ui.keepFocus(compareBox, function () { PB.clear(compareBox).appendChild(drawCompare(range, rows, retryRounds, clearIdleCompare)); });
         PB.charts.flush();
       }
       // 取逐轮记录: 先取勾了对比的(对比图要), 再取表格这一页上的(当天的迷你曲线; 多天的只要勾了对比的)。

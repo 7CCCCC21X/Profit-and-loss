@@ -182,7 +182,7 @@ fn page_glue_for_fetching_is_in_place() {
         &[
             "var behind = PB.calc.behind(dates, today, PB.dayInfo);",
             "if (behind.dates.length && PB.meta.online && !running) {",
-            "if (behind.lag > 3) {",
+            "if (behind.lag > 3 || hasPast) {",
             "PB.data.fetchDays(behind.dates);",
             // 多久再问一次数据状态: 一轮收盘后结果快到的时候问得勤(看板能拉数据时)
             "var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));",
