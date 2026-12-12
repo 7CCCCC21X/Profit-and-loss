@@ -173,11 +173,24 @@ fn startup_watermark_suppresses_old_ties_then_notifies_fresh_consecutive_and_cro
     assert_eq!(calls[0].url, format!("https://tg.test/bot{SECRET_TOKEN}/sendMessage"));
     assert_eq!(calls[0].body["chat_id"], "-100123456");
     assert_eq!(calls[0].body["message_thread_id"], 9);
+    assert_eq!(calls[0].body["parse_mode"], "HTML");
+    assert_eq!(calls[0].body["disable_web_page_preview"], true);
+    let btc_start = now - 300;
+    let btc_predict = format!("https://predict.fun/zh-cn/market/{SERIES}-{btc_start}");
+    let btc_board = format!("https://board.example.com/#/round/{btc_start}");
     let text1 = calls[0].body["text"].as_str().unwrap();
     assert!(text1.contains("平局提醒"), "{text1}");
     assert!(text1.contains("BTC 5 分钟"), "{text1}");
     assert!(text1.contains("99,123.45（没变）"), "{text1}");
-    assert!(text1.contains("https://board.example.com/#/round/"), "{text1}");
+    assert!(text1.contains(&format!("<a href=\"{btc_predict}\">")), "{text1}");
+    assert!(text1.contains(&format!("<a href=\"{btc_board}\">")), "{text1}");
+    assert_eq!(
+        calls[0].body["reply_markup"]["inline_keyboard"],
+        json!([[
+            {"text": "Predict · BTC 5 分钟 ↗", "url": btc_predict},
+            {"text": "看板复盘 ↗", "url": btc_board}
+        ]])
+    );
 
     // 同一轮不再重复推
     assert_eq!(board.app.telegram.check_now(&sources).unwrap(), 0);
@@ -187,10 +200,21 @@ fn startup_watermark_suppresses_old_ties_then_notifies_fresh_consecutive_and_cro
     settle_in(&board.bench.cache, ETH, 300, now - 300, "tie", 3100.5, 3100.5);
     assert_eq!(board.app.telegram.check_now(&sources).unwrap(), 1);
     let calls = tg.calls();
+    assert_eq!(calls[1].body["parse_mode"], "HTML");
+    let eth_predict = format!("https://predict.fun/zh-cn/market/{ETH}-{btc_start}");
+    let eth_board = format!("https://board.example.com/?market={ETH}#/round/{btc_start}");
     let text2 = calls[1].body["text"].as_str().unwrap();
     assert!(text2.contains("疑似价格源异常"), "{text2}");
     assert!(text2.contains("同时平局：BTC 5 分钟、ETH 5 分钟"), "{text2}");
-    assert!(text2.contains("?market=eth-updown-5m#/round/"), "{text2}");
+    assert!(text2.contains(&eth_predict), "{text2}");
+    assert!(text2.contains(&eth_board), "{text2}");
+    assert_eq!(
+        calls[1].body["reply_markup"]["inline_keyboard"],
+        json!([[
+            {"text": "Predict · ETH 5 分钟 ↗", "url": eth_predict},
+            {"text": "看板复盘 ↗", "url": eth_board}
+        ]])
+    );
 
     // 5) 下一轮(12:00-12:05) BTC 连续第 2 轮平局: 升级为连续平局告警
     board.bench.clock.advance(300.0);
@@ -201,6 +225,7 @@ fn startup_watermark_suppresses_old_ties_then_notifies_fresh_consecutive_and_cro
     assert!(text3.contains("疑似价格源异常"), "{text3}");
     assert!(text3.contains("连着 2 轮平局"), "{text3}");
     assert!(text3.contains("建议先别下单"), "{text3}");
+    assert!(text3.contains(&format!("https://predict.fun/zh-cn/market/{SERIES}-{now}")), "{text3}");
 }
 
 #[test]
@@ -273,7 +298,15 @@ fn telegram_http_api_status_toggle_scope_and_test_message() {
     assert_eq!(tested["ok"], true);
     assert_eq!(tested["delivered"], 1);
     assert_eq!(tg.calls().len(), 1);
-    assert!(tg.calls()[0].body["text"].as_str().unwrap().contains("测试消息"));
+    let test_call = &tg.calls()[0].body;
+    assert_eq!(test_call["parse_mode"], "HTML");
+    let test_text = test_call["text"].as_str().unwrap();
+    assert!(test_text.contains("测试消息"), "{test_text}");
+    assert!(test_text.contains("<a href=\"https://board.example.com/\">打开盈亏看板</a>"), "{test_text}");
+    assert_eq!(
+        test_call["reply_markup"]["inline_keyboard"],
+        json!([[{"text": "打开盈亏看板 ↗", "url": "https://board.example.com/"}]])
+    );
 
     // 冷却期内连点被拒
     let cool = board.post("/api/telegram", &json!({"action": "test"})).expect(400);
@@ -337,3 +370,104 @@ fn telegram_endpoints_enforce_password_and_same_origin() {
     assert_eq!(ok["ok"], true);
     assert_eq!(tg.calls().len(), 1);
 }
+
+#[test]
+fn tie_links_cover_dated_series_no_board_url_local_button_guard_and_railway_env() {
+    use crate::web::telegram::{is_tg_button_url, predict_round_url};
+
+    // 1) 不同周期系列的 Predict.fun 轮次链接(5m / 15m / 1h / 1d)
+    assert_eq!(predict_round_url("btc-updown-5m", 1_796_227_200), "https://predict.fun/zh-cn/market/btc-updown-5m-1796227200");
+    assert_eq!(predict_round_url("xau-updown-15m", 1_796_227_200), "https://predict.fun/zh-cn/market/xau-updown-15m-1796227200");
+    assert_eq!(
+        predict_round_url("btc-updown-1h", 1_796_540_400),
+        "https://predict.fun/zh-cn/market/bitcoin-up-or-down-december-6-2026-2am-et"
+    );
+    assert_eq!(
+        predict_round_url("btc-updown-1d", 1_796_403_600),
+        "https://predict.fun/zh-cn/market/bitcoin-up-or-down-on-december-5-2026"
+    );
+
+    // 2) inline_keyboard 按钮 URL 安全过滤(拒绝 localhost / 内网 IP / 单段内网域名)
+    assert!(is_tg_button_url("https://predict.fun/zh-cn/market/btc-updown-5m-1796227200"));
+    assert!(is_tg_button_url("https://board.example.com/#/round/1796227200"));
+    assert!(is_tg_button_url("https://demo.up.railway.app:8443/"));
+    for bad in [
+        "http://localhost:8787/#/round/1",
+        "http://app.localhost:8787/#/round/1",
+        "http://127.0.0.1:8787/#/round/1",
+        "http://192.168.1.5/#/round/1",
+        "http://[::1]:8787/#/round/1",
+        "http://intranet/x",
+        "https://box.local/x",
+        "https://svc.internal/x",
+    ] {
+        assert!(!is_tg_button_url(bad), "不应允许作为 TG 按钮 URL: {bad}");
+    }
+
+    // 3) 未配置 public_url 时: 仍带 Predict HTML 链接与单按钮行, 并支持同刻多市场双行按钮
+    let build_with_url = |name: &str, board_url: Option<&str>, tg: FakeTelegram| -> Board {
+        let mut kit = Kit::new(name);
+        let common_eth = Common {
+            series: Some(ETH.into()),
+            cache_dir: Some(kit.bench.dir.0.clone().into_os_string()),
+            tz: shanghai().label,
+            api_key: None,
+            testnet: false,
+            base_url: None,
+            help: None,
+        };
+        kit.parts.more.push(MarketParts {
+            engine: Arc::new(Engine::new(kit.bench.cache.clone(), ETH, shanghai(), 300, 0, kit.bench.clock.clock())),
+            lab: Arc::new(Lab::new(common_eth, false, kit.lines.log())),
+            rebate_rate: rate(),
+        });
+        kit.parts.telegram = TelegramConfig::from_inputs(Some(SECRET_TOKEN), Some("10001"), Some("crypto"), Some("https://tg.test"), board_url).unwrap();
+        kit.parts.tg_poster = Some(Arc::new(tg));
+        kit.open()
+    };
+
+    let now = MIDNIGHT + 12 * 3600;
+    let tg_none = FakeTelegram::ok();
+    let board_none = build_with_url("tg-no-board-url", None, tg_none.clone());
+    let src_none = sources_of(&board_none);
+    assert_eq!(board_none.app.telegram.check_now(&src_none).unwrap(), 0);
+    settle_in(&board_none.bench.cache, SERIES, 300, now - 300, "tie", 98000.0, 98000.0);
+    settle_in(&board_none.bench.cache, ETH, 300, now - 300, "tie", 3200.0, 3200.0);
+    assert_eq!(board_none.app.telegram.check_now(&src_none).unwrap(), 1);
+    let call_none = &tg_none.calls()[0].body;
+    let text_none = call_none["text"].as_str().unwrap();
+    let s = now - 300;
+    let btc_u = format!("https://predict.fun/zh-cn/market/{SERIES}-{s}");
+    let eth_u = format!("https://predict.fun/zh-cn/market/{ETH}-{s}");
+    assert!(text_none.contains(&format!("<a href=\"{btc_u}\">打开 Predict 本轮</a>")), "{text_none}");
+    assert!(text_none.contains(&format!("<a href=\"{eth_u}\">打开 Predict 本轮</a>")), "{text_none}");
+    assert!(!text_none.contains("看板复盘"), "{text_none}");
+    assert_eq!(
+        call_none["reply_markup"]["inline_keyboard"],
+        json!([
+            [{"text": "Predict · BTC 5 分钟 ↗", "url": btc_u}],
+            [{"text": "Predict · ETH 5 分钟 ↗", "url": eth_u}]
+        ])
+    );
+
+    // 4) 本地回环 board_url: 消息正文保留可点击看板链接, 但 inline_keyboard 自动跳过本机 URL(防止 TG 返回 400)
+    let tg_local = FakeTelegram::ok();
+    let board_local = build_with_url("tg-local-board-url", Some("http://127.0.0.1:8787"), tg_local.clone());
+    let src_local = sources_of(&board_local);
+    assert_eq!(board_local.app.telegram.check_now(&src_local).unwrap(), 0);
+    settle_in(&board_local.bench.cache, SERIES, 300, now - 300, "tie", 98000.0, 98000.0);
+    assert_eq!(board_local.app.telegram.check_now(&src_local).unwrap(), 1);
+    let call_local = &tg_local.calls()[0].body;
+    let text_local = call_local["text"].as_str().unwrap();
+    assert!(text_local.contains(&format!("<a href=\"http://127.0.0.1:8787/#/round/{s}\">看板复盘</a>")), "{text_local}");
+    assert_eq!(
+        call_local["reply_markup"]["inline_keyboard"],
+        json!([[{"text": "Predict · BTC 5 分钟 ↗", "url": btc_u}]])
+    );
+
+    // 5) RAILWAY_PUBLIC_DOMAIN 只为 tg_board_url 兜底, 不污染 public_urls
+    let railway = parse_web(&[], &[("RAILWAY_PUBLIC_DOMAIN", "demo.up.railway.app")]).unwrap();
+    assert!(railway.public_urls.is_empty());
+    assert_eq!(railway.tg_board_url.as_deref(), Some("https://demo.up.railway.app"));
+}
+

@@ -245,7 +245,7 @@ predict web --export board.html --days 3   # 不启动服务, 导出一个可以
 - 页面刚打开时, 之前的平局不弹提示(横幅里看得到); 看板补拉到的半小时以前的平局也不弹。
 - 平局是从看板后台同步下来的结果里数的(一轮收盘后一两分钟内结果到), 不另外问 predict.fun, 不占接口额度。
   页面每 20 秒问一次看板, 每一轮收盘后结果陆续到的那一两分钟里 5 秒一次。
-- **Telegram 机器人提醒(后台 24 小时推送)**: 关掉网页也能收到平局告警。在 `.env` 或环境变量中配置 `PREDICT_TG_BOT_TOKEN`(@BotFather 申请)与 `PREDICT_TG_CHAT_ID`(私聊数字 ID、群组负数 ID 或 `@频道名`, 多个用逗号分隔, 群组话题写 `chat_id:thread_id`), 也可通过 `--tg-bot-token` / `--tg-chat-id` 指定。可选 `PREDICT_TG_TIE_SCOPE=crypto|all`(默认仅加密货币)和 `PREDICT_TG_API_BASE`(自定义代理地址)。配置 `--public-url` 时消息自动附带轮次直达链接。启动时自动建立基线不补发历史平局, 超过 30 分钟前的补拉平局不发; 连续平局或多市场同刻收盘平局自动升级为价格源异常告警。网页右上角"设置"里可随时暂停/恢复、切换范围、发送测试消息并查看推送状态(Bot Token 只留在服务端, 绝不暴露给浏览器或日志)。
+- **Telegram 机器人提醒(后台 24 小时推送)**: 关掉网页也能收到平局告警。在 `.env` 或环境变量中配置 `PREDICT_TG_BOT_TOKEN`(@BotFather 申请)与 `PREDICT_TG_CHAT_ID`(私聊数字 ID、群组负数 ID 或 `@频道名`, 多个用逗号分隔, 群组话题写 `chat_id:thread_id`), 也可通过 `--tg-bot-token` / `--tg-chat-id` 指定。可选 `PREDICT_TG_TIE_SCOPE=crypto|all`(默认仅加密货币)和 `PREDICT_TG_API_BASE`(自定义代理地址)。每条推送自动附带对应 Predict.fun 轮次可点击直达链接与快捷按钮；配置 `--public-url` / `PREDICT_PUBLIC_URL`(或 Railway 公开域名)时还会一并附带看板轮次复盘跳转链接。启动时自动建立基线不补发历史平局, 超过 30 分钟前的补拉平局不发; 连续平局或多市场同刻收盘平局自动升级为价格源异常告警。网页右上角"设置"里可随时暂停/恢复、切换范围、发送测试消息并查看推送状态(Bot Token 只留在服务端, 绝不暴露给浏览器或日志)。
 - 接口: `GET /api/ties?days=N`(N 是 1 ~ 30, 不给是 2: 今天和昨天), 回答看板管的每个市场: `latest`(这几天里最近结算的那一轮的开始时间)、
   `days`(和 `dates` 一一对应, 每天 `[结算了几轮, 平局几轮]`)、`ties`(平局的每一轮 `[开始时间, 开始价, 结束价]`, 从早到晚), 还有 `group`
   (标的的分组, `crypto` 是加密货币)。`GET /api/telegram` 查看 Telegram 提醒非敏感状态; `POST /api/telegram` 支持 `{"action": "test"}` 测试发送或 `{"enabled": bool, "scope": "crypto"|"all"}` 切换配置。

@@ -75,6 +75,8 @@ pub struct Options {
     pub tg_tie_scope: Option<String>,
     /// 自定义 Telegram Bot API 地址(环境变量 PREDICT_TG_API_BASE)
     pub tg_api_base: Option<String>,
+    /// Telegram 消息附带的看板跳转基准地址(取 --public-url 第一项或环境变量 RAILWAY_PUBLIC_DOMAIN)
+    pub tg_board_url: Option<String>,
 }
 
 impl Default for Options {
@@ -112,6 +114,7 @@ impl Default for Options {
             tg_chat_id: None,
             tg_tie_scope: None,
             tg_api_base: None,
+            tg_board_url: None,
         }
     }
 }
@@ -391,7 +394,7 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
             options.tg_chat_id.as_deref(),
             options.tg_tie_scope.as_deref(),
             options.tg_api_base.as_deref(),
-            options.public_urls.first().map(String::as_str),
+            options.public_urls.first().map(String::as_str).or(options.tg_board_url.as_deref()),
         )
         .map_err(Error::usage)?
     };

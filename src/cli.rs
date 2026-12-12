@@ -415,6 +415,15 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
     let mut public_urls = args.public_url.clone();
     public_urls.extend(listed.split(crate::py::is_space).filter(|url| !url.is_empty()).map(String::from));
     let given = |text: Option<String>| text.map(|text| crate::py::strip(&text).to_string()).filter(|text| !text.is_empty());
+    let tg_board_url = public_urls.first().cloned().or_else(|| {
+        given(env("RAILWAY_PUBLIC_DOMAIN")).map(|domain| {
+            if domain.starts_with("https://") || domain.starts_with("http://") {
+                domain
+            } else {
+                format!("https://{domain}")
+            }
+        })
+    });
     web::run::Options {
         host: args.host.clone(),
         port: args.port,
@@ -449,6 +458,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         tg_chat_id: given(args.tg_chat_id.clone()).or_else(|| given(env(web::telegram::TG_CHAT_ID_ENV))),
         tg_tie_scope: given(args.tg_tie_scope.clone()).or_else(|| given(env(web::telegram::TG_SCOPE_ENV))),
         tg_api_base: given(args.tg_api_base.clone()).or_else(|| given(env(web::telegram::TG_API_BASE_ENV))),
+        tg_board_url,
     }
 }
 

@@ -129,7 +129,11 @@ impl TelegramConfig {
         };
         let board_url = board_url
             .map(py::strip)
-            .filter(|url| !url.is_empty() && (url.starts_with("https://") || url.starts_with("http://")))
+            .filter(|url| {
+                !url.is_empty()
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                    && url.bytes().all(|b| b.is_ascii_graphic())
+            })
             .map(|url| url.trim_end_matches('/').to_string());
         Ok(Some(TelegramConfig { token: token.to_string(), chats, scope, api_base, board_url }))
     }
@@ -195,6 +199,103 @@ pub fn redact_token(text: &str, token: &str) -> String {
     out
 }
 
+pub const PREDICT_MARKET_BASE: &str = "https://predict.fun/zh-cn/market";
+
+const URL_SEGMENT: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+fn encode_url_segment(text: &str) -> String {
+    percent_encoding::utf8_percent_encode(text, URL_SEGMENT).to_string()
+}
+
+/// 对应 Predict.fun 网页上这一轮的直接链接(如 https://predict.fun/zh-cn/market/btc-updown-5m-1796227200)。
+pub fn predict_round_url(series: &str, start: i64) -> String {
+    format!("{PREDICT_MARKET_BASE}/{}", encode_url_segment(&crate::clock::round_slug(series, start)))
+}
+
+/// 看板上这一轮的复盘链接(`{base}/?market=...#/round/{start}`, 主市场不带 `?market=`)。
+pub fn board_round_url(base: &str, primary_series: Option<&str>, series: &str, start: i64) -> String {
+    let base = base.trim_end_matches('/');
+    let market_q = if primary_series == Some(series) {
+        String::new()
+    } else {
+        format!("?market={}", encode_url_segment(series))
+    };
+    format!("{base}/{market_q}#/round/{start}")
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_html_attr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn html_link(url: &str, label: &str) -> String {
+    format!("<a href=\"{}\">{}</a>", escape_html_attr(url), escape_html(label))
+}
+
+/// 检查 URL 能否作为 Telegram inline_keyboard 按钮链接(拒绝 localhost / 内网 IP / 无点号内网主机, 防止 400 BUTTON_URL_INVALID)。
+pub fn is_tg_button_url(url: &str) -> bool {
+    if !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if auth.is_empty() {
+        return false;
+    }
+    let hostport = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    if hostport.is_empty() || hostport.starts_with('[') || hostport.ends_with(']') {
+        return false;
+    }
+    let host = match hostport.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => hostport,
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || !lower.contains('.')
+        || lower.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return false;
+    }
+    true
+}
+
 /// 一个市场经过分析后的平局情况。
 #[derive(Clone, Debug)]
 struct AnalyzedMarket<'a> {
@@ -209,6 +310,7 @@ struct AnalyzedMarket<'a> {
 pub struct PendingAlert {
     pub bad: bool,
     pub text: String,
+    pub buttons: Vec<Vec<(String, String)>>,
     pub keys: Vec<(String, i64, i64)>, // (series, start, end)
 }
 
@@ -273,7 +375,6 @@ fn format_alert_for_chat(
     let mut groups: Vec<(&AnalyzedMarket<'_>, Vec<&TieRound>)> = Vec::new();
     let mut keys: Vec<(String, i64, i64)> = Vec::new();
     let mut fresh_ends: HashSet<i64> = HashSet::new();
-    let mut newest: Option<(&str, i64, i64)> = None; // (series, start, end)
     for market in &prepared.analyzed {
         let mut mine = Vec::new();
         for tie in &market.raw.ties {
@@ -287,9 +388,6 @@ fn format_alert_for_chat(
             mine.push(tie);
             keys.push((market.raw.series.clone(), tie.start, end));
             fresh_ends.insert(end);
-            if newest.is_none_or(|(_, _, prev_end)| end > prev_end) {
-                newest = Some((market.raw.series.as_str(), tie.start, end));
-            }
         }
         if !mine.is_empty() {
             groups.push((market, mine));
@@ -311,51 +409,77 @@ fn format_alert_for_chat(
     let bad = !together.is_empty() || groups.iter().any(|(m, _)| m.streak >= 2 || m.run >= 2);
     let mut lines: Vec<String> = Vec::new();
     if bad {
-        lines.push("🚨 疑似价格源异常 · 平局提醒".into());
+        lines.push("🚨 <b>疑似价格源异常 · 平局提醒</b>".into());
     } else {
-        lines.push("⚖️ 平局提醒 · Predict 盈亏看板".into());
+        lines.push("⚖️ <b>平局提醒 · Predict 盈亏看板</b>".into());
     }
     lines.push(String::new());
 
+    let mut buttons: Vec<Vec<(String, String)>> = Vec::new();
     for (market, ties) in groups.iter().take(5) {
         let last = ties[ties.len() - 1];
         let span = format_span(last.start, last.start + market.interval, zone);
         let price = format_price_note(last);
+        let label = escape_html(&market.raw.label);
+        let predict_url = predict_round_url(&market.raw.series, last.start);
+        let board_link = board_url.map(|base| board_round_url(base, primary_series, &market.raw.series, last.start));
+        let link_line = match &board_link {
+            Some(b_url) => format!(
+                "  🔗 {} · {}",
+                html_link(&predict_url, "Predict 本轮"),
+                html_link(b_url, "看板复盘")
+            ),
+            None => format!("  🔗 {}", html_link(&predict_url, "打开 Predict 本轮")),
+        };
         if market.streak >= 2 {
-            lines.push(format!(
-                "• {}：连着 {} 轮平局（最近 {}{}）",
-                market.raw.label,
-                market.streak,
-                span,
-                if price.is_empty() { String::new() } else { format!("，{price}") }
-            ));
+            let span_link = html_link(&predict_url, &span);
+            let price_part = if price.is_empty() {
+                String::new()
+            } else {
+                format!("，{}", escape_html(&price))
+            };
+            lines.push(format!("• <b>{label}</b>：连着 {} 轮平局（最近 {span_link}{price_part}）", market.streak));
+            if ties.len() > 1 {
+                let extra: Vec<String> = ties
+                    .iter()
+                    .map(|t| html_link(&predict_round_url(&market.raw.series, t.start), &format_span(t.start, t.start + market.interval, zone)))
+                    .collect();
+                lines.push(format!("  本次平局：{}", extra.join("、")));
+            }
+            lines.push(link_line);
         } else if ties.len() == 1 {
-            lines.push(format!(
-                "• {}  {}{}",
-                market.raw.label,
-                span,
-                if price.is_empty() { String::new() } else { format!("\n  {price}") }
-            ));
+            let price_part = if price.is_empty() {
+                String::new()
+            } else {
+                format!("\n  {}", escape_html(&price))
+            };
+            lines.push(format!("• <b>{label}</b>  {}{}\n{}", html_link(&predict_url, &span), price_part, link_line));
         } else {
             let spans: Vec<String> = ties
                 .iter()
-                .map(|t| format_span(t.start, t.start + market.interval, zone))
+                .map(|t| html_link(&predict_round_url(&market.raw.series, t.start), &format_span(t.start, t.start + market.interval, zone)))
                 .collect();
-            lines.push(format!(
-                "• {}：{} 共 {} 轮平局{}",
-                market.raw.label,
-                spans.join("、"),
-                ties.len(),
-                if price.is_empty() { String::new() } else { format!("（{price}）") }
-            ));
+            let price_part = if price.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", escape_html(&price))
+            };
+            lines.push(format!("• <b>{label}</b>：{} 共 {} 轮平局{price_part}\n{}", spans.join("、"), ties.len(), link_line));
         }
+
+        let mut row = vec![(format!("Predict · {} ↗", market.raw.label), predict_url)];
+        if let Some(b_url) = board_link.filter(|u| is_tg_button_url(u)) {
+            row.push(("看板复盘 ↗".to_string(), b_url));
+        }
+        buttons.push(row);
     }
     if groups.len() > 5 {
         lines.push(format!("• 另外还有 {} 个市场出现平局", groups.len() - 5));
     }
     for (end, labels) in together.iter().take(2) {
-        let close = zone.format(end * 1_000_000, "%H:%M");
-        lines.push(format!("• {close} 收盘同时平局：{}", labels.join("、")));
+        let close = escape_html(&zone.format(end * 1_000_000, "%H:%M"));
+        let escaped_labels: Vec<String> = labels.iter().map(|l| escape_html(l)).collect();
+        lines.push(format!("• {close} 收盘同时平局：{}", escaped_labels.join("、")));
     }
 
     lines.push(String::new());
@@ -365,16 +489,7 @@ fn format_alert_for_chat(
         lines.push("平局时 Up / Down 每份各兑 0.5 USDT（吃单手续费白付）。".into());
     }
 
-    if let (Some(base), Some((series, start, _))) = (board_url, newest) {
-        let market_q = if primary_series == Some(series) {
-            String::new()
-        } else {
-            format!("?market={series}")
-        };
-        lines.push(format!("查看轮次：{base}/{market_q}#/round/{start}"));
-    }
-
-    Some(PendingAlert { bad, text: lines.join("\n"), keys })
+    Some(PendingAlert { bad, text: lines.join("\n"), buttons, keys })
 }
 
 fn format_span(start: i64, end: i64, zone: &Zone) -> String {
@@ -584,18 +699,28 @@ impl TelegramNotifier {
             state.last_test_at = Some(now);
             state.scope
         };
-        let text = format!(
-            "✅ 测试消息 · Predict 盈亏看板\n\nTelegram 平局提醒已连通（监控范围：{}，共 {} 个市场）。\n新结算轮次判平局时会自动推送到这里。",
-            scope.label(),
-            self.markets_count
+        let mut text = format!(
+            "✅ <b>测试消息 · Predict 盈亏看板</b>\n\nTelegram 平局提醒已连通（监控范围：{}，共 {} 个市场）。\n新结算轮次判平局时会自动推送到这里，并附带可直接点开的 Predict 轮次链接{}",
+            escape_html(scope.label()),
+            self.markets_count,
+            if config.board_url.is_some() { "与看板复盘链接。" } else { "。" }
         );
+        let mut buttons: Vec<Vec<(String, String)>> = Vec::new();
+        if let Some(base) = &config.board_url {
+            let home = format!("{base}/");
+            text.push_str(&format!("\n\n🔗 {}", html_link(&home, "打开盈亏看板")));
+            if is_tg_button_url(&home) {
+                buttons.push(vec![("打开盈亏看板 ↗".into(), home)]);
+            }
+        }
         let text = text.as_str();
+        let buttons = buttons.as_slice();
         let outcomes: Vec<SendOutcome> = if config.chats.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = config
                     .chats
                     .iter()
-                    .map(|target| scope.spawn(move || self.deliver(config, target, text, 1)))
+                    .map(|target| scope.spawn(move || self.deliver(config, target, text, buttons, 1)))
                     .collect();
                 handles
                     .into_iter()
@@ -603,7 +728,7 @@ impl TelegramNotifier {
                     .collect()
             })
         } else {
-            config.chats.iter().map(|target| self.deliver(config, target, text, 1)).collect()
+            config.chats.iter().map(|target| self.deliver(config, target, text, buttons, 1)).collect()
         };
         let mut errors = Vec::new();
         let mut ok_count = 0usize;
@@ -762,7 +887,7 @@ impl TelegramNotifier {
                         .map(|(chat_idx, alert)| {
                             let target = &config.chats[chat_idx];
                             thread_scope.spawn(move || {
-                                let outcome = guarded(|| self.deliver(config, target, &alert.text, TG_ATTEMPTS))
+                                let outcome = guarded(|| self.deliver(config, target, &alert.text, &alert.buttons, TG_ATTEMPTS))
                                     .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}")));
                                 (chat_idx, alert.keys, alert.bad, outcome)
                             })
@@ -778,7 +903,7 @@ impl TelegramNotifier {
                     .into_iter()
                     .map(|(chat_idx, alert)| {
                         let target = &config.chats[chat_idx];
-                        let outcome = self.deliver(config, target, &alert.text, TG_ATTEMPTS);
+                        let outcome = self.deliver(config, target, &alert.text, &alert.buttons, TG_ATTEMPTS);
                         (chat_idx, alert.keys, alert.bad, outcome)
                     })
                     .collect()
@@ -824,7 +949,14 @@ impl TelegramNotifier {
         Ok(sent_now)
     }
 
-    fn deliver(&self, config: &TelegramConfig, target: &ChatTarget, text: &str, attempts: usize) -> SendOutcome {
+    fn deliver(
+        &self,
+        config: &TelegramConfig,
+        target: &ChatTarget,
+        text: &str,
+        buttons: &[Vec<(String, String)>],
+        attempts: usize,
+    ) -> SendOutcome {
         let Some(poster) = &self.poster else {
             return SendOutcome::Permanent("HTTP 客户端未初始化".into());
         };
@@ -832,8 +964,16 @@ impl TelegramNotifier {
         let mut payload = json!({
             "chat_id": target.chat_id,
             "text": text,
+            "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
+        if !buttons.is_empty() {
+            let rows: Vec<Vec<Value>> = buttons
+                .iter()
+                .map(|row| row.iter().map(|(label, link)| json!({ "text": label, "url": link })).collect())
+                .collect();
+            payload["reply_markup"] = json!({ "inline_keyboard": rows });
+        }
         if let Some(tid) = target.thread_id {
             payload["message_thread_id"] = json!(tid);
         }
