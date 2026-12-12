@@ -133,6 +133,16 @@ impl Options {
         self.remarks.clone().unwrap_or_else(|| self.watchlist.with_file_name(REMARKS_FILE))
     }
 
+    /// Telegram 提醒的运行设置文件(开关与监控范围): 和观察列表放在同一个目录, 叫 telegram.json。
+    pub fn telegram_settings_path(&self) -> PathBuf {
+        let candidate = self.watchlist.with_file_name(TELEGRAM_SETTINGS_FILE);
+        if same_file(&candidate, &self.watchlist) || same_file(&candidate, &self.remarks_path()) {
+            self.cache_dir.join(TELEGRAM_SETTINGS_FILE)
+        } else {
+            candidate
+        }
+    }
+
     /// 能不能录订单簿: 离线模式、导出快照时不录; 主网没有 API Key 也录不了。
     fn can_record(&self) -> bool {
         let filled = |text: &Option<String>| text.as_deref().is_some_and(|text| !text.is_empty());
@@ -142,6 +152,8 @@ impl Options {
 
 /// 没给 --remarks 时备注名文件的名字(放在观察列表旁边)
 pub const REMARKS_FILE: &str = "remarks.json";
+/// Telegram 提醒运行设置的文件名(放在观察列表旁边, 重新部署/重启后保持开关与监控范围)
+pub const TELEGRAM_SETTINGS_FILE: &str = "telegram.json";
 
 /// 没写 --series 时看板也可以从这个环境变量读管哪几个市场(容器里改启动命令不方便)
 pub const SERIES_ENV: &str = "PREDICT_SERIES";
@@ -397,6 +409,7 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
             options.public_urls.first().map(String::as_str).or(options.tg_board_url.as_deref()),
         )
         .map_err(Error::usage)?
+        .map(|cfg| cfg.with_settings_path(options.telegram_settings_path()))
     };
     Ok(App::new(Parts {
         engine,
@@ -547,9 +560,14 @@ pub fn run(options: &Options) -> Result<(), Halt> {
     if app.telegram.is_configured() {
         let tg = app.telegram.status();
         let chats = tg["chats"].as_u64().unwrap_or(0);
+        let enabled = tg["enabled"].as_bool().unwrap_or(true);
         let scope_label = if tg["scope"].as_str() == Some("all") { "全部市场" } else { "加密货币市场" };
         if app.api.is_some() {
-            log(&format!("平局 Telegram 机器人提醒已开启: 监控{scope_label} · {chats} 个接收会话(可在网页设置里暂停或发测试消息)"));
+            if enabled {
+                log(&format!("平局 Telegram 机器人提醒已开启: 监控{scope_label} · {chats} 个接收会话(可在网页设置里暂停或发测试消息)"));
+            } else {
+                log(&format!("平局 Telegram 机器人提醒已暂停(按已保存设置): 监控{scope_label} · {chats} 个接收会话(可在网页设置里重新开启)"));
+            }
         } else {
             log("[注意] 已配置 Telegram 平局提醒, 但看板处于离线模式/无 API Key: 不会自动推送新平局");
         }

@@ -10,6 +10,7 @@
 //!   429 限流按 retry_after 等待, 401/403/400 不反复重试; 日志和接口错误里始终屏蔽 Bot Token。
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +23,7 @@ use crate::py::{self, dumps, Json};
 
 use super::flags::{Poster, UreqPoster};
 use super::ties::{collect_ties, MarketTies, TieRound, TieSnapshot, TieSource, TIE_DAYS};
+use super::watch::write_json;
 use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal};
 
 pub const TG_TOKEN_ENV: &str = "PREDICT_TG_BOT_TOKEN";
@@ -108,6 +110,8 @@ pub struct TelegramConfig {
     pub api_base: String,
     /// 看板对外访问地址(--public-url 第一项), 有的话在消息里附带轮次直达链接
     pub board_url: Option<String>,
+    /// 运行时设置(开关、监控范围)持久化文件路径(只存非敏感偏好, 不存 Token/chat_id)
+    pub settings_path: Option<PathBuf>,
 }
 
 impl TelegramConfig {
@@ -155,7 +159,12 @@ impl TelegramConfig {
                     && url.bytes().all(|b| b.is_ascii_graphic())
             })
             .map(|url| url.trim_end_matches('/').to_string());
-        Ok(Some(TelegramConfig { token: token.to_string(), chats, scope, api_base, board_url }))
+        Ok(Some(TelegramConfig { token: token.to_string(), chats, scope, api_base, board_url, settings_path: None }))
+    }
+
+    pub fn with_settings_path(mut self, path: PathBuf) -> Self {
+        self.settings_path = Some(path);
+        self
     }
 
     pub fn endpoint(&self) -> String {
@@ -658,6 +667,41 @@ pub struct TelegramNotifier {
     markets_count: usize,
 }
 
+struct SavedPrefs {
+    enabled: Option<bool>,
+    scope: Option<TieScope>,
+}
+
+fn load_saved_prefs(path: &Path) -> Result<Option<SavedPrefs>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let data: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let Some(map) = data.as_object() else {
+        return Err("应当是 {\"enabled\": true/false, \"scope\": \"crypto\"|\"all\"} 的样子".into());
+    };
+    let enabled = match map.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(*on),
+        _ => return Err("enabled 应当是 true 或 false".into()),
+    };
+    let scope = match map.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(TieScope::parse(text)?),
+        _ => return Err("scope 应当是 crypto 或 all".into()),
+    };
+    Ok(Some(SavedPrefs { enabled, scope }))
+}
+
+fn save_prefs(path: &Path, enabled: bool, scope: TieScope) -> Out<()> {
+    let doc = json!({
+        "enabled": enabled,
+        "scope": scope.as_str(),
+    });
+    write_json(path, &doc, "telegram").map_err(|err| Fail::internal(format!("Telegram 设置写不进 {}: {err}", path.display())))
+}
+
 impl TelegramNotifier {
     pub fn new(
         config: Option<TelegramConfig>,
@@ -668,8 +712,24 @@ impl TelegramNotifier {
         markets_count: usize,
         log: Log,
     ) -> TelegramNotifier {
-        let scope = config.as_ref().map(|c| c.scope).unwrap_or(TieScope::Crypto);
-        let enabled = config.is_some();
+        let mut scope = config.as_ref().map(|c| c.scope).unwrap_or(TieScope::Crypto);
+        let mut enabled = config.is_some();
+        if let Some(path) = config.as_ref().and_then(|c| c.settings_path.as_deref()) {
+            match load_saved_prefs(path) {
+                Ok(Some(saved)) => {
+                    if let Some(on) = saved.enabled {
+                        enabled = on;
+                    }
+                    if let Some(sc) = saved.scope {
+                        scope = sc;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log(&format!("[注意] Telegram 设置文件 {} 读不了({err}), 先用默认设置", path.display()));
+                }
+            }
+        }
         let poster = match (config.is_some(), poster) {
             (true, Some(poster)) => Some(poster),
             (true, None) => UreqPoster::new().ok().map(|p| Arc::new(p) as Arc<dyn Poster>),
@@ -745,32 +805,37 @@ impl TelegramNotifier {
         })
     }
 
-    /// 运行时开关或切换监控范围(页面设置里操作)。切范围后重新建立基线, 避免历史旧平局立刻刷屏。
+    /// 运行时开关或切换监控范围(页面设置里操作), 并持久化到设置文件(重新部署/重启后保持生效)。
+    /// 切范围后重新建立基线, 避免历史旧平局立刻刷屏。
     pub fn update(&self, enabled: Option<bool>, scope: Option<TieScope>) -> Out<Value> {
-        if self.config.is_none() {
+        let Some(config) = &self.config else {
             return Err(Fail::bad("尚未配置 Telegram 机器人(需要环境变量 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
-        }
+        };
         {
             let mut state = locked(&self.state);
-            if let Some(on) = enabled {
-                if on != state.enabled {
-                    state.epoch = state.epoch.wrapping_add(1);
+            let next_enabled = enabled.unwrap_or(state.enabled);
+            let next_scope = scope.unwrap_or(state.scope);
+            let changed = next_enabled != state.enabled || next_scope != state.scope;
+            if let Some(path) = config.settings_path.as_deref() {
+                if changed || !path.exists() {
+                    save_prefs(path, next_enabled, next_scope)?;
                 }
-                if on && !state.enabled {
-                    state.primed = false;
-                    state.probed.clear();
-                    state.probe_blocked_until = 0.0;
-                }
-                state.enabled = on;
             }
-            if let Some(next_scope) = scope {
-                if next_scope != state.scope {
-                    state.epoch = state.epoch.wrapping_add(1);
-                    state.scope = next_scope;
+            if next_enabled != state.enabled {
+                state.epoch = state.epoch.wrapping_add(1);
+                if next_enabled && !state.enabled {
                     state.primed = false;
                     state.probed.clear();
                     state.probe_blocked_until = 0.0;
                 }
+                state.enabled = next_enabled;
+            }
+            if next_scope != state.scope {
+                state.epoch = state.epoch.wrapping_add(1);
+                state.scope = next_scope;
+                state.primed = false;
+                state.probed.clear();
+                state.probe_blocked_until = 0.0;
             }
         }
         self.signal.wake();

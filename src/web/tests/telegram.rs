@@ -799,3 +799,73 @@ fn fast_probe_covers_non_crypto_fallback_post_http_clock_epoch_and_no_stale_run_
     assert!(body.contains("平局提醒") && !body.contains("疑似价格源异常"), "不应受 40 分钟前旧连平误升级: {body}");
 }
 
+#[test]
+fn telegram_settings_persist_across_restart_and_handle_errors() {
+    use crate::web::run::Options;
+    use crate::web::telegram::{TelegramConfig, TelegramNotifier, TieScope};
+
+    let bench = Bench::new("tg-persist");
+    let root = &bench.dir.0;
+    let path = root.join("telegram.json");
+    let make_notifier = |env_scope: Option<&str>, settings: std::path::PathBuf, lines: &Lines| {
+        let cfg = TelegramConfig::from_inputs(Some(SECRET_TOKEN), Some("-10099"), env_scope, None, None)
+            .unwrap()
+            .unwrap()
+            .with_settings_path(settings);
+        TelegramNotifier::new(Some(cfg), None, None, shanghai(), SERIES.into(), 2, lines.log())
+    };
+
+    // 1) 首次启动无设置文件: 采用环境变量/默认值(crypto, enabled=true), 不提前写空文件
+    let log1 = Lines::default();
+    let tg1 = make_notifier(Some("crypto"), path.clone(), &log1);
+    assert_eq!(tg1.status()["enabled"], true);
+    assert_eq!(tg1.status()["scope"], "crypto");
+    assert!(!path.exists());
+
+    // 2) 页面切到"全部市场": 原子写入 telegram.json, 且绝不落盘 Bot Token 或 chat_id
+    let updated = tg1.update(None, Some(TieScope::All)).unwrap();
+    assert_eq!(updated["enabled"], true);
+    assert_eq!(updated["scope"], "all");
+    let saved_text = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved_text.contains(SECRET_TOKEN), "设置文件不能包含 Bot Token");
+    assert!(!saved_text.contains("-10099"), "设置文件不能包含 chat_id");
+    let saved_json: Value = serde_json::from_str(&saved_text).unwrap();
+    assert_eq!(saved_json, json!({"enabled": true, "scope": "all"}));
+
+    // 3) 模拟重新部署/重启(环境变量仍为默认 crypto): 自动恢复"全部市场"
+    let log2 = Lines::default();
+    let tg2 = make_notifier(Some("crypto"), path.clone(), &log2);
+    assert_eq!(tg2.status()["enabled"], true);
+    assert_eq!(tg2.status()["scope"], "all");
+
+    // 4) 页面暂停推送: 持久化 enabled=false, 再次重启仍保持暂停 + 全部市场
+    tg2.update(Some(false), None).unwrap();
+    let log3 = Lines::default();
+    let tg3 = make_notifier(None, path.clone(), &log3);
+    assert_eq!(tg3.status()["enabled"], false);
+    assert_eq!(tg3.status()["scope"], "all");
+
+    // 5) 设置文件损坏时: 记日志告警并回退默认值, 不阻断看板启动
+    std::fs::write(&path, "{broken json").unwrap();
+    let log4 = Lines::default();
+    let tg4 = make_notifier(Some("crypto"), path.clone(), &log4);
+    assert_eq!(tg4.status()["enabled"], true);
+    assert_eq!(tg4.status()["scope"], "crypto");
+    assert!(log4.all().iter().any(|line| line.contains("Telegram 设置文件")));
+
+    // 6) 磁盘不可写时: 返回错误且不改动内存状态(保持内存与磁盘一致)
+    let dir_as_file = root.join("cannot-overwrite-dir");
+    std::fs::create_dir_all(&dir_as_file).unwrap();
+    let tg5 = make_notifier(Some("crypto"), dir_as_file, &Lines::default());
+    assert!(tg5.update(Some(false), Some(TieScope::All)).is_err());
+    assert_eq!(tg5.status()["enabled"], true);
+    assert_eq!(tg5.status()["scope"], "crypto");
+
+    // 7) Options::telegram_settings_path 与 watchlist.json 同目录, 冲突时回退 cache_dir
+    let opts = Options { watchlist: root.join("watchlist.json"), cache_dir: root.join("cache"), ..Options::default() };
+    assert_eq!(opts.telegram_settings_path(), root.join("telegram.json"));
+    let opts_clash = Options { watchlist: root.join("telegram.json"), cache_dir: root.join("cache"), ..Options::default() };
+    assert_eq!(opts_clash.telegram_settings_path(), root.join("cache").join("telegram.json"));
+}
+
+

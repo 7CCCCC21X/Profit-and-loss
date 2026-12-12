@@ -25,5 +25,8 @@ watchlist.json
 # 网页看板的备注名(里面是你给地址起的名字)
 remarks.json
 
+# 网页看板的 Telegram 平局提醒运行设置(开关和监控范围)
+telegram.json
+
 # Rust 编译产物
 target/
