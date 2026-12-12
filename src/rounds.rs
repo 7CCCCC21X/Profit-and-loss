@@ -259,14 +259,18 @@ pub fn win_of(meta: &Map<String, Value>) -> Option<i64> {
     [0i64, 1].into_iter().find(|side| equal(win, &Value::from(*side)))
 }
 
+/// 成交时间串(2026-12-03T02:14:52.000Z) -> UTC 微秒。
+pub fn event_micros(value: &Value) -> Res<i64> {
+    let text = text_of(value);
+    text.strip_suffix('Z')
+        .and_then(clock::parse_iso_naive)
+        .or_else(|| clock::parse_time(&text))
+        .ok_or_else(|| Error::usage(format!("无法解析时间: {}", repr_str(&text))))
+}
+
 /// 成交时间串(2026-12-03T02:14:52.000Z) -> Unix 秒。
 pub fn event_seconds(value: &Value) -> Res<f64> {
-    let text = text_of(value);
-    let micros = text.strip_suffix('Z').and_then(clock::parse_iso_naive).or_else(|| clock::parse_time(&text));
-    match micros {
-        Some(micros) => Ok(micros as f64 / 1e6),
-        None => Err(Error::usage(format!("无法解析时间: {}", repr_str(&text)))),
-    }
+    Ok(event_micros(value)? as f64 / 1e6)
 }
 
 /// 成交距开盘 offset 秒, 落在第几个时间段: 0 = 开盘前, 1..=phases-1 = 一轮的等分(收盘后入账的算最后一段)。
@@ -444,14 +448,21 @@ impl RoundBook {
         };
         let offset = event_seconds(&event["executedAt"])? - self.start as f64;
 
-        let notional = taker_notional(taker, makers)?;
-        self.leg(Role::Taker, taker, offset, notional.clone())?;
-        self.trace(taker, offset, notional)?;
+        let taker_shares = from_wei(&taker["amount"])?;
+        let raw_taker_price = from_wei(&taker["price"])?;
+        let (taker_notional, taker_price) = match taker_notional(taker, makers)? {
+            Some(notional) => {
+                let price = if taker_shares.is_positive() { &notional / &taker_shares } else { raw_taker_price };
+                (notional, price)
+            }
+            None => (&taker_shares * &raw_taker_price, raw_taker_price),
+        };
+        self.leg_parsed(Role::Taker, taker, offset, &taker_shares, &taker_price, &taker_notional)?;
+        self.trace_parsed(taker, offset, &taker_shares, &taker_price, taker_notional)?;
         for (position, maker) in makers.iter().enumerate() {
-            let Some(seat) = self.leg(Role::Maker, maker, offset, None)? else {
+            let Some((seat, notional)) = self.leg(Role::Maker, maker, offset)? else {
                 continue;
             };
-            let notional = from_wei(&maker["amount"])? * from_wei(&maker["price"])?;
             let seat = &mut self.seats[seat];
             seat.maker_volume = Some(seat.maker_volume.take().unwrap_or_default() + notional);
             if let Some((amount, taker_price)) = rebates.get(position) {
@@ -463,8 +474,27 @@ impl RoundBook {
         Ok(true)
     }
 
-    /// 把一腿成交记到签它的地址头上, 返回这个地址在 `seats` 里的位置; 没有签名地址的腿不记。
-    fn leg(&mut self, role: Role, leg: &Value, offset: f64, notional: Option<Dec>) -> Res<Option<usize>> {
+    /// 把一腿成交记到签它的地址头上, 返回这个地址在 `seats` 里的位置和名义成交额; 没有签名地址的腿不记。
+    fn leg(&mut self, role: Role, leg: &Value, offset: f64) -> Res<Option<(usize, Dec)>> {
+        if text_or_empty(&leg["signer"]).is_empty() {
+            return Ok(None);
+        }
+        let shares = from_wei(&leg["amount"])?;
+        let price = from_wei(&leg["price"])?;
+        let notional = &shares * &price;
+        let seat = self.leg_parsed(role, leg, offset, &shares, &price, &notional)?;
+        Ok(seat.map(|seat| (seat, notional)))
+    }
+
+    fn leg_parsed(
+        &mut self,
+        role: Role,
+        leg: &Value,
+        offset: f64,
+        shares: &Dec,
+        price: &Dec,
+        notional: &Dec,
+    ) -> Res<Option<usize>> {
         let signer = text_or_empty(&leg["signer"]);
         if signer.is_empty() {
             return Ok(None);
@@ -485,19 +515,13 @@ impl RoundBook {
             }
         };
         let seat = &mut self.seats[position];
-        seat.book.apply_fill(role, leg, 0, notional.clone())?;
-        let shares = from_wei(&leg["amount"])?;
-        let notional = match notional {
-            Some(notional) => notional,
-            None => &shares * from_wei(&leg["price"])?,
-        };
-        seat.activity.add(index_set(leg)?, is_bid(leg), &notional, &shares, offset, self.interval);
+        seat.book.apply_fill_parsed(role, leg, 0, shares, price, notional)?;
+        seat.activity.add(index_set(leg)?, is_bid(leg), notional, shares, offset, self.interval);
         Ok(Some(position))
     }
 
     /// 把这笔成交记进价格走势。买卖方向 b 的成交价是 p, 就相当于方向 a 的价格是 1 - p。
-    fn trace(&mut self, taker: &Value, offset: f64, notional: Option<Dec>) -> Res<()> {
-        let shares = from_wei(&taker["amount"])?;
+    fn trace_parsed(&mut self, taker: &Value, offset: f64, shares: &Dec, price: &Dec, notional: Dec) -> Res<()> {
         let index = &taker["outcome"]["indexSet"];
         if !shares.is_positive() || index.is_null() {
             return Ok(());
@@ -509,16 +533,10 @@ impl RoundBook {
                 Err(_) => return Ok(()),
             },
         };
-        // 挂单明细和吃单数量对不上时, 退回用吃单腿的均价(和记账时的做法一样)
-        let notional = match notional {
-            Some(notional) => notional,
-            None => &shares * from_wei(&taker["price"])?,
-        };
-        let price = &notional / &shares;
         let bucket = phase_of(offset, self.interval, PATH_BUCKETS);
-        self.path_shares[bucket] += &shares;
-        let quoted = if index_set(taker)? == side_a { price } else { Dec::one() - price };
-        self.path_value[bucket] += quoted * &shares;
+        self.path_shares[bucket] += shares;
+        let quoted = if index_set(taker)? == side_a { price.clone() } else { Dec::one() - price };
+        self.path_value[bucket] += quoted * shares;
         self.path_volume[bucket] += notional;
         Ok(())
     }
@@ -665,7 +683,7 @@ pub fn fetch_round(
 pub const PEEK_SIZE: usize = 5;
 
 /// 一轮最新几笔成交的样子(见 [`peek_round`])。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Peek {
     /// 平台结算了没有(看最新那笔成交带的市场快照); 一笔成交都没有时还不知道(要看分类, 留给 [`fetch_round`])
     pub settled: Option<bool>,
@@ -673,6 +691,8 @@ pub struct Peek {
     pub complete: bool,
     /// 最新那笔成交的标识(见 [`RoundBook::key`]); 没有成交是 None
     pub newest: Option<String>,
+    /// 若已经结算且判平局(两个方向都胜出): `(startPrice, endPrice)`
+    pub tie: Option<(Option<f64>, Option<f64>)>,
 }
 
 impl Peek {
@@ -691,17 +711,22 @@ pub fn peek_round(api: &dyn Api, series: &str, start: i64) -> Res<Peek> {
     let payload = api.get("/orders/matches", &query)?;
     let events = payload["data"].as_array().map(Vec::as_slice).unwrap_or_default();
     let Some(newest) = events.first() else {
-        return Ok(Peek { settled: None, complete: true, newest: None });
+        return Ok(Peek { settled: None, complete: true, newest: None, tie: None });
     };
     // 数量读不出来的当作写全了: 拉全的时候记账那一步会照样报错
     let complete = events.iter().all(|event| {
         let makers = event["makers"].as_array().map(Vec::as_slice).unwrap_or_default();
         makers_complete(&event["taker"], makers).unwrap_or(true)
     });
+    let slim = Market::slim(&newest["market"]);
+    let payouts = outcome_payouts(&slim);
+    let winners = payouts.as_ref().map_or(0, |list| list.iter().filter(|(_, value)| value.is_positive()).count());
+    let tie = (winners >= 2).then(|| (price(&slim.start_price).as_f64(), price(&slim.end_price).as_f64()));
     Ok(Peek {
-        settled: Some(outcome_payouts(&Market::slim(&newest["market"])).is_some()),
+        settled: Some(payouts.is_some()),
         complete,
         newest: Some(RoundBook::key(newest)),
+        tie,
     })
 }
 

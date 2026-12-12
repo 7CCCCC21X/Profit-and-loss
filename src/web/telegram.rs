@@ -212,16 +212,14 @@ pub struct PendingAlert {
     pub keys: Vec<(String, i64, i64)>, // (series, start, end)
 }
 
-/// 筛选当前监控范围内的市场, 计算连续平局和同刻多市场平局, 并格式化 Telegram 消息。
-fn build_alert(
-    snap: &TieSnapshot,
-    scope: TieScope,
-    delivered: &HashMap<(String, i64, usize), i64>,
-    chat_index: usize,
-    zone: &Zone,
-    primary_series: Option<&str>,
-    board_url: Option<&str>,
-) -> Option<PendingAlert> {
+/// 全部市场在某一快照与监控范围下预计算好的平局结构(多会话共算一次)。
+struct PreparedSnap<'a> {
+    analyzed: Vec<AnalyzedMarket<'a>>,
+    by_end: HashMap<i64, Vec<&'a str>>,
+    fresh_floor: i64,
+}
+
+fn prepare_snap<'a>(snap: &'a TieSnapshot, scope: TieScope) -> Option<PreparedSnap<'a>> {
     let now = snap.now as i64;
     let since = now - TIE_RECENT;
     let fresh_floor = now - TIE_FRESH;
@@ -261,16 +259,26 @@ fn build_alert(
         }
         analyzed.push(AnalyzedMarket { raw: market, interval, streak, run });
     }
+    Some(PreparedSnap { analyzed, by_end, fresh_floor })
+}
 
+fn format_alert_for_chat(
+    prepared: &PreparedSnap<'_>,
+    delivered: &HashMap<(String, i64, usize), i64>,
+    chat_index: usize,
+    zone: &Zone,
+    primary_series: Option<&str>,
+    board_url: Option<&str>,
+) -> Option<PendingAlert> {
     let mut groups: Vec<(&AnalyzedMarket<'_>, Vec<&TieRound>)> = Vec::new();
     let mut keys: Vec<(String, i64, i64)> = Vec::new();
     let mut fresh_ends: HashSet<i64> = HashSet::new();
     let mut newest: Option<(&str, i64, i64)> = None; // (series, start, end)
-    for market in &analyzed {
+    for market in &prepared.analyzed {
         let mut mine = Vec::new();
         for tie in &market.raw.ties {
             let end = tie.start + market.interval;
-            if end < fresh_floor {
+            if end < prepared.fresh_floor {
                 continue;
             }
             if delivered.contains_key(&(market.raw.series.clone(), tie.start, chat_index)) {
@@ -292,9 +300,11 @@ fn build_alert(
     }
 
     // 同一时刻收盘、两个以上市场都平局(包含刚在上一拍结算的同刻平局, 避免相邻轮询漏升级)
-    let mut together: Vec<(i64, Vec<&str>)> = by_end
-        .into_iter()
+    let mut together: Vec<(i64, Vec<&str>)> = prepared
+        .by_end
+        .iter()
         .filter(|(end, labels)| labels.len() >= 2 && fresh_ends.contains(end))
+        .map(|(end, labels)| (*end, labels.clone()))
         .collect();
     together.sort_by(|a, b| b.0.cmp(&a.0));
 
@@ -408,13 +418,13 @@ fn format_price_note(tie: &TieRound) -> String {
     }
 }
 
-/// 轮询间隔(秒): 5 分钟边界收盘后第 15 ~ 120 秒每 5 秒检查一次, 平时 15 秒。
+/// 轮询间隔(秒): 5 分钟边界收盘后第 8 ~ 120 秒每 5 秒检查一次, 平时 15 秒(有新平局时也会被直接唤醒)。
 pub fn poll_wait(now: f64) -> f64 {
     let after = now.rem_euclid(300.0);
-    if (15.0..=120.0).contains(&after) {
+    if (8.0..=120.0).contains(&after) {
         5.0
-    } else if after < 15.0 {
-        (15.0 - after).clamp(1.0, 15.0)
+    } else if after < 8.0 {
+        (8.0 - after).clamp(1.0, 8.0)
     } else {
         15.0
     }
@@ -427,6 +437,8 @@ struct TgState {
     primed: bool,
     /// (series, start, chat_index) -> end_ts(用于定期清理 48 小时以前的记录)
     delivered: HashMap<(String, i64, usize), i64>,
+    /// 后台同步在 peek_round 阶段抢先看到的平局(整轮明细尚未写完 SQLite 时就先唤醒推送)
+    early_ties: HashMap<(String, i64), (Option<f64>, Option<f64>, i64)>,
     sent: u64,
     last_sent_at: Option<f64>,
     last_error: Option<String>,
@@ -476,6 +488,7 @@ impl TelegramNotifier {
                 scope,
                 primed: false,
                 delivered: HashMap::new(),
+                early_ties: HashMap::new(),
                 sent: 0,
                 last_sent_at: None,
                 last_error: None,
@@ -495,6 +508,26 @@ impl TelegramNotifier {
 
     pub fn stop(&self) {
         self.signal.stop();
+    }
+
+    /// 后台同步刚刚写入了新的已结算轮次: 立刻叫醒监控线程检查有没有平局, 不必等下一拍轮询。
+    pub fn notify_settled(&self) {
+        if self.config.is_some() {
+            self.signal.wake();
+        }
+    }
+
+    /// 后台同步在 `peek_round` 阶段抢先看到了已判平局的轮次: 记下来并立刻叫醒监控线程推送, 不用等全轮拉完落库。
+    pub fn note_early_tie(&self, series: &str, start: i64, interval: i64, start_price: Option<f64>, end_price: Option<f64>) {
+        if self.config.is_none() {
+            return;
+        }
+        let end = start + interval.max(1);
+        {
+            let mut state = locked(&self.state);
+            state.early_ties.insert((series.to_string(), start), (start_price, end_price, end));
+        }
+        self.signal.wake();
     }
 
     /// 暴露给前端的非敏感状态(绝不包含 Bot Token 或完整 chat_id)。
@@ -556,10 +589,26 @@ impl TelegramNotifier {
             scope.label(),
             self.markets_count
         );
+        let text = text.as_str();
+        let outcomes: Vec<SendOutcome> = if config.chats.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = config
+                    .chats
+                    .iter()
+                    .map(|target| scope.spawn(move || self.deliver(config, target, text, 1)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| SendOutcome::Transient("发送线程异常".into())))
+                    .collect()
+            })
+        } else {
+            config.chats.iter().map(|target| self.deliver(config, target, text, 1)).collect()
+        };
         let mut errors = Vec::new();
         let mut ok_count = 0usize;
-        for target in &config.chats {
-            match self.deliver(config, target, &text, 1) {
+        for outcome in outcomes {
+            match outcome {
                 SendOutcome::Ok => ok_count += 1,
                 SendOutcome::Permanent(err) | SendOutcome::Transient(err) => errors.push(err),
             }
@@ -591,21 +640,25 @@ impl TelegramNotifier {
         }
         let me = Arc::clone(self);
         let work = move || {
-            let _ = guarded(|| {
-                // 先跑一次建立启动基线, 不推送历史平局
-                if let Err(err) = me.check_now(&sources) {
-                    (me.log)(&format!("[注意] Telegram 平局提醒初始化失败: {err}"));
+            // 先跑一次建立启动基线, 不推送历史平局
+            me.signal.clear();
+            match guarded(|| me.check_now(&sources)) {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => (me.log)(&format!("[注意] Telegram 平局提醒初始化失败: {err}")),
+                Err(detail) => (me.log)(&format!("[注意] Telegram 平局提醒初始化异常: {detail}")),
+            }
+            while !me.signal.stopped() {
+                let now = sources[0].engine.now();
+                if me.signal.wait(poll_wait(now)) {
+                    break;
                 }
-                while !me.signal.stopped() {
-                    let now = sources[0].engine.now();
-                    if me.signal.pause(poll_wait(now)) {
-                        break;
-                    }
-                    if let Err(err) = me.check_now(&sources) {
-                        (me.log)(&format!("[注意] Telegram 平局提醒检查失败: {err}"));
-                    }
+                me.signal.clear();
+                match guarded(|| me.check_now(&sources)) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => (me.log)(&format!("[注意] Telegram 平局提醒检查失败: {err}")),
+                    Err(detail) => (me.log)(&format!("[注意] Telegram 平局提醒线程异常恢复: {detail}")),
                 }
-            });
+            }
         };
         if let Err(err) = super::spawn("predict-tg", work) {
             (self.log)(&format!("[注意] 后台线程 predict-tg 启动不了: {err}"));
@@ -617,12 +670,28 @@ impl TelegramNotifier {
         let Some(config) = &self.config else {
             return Ok(0);
         };
-        let snap = collect_ties(sources, TIE_DAYS)?;
+        let early_snapshot = {
+            let state = locked(&self.state);
+            if state.primed && !state.enabled {
+                return Ok(0);
+            }
+            state.early_ties.clone()
+        };
+        let mut snap = collect_ties(sources, TIE_DAYS)?;
         let now_i64 = snap.now as i64;
-        let (enabled, scope, alerts) = {
+        let fresh_floor = now_i64 - TIE_FRESH;
+        let in_db: HashSet<(String, i64)> = snap
+            .markets
+            .iter()
+            .flat_map(|m| m.ties.iter().map(move |t| (m.series.clone(), t.start)))
+            .collect();
+
+        let was_primed = {
             let mut state = locked(&self.state);
-            // 定期清理 48 小时以前的去重记录
+            // 定期清理 48 小时以前的去重记录与已过期/已入库的早鸟平局
             state.delivered.retain(|_, end_ts| *end_ts >= now_i64 - SEEN_KEEP);
+            state.early_ties.retain(|key, (_, _, end_ts)| *end_ts >= fresh_floor && !in_db.contains(key));
+            let was_primed = state.primed;
             if !state.primed {
                 for market in &snap.markets {
                     let interval = if market.interval > 0 { market.interval } else { 300 };
@@ -634,42 +703,97 @@ impl TelegramNotifier {
                     }
                 }
                 state.primed = true;
-                return Ok(0);
             }
+            was_primed
+        };
+
+        // 把还没写进 SQLite 的早鸟平局并入当前视图(启动建基线时跳过旧早鸟; 正常运行发现的新早鸟保留)
+        if !early_snapshot.is_empty() {
+            for ((series, start), (sp, ep, end_ts)) in &early_snapshot {
+                if *end_ts < fresh_floor || in_db.contains(&(series.clone(), *start)) {
+                    continue;
+                }
+                if let Some(market) = snap.markets.iter_mut().find(|m| m.series == *series) {
+                    if let Err(pos) = market.ties.binary_search_by_key(start, |t| t.start) {
+                        market.ties.insert(pos, TieRound { start: *start, start_price: *sp, end_price: *ep });
+                    }
+                    market.latest = Some(market.latest.map_or(*start, |latest| latest.max(*start)));
+                }
+            }
+        }
+
+        if !was_primed && early_snapshot.is_empty() {
+            return Ok(0);
+        }
+
+        let (enabled, scope, delivered_snapshot) = {
+            let state = locked(&self.state);
             if !state.enabled {
                 return Ok(0);
             }
-            let mut per_chat = Vec::new();
-            for chat_idx in 0..config.chats.len() {
-                if let Some(alert) = build_alert(
-                    &snap,
-                    state.scope,
-                    &state.delivered,
-                    chat_idx,
-                    &self.zone,
-                    Some(self.primary_series.as_str()),
-                    config.board_url.as_deref(),
-                ) {
-                    per_chat.push((chat_idx, alert));
-                }
-            }
-            (state.enabled, state.scope, per_chat)
+            (state.enabled, state.scope, state.delivered.clone())
         };
-        if !enabled || alerts.is_empty() {
+        let _ = enabled;
+        let Some(prepared) = prepare_snap(&snap, scope) else {
+            return Ok(0);
+        };
+        let mut alerts = Vec::new();
+        for chat_idx in 0..config.chats.len() {
+            if let Some(alert) = format_alert_for_chat(
+                &prepared,
+                &delivered_snapshot,
+                chat_idx,
+                &self.zone,
+                Some(self.primary_series.as_str()),
+                config.board_url.as_deref(),
+            ) {
+                alerts.push((chat_idx, alert));
+            }
+        }
+        if alerts.is_empty() {
             return Ok(0);
         }
-        let _ = scope;
+
+        let outcomes: Vec<(usize, Vec<(String, i64, i64)>, bool, SendOutcome)> =
+            if alerts.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
+                std::thread::scope(|thread_scope| {
+                    let handles: Vec<_> = alerts
+                        .into_iter()
+                        .map(|(chat_idx, alert)| {
+                            let target = &config.chats[chat_idx];
+                            thread_scope.spawn(move || {
+                                let outcome = guarded(|| self.deliver(config, target, &alert.text, TG_ATTEMPTS))
+                                    .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}")));
+                                (chat_idx, alert.keys, alert.bad, outcome)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|handle| handle.join().ok())
+                        .collect()
+                })
+            } else {
+                alerts
+                    .into_iter()
+                    .map(|(chat_idx, alert)| {
+                        let target = &config.chats[chat_idx];
+                        let outcome = self.deliver(config, target, &alert.text, TG_ATTEMPTS);
+                        (chat_idx, alert.keys, alert.bad, outcome)
+                    })
+                    .collect()
+            };
+
         let mut sent_now = 0usize;
         let mut batch_error: Option<String> = None;
-        for (chat_idx, alert) in alerts {
-            let target = &config.chats[chat_idx];
-            match self.deliver(config, target, &alert.text, TG_ATTEMPTS) {
+        for (chat_idx, keys, bad, outcome) in outcomes {
+            match outcome {
                 SendOutcome::Ok => {
                     sent_now += 1;
-                    let kind = if alert.bad { "疑似价格源异常告警" } else { "平局提醒" };
-                    (self.log)(&format!("[Telegram] 已推送{kind}({} 轮)", alert.keys.len()));
+                    let kind = if bad { "疑似价格源异常告警" } else { "平局提醒" };
+                    (self.log)(&format!("[Telegram] 已推送{kind}({} 轮)", keys.len()));
                     let mut state = locked(&self.state);
-                    for (series, start, end) in alert.keys {
+                    for (series, start, end) in keys {
                         state.delivered.insert((series, start, chat_idx), end);
                     }
                     state.sent += 1;
@@ -678,7 +802,7 @@ impl TelegramNotifier {
                 SendOutcome::Permanent(err) => {
                     (self.log)(&format!("[注意] Telegram 平局提醒发送失败(不再重试该轮): {err}"));
                     let mut state = locked(&self.state);
-                    for (series, start, end) in alert.keys {
+                    for (series, start, end) in keys {
                         state.delivered.insert((series, start, chat_idx), end);
                     }
                     if batch_error.is_none() {

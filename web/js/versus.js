@@ -34,9 +34,9 @@
     return PB.source.versus(date, current.address, { brief: true }).then(function (reply) {
       if (stopped(current)) { current.running = false; return null; }
       current.progress[date] = reply;
-      if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问
+      if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问(页面藏到后台时放慢频率)
         announce(current, 'progress');
-        return pause(250).then(function () { return fetchDay(current, date); });
+        return pause(document.hidden ? 1500 : 250).then(function () { return fetchDay(current, date); });
       }
       current.replies[date] = reply;
       announce(current, 'progress');
@@ -305,6 +305,7 @@
   function drawKpis(merged, range) {
     var sums = merged.sums, total = merged.total, rows = merged.rows;
     var others = rows.filter(function (item) { return !item.self; });
+    var otherUsd = PB.sum(others, function (item) { return item.usd; });
     var top = others[0], top5 = PB.sum(others.slice(0, 5), function (item) { return item.usd; }), top20 = PB.sum(others.slice(0, 20), function (item) { return item.usd; });
     var api = 0, apiCount = 0, known = 0, knownCount = 0;
     others.forEach(function (item) {
@@ -319,15 +320,15 @@
         { title: '和它成交过的不同地址有多少个。吃单的一笔如果同时吃到几笔挂单, 每笔挂单各算一笔。' }),
       ui.kpi('成交额', fmt.compact(sums.usd), '吃单 ' + fmt.pct(sums.usd ? sums.taker / sums.usd : null, 0) + ' · 挂单 ' + fmt.pct(sums.usd ? 1 - sums.taker / sums.usd : null, 0),
         { title: '它在这些轮次里的成交额 ' + fmt.usd(sums.usd) + ' USDT。吃单 = 它主动去成交别人挂的单; 挂单 = 它挂的单被别人吃掉。' }),
-      ui.kpi('最大的对手', top ? fmt.pct(sums.usd ? top.usd / sums.usd : null, 1) : '–', top ? label(top.address) + ' · ' + fmt.compact(top.usd) : '',
-        { title: '和它成交最多的那个地址, 占它全部成交额的比例' }),
-      ui.kpi('前 5 大对手', fmt.pct(sums.usd ? top5 / sums.usd : null, 1), '前 20 大占 ' + fmt.pct(sums.usd ? top20 / sums.usd : null, 0),
-        { title: '成交额集中在少数几个对手身上, 还是分散在很多人身上' }),
+      ui.kpi('最大的对手', top ? fmt.pct(otherUsd ? top.usd / otherUsd : null, 1) : '–', top ? label(top.address) + ' · ' + fmt.compact(top.usd) : '',
+        { title: '和它成交最多的那个外部对手地址, 占对所有对手(不含自成交)成交额的比例' }),
+      ui.kpi('前 5 大对手', fmt.pct(otherUsd ? top5 / otherUsd : null, 1), '前 20 大占 ' + fmt.pct(otherUsd ? top20 / otherUsd : null, 0),
+        { title: '对外部对手的成交额集中在少数几个对手身上, 还是分散在很多人身上(不含自成交)' }),
       ui.kpi('对所有对手的输赢', fmt.compact(sums.edge, true), '赢了 ' + fmt.int(sums.won) + ' 个 · 输给 ' + fmt.int(sums.lost) + ' 个',
         { tone: ui.tone(sums.edge), title: '按结算价算, 它和每个对手的成交各赚了还是亏了, 加在一起 ' + fmt.signed(sums.edge) + ' USDT。不含手续费和返佣; 同期它的净盈亏是 ' + fmt.signed(total.pnl) + ' USDT。' }),
-      ui.kpi('API 用户对手', knownCount ? fmt.pct(sums.usd ? api / sums.usd : null, 0) : '–',
+      ui.kpi('API 用户对手', knownCount ? fmt.pct(otherUsd ? api / otherUsd : null, 0) : '–',
         knownCount ? '成交额占比 · 已查 ' + fmt.int(knownCount) + ' 个里有 ' + fmt.int(apiCount) + ' 个' : (PB.flagInfo.state === 'ok' || PB.flagInfo.browser === 'running' ? '正在查…' : '还没有查到标记, 见"设置"'),
-        { title: '它的成交额里有多少是和 API 用户(程序化下单的账户)做的。只统计已经查明标记的对手: 目前查明的对手覆盖了它成交额的 ' + fmt.pct(sums.usd ? known / sums.usd : null, 0) + '。' })
+        { title: '它与外部对手(不含自成交)的成交额里有多少是和 API 用户做的。目前查明的对手覆盖了 ' + fmt.pct(otherUsd ? known / otherUsd : null, 0) + '。' })
     ];
     return h('div', { class: 'kpis' }, kpis);
   }
@@ -380,7 +381,7 @@
       { key: 'last', title: '最近成交', sort: true, cell: when }
     ];
   }
-  function kindRank(kind) { var at = calc.STYLE_KINDS.indexOf(kind); return at < 0 ? calc.STYLE_KINDS.length : at; }
+  function kindRank(kind) { var at = calc.STYLE_KINDS.indexOf(kind); return at < 0 ? null : at; }
   function listRows(merged) {
     var query = state.query.trim().toLowerCase(), total = merged.sums.usd;
     var rows = merged.rows.filter(function (item) {
@@ -395,12 +396,16 @@
     });
     function value(item) {
       if (state.sort === 'share') return item.usd;
-      if (state.sort === 'taker') return item.usd ? item.taker / item.usd : -1;
+      if (state.sort === 'taker') return item.usd ? item.taker / item.usd : null;
       if (state.sort === 'kind') return kindRank(item.kind);
-      return item[state.sort];
+      return item[state.sort] == null ? null : item[state.sort];
     }
     var sign = state.dir === 'asc' ? 1 : -1;
-    rows.sort(function (a, b) { return (value(a) - value(b)) * sign || b.usd - a.usd; });
+    rows.sort(function (a, b) {
+      var x = value(a), y = value(b);
+      if (x == null || y == null) return x == null && y == null ? b.usd - a.usd : x == null ? 1 : -1;
+      return (x - y) * sign || b.usd - a.usd;
+    });
     return rows;
   }
   function exportCsv(current, merged, rows, range) {
@@ -635,6 +640,12 @@
       count.textContent = '共 ' + fmt.int(merged.rows.length) + ' 个 · 点一行看逐轮的往来';
       redrawTable();
     };
+    self.refreshFlags = function () {
+      if (!self.merged) return;
+      PB.clear(kpis).appendChild(drawKpis(self.merged, range));
+      redrawTable();
+      if (flowView && (state.filter === 'api' || state.filter === 'human')) syncFlow();
+    };
     return self;
   }
 
@@ -813,7 +824,7 @@
         return null;
       });
     }
-    return PB.mapLimit(dates, 2, function (date) {
+    return PB.mapLimit(dates, 3, function (date) {
       return day(date).then(null, function (error) { failed.push(date); replies[date] = replies[date] || null; return error; });
     }).then(function () {
       if (!wanted()) return null;
@@ -892,7 +903,7 @@
         paint();
         // 看板还在拉这几天的对手方: 过一会儿只再要这几天(最多等一分多钟)
         var waiting = dates.filter(function (date) { return days[date] && !days[date].error && days[date].pending; });
-        if (waiting.length && ++polls <= 40) setTimeout(function () { if (holder.isConnected) ask(waiting); }, 1500);
+        if (waiting.length && ++polls <= 40) setTimeout(function () { if (holder.isConnected) ask(waiting); }, document.hidden ? 4500 : 1500);
       });
     }
     function paint() {
@@ -959,9 +970,9 @@
     usesRange: true,
     load: function (ctx) { return PB.data.range(ctx.end, ctx.days); },
     // 查到了昵称、备注名改了、查到了"API"标记: 页头的地址、快捷地址和结果区重画, 输入框、筛选、焦点都不动
-    repaint: function () {
+    repaint: function (what) {
       if (!page || !page.box.isConnected) return false;
-      page.refresh();
+      page.refresh(what);
       return true;
     },
     draw: function (root, range, ctx) {
@@ -993,10 +1004,15 @@
       box.appendChild(lookup);
       page = {
         box: box,
-        refresh: function () {
+        refresh: function (what) {
           paintWho();
           lookup.refresh();
-          if (frame && frame.holder.isConnected && frame.merged) ui.keepFocus(frame.holder, function () { frame.update(frame.merged); });
+          if (frame && frame.holder.isConnected && frame.merged) {
+            ui.keepFocus(frame.holder, function () {
+              if (what === 'flags' && frame.refreshFlags) frame.refreshFlags();
+              else frame.update(frame.merged);
+            });
+          }
         }
       };
       if (!address) {

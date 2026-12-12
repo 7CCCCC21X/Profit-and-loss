@@ -310,7 +310,7 @@ fn page_glue_for_the_fourth_ux_batch_is_in_place() {
             "      onRow: function (sum) { onPick(sum.hour, true, scope.date, scope.day); },",
             "      var more = h('button', { class: 'btn small hour-all', type: 'button' }, trimmed ? '展开全部 24 小时' : '只看盈亏最大的 ' + TOP_HOURS + ' 个小时');",
             "    var notes = h('button', { class: 'btn small', type: 'button', title: '备注名(显示在各处的地址旁边)和观察备注, 一起改' }, '备注…');",
-            "      else if (join.checked) PB.watch.add(address, '', text);",
+            "        PB.watch.add(address, '', text).then(function (ok) {",
         ],
     );
     expect(
@@ -629,4 +629,53 @@ fn page_glue_for_pre_open_times_is_in_place() {
     assert!(address.contains("      holder), [copy, day, close], 'table');"));
     assert!(embedded("js/ui.js").contains("(wide === 'table' ? ' wide-table' : '')"));
     assert!(embedded("app.css").contains(".modal.wide-table { width: min(1200px, 100%); }"));
+}
+
+#[test]
+fn batch3_helpers_and_large_extent_and_tie_labels() {
+    let charts = embedded("js/charts.js");
+    let flow = embedded("js/flow.js");
+    let rounds = embedded("js/rounds.js");
+    let watch = embedded("js/watch.js");
+    let address = embedded("js/address.js");
+    let ui = embedded("js/ui.js");
+    let css = embedded("app.css");
+
+    for (name, src) in [("js/charts.js", &charts), ("js/flow.js", &flow)] {
+        assert!(!src.contains("Math.min.apply"), "{name} 不应再用 Math.min.apply");
+        assert!(!src.contains("Math.max.apply"), "{name} 不应再用 Math.max.apply");
+    }
+    assert!(rounds.contains("r[D.best] && r[D.bestPnl] > 0"));
+    assert!(rounds.contains("r[D.worst] && r[D.worstPnl] < 0"));
+    assert!(!rounds.contains("sideName(round[D.win]) + ' 赢'"));
+    assert!(rounds.contains("sideResult(round[D.win])"));
+    assert!(rounds.contains("PB.spanText(day.interval)"));
+    assert!(watch.contains("entry.row[R.pnl] > 0"));
+    assert!(address.contains("item.pnl > 0 && (!out.best"));
+    assert!(address.contains("item.pnl < 0 && (!out.worst"));
+    assert!(address.contains("view.best && view.best.pnl > 0"));
+    assert!(address.contains("view.worst && view.worst.pnl < 0"));
+    assert!(ui.contains("if (button.getAttribute('aria-pressed') === 'true') return;"));
+    assert!(css.contains("input.input, select.input, textarea.input { font-size: 16px; min-width: 0; max-width: 100%; box-sizing: border-box; }"));
+
+    let mut script = String::from("global.window = global; global.addEventListener = () => {}; global.document = { addEventListener: () => {} };");
+    for name in ["util.js", "data.js", "charts.js"] {
+        script.push_str(&format!("require({});", super::page::script_file(name)));
+    }
+    script.push_str(
+        r#"
+        const n = 100000;
+        const arr = new Array(n);
+        for (let i = 0; i < n; i++) arr[i] = i === 0 ? -42.5 : i === n - 1 ? 999.25 : (i % 97) - 20;
+        arr[500] = null;
+        const ext = PB.charts.extent(arr);
+        const spans = [3600, 7200, 86400, 90, 45, 30].map(PB.spanText);
+        process.stdout.write(JSON.stringify({ ext, spans }));
+        "#,
+    );
+    let Some(found) = run_node(&script, &json!({})) else {
+        return;
+    };
+    assert_eq!(found["ext"], json!({ "min": -42.5, "max": 999.25 }));
+    assert_eq!(found["spans"], json!(["1 小时", "2 小时", "24 小时", "1 分 30 秒", "45 秒", "30 秒"]));
 }

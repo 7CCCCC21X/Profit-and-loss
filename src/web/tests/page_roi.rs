@@ -177,7 +177,7 @@ fn page_glue_for_roi_is_in_place() {
         "      var entering = key === 'roi' && state.sort.key !== 'roi', leaving = key !== 'roi' && state.sort.key === 'roi';",
         "      if (entering && state.minVolume < ROI_MIN_VOLUME) { state.minVolume = ROI_MIN_VOLUME; state.autoVolume = true; }",
         "      else if (leaving && state.autoVolume) { state.minVolume = 0; state.autoVolume = false; }",
-        "      var floor = state.minVolume * PB.MICRO, pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;",
+        "        var pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;",
         "        onSort: function (key) { setSort(key, state.sort.key === key && state.sort.dir === 'desc' ? 'asc' : 'desc'); },",
     ] {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");

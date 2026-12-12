@@ -22,7 +22,6 @@ fn constant(text: &str) -> Dec {
     Dec::parse(text).expect("常数的写法没问题")
 }
 
-static WEI: LazyLock<Dec> = LazyLock::new(|| constant("1000000000000000000"));
 static BPS: LazyLock<Dec> = LazyLock::new(|| constant("10000"));
 /// 小于这个数的份额差当作没有
 pub static DUST: LazyLock<Dec> = LazyLock::new(|| constant("0.000001"));
@@ -34,10 +33,10 @@ pub fn from_wei(value: &Value) -> Res<Dec> {
     match value {
         Value::Null => Ok(Dec::zero()),
         Value::String(text) if text.is_empty() => Ok(Dec::zero()),
+        Value::String(text) => Dec::parse_wei(text).ok_or_else(|| Error::usage(format!("数量不是数字: {}", repr(value)))),
         other => {
             let text = text_of(other);
-            let parsed = Dec::parse(&text).ok_or_else(|| Error::usage(format!("数量不是数字: {}", repr(other))))?;
-            Ok(parsed / &*WEI)
+            Dec::parse_wei(&text).ok_or_else(|| Error::usage(format!("数量不是数字: {}", repr(other))))
         }
     }
 }
@@ -472,8 +471,6 @@ impl RoundPnl {
     pub fn apply_fill(&mut self, role: Role, leg: &Value, when: i64, notional: Option<Dec>) -> Res<()> {
         let shares = from_wei(&leg["amount"])?;
         let mut price = from_wei(&leg["price"])?;
-        let index = index_of(leg)?;
-        self.register(index, &leg["outcome"]["name"]);
         let notional = match notional {
             None => &shares * &price,
             Some(notional) => {
@@ -483,17 +480,31 @@ impl RoundPnl {
                 notional
             }
         };
+        self.apply_fill_parsed(role, leg, when, &shares, &price, &notional)
+    }
+
+    pub fn apply_fill_parsed(
+        &mut self,
+        role: Role,
+        leg: &Value,
+        when: i64,
+        shares: &Dec,
+        price: &Dec,
+        notional: &Dec,
+    ) -> Res<()> {
+        let index = index_of(leg)?;
+        self.register(index, &leg["outcome"]["name"]);
 
         match lower(&leg["quoteType"]).as_str() {
             "bid" => {
                 // 买入: 付 USDT, 得份额
-                self.buy_cost += &notional;
-                *self.share_mut(index) += &shares;
+                self.buy_cost += notional;
+                *self.share_mut(index) += shares;
             }
             "ask" => {
                 // 卖出: 交份额, 得 USDT
-                self.sell_proceeds += &notional;
-                *self.share_mut(index) -= &shares;
+                self.sell_proceeds += notional;
+                *self.share_mut(index) -= shares;
             }
             _ => return Err(Error::usage(format!("未知的 quoteType: {}", repr(&leg["quoteType"])))),
         }
@@ -503,14 +514,14 @@ impl RoundPnl {
             if fee_token(leg) == Token::Shares {
                 // 少到手一些份额
                 *self.share_mut(index) -= &fee;
-                self.fee_shares_usd += &fee * &price;
+                self.fee_shares_usd += &fee * price;
             } else {
                 // 少到手一些 USDT
                 self.fee_collateral += &fee;
             }
         }
 
-        self.volume += &notional;
+        self.volume += notional;
         self.fills += 1;
         match role {
             Role::Taker => self.taker_fills += 1,

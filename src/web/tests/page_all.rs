@@ -121,7 +121,8 @@ fn page_glue_for_all_markets_is_in_place() {
     assert!(!all.contains("innerHTML"));
     let address = embedded("js/address.js");
     for line in [
-        "      PB.source.overall(end, range.dates.length, address).then(function (reply) {",
+        "      fetchAddressOverall(address, end, range.dates.length).then(function (reply) {",
+        "    entry.promise = PB.source.overall(end, days, address).then(function (reply) {",
         "      if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
         "        if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
     ] {
@@ -216,9 +217,10 @@ fn page_glue_for_volume_ranking_is_in_place() {
         "          compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText },",
         "      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {",
         "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },",
-        "      var ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};",
+        "        sortCache.ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir);",
         "      stack.appendChild(marketsCard(reply, ctx));\n      stack.appendChild(boardCard(rows, reply, ctx));",
-        "        var volumePlace = person ? calc.sortOverall(rows, 'volume', 'desc').indexOf(person) + 1 : 0;",
+        "          for (var vi = 0; vi < rows.length; vi++) {",
+        "        stack.appendChild(personCard(person, address, place, rows.length, reply, ctx, volumePlace));",
     ] {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");
     }

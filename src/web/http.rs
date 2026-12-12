@@ -1167,6 +1167,12 @@ impl Server {
 
     /// 一直接受连接, 直到 `stop()` 被调用。
     pub fn serve(&self) {
+        struct ConnGuard(Arc<AtomicUsize>);
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         for incoming in self.listener.incoming() {
             if self.stopping.load(Ordering::SeqCst) {
                 return;
@@ -1182,8 +1188,8 @@ impl Server {
             }
             let (site, connections) = (self.site.clone(), self.connections.clone());
             let spawned = super::spawn("predict-http", move || {
+                let _guard = ConnGuard(connections);
                 serve_connection(&site, stream);
-                connections.fetch_sub(1, Ordering::SeqCst);
             });
             if spawned.is_err() {
                 // 线程开不出来: 这个连接随着没跑起来的那段代码一起关掉了

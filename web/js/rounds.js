@@ -5,6 +5,7 @@
   PB.views = PB.views || {};
 
   function sideName(win) { return win === 0 ? 'Up' : win === 1 ? 'Down' : win === 2 ? '平局' : '未结算'; }
+  function sideResult(win) { return win === 2 || win == null ? sideName(win) : sideName(win) + ' 赢'; }
   function btc(value) { return value == null ? '–' : fmt.num(value, 2); }
   function span(start, offset, interval) { return fmt.clock(start, offset) + '–' + fmt.clock(start + interval, offset); }
   function change(round) {
@@ -19,7 +20,11 @@
   function bucketLabel(index, interval) {
     if (index === 0) return '开盘前';
     var step = interval / 10;
-    function clock(seconds) { return Math.floor(seconds / 60) + ':' + PB.pad(Math.round(seconds % 60)); }
+    function clock(seconds) {
+      seconds = Math.round(seconds);
+      if (seconds >= 3600) return Math.floor(seconds / 3600) + ':' + PB.pad(Math.floor((seconds % 3600) / 60)) + ':' + PB.pad(seconds % 60);
+      return Math.floor(seconds / 60) + ':' + PB.pad(seconds % 60);
+    }
     return clock(step * (index - 1)) + '–' + clock(step * index);
   }
   function pathChart(node, path, interval, height) {
@@ -443,9 +448,9 @@
       return address ? h('div', { class: 'addr-row' }, h('span', { class: 'muted' }, label), ui.address(address, { star: false }), ui.pnl(pnl)) : null;
     }
     panel.appendChild(h('div', { class: 'card-head' },
-      h('h2', null, span(start, day.utcOffset, day.interval)), ui.side(round[D.win], sideName(round[D.win]) + ' 赢')));
+      h('h2', null, span(start, day.utcOffset, day.interval)), ui.side(round[D.win], sideResult(round[D.win]))));
     var info = h('div', { class: 'round-info' }), body = h('div', { class: 'round-body' }, info,
-      h('div', { class: 'round-path' }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + Math.round(day.interval / 10) + ' 秒一格)'), chart));
+      h('div', { class: 'round-path' }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + PB.spanText(day.interval / 10) + '一格)'), chart));
     info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
       h('span', null, PB.marketSymbol() + ' ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
       h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round[D.volume]))),
@@ -455,7 +460,8 @@
     info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '买入'), ui.leanBar(round[D.buyA], round[D.buyB])));
     if (own) info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '标记的地址'), ui.pnl(own.pnl),
       h('span', { class: 'muted' }, own.side == null ? '' : '净买 ' + sideName(own.side) + (own.sidePrice ? ' @' + fmt.price(own.sidePrice) : ''))));
-    var best = who('最赚', round[D.best], round[D.bestPnl]), worst = who('最亏', round[D.worst], round[D.worstPnl]);
+    var best = round[D.bestPnl] > 0 ? who('最赚', round[D.best], round[D.bestPnl]) : null;
+    var worst = round[D.worstPnl] < 0 ? who('最亏', round[D.worst], round[D.worstPnl]) : null;
     if (best) info.appendChild(h('div', { class: 'line' }, best));
     if (worst) info.appendChild(h('div', { class: 'line tight' }, worst));
     info.appendChild(h('div', { class: 'line wide-gap' }, PB.link('/round/' + start, { class: 'btn primary' }, '看这一轮的全部地址 →')));
@@ -753,11 +759,11 @@
         var values = (r[D.path] || []).map(function (price) { return price == null ? null : price - 0.5; });
         return PB.charts.spark(values, { width: 88, kind: 'line', cls: 'up' });
       } },
-      { key: 'best', title: '最赚的地址', align: 'left', cls: 'left', sort: true, value: function (r) { return r[D.bestPnl]; }, cell: function (r) {
-        return r[D.best] ? h('span', { class: 'addr-row' }, ui.address(r[D.best], { star: false }), ui.pnl(r[D.bestPnl], { compact: true })) : '–';
+      { key: 'best', title: '最赚的地址', align: 'left', cls: 'left', sort: true, value: function (r) { return r[D.best] && r[D.bestPnl] > 0 ? r[D.bestPnl] : null; }, cell: function (r) {
+        return r[D.best] && r[D.bestPnl] > 0 ? h('span', { class: 'addr-row' }, ui.address(r[D.best], { star: false }), ui.pnl(r[D.bestPnl], { compact: true })) : '–';
       } },
-      { key: 'worst', title: '最亏的地址', align: 'left', cls: 'left', sort: true, value: function (r) { return r[D.worstPnl] == null ? null : -r[D.worstPnl]; }, cell: function (r) {
-        return r[D.worst] ? h('span', { class: 'addr-row' }, ui.address(r[D.worst], { star: false }), ui.pnl(r[D.worstPnl], { compact: true })) : '–';
+      { key: 'worst', title: '最亏的地址', align: 'left', cls: 'left', sort: true, value: function (r) { return r[D.worst] && r[D.worstPnl] < 0 ? -r[D.worstPnl] : null; }, cell: function (r) {
+        return r[D.worst] && r[D.worstPnl] < 0 ? h('span', { class: 'addr-row' }, ui.address(r[D.worst], { star: false }), ui.pnl(r[D.worstPnl], { compact: true })) : '–';
       } }
     ];
     if (mine) {
@@ -839,7 +845,7 @@
       var picker = ui.select(options, data.overlay || '', function (value) { PB.go(value ? '/rounds/' + value : '/rounds'); }, '在图上标记一个地址');
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, day.date + ' 的轮次'),
-          h('div', { class: 'sub' }, '一天 ' + fmt.int(day.slots) + ' 轮, 每轮 ' + Math.round(day.interval / 60) + ' 分钟 · ' + PB.meta.timezone)),
+          h('div', { class: 'sub' }, '一天 ' + fmt.int(day.slots) + ' 轮, 每轮 ' + PB.spanText(day.interval) + ' · ' + PB.meta.timezone)),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, picker,
           data.overlay ? PB.link('/address/' + data.overlay, { class: 'btn' }, '看这个地址的详情') : null)));
 
@@ -1089,7 +1095,7 @@
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null,
           h('h1', null, (day ? day.date + ' ' : '') + span(start, offset, interval) + ' 这一轮'),
-          h('div', { class: 'sub' }, round ? ['结果: ', ui.side(round[D.win], sideName(round[D.win]) + ' 赢')] : '还没有结算')),
+          h('div', { class: 'sub' }, round ? ['结果: ', ui.side(round[D.win], sideResult(round[D.win]))] : '还没有结算')),
         h('div', { class: 'addr-row' },
           PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮' }, '‹ 上一轮'),
           PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮' }, '下一轮 ›'),
@@ -1118,8 +1124,12 @@
           label: '成交额分布', height: 220, tone: 'fill-accent', yFormat: PB.charts.axisMoney, name: '成交额',
           valueFormat: function (value) { return fmt.usd(value) + ' USDT'; },
           items: (round[D.flow] || []).map(function (value, index) {
+            var off = Math.round(interval / 10 * (index - 1));
+            var barLabel = index === 0 ? '盘前' : interval >= 3600
+              ? (off === 0 ? '0' : off >= 3600 && off % 3600 ? Math.floor(off / 3600) + 'h' + Math.floor((off % 3600) / 60) + 'm' : PB.shortSpan(off))
+              : off + 's';
             // 开盘前那一根用青绿色(和别处"其中盘前"那一段一样)
-            return { label: index === 0 ? '盘前' : String(Math.round(interval / 10 * (index - 1))) + 's', value: value || 0, head: bucketLabel(index, interval),
+            return { label: barLabel, value: value || 0, head: bucketLabel(index, interval),
               cls: index === 0 ? 'fill-pre' : null };
           })
         });

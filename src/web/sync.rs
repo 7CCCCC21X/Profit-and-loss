@@ -16,7 +16,7 @@ use crate::cache::Pruned;
 use crate::clock::shift_date;
 use crate::dec::Dec;
 use crate::error::{Error, Res};
-use crate::rank::{self, sync_rounds};
+use crate::rank::{self, sync_rounds, sync_rounds_tracking};
 use crate::rounds::peek_round;
 use crate::space::{self, Space};
 use crate::util::human_bytes;
@@ -142,12 +142,14 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(rebate_rate: Dec) -> Settings {
-        Settings { rebate_rate, workers: rank::DEFAULT_WORKERS as usize, auto_days: 1, keep_days: 0, margin: WEB_MARGIN, pause: 8.0 }
+        Settings { rebate_rate, workers: rank::DEFAULT_WORKERS as usize, auto_days: 1, keep_days: 0, margin: WEB_MARGIN, pause: 60.0 }
     }
 }
 
 /// 看缓存眼下还有多少空间(测试里换成假的)。
 pub type SpaceProbe = Box<dyn Fn() -> Option<Space> + Send + Sync>;
+pub type SettledHook = Arc<dyn Fn() + Send + Sync>;
+pub type EarlyTieHook = Arc<dyn Fn(&str, i64, i64, Option<f64>, Option<f64>) + Send + Sync>;
 
 pub struct Syncer {
     engine: Arc<Engine>,
@@ -162,6 +164,10 @@ pub struct Syncer {
     halt: AtomicBool,
     signal: Signal,
     space: SpaceProbe,
+    /// 非主市场的自动历史补拉在限流额度较低时礼让主市场和刚收盘轮次
+    yield_backfill: bool,
+    on_settled: Option<SettledHook>,
+    on_early_tie: Option<EarlyTieHook>,
     /// 磁盘快满了: 先不拉新的轮次
     held: AtomicBool,
     /// (下一次看磁盘空间的时间, 下一次清理过期缓存的时间)
@@ -197,9 +203,25 @@ impl Syncer {
             halt: AtomicBool::new(false),
             signal: Signal::new(),
             space: Box::new(move || cache.space()),
+            yield_backfill: false,
+            on_settled: None,
+            on_early_tie: None,
             held: AtomicBool::new(false),
             next: Mutex::new((f64::MIN, f64::MIN)),
         }
+    }
+
+    /// 非主市场的历史自动补拉是否礼让限流额度(刚收盘轮次与手动任务不受限制)。
+    pub fn with_yield_backfill(mut self, yield_backfill: bool) -> Syncer {
+        self.yield_backfill = yield_backfill;
+        self
+    }
+
+    /// 挂接新结算与早鸟平局通知回调。
+    pub fn with_hooks(mut self, on_settled: Option<SettledHook>, on_early_tie: Option<EarlyTieHook>) -> Syncer {
+        self.on_settled = on_settled;
+        self.on_early_tie = on_early_tie;
+        self
     }
 
     /// 换一个看空间的办法(测试用)。
@@ -452,10 +474,10 @@ impl Syncer {
     }
 
     /// 把一个任务的这些轮次一段一段地拉下来, 每段之前先补今天(和昨天)刚结束的轮次。
-    /// 返回(新拉到的轮数, 失败的轮数)。
-    fn fetch_in_parts(&self, id: i64, date: Date, starts: &[i64]) -> Res<(i64, i64)> {
+    /// 返回(新拉到的轮数, 失败的轮数, 尚不存在的轮次集合)。
+    fn fetch_in_parts(&self, id: i64, date: Date, starts: &[i64], manual: bool) -> Res<(i64, i64, HashSet<i64>)> {
         let engine = &self.engine;
-        let (mut fetched, mut failed) = (0, 0);
+        let (mut fetched, mut failed, mut absent) = (0, 0, HashSet::new());
         let mut ahead = true;
         for (index, part) in starts.chunks(CHUNK).enumerate() {
             if ahead {
@@ -469,12 +491,25 @@ impl Syncer {
                 return Err(Error::Cancelled(engine.series.to_string()));
             }
             let before = index * CHUNK;
-            let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = before + done);
-            let report = sync_rounds(&self.work(), part, None, Some(&mut progress), Some(&self.halt))?;
+            let now = engine.now();
+            let has_fresh = part.iter().any(|&start| self.closed(start) + RECENT_FOR as f64 > now);
+            let report = {
+                let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = before + done);
+                if self.yield_backfill && !manual && !has_fresh {
+                    crate::client::yielding(|| sync_rounds_tracking(&self.work(), part, None, Some(&mut progress), Some(&self.halt), Some(&mut absent)))?
+                } else {
+                    sync_rounds_tracking(&self.work(), part, None, Some(&mut progress), Some(&self.halt), Some(&mut absent))?
+                }
+            };
             fetched += report.fetched;
             failed += report.failed;
+            if report.fetched > 0 {
+                if let Some(hook) = &self.on_settled {
+                    hook();
+                }
+            }
         }
-        Ok((fetched, failed))
+        Ok((fetched, failed, absent))
     }
 
     /// 刚收盘(不到 RECENT_FOR 秒)的轮次先只问最新的几笔成交([`peek_round`], 一次几 KB): 平台还没结算、
@@ -493,11 +528,17 @@ impl Syncer {
                 return Err(Error::Cancelled(engine.series.to_string()));
             }
             match peek_round(self.api.as_ref(), &engine.series, start) {
-                Ok(peek) if peek.ready() => {
-                    peeked.insert(start, peek.newest);
-                    ready.push(start);
+                Ok(peek) => {
+                    if let Some((sp, ep)) = peek.tie {
+                        if let Some(hook) = &self.on_early_tie {
+                            hook(&engine.series, start, engine.interval, sp, ep);
+                        }
+                    }
+                    if peek.ready() {
+                        peeked.insert(start, peek.newest);
+                        ready.push(start);
+                    }
                 }
-                Ok(_) => {}
                 Err(Error::Api(err)) if matches!(err.status, 401 | 403) => return Err(Error::Api(err)),
                 Err(_) => ready.push(start),
             }
@@ -572,6 +613,9 @@ impl Syncer {
         }
         let report = sync_rounds(&self.work(), &[start], None, None, Some(&self.halt))?;
         if report.fetched > 0 {
+            if let Some(hook) = &self.on_settled {
+                hook();
+            }
             (self.log)(&format!("{} 这一轮收盘后又冒出来新的成交, 重拉了一遍", self.label(start)));
         }
         Ok(report.failed == 0)
@@ -580,7 +624,8 @@ impl Syncer {
     fn run_job(&self, job: &Job) -> Out<()> {
         let engine = &self.engine;
         let (id, date) = (job.id, job.date);
-        let starts = self.pending(date, job.kind != "manual")?;
+        let manual = job.kind == "manual";
+        let starts = self.pending(date, !manual)?;
         let total = starts.len();
         self.update(id, |job| {
             job.state = "running";
@@ -596,7 +641,7 @@ impl Syncer {
             if ready.len() != total {
                 self.update(id, |job| job.total = ready.len());
             }
-            let (fetched, failed) = self.fetch_in_parts(id, date, &ready)?;
+            let (fetched, failed, absent) = self.fetch_in_parts(id, date, &ready, manual)?;
             let now = engine.now();
             let cached = engine.cache.cached_starts(&engine.series, &starts)?;
             let fetching: HashSet<i64> = ready.iter().copied().collect();
@@ -608,8 +653,10 @@ impl Syncer {
                         continue;
                     }
                     let closed = self.closed(*start);
-                    // 刚收盘、平台还没结算的, 几秒后再问(问一次只要几 KB); 拉全了还是没拿到的(出错了、查不到)隔久一点
-                    let wait = if !fetching.contains(start) && closed + FRESH_FOR as f64 > now {
+                    // 休市/分类 404 的轮次按 RETRY_LATER 退避; 刚收盘、平台还没结算的, 几秒后再问(问一次只要几 KB); 其余隔久一点
+                    let wait = if absent.contains(start) {
+                        RETRY_LATER
+                    } else if !fetching.contains(start) && closed + FRESH_FOR as f64 > now {
                         RETRY_FRESH
                     } else if closed + RECENT_FOR as f64 > now {
                         RETRY_SOON

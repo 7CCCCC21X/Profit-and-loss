@@ -267,7 +267,9 @@ fn page_glue_for_trust_is_in_place() {
     let charts = embedded("js/charts.js");
     for line in [
         "      if (index && point[0] - points[index - 1][0] > gap) { out.push(piece); piece = []; }",
-        "          if (options.gap && Math.abs(point[0] - x) > options.gap) {",
+        "          if (options.gap && entry.dist > options.gap) return;",
+        "            if (options.gap) missing = Math.abs(point[0] - anchor) > options.gap * 0.5 && Math.abs(point[0] - anchor) > 1e-6;",
+        "          if (missing) {",
     ] {
         assert!(charts.lines().any(|candidate| candidate == line), "charts.js 里少了: {line}");
     }
@@ -282,7 +284,7 @@ fn page_glue_for_trust_is_in_place() {
     }
     let address = embedded("js/address.js");
     for line in [
-        "          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true, detail.failed);",
+        "          if (picked) exportRounds(address, range, picked, true, detail.failed);",
         "          picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');",
     ] {
         assert!(address.lines().any(|candidate| candidate == line), "address.js 里少了: {line}");

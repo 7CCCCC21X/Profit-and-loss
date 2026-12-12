@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

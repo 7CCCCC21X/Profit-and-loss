@@ -325,11 +325,22 @@
         return row.address.toLowerCase().indexOf(text) >= 0 || names.toLowerCase().indexOf(text) >= 0;
       });
     }
+    var sortCache = { source: null, floor: null, key: null, dir: null, ranked: null, ranks: null };
     function paint() {
       // 名次照现在的排法、在全部地址(成交额够门槛的)里排第几; 搜索、筛选只是挑出几行, 名次不变
-      var floor = state.minVolume * PB.MICRO, pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;
-      var ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir), keep = filtered(), wanted = new Set(keep), ranks = {};
-      ranked.forEach(function (row, index) { ranks[row.address.toLowerCase()] = index + 1; });
+      var floor = state.minVolume * PB.MICRO;
+      if (sortCache.source !== rows || sortCache.floor !== floor || sortCache.key !== state.sort.key || sortCache.dir !== state.sort.dir) {
+        var pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;
+        sortCache.source = rows;
+        sortCache.floor = floor;
+        sortCache.key = state.sort.key;
+        sortCache.dir = state.sort.dir;
+        sortCache.ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir);
+        var nextRanks = Object.create(null);
+        sortCache.ranked.forEach(function (row, index) { nextRanks[row.address.toLowerCase()] = index + 1; });
+        sortCache.ranks = nextRanks;
+      }
+      var ranked = sortCache.ranked, ranks = sortCache.ranks, keep = filtered(), wanted = new Set(keep);
       var list = ranked.filter(function (row) { return wanted.has(row); });
       Array.prototype.forEach.call(order.querySelectorAll('button'), function (button) {
         button.setAttribute('aria-pressed', button.getAttribute('data-value') === state.sort.key ? 'true' : 'false');
@@ -441,7 +452,17 @@
           return true;
         });
         PB.data.wantNames([address]);
-        var volumePlace = person ? calc.sortOverall(rows, 'volume', 'desc').indexOf(person) + 1 : 0;
+        var volumePlace = 0;
+        if (person) {
+          volumePlace = 1;
+          for (var vi = 0; vi < rows.length; vi++) {
+            var other = rows[vi];
+            if (other === person) continue;
+            if (other.volume > person.volume || (other.volume === person.volume && (other.pnl > person.pnl || (other.pnl === person.pnl && other.address < person.address)))) {
+              volumePlace++;
+            }
+          }
+        }
         stack.appendChild(personCard(person, address, place, rows.length, reply, ctx, volumePlace));
       }
       stack.appendChild(summary(rows, reply));

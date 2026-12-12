@@ -41,14 +41,15 @@ pub const DEFAULT_PORT: u16 = 8787;
 pub const DAY_VERSION: i64 = 3;
 /// 一轮收盘后过这么多秒就去问结果(比命令行积极得多)。
 ///
-/// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到。收盘不到 [`RECENT_FOR`] 秒的轮次
-/// 先只问最新的几笔成交([`crate::rounds::peek_round`]), 结算了才拉全; 还没结算的过 [`RETRY_FRESH`] 秒再问。
-pub const WEB_MARGIN: i64 = 15;
+/// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到(之后 [`VERIFY_AFTER`] 秒还会再核对一次)。
+/// 收盘不到 [`RECENT_FOR`] 秒的轮次先只问最新的几笔成交([`crate::rounds::peek_round`]), 结算了才拉全;
+/// 还没结算的过 [`RETRY_FRESH`] 秒再问。
+pub const WEB_MARGIN: i64 = 8;
 /// 收盘不到这么多秒的轮次先问一下再拉全(见上); 更早的直接拉全
 pub const RECENT_FOR: i64 = 600;
 /// 收盘不到这么多秒、平台还没结算的轮次, 过几秒就再问(问一次只要几 KB)
 pub const FRESH_FOR: i64 = 120;
-pub const RETRY_FRESH: f64 = 5.0;
+pub const RETRY_FRESH: f64 = 3.0;
 /// 没拿到结果的轮次过多久再试
 pub const RETRY_SOON: f64 = 30.0;
 /// 结束很久还拿不到结果的轮次过多久再试

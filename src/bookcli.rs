@@ -1045,24 +1045,41 @@ fn run_strategies(
     let workers = std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1).min(8);
     let chunk = reports.len().div_ceil(workers).max(1);
     let mut stale_frames = 0u64;
-    visit_rounds(store, series, (from, to), max_lag, deadline, |replay| {
-        stale_frames += replay.stale_frames as u64;
-        if reports.len() < 16 || workers == 1 {
+    if reports.len() < 16 || workers == 1 {
+        visit_rounds(store, series, (from, to), max_lag, deadline, |replay| {
+            stale_frames += replay.stale_frames as u64;
             for report in reports.iter_mut() {
                 report.add(&replay, max_stale);
             }
-        } else {
-            let replay = &replay;
-            std::thread::scope(|scope| {
-                for part in reports.chunks_mut(chunk) {
-                    scope.spawn(move || {
-                        for report in part {
-                            report.add(replay, max_stale);
-                        }
-                    });
+        })?;
+        return Ok((reports, stale_frames));
+    }
+    std::thread::scope(|scope| -> Outcome<()> {
+        let mut senders = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers);
+        for part in reports.chunks_mut(chunk) {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<std::sync::Arc<crate::analyze::Replay>>(2);
+            senders.push(tx);
+            handles.push(scope.spawn(move || {
+                while let Ok(replay) = rx.recv() {
+                    for report in part.iter_mut() {
+                        report.add(&replay, max_stale);
+                    }
                 }
-            });
+            }));
         }
+        let visit_res = visit_rounds(store, series, (from, to), max_lag, deadline, |replay| {
+            stale_frames += replay.stale_frames as u64;
+            let replay = std::sync::Arc::new(replay);
+            for tx in &senders {
+                let _ = tx.send(std::sync::Arc::clone(&replay));
+            }
+        });
+        drop(senders);
+        for handle in handles {
+            let _ = handle.join();
+        }
+        visit_res
     })?;
     Ok((reports, stale_frames))
 }

@@ -5,7 +5,7 @@
 //! 盘口只有每个价位的总量, 看不到是谁挂的。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -60,12 +60,21 @@ pub struct BookTracker {
     pub pause: f64,
     pub linger: f64,
     state: Mutex<Books>,
+    updated: Condvar,
     signal: Signal,
 }
 
 impl BookTracker {
     pub fn new(engine: Arc<Engine>, api: SharedApi) -> BookTracker {
-        BookTracker { engine, api, pause: BOOK_POLL, linger: BOOK_LINGER, state: Mutex::default(), signal: Signal::new() }
+        BookTracker {
+            engine,
+            api,
+            pause: BOOK_POLL,
+            linger: BOOK_LINGER,
+            state: Mutex::default(),
+            updated: Condvar::new(),
+            signal: Signal::new(),
+        }
     }
 
     /// 页面来问盘口了: 接下来一段时间保持轮询; 之前没在拉的话马上拉一次。
@@ -132,9 +141,11 @@ impl BookTracker {
                     let mut state = locked(&self.state);
                     state.books.insert(start, book);
                     state.errors.remove(&start);
+                    self.updated.notify_all();
                 }
                 Err(reason) => {
                     locked(&self.state).errors.insert(start, reason);
+                    self.updated.notify_all();
                 }
             }
         }
@@ -149,9 +160,18 @@ impl BookTracker {
         while !self.signal.stopped() {
             let began = Instant::now();
             self.signal.clear();
-            let trouble = guarded(|| self.poll()).err().map(|detail| format!("订单簿出错: {detail}"));
-            locked(&self.state).trouble = trouble;
-            if self.signal.wait((self.pause - began.elapsed().as_secs_f64()).max(0.2)) {
+            let now = self.engine.now();
+            let has_wanted = locked(&self.state).wanted.values().any(|until| *until > now);
+            if has_wanted {
+                let trouble = guarded(|| self.poll()).err().map(|detail| format!("订单簿出错: {detail}"));
+                let mut state = locked(&self.state);
+                state.trouble = trouble;
+                self.updated.notify_all();
+                drop(state);
+                if self.signal.wait((self.pause - began.elapsed().as_secs_f64()).max(0.2)) {
+                    break;
+                }
+            } else if self.signal.wait(3600.0) {
                 break;
             }
         }
@@ -159,21 +179,23 @@ impl BookTracker {
 
     pub fn stop(&self) {
         self.signal.stop();
+        let _state = locked(&self.state);
+        self.updated.notify_all();
     }
 
     /// 这一轮(ahead = 0)或下一轮(1)的盘口。还没拉到第一份时最多等 wait 秒, 免得页面先看到一片空白。
     pub fn view(&self, ahead: i64, wait: f64) -> Value {
         let engine = &self.engine;
         let deadline = Instant::now() + Duration::from_secs_f64(wait.clamp(0.0, 60.0));
+        let mut state = locked(&self.state);
         loop {
             let now = engine.now();
             let start = engine.round_start(now) + ahead * engine.interval;
-            let (book, market, error) = {
-                let state = locked(&self.state);
-                let error = state.errors.get(&start).filter(|reason| !reason.is_empty()).or(state.trouble.as_ref()).cloned();
-                (state.books.get(&start).cloned(), state.markets.get(&start).and_then(|(_, market)| market.clone()), error)
-            };
-            if book.is_some() || error.is_some() || Instant::now() >= deadline || self.signal.pause(0.05) {
+            let error = state.errors.get(&start).filter(|reason| !reason.is_empty()).or(state.trouble.as_ref()).cloned();
+            let book = state.books.get(&start).cloned();
+            let market = state.markets.get(&start).and_then(|(_, market)| market.clone());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if book.is_some() || error.is_some() || left.is_zero() || self.signal.stopped() {
                 return json!({
                     "enabled": true,
                     "now": now,
@@ -187,6 +209,8 @@ impl BookTracker {
                     "error": error,
                 });
             }
+            let (guard, _) = self.updated.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
         }
     }
 }

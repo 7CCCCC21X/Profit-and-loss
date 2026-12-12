@@ -277,13 +277,15 @@ impl Inner {
             let ok = same_trades(result.record.as_deref(), Some(&task.cached));
             // 带上拉的时候照着的那份记录: 这一轮在这之间被重拉了的话, 读的时候对不上, 这一份就当没有, 重新拉
             let basis = record_basis(&task.cached);
-            engine.cache.save_pairs(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis)?;
-            // 按价位的账是同一批成交算出来的, 一起存(不用另外再拉)
-            engine.cache.save_levels(&engine.series, &task.address, task.start, &basis, &result.levels)
+            // 同一次事务写入对手方数据与按价位的账
+            engine
+                .cache
+                .save_pairs_and_levels(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis, &result.levels)
         };
         // 拉的过程中代码意外中断了也算没拉成: 不然这一轮会一直算"正在拉", 这个线程也就没了
         let outcome = guarded(attempt).unwrap_or_else(|detail| Err(Error::Usage(detail)));
-        let retry_at = engine.now() + VERSUS_RETRY;
+        let now = engine.now();
+        let retry_at = now + VERSUS_RETRY;
         if let Err(Error::Usage(message)) = &outcome {
             (self.log)(&format!("[注意] 拉取对手方数据时出错: {message}"));
         }
@@ -303,25 +305,43 @@ impl Inner {
                 state.failed.insert(slot.clone(), (retry_at, format!("处理出错: {message}")));
             }
         }
+        if state.failed.len() > 2000 {
+            state.failed.retain(|_, (until, _)| *until > now);
+            if state.failed.len() > 2000 {
+                let mut entries: Vec<(Slot, f64)> = state.failed.iter().map(|(k, (until, _))| (k.clone(), *until)).collect();
+                entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let drop_count = entries.len().saturating_sub(1000);
+                for (old, _) in entries.into_iter().take(drop_count) {
+                    state.failed.remove(&old);
+                }
+            }
+        }
         state.flying.remove(&slot);
         drop(state);
         self.landed.notify_all();
     }
 
     fn work(&self, api: SharedApi) {
+        const IDLE_EXIT: Duration = Duration::from_secs(60);
         loop {
             let task = {
                 let mut state = locked(&self.state);
                 loop {
                     if self.closed.load(Ordering::Relaxed) {
+                        state.workers = state.workers.saturating_sub(1);
                         return;
                     }
                     if let Some(task) = state.queue.pop_front() {
                         break task;
                     }
                     state.idle += 1;
-                    state = self.queued.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let (next, timeout) = self.queued.wait_timeout(state, IDLE_EXIT).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = next;
                     state.idle -= 1;
+                    if timeout.timed_out() && state.queue.is_empty() {
+                        state.workers = state.workers.saturating_sub(1);
+                        return;
+                    }
                 }
             };
             self.fetch(&api, &task);
@@ -391,14 +411,17 @@ impl Versus {
         let engine = &inner.engine;
         let cache = &engine.cache;
         let key = address.to_lowercase();
-        let cached: BTreeMap<i64, Vec<i64>> = engine
-            .address_days(day, &[address.to_string()])?
-            .swap_remove(&key)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|record| !record.is_empty() && only.is_none_or(|start| record[0] == start))
-            .map(|record| (record[0], record[1..].to_vec()))
-            .collect();
+        let cached: BTreeMap<i64, Vec<i64>> = match only {
+            Some(start) => engine.address_round(start, address)?.into_iter().map(|record| (start, record)).collect(),
+            None => engine
+                .address_days(day, &[address.to_string()])?
+                .swap_remove(&key)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|record| !record.is_empty())
+                .map(|record| (record[0], record[1..].to_vec()))
+                .collect(),
+        };
         let starts: Vec<i64> = cached.keys().copied().collect();
         // 存着的对手方数据, 只要照着的还是现在这份记录的: 这一轮重拉过(记录变了)的当作没有, 下面重新拉
         let current = |found: crate::cache::PairRows| -> IndexMap<i64, (bool, Stats)> {
@@ -425,10 +448,11 @@ impl Versus {
                 .map(|(start, (_, rows))| (start, rows))
                 .collect()
         };
-        let read_levels = || -> Out<IndexMap<i64, Vec<Vec<i64>>>> {
-            Ok(if want.levels { current_levels(cache.get_levels(&engine.series, &key, &starts)?) } else { IndexMap::new() })
+        let mut levels = if want.levels {
+            current_levels(cache.get_levels(&engine.series, &key, &starts)?)
+        } else {
+            IndexMap::new()
         };
-        let mut levels = read_levels()?;
         // 要拉的: 没有对手方数据的, 以及要按价位的账、但还没有这份账的
         let absent = |have: &IndexMap<i64, (bool, Stats)>, levels: &IndexMap<i64, Vec<Vec<i64>>>| -> Vec<i64> {
             starts.iter().copied().filter(|start| !have.contains_key(start) || (want.levels && !levels.contains_key(start))).collect()
@@ -460,10 +484,23 @@ impl Versus {
                     }
                     state = inner.landed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
+                let landed_starts: Vec<i64> = waiting
+                    .iter()
+                    .filter(|slot| !state.flying.contains(*slot))
+                    .map(|(_, start)| *start)
+                    .collect();
                 drop(state);
-                have = current(cache.get_pairs(&engine.series, &key, &starts)?);
-                levels = read_levels()?;
-                missing = absent(&have, &levels);
+                if !landed_starts.is_empty() {
+                    for (start, pair) in current(cache.get_pairs(&engine.series, &key, &landed_starts)?) {
+                        have.insert(start, pair);
+                    }
+                    if want.levels {
+                        for (start, rows) in current_levels(cache.get_levels(&engine.series, &key, &landed_starts)?) {
+                            levels.insert(start, rows);
+                        }
+                    }
+                    missing = absent(&have, &levels);
+                }
             }
         }
 

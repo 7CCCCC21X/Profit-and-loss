@@ -180,6 +180,36 @@ impl Dec {
         Some(Dec { neg, coef, exp })
     }
 
+    /// 18 位小数的 wei 字符串 -> `Dec`（与 `Dec::parse(text)? / 1e18` 逐位一致，纯整数路径避免大整数除法）。
+    pub fn parse_wei(text: &str) -> Option<Dec> {
+        let trimmed = text.trim();
+        let (neg, rest) = match trimmed.as_bytes().first()? {
+            b'-' => (true, &trimmed[1..]),
+            b'+' => (false, &trimmed[1..]),
+            _ => (false, trimmed),
+        };
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            let stripped = rest.trim_start_matches('0');
+            if stripped.is_empty() {
+                return Some(Dec { neg, coef: BigUint::zero(), exp: 0 });
+            }
+            let prec = precision() as usize;
+            if stripped.len() <= prec && stripped.len() <= 38 {
+                let tz = stripped.bytes().rev().take_while(|&b| b == b'0').count().min(18);
+                let core = &stripped[..stripped.len() - tz];
+                let coef = if core.len() <= 19 {
+                    BigUint::from(core.parse::<u64>().ok()?)
+                } else {
+                    BigUint::from(core.parse::<u128>().ok()?)
+                };
+                return Some(Dec { neg, coef, exp: tz as i64 - 18 });
+            }
+        }
+        let parsed = Dec::parse(trimmed)?;
+        let wei = Dec { neg: false, coef: BigUint::from(1_000_000_000_000_000_000u64), exp: 0 };
+        parsed.checked_div(&wei)
+    }
+
     pub fn is_zero(&self) -> bool {
         self.coef.is_zero()
     }

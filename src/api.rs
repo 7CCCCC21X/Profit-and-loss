@@ -89,7 +89,7 @@ pub fn build_agent(use_env_proxy: bool) -> Result<ureq::Agent, String> {
         .tls_config(tls.build())
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
-        .max_idle_connections_per_host(4);
+        .max_idle_connections_per_host(24);
     if !use_env_proxy {
         config = config.proxy(None);
     }

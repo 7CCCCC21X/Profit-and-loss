@@ -63,6 +63,8 @@
     var named = Object.keys(changes).length;
     Promise.all([result.saved, named ? PB.remarks.change(changes) : null]).then(function (saved) {
       if ((saved[0] || !(result.added || result.updated)) && saved[1] !== false) PB.toast(message({ added: result.added, updated: result.updated, named: named }));
+    }, function (error) {
+      PB.toast('保存失败: ' + ((error && error.message) || '请求失败'), 'bad');
     });
     return result;
   }
@@ -400,7 +402,7 @@
       var active = rows.filter(function (entry) { return entry.row; });
       var total = PB.sum(active, function (entry) { return entry.row[R.pnl]; });
       var winners = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).length;
-      var best = active.slice().sort(function (a, b) { return b.row[R.pnl] - a.row[R.pnl]; })[0];
+      var best = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).sort(function (a, b) { return b.row[R.pnl] - a.row[R.pnl]; })[0];
       var box = h('div', { class: 'stack' });
       root.appendChild(box);
       box.appendChild(h('div', { class: 'kpis' },
@@ -423,7 +425,7 @@
         PB.charts.flush();
       }
       // 取逐轮记录: 先取勾了对比的(对比图要), 再取表格这一页上的(当天的迷你曲线; 多天的只要勾了对比的)。
-      // 一批 ROUND_BATCH 个、同时两批, 每批回来就先补上那几格(对比的那几个回来了就先画对比图, 不等别的批);
+      // 一批 ROUND_BATCH 个、同时三批, 每批回来就先补上那几格(对比的那几个回来了就先画对比图, 不等别的批);
       // 哪一批没取到只是那一批标着出错(可以重试), 别的照常。取过的不再取; 翻到别的页再取那一页的
       function fetchRounds() {
         var wanted = function (entry) { return entry.row && entry.rounds === undefined && !entry.error && !entry.loading; };
@@ -436,7 +438,7 @@
         var batches = [];
         for (var i = 0; i < want.length; i += ROUND_BATCH) batches.push(want.slice(i, i + ROUND_BATCH));
         // 第一批是在这一页挂到页面上之前就发出去的, 所以这里不看 box 在不在页面上(重画时同一个地址不会再发一遍, 见 roundsJob)
-        PB.mapLimit(batches, 2, function (batch) {
+        PB.mapLimit(batches, 3, function (batch) {
           return Promise.all(roundsJob(range, batch).map(function (job, index) {
             var entry = batch[index];
             return job.then(function (found) { entry.rounds = found; }, function (error) { entry.error = (error && error.message) || String(error); })

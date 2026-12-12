@@ -269,3 +269,48 @@ fn totals_endpoint_checks_its_parameters() {
     assert_eq!(board.get_json("/api/totals?end=2000-01-02&days=5")["days"][0]["date"], "1999-12-29");
     assert_eq!(board.post("/api/totals?end=2026-12-03&days=3", &json!({})).send().status, 404);
 }
+
+#[test]
+fn overall_gzip_caches_validates_day_infos_and_matches_single_address() {
+    let board = Board::offline("overall-gzip-cache");
+    let first = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    let second = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "同一份汇总应当直接命中 gzip 缓存");
+
+    let decoded: Value = serde_json::from_slice(&crate::web::gunzip(&first).unwrap()).unwrap();
+    let rows = decoded["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+
+    // 单地址 O(N) 名次和未过滤总榜排出来的名次完全一致
+    for target in [ME, OTHER] {
+        let single = board.app.overall(day(), 3, Some(target), 60.0).unwrap();
+        let expected_pnl_rank = rows
+            .iter()
+            .position(|row| row[0].as_str().unwrap().eq_ignore_ascii_case(target))
+            .map(|idx| idx + 1)
+            .unwrap();
+        let mut by_vol = rows.clone();
+        by_vol.sort_by(|a, b| {
+            b[2].as_i64()
+                .unwrap()
+                .cmp(&a[2].as_i64().unwrap())
+                .then(b[1].as_i64().unwrap().cmp(&a[1].as_i64().unwrap()))
+                .then_with(|| a[0].as_str().unwrap().cmp(b[0].as_str().unwrap()))
+        });
+        let expected_vol_rank = by_vol
+            .iter()
+            .position(|row| row[0].as_str().unwrap().eq_ignore_ascii_case(target))
+            .map(|idx| idx + 1)
+            .unwrap();
+        assert_eq!(single["rank"], json!(expected_pnl_rank), "{target} pnl rank");
+        assert_eq!(single["volumeRank"], json!(expected_vol_rank), "{target} volume rank");
+        assert_eq!(single["rows"][0], rows[expected_pnl_rank - 1]);
+    }
+
+    // 新结算一轮后, batched day_infos 签名变化使缓存失效并重新计算
+    settle(&board.bench.cache, MIDNIGHT + 600, &Trade::default());
+    let third = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&second, &third), "新结算轮次后签名改变, 不得返回旧缓存");
+    let updated: Value = serde_json::from_slice(&crate::web::gunzip(&third).unwrap()).unwrap();
+    assert_eq!(updated["markets"][0]["settled"], json!(3));
+}

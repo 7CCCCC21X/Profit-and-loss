@@ -58,6 +58,11 @@ fn flag_ttl(flag: i64) -> f64 {
 /// 发一个 POST, 返回状态码、小写响应头、响应体。HTTP 错误也算回答; 连不上、超时返回 `Err(原因)`。
 pub trait Poster: Send + Sync {
     fn post(&self, url: &str, body: &[u8], headers: &[(&str, &str)], timeout: f64) -> Result<HttpReply, String>;
+
+    /// 是否支持并发 POST(真实 HTTP 支持; 顺序队列假测试保留 false)。
+    fn supports_concurrent(&self) -> bool {
+        false
+    }
 }
 
 /// 真正走 HTTPS 的那一个。
@@ -89,6 +94,10 @@ impl Poster for UreqPoster {
         // 响应体读不到不影响错误处理
         let _ = response.body_mut().as_reader().take(1 << 20).read_to_end(&mut body);
         Ok(HttpReply { status, headers, body })
+    }
+
+    fn supports_concurrent(&self) -> bool {
+        true
     }
 }
 
@@ -145,6 +154,14 @@ struct State {
     started: bool,
 }
 
+#[derive(Clone)]
+struct SummaryData {
+    known: usize,
+    api: Arc<Vec<String>>,
+    human: Arc<Vec<String>>,
+    imported: Option<(i64, i64)>,
+}
+
 pub struct ApiUsers {
     cache: Arc<Cache>,
     clock: Clock,
@@ -153,6 +170,7 @@ pub struct ApiUsers {
     pub pause: f64,
     log: Log,
     state: Mutex<State>,
+    summary_cache: Mutex<Option<(u64, std::time::Instant, SummaryData)>>,
     ready: Condvar,
     halt: Signal,
     /// 测试用: 设成 `Some` 以后不真的等, 只把每次想歇几秒记在里面。
@@ -171,6 +189,7 @@ impl ApiUsers {
             pause: FLAG_PAUSE,
             log,
             state: Mutex::default(),
+            summary_cache: Mutex::default(),
             ready: Condvar::new(),
             halt: Signal::new(),
             #[cfg(test)]
@@ -199,15 +218,57 @@ impl ApiUsers {
     /// 排行榜"只看 API 用户 / 只看非 API"刷新以后照样筛得出来; 查不到账户的不列(页面上当没查明)。
     /// imported: 用户导入的结果, 最近一次是什么时候导入的(秒)、现在有几个地址的标记是导入来的; 没导入过是 null
     pub fn summary(&self) -> Out<Value> {
-        let known = self.cache.get_flags::<&str>(None)?;
-        let (state, reason) = self.state();
-        let list = |flag: i64| {
-            let mut found: Vec<&String> = known.iter().filter(|(_, entry)| entry.0 == flag).map(|(address, _)| address).collect();
-            found.sort();
-            found
+        let ver = self.cache.flags_version();
+        let cached = if let Some((cached_ver, at, cached)) = &*locked(&self.summary_cache) {
+            if *cached_ver == ver && at.elapsed() < Duration::from_secs(5) {
+                Some(cached.clone())
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let imported = self.cache.flag_source("import")?.map(|(at, count)| json!({"at": at, "count": count}));
-        Ok(json!({"state": state, "reason": reason, "known": known.len(), "api": list(FLAG_YES), "human": list(FLAG_NO), "imported": imported}))
+        let cached = if let Some(cached) = cached {
+            cached
+        } else {
+            let known = self.cache.get_flags::<&str>(None)?;
+            let mut api = Vec::new();
+            let mut human = Vec::new();
+            let mut import_latest: Option<i64> = None;
+            let mut import_count: i64 = 0;
+            for (address, (flag, source, fetched_at)) in &known {
+                if *flag == FLAG_YES {
+                    api.push(address.clone());
+                } else if *flag == FLAG_NO {
+                    human.push(address.clone());
+                }
+                if source == "import" {
+                    import_latest = Some(import_latest.map_or(*fetched_at, |cur| cur.max(*fetched_at)));
+                    import_count += 1;
+                }
+            }
+            api.sort();
+            human.sort();
+            let data = SummaryData {
+                known: known.len(),
+                api: Arc::new(api),
+                human: Arc::new(human),
+                imported: import_latest.map(|at| (at, import_count)),
+            };
+            let ver_after = self.cache.flags_version();
+            *locked(&self.summary_cache) = Some((ver_after, std::time::Instant::now(), data.clone()));
+            data
+        };
+        let (state, reason) = self.state();
+        let imported = cached.imported.map(|(at, count)| json!({"at": at, "count": count}));
+        Ok(json!({
+            "state": state,
+            "reason": reason,
+            "known": cached.known,
+            "api": &*cached.api,
+            "human": &*cached.human,
+            "imported": imported,
+        }))
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -296,12 +357,18 @@ impl ApiUsers {
         if !flags.is_empty() {
             let pairs: Vec<(&String, i64)> = flags.iter().map(|(address, flag)| (address, *flag)).collect();
             self.cache.save_flags(&pairs, source, self.now())?;
+            *locked(&self.summary_cache) = None;
+            let removed: HashSet<&String> = flags.keys().collect();
             let mut queue = locked(&self.state); // 已经知道了的就不用再排队去查
-            for key in flags.keys() {
-                if queue.queued.remove(key) {
-                    queue.queue.retain(|queued| queued != key);
-                    queue.spelling.remove(key);
+            let mut dropped = false;
+            for key in &removed {
+                if queue.queued.remove(*key) {
+                    queue.spelling.remove(*key);
+                    dropped = true;
                 }
+            }
+            if dropped {
+                queue.queue.retain(|queued| !removed.contains(queued));
             }
         }
         Ok(flags.len())
@@ -465,6 +532,8 @@ impl ApiUsers {
         locked(&self.state).strikes = 0;
         if let Err(err) = self.cache.save_flags(&[(key.as_str(), flag)], "auto", self.now()) {
             (self.log)(&format!("[注意] 查 API 用户标记时出错: {err}"));
+        } else {
+            *locked(&self.summary_cache) = None;
         }
         Ok(Some(flag))
     }
@@ -474,7 +543,7 @@ impl ApiUsers {
             let (key, address) = {
                 let mut state = locked(&self.state);
                 while state.queue.is_empty() && !self.halt.stopped() {
-                    state = self.ready.wait_timeout(state, Duration::from_secs(1)).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                    state = self.ready.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
                 if self.halt.stopped() {
                     return;

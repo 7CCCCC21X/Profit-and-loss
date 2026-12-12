@@ -473,9 +473,22 @@ pub struct Sync<'a> {
 pub fn sync_rounds(
     job: &Sync,
     starts: &[i64],
+    log: Option<&mut dyn FnMut(&str)>,
+    progress: Option<&mut dyn FnMut(usize, usize)>,
+    stop: Option<&AtomicBool>,
+) -> Res<SyncReport> {
+    sync_rounds_tracking(job, starts, log, progress, stop, None)
+}
+
+/// 同 [`sync_rounds`], 额外把刚收盘不到 [`MISSING_AFTER`] 秒且暂未创轮次(`State::Missing`)的开始时间放进 `absent`,
+/// 便于网页后台同步对休市市场延长重试间隔。
+pub fn sync_rounds_tracking(
+    job: &Sync,
+    starts: &[i64],
     mut log: Option<&mut dyn FnMut(&str)>,
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
     stop: Option<&AtomicBool>,
+    mut absent: Option<&mut HashSet<i64>>,
 ) -> Res<SyncReport> {
     let mut report = SyncReport::default();
     let total = starts.len();
@@ -493,7 +506,7 @@ pub fn sync_rounds(
             let sender = sender.clone();
             let (halt, next) = (&halt, &next);
             scope.spawn(move || {
-                // 和原先 Python 版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
+                // 和原先 Python版的线程池一样用 28 位精度算, 存进缓存的数才会逐位相同(见 dec::THREAD_PREC)
                 dec::set_precision(dec::THREAD_PREC);
                 while !halt.load(Ordering::Relaxed) {
                     let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) else {
@@ -537,7 +550,12 @@ pub fn sync_rounds(
                         State::Missing if (start + job.interval + MISSING_AFTER) as f64 <= job.now_ts => {
                             job.cache.save_round(&result, job.now_ts)?;
                         }
-                        State::Missing => report.absent += 1,
+                        State::Missing => {
+                            report.absent += 1;
+                            if let Some(absent) = absent.as_deref_mut() {
+                                absent.insert(start);
+                            }
+                        }
                     },
                 }
                 if let Some(progress) = progress.as_mut() {
@@ -671,6 +689,15 @@ pub enum Source<'a> {
 
 /// 建一个带限流的接口客户端; 主网没有 API Key 时报错。
 pub fn build_client(base_url: &str, api_key: Option<String>, workers: i64) -> Res<PredictClient> {
+    build_client_with_reserve(base_url, api_key, workers + 2)
+}
+
+/// 网页看板多市场共用: 预留更充裕的限流安全余量, 避免并发请求撞上 429。
+pub fn build_web_client(base_url: &str, api_key: Option<String>, workers: i64) -> Res<PredictClient> {
+    build_client_with_reserve(base_url, api_key, (workers + 24).max(32))
+}
+
+fn build_client_with_reserve(base_url: &str, api_key: Option<String>, reserve: i64) -> Res<PredictClient> {
     let api_key = api_key.filter(|key| !key.is_empty());
     if api_key.is_none() && base_url == api::MAINNET_URL {
         return Err(Error::usage(
@@ -678,8 +705,11 @@ pub fn build_client(base_url: &str, api_key: Option<String>, workers: i64) -> Re
              只看已缓存的日期可以加 --offline",
         ));
     }
-    let http = Throttled { inner: UreqHttp::new().map_err(Error::usage)?, throttle: Arc::new(Throttle::new(workers + 2)) };
-    Ok(PredictClient::new(base_url, api_key, Box::new(http)))
+    let http = Throttled { inner: UreqHttp::new().map_err(Error::usage)?, throttle: Arc::new(Throttle::new(reserve)) };
+    let mut client = PredictClient::new(base_url, api_key, Box::new(http));
+    // 外层已经套了 Throttled, 剩余额度不足时的等待推迟到下一次发请求前, 不把已经拿到的 200 结果压着睡 65 秒再交给业务层
+    client.pace_after = false;
+    Ok(client)
 }
 
 /// 用到时才去连接口: 只看已缓存的日期就一个请求也不用发, 也不需要 API Key。

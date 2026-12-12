@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
@@ -19,13 +20,16 @@ use crate::api::ApiError;
 use crate::cache::FirstTrade;
 use crate::client::{Api, Query};
 use crate::clock::{shift_date, Zone};
-use crate::rounds::event_seconds;
+use crate::rounds::event_micros;
 
 use super::engine::Engine;
 use super::{
     locked, Out, SharedApi, ACCOUNT_FLOOR_MS, ACCOUNT_LAST_PAGE, ACCOUNT_LOOKUPS, ACCOUNT_NONE_TTL, ACCOUNT_RETRY, ACCOUNT_STEPS, ACCOUNT_STEP_MS,
     ACCOUNT_TODAY_TTL,
 };
+
+/// 单个 /api/activity 请求最多花几秒补全缺口; 超时把已经拿到的先落盘并返回 pending, 下一次继续
+const ACTIVITY_FETCH_BUDGET: f64 = 2.5;
 
 /// 某个时刻以前(不含)这个地址最新的那几笔成交的时间(Unix 毫秒), 新的在前; `after` 给了的话只要它以后(不含)的。
 fn trade_times(api: &dyn Api, address: &str, after: Option<i64>, before: i64, count: usize) -> Result<Vec<i64>, ApiError> {
@@ -39,8 +43,8 @@ fn trade_times(api: &dyn Api, address: &str, after: Option<i64>, before: i64, co
     events
         .iter()
         .map(|event| {
-            let seconds = event_seconds(&event["executedAt"]).map_err(|err| ApiError::network(format!("成交时间读不出来: {err}")))?;
-            Ok((seconds * 1000.0).round() as i64)
+            let micros = event_micros(&event["executedAt"]).map_err(|err| ApiError::network(format!("成交时间读不出来: {err}")))?;
+            Ok(micros.div_euclid(1000))
         })
         .collect()
 }
@@ -127,7 +131,7 @@ fn contiguous_gaps(missing: &[Date]) -> Vec<(Date, Date)> {
 ///
 /// 成交接口按时间从新到旧给: 先一次要 `ACCOUNT_LAST_PAGE` 笔(成交少的地址一次就查完全部日子);
 /// 如果一页装不下且全在同一天(高频地址), 改成每天只要一笔, 看到某一天有成交就直接跳到这一天零点以前,
-/// 跳过当天剩余成交。`to` 是今天(或更晚)时上界取 `now_ms + 1`, 否则取 `to + 1` 的零点。
+/// 跳过当天剩余成交。`to` 是今天(或更晚)时上界取 `min(now_ms + 1, (to + 1) 零点)`, 避免跨午夜边界越界。
 /// 中途出错时把已经核实完的那些天随错误一起交回, 下次不用重复问。
 pub fn active_days_between(
     api: &dyn Api,
@@ -143,10 +147,12 @@ pub fn active_days_between(
     }
     let span = date_span(from, to);
     let start_ms = day_start_ms(zone, from);
+    let cap_ms = shift_date(to, 1).map(|next| day_start_ms(zone, next));
     let end_ms = if to >= today {
-        now_ms.saturating_add(1)
+        let now_end = now_ms.saturating_add(1);
+        cap_ms.map_or(now_end, |cap| now_end.min(cap))
     } else {
-        shift_date(to, 1).map(|next| day_start_ms(zone, next)).unwrap_or(now_ms.saturating_add(1))
+        cap_ms.unwrap_or_else(|| now_ms.saturating_add(1))
     };
     if end_ms <= start_ms {
         return Ok(span.into_iter().map(|day| (day, false)).collect());
@@ -331,7 +337,12 @@ impl Accounts {
             Err(err) => {
                 // 等一分钟从查完(失败)的时候算起: 查了好一会儿才失败的, 也要再等满一分钟
                 let reason = format!("接口错误: {err}");
-                locked(&self.state).failed.insert(key.clone(), (self.engine.now() + ACCOUNT_RETRY, reason.clone()));
+                let failed_at = self.engine.now();
+                let mut state = locked(&self.state);
+                if state.failed.len() >= 500 {
+                    state.failed.retain(|_, (until, _)| *until > failed_at);
+                }
+                state.failed.insert(key.clone(), (failed_at + ACCOUNT_RETRY, reason.clone()));
                 Ok(or_rough(json!({"address": key, "state": "failed", "error": reason, "retry": ACCOUNT_RETRY})))
             }
         }
@@ -339,8 +350,9 @@ impl Accounts {
 
     /// 一个地址在 Predict 上(全部市场)最近 `days` 天里哪些天有成交。
     ///
-    /// 过去的日子核对过一次就永久存进缓存; 今天有成交的当天也不再问, 今天没成交的过 [`ACCOUNT_TODAY_TTL`] 秒再问。
-    /// 已经知道准确第一笔成交日期的, 更早的日子不用问接口。
+    /// 过去的日子只有在那一天的零点结束以后才永久相信 `active = false`; 当天白天记录的无成交跨过午夜后会自动复核;
+    /// 今天有成交的当天也不再问, 今天没成交的过 [`ACCOUNT_TODAY_TTL`] 秒再问。
+    /// 已经知道准确第一笔成交日期的, 更早的日子不用问接口; 已经确认全平台从未成交且在 TTL 内的地址直接短路。
     /// 返回 `{"state", "days", "since", "until", "covered", "dates", "checked", "firstDate", "error"?, "retry"?}`。
     pub fn activity(&self, address: &str, days: usize) -> Out<Value> {
         let days = days.max(1);
@@ -352,9 +364,27 @@ impl Accounts {
         let today = self.engine.today();
         let since = shift_date(today, -(days as i64 - 1)).unwrap_or(today);
 
+        let first_cached = cache.get_first_trade(&key)?;
+        if let Some(FirstTrade { first: None, checked, .. }) = first_cached {
+            let fresh = (now as i64).saturating_sub(checked) < ACCOUNT_NONE_TTL;
+            if fresh {
+                return Ok(json!({
+                    "state": "done",
+                    "days": days,
+                    "since": since.to_string(),
+                    "windowSince": since.to_string(),
+                    "until": today.to_string(),
+                    "allTime": true,
+                    "covered": date_span(since, today).len(),
+                    "dates": [],
+                    "checked": checked,
+                    "firstDate": Value::Null,
+                }));
+            }
+        }
+
         // 已经查准了第一笔成交日期且落在窗口内时, 有效区间从首次成交那天起算(不把建号前算进分母或离线覆盖天数);
         // 还没核实的旧结果(rough)可能晚了不到一小时(最多跨午夜), 留一天余量
-        let first_cached = cache.get_first_trade(&key)?;
         let first_exact_day = first_cached
             .as_ref()
             .filter(|found| found.exact)
@@ -376,7 +406,18 @@ impl Accounts {
         let mut missing: Vec<Date> = Vec::new();
         for day in date_span(effective_since, today) {
             if let Some(&(active, checked)) = cached.get(&day) {
-                let fresh = day < today || active || (now as i64).saturating_sub(checked) < ACCOUNT_TODAY_TTL;
+                let fresh = if day < today {
+                    if active {
+                        true
+                    } else {
+                        let day_end_s = shift_date(day, 1)
+                            .map(|next| day_start_ms(zone, next).div_euclid(1000))
+                            .unwrap_or(i64::MAX);
+                        checked >= day_end_s.saturating_add(60)
+                    }
+                } else {
+                    active || (now as i64).saturating_sub(checked) < ACCOUNT_TODAY_TTL
+                };
                 if fresh {
                     known.insert(day, (active, checked));
                     continue;
@@ -447,15 +488,26 @@ impl Accounts {
             ActivityFlight { state: &self.state, key: key.clone() }
         };
 
+        let began = Instant::now();
         let gaps = contiguous_gaps(&missing);
         let mut trouble: Option<ApiError> = None;
-        for (gap_from, gap_to) in gaps.into_iter().rev() {
+        let mut timed_out = false;
+        let gap_count = gaps.len();
+        for (idx, (gap_from, gap_to)) in gaps.into_iter().rev().enumerate() {
+            if idx > 0 && began.elapsed().as_secs_f64() >= ACTIVITY_FETCH_BUDGET {
+                timed_out = true;
+                break;
+            }
             let now_now = self.engine.now();
             match active_days_between(api.as_ref(), &key, zone, gap_from, gap_to, today, (now_now * 1000.0) as i64) {
                 Ok(entries) => {
                     cache.save_account_activity(&key, tz, &entries, now_now)?;
                     for (day, active) in entries {
                         known.insert(day, (active, now_now as i64));
+                    }
+                    if idx + 1 < gap_count && began.elapsed().as_secs_f64() >= ACTIVITY_FETCH_BUDGET {
+                        timed_out = true;
+                        break;
                     }
                 }
                 Err((partial, err)) => {
@@ -472,15 +524,22 @@ impl Accounts {
         }
         drop(flight);
         match trouble {
+            None if timed_out => {
+                locked(&self.state).activity_failed.remove(&key);
+                Ok(build("pending", &known, None, None))
+            }
             None => {
                 locked(&self.state).activity_failed.remove(&key);
                 Ok(build("done", &known, None, None))
             }
             Some(err) => {
                 let reason = format!("接口错误: {err}");
-                locked(&self.state)
-                    .activity_failed
-                    .insert(key.clone(), (self.engine.now() + ACCOUNT_RETRY, reason.clone()));
+                let failed_at = self.engine.now();
+                let mut state = locked(&self.state);
+                if state.activity_failed.len() >= 500 {
+                    state.activity_failed.retain(|_, (until, _)| *until > failed_at);
+                }
+                state.activity_failed.insert(key.clone(), (failed_at + ACCOUNT_RETRY, reason.clone()));
                 Ok(build("failed", &known, Some(reason), Some(ACCOUNT_RETRY)))
             }
         }

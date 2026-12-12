@@ -259,7 +259,16 @@ fn write_json(out: &mut String, value: &Value, style: Json, depth: usize) {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
-        Value::Number(number) => out.push_str(&number_text(number)),
+        Value::Number(number) => {
+            use std::fmt::Write as _;
+            if let Some(int) = number.as_i64() {
+                let _ = write!(out, "{int}");
+            } else if let Some(uint) = number.as_u64() {
+                let _ = write!(out, "{uint}");
+            } else {
+                out.push_str(&number_text(number));
+            }
+        }
         Value::String(text) => write_json_string(out, text, style.ascii),
         Value::Array(items) => {
             if items.is_empty() {

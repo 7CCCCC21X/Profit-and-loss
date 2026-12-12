@@ -235,12 +235,12 @@
       activity: function (address, days) {
         var key = address.toLowerCase(), covered = 0, dates = [], from = null, to = null;
         Object.keys(blob.days || {}).sort().forEach(function (date) {
-          var raw = blob.days[date];
-          if (!raw || !raw.rounds || !raw.rounds.length) return;
+          var day = getDay(date);
+          if (!day || !day.rounds || !day.rounds.length) return;
           covered++;
           if (!from) from = date;
           to = date;
-          if ((raw.rows || []).some(function (row) { return row[0] && row[0].toLowerCase() === key; })) dates.push(date);
+          if ((day.rows || []).some(function (row) { return row[0] && row[0].toLowerCase() === key; })) dates.push(date);
         });
         return ok({
           address: key, tz: blob.meta.timezone, today: blob.status.today, days: days || 30,
@@ -386,7 +386,7 @@
   };
 
   function applyStatus(status) {
-    var before = {};
+    var hadStatus = PB.statusAt > 0, before = {};
     (PB.status.days || []).forEach(function (info) { before[info.date] = info.signature; });
     PB.status = status;
     PB.statusAt = Date.now();
@@ -394,6 +394,7 @@
     var changed = [];
     (status.days || []).forEach(function (info) {
       if (before[info.date] !== undefined && before[info.date] !== info.signature) changed.push(info.date);
+      else if (hadStatus && before[info.date] === undefined && (info.settled > 0 || info.missing > 0)) changed.push(info.date);
     });
     return changed;
   }

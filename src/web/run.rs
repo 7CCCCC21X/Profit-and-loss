@@ -317,7 +317,7 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
     let mut api = api;
     let mut no_key: Option<Error> = None;
     if api.is_none() && !options.offline {
-        match rank::build_client(&options.base_url(), options.api_key.clone(), options.workers) {
+        match rank::build_web_client(&options.base_url(), options.api_key.clone(), options.workers) {
             Ok(client) => api = Some(Arc::new(client)),
             Err(err @ Error::Usage(_)) => no_key = Some(err), // 没有 API Key: 只看缓存
             Err(other) => return Err(other),

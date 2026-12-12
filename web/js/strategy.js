@@ -537,6 +537,7 @@
     }
     // 结果那一块重画(焦点在对比表的按钮上的话, 挪到新画出来的同一个按钮上: 点了"看明细", 焦点落在变成"正在看"的那个按钮上)
     function paint(options) {
+      if (!box.isConnected) return;
       ui.keepFocus(box, function () { paintBox(); });
       PB.charts.flush();
       // 刚点了"看明细": 明细在下面看不到的话滚过去
@@ -716,6 +717,8 @@
         PB.backLink('strategy', { class: 'btn ghost' }, '‹ 回到策略'))));
     if (!series.length) { root.appendChild(h('div', { class: 'card' }, ui.empty('这一轮没有录到订单簿'))); return; }
     var first = series[0].t, last = series[series.length - 1].t;
+    var byT = new Map();
+    series.forEach(function (item) { byT.set(item.t, item); });
     // 从回测明细点进来的: 地址里带着这一笔的进场、出场, 打开就停在进场那一秒, 从买的那一边看
     var trade = PB.calc.replayTrade(params || {}, first, last);
     var view = { side: trade ? trade.side : replaySide, at: trade ? trade.at : PB.clamp(Math.round(length / 2), first, last) };
@@ -751,7 +754,7 @@
         xFormat: function (value) { return value + ' 秒'; },
         head: function (x) { return (x < 0 ? '开盘前 ' + (-x) : '开盘后第 ' + x) + ' 秒' + (x > length ? '(已收盘)' : ''); },
         extra: function (index, x) {
-          var raw = series.filter(function (item) { return item.t === x; })[0], point = raw ? PB.calc.replayPoint(raw, view.side) : null;
+          var raw = byT.get(x), point = raw ? PB.calc.replayPoint(raw, view.side) : null;
           return point ? [{ label: '卖一量', value: point.askSize == null ? '–' : fmt.num(point.askSize, 0) + ' 份' },
             { label: '买一量', value: point.bidSize == null ? '–' : fmt.num(point.bidSize, 0) + ' 份' },
             { label: '0.05 内卖盘', value: fmt.num(point.askDepth, 0) + ' 份' }, { label: '0.05 内买盘', value: fmt.num(point.bidDepth, 0) + ' 份' }] : [];
@@ -832,12 +835,11 @@
 
   // ---------- 从已经拉下来的轮次里找规律(不用录订单簿) ----------
   // 一轮十等分(5 分钟一轮就是一段 30 秒): 打法的名字、"多早能看出结果"的横轴都按一轮多长写
-  function spanText(seconds) {
+  function mmss(seconds) {
     seconds = Math.round(seconds);
-    if (seconds < 60) return seconds + ' 秒';
-    return seconds % 60 ? Math.floor(seconds / 60) + ' 分 ' + (seconds % 60) + ' 秒' : seconds / 60 + ' 分钟';
+    if (seconds >= 3600) return Math.floor(seconds / 3600) + ':' + PB.pad(Math.floor((seconds % 3600) / 60)) + ':' + PB.pad(seconds % 60);
+    return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
   }
-  function mmss(seconds) { seconds = Math.round(seconds); return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'); }
   function bucketName(bucket, interval) { return bucket === 0 ? '开盘前' : mmss((bucket - 1) * interval / 10) + '–' + mmss(bucket * interval / 10); }
   var GROUP_LABEL = { pre: '开盘前', mid: '盘中', late: '收盘前' };
   // 开盘前的几种(表里前面有"开盘前"的标签, 名字里就不再写; full 为 true 时写全, 给上面的大白话用)
@@ -849,7 +851,7 @@
   function playName(play, interval, full) {
     if (PLAY_TEXT[play.key]) return (full ? '开盘前' : '') + PLAY_TEXT[play.key];
     var at = play.look * interval / 10, which = play.key.indexOf('lag') === 0 ? '落后' : '领先';
-    return (play.group === 'late' ? '最后 ' + spanText(interval - at) : '开盘 ' + spanText(at) + '时') + '买' + which + '的一边';
+    return (play.group === 'late' ? '最后 ' + PB.spanText(interval - at) : '开盘 ' + PB.spanText(at) + '时') + '买' + which + '的一边';
   }
   function playOf(key) { return calc.PATTERN_PLAYS.filter(function (play) { return play.key === key; })[0]; }
   // 比例 rate(样本 n)离一半差了两个标准差以上: 不太像运气
@@ -933,7 +935,7 @@
       ]
     });
     return ui.card('常见打法的成绩', '每轮最多进一次, 吃单买、扣手续费、拿到结算', table,
-      h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 盘中、收盘前的先看上一段(' + spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
+      h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 盘中、收盘前的先看上一段(' + PB.spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
         ' 不拿还没发生的价格挑边(赢的时候多半比真去买的价格贵一点, 所以偏保守)。吃单手续费按 ' + fmt.pct(calc.TAKER_FEE, 0) + ' × min(价格, 1 − 价格) 扣。' +
         '这里只是按成交均价粗算: 样本是所选日期里有结果、那一段有成交的轮次, 不管当时盘口有没有那么多量; 下面"订单簿"里的回测按录到的' +
         '真实盘口逐档吃单、按每轮记的费率, 只算录过盘口的轮次 —— 两边的样本、成交价、费用都不一样, 总收益不能直接拿来比。'));

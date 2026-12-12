@@ -398,9 +398,11 @@
           { role: 'maker', label: '挂单为主', hint: '挂单占比高于 80%, 但也主动吃过单', count: 0, pnl: 0, winners: 0 },
           { role: 'pure', label: '只挂单', hint: '全是挂单成交, 一笔主动吃单都没有', count: 0, pnl: 0, winners: 0 }
         ];
+        var byRole = Object.create(null);
+        groups.forEach(function (g) { byRole[g.role] = g; });
         tally(groups, function (row) {
           var role = calc.roleOf(row);
-          return groups.filter(function (g) { return g.role === role; })[0] || null;
+          return byRole[role] || null;
         });
         columns.unshift({ key: 'order', title: '成交方式', sort: true, tip: '点一下回到本来的顺序(挂单从少到多), 再点一下倒过来', align: 'left', cls: 'left', cell: function (g) { return h('span', { title: g.hint }, g.label); } });
       }
@@ -524,8 +526,9 @@
         (job.total ? ' · ' + fmt.int(job.done) + ' / ' + fmt.int(job.total) + ' 轮' : ' · 排队中') +
         (progress.days > 1 ? ' · 还有 ' + (progress.days - 1) + ' 天排队' : '')));
     }
-    // 今天刚结束的那一两轮会自动补上, 不用提示; 差得多了才给按钮(和顶上的"拉取数据"一样)
-    if (PB.meta.online && !PB.meta.snapshot && behind.lag > 3) {
+    // 今天刚结束的那一两轮会自动补上, 不用提示; 过去还有缺的天、或今天差得多了才给按钮(和顶上的"拉取数据"一样)
+    var hasPast = behind.dates.some(function (date) { return date < today; });
+    if (PB.meta.online && !PB.meta.snapshot && (behind.lag > 3 || hasPast)) {
       var button = h('button', {
         class: 'btn small', type: 'button',
         title: '把这 ' + dates.length + ' 天里还没拉下来的轮次拉下来。看板在后台一天一天地拉, 一天要几分钟(看 API Key 的额度), 页面可以关掉; 拉的时候今天的排行榜照常更新'

@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -155,7 +156,7 @@ impl DayBoard {
             dumps_into(out, &Value::from(address), Json::COMPACT);
             for value in written(total) {
                 out.push(',');
-                dumps_into(out, &Value::from(value), Json::COMPACT);
+                let _ = write!(out, "{value}");
             }
             out.push(']');
         }
@@ -849,6 +850,23 @@ impl DayInfo {
 
 type Shared<T> = Arc<Mutex<T>>;
 
+fn lru_get<K: Eq + std::hash::Hash, V: Clone>(cache: &mut IndexMap<K, V>, key: &K) -> Option<V> {
+    let idx = cache.get_index_of(key)?;
+    let last = cache.len().saturating_sub(1);
+    if idx < last {
+        cache.move_index(idx, last);
+    }
+    cache.get_index(last).map(|(_, v)| v.clone())
+}
+
+fn lru_put<K: Eq + std::hash::Hash, V>(cache: &mut IndexMap<K, V>, key: K, value: V, cap: usize) {
+    cache.shift_remove(&key);
+    cache.insert(key, value);
+    while cache.len() > cap {
+        cache.shift_remove_index(0);
+    }
+}
+
 pub struct Engine {
     pub cache: Arc<Cache>,
     pub series: String,
@@ -856,21 +874,21 @@ pub struct Engine {
     pub interval: i64,
     pub offset: i64,
     pub clock: Clock,
-    slot_cache: Mutex<HashMap<Date, Arc<Vec<i64>>>>,
+    slot_cache: Mutex<IndexMap<Date, Arc<Vec<i64>>>>,
     /// 没收齐的日期的合计, 最近用过的排在后面
     boards: Mutex<IndexMap<Date, Shared<DayBoard>>>,
     day_locks: Mutex<HashMap<Date, Shared<()>>>,
     /// (日期, 小写地址) -> 逐轮记录, 最近用过的排在后面
     address_cache: Mutex<IndexMap<(Date, String), AddressDay>>,
-    top_cache: Mutex<HashMap<String, Arc<Vec<Value>>>>,
+    top_cache: Mutex<IndexMap<String, Arc<Vec<Value>>>>,
     /// 每天全体地址的合计(连同算的时候的数据签名)
-    totals_cache: Mutex<HashMap<Date, DayTotals>>,
+    totals_cache: Mutex<IndexMap<Date, DayTotals>>,
     /// 每天各轮的概况(策略页用, 连同算的时候的数据签名)
-    rounds_cache: Mutex<HashMap<Date, DayRounds>>,
+    rounds_cache: Mutex<IndexMap<Date, DayRounds>>,
     /// 每天每个地址一行(汇总页用, 连同这一天的概况)
-    people_cache: Mutex<HashMap<Date, DayPeople>>,
+    people_cache: Mutex<IndexMap<Date, DayPeople>>,
     /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
-    active_cache: Mutex<HashMap<Date, (String, Arc<HashSet<String>>)>>,
+    active_cache: Mutex<IndexMap<Date, (String, Arc<HashSet<String>>)>>,
 }
 
 impl Engine {
@@ -908,15 +926,11 @@ impl Engine {
     }
 
     pub fn slots(&self, day: Date) -> Out<Arc<Vec<i64>>> {
-        let mut cache = locked(&self.slot_cache);
-        if let Some(slots) = cache.get(&day) {
-            return Ok(slots.clone());
-        }
-        if cache.len() > 400 {
-            cache.clear();
+        if let Some(slots) = lru_get(&mut locked(&self.slot_cache), &day) {
+            return Ok(slots);
         }
         let slots = Arc::new(day_slots(day, &self.zone, self.interval, self.offset)?);
-        cache.insert(day, slots.clone());
+        lru_put(&mut locked(&self.slot_cache), day, slots.clone(), 400);
         Ok(slots)
     }
 
@@ -955,6 +969,37 @@ impl Engine {
             complete: !slots.is_empty() && settled + missing == slots.len() as i64,
             signature: signature(settled, missing, newest, serial),
         })
+    }
+
+    /// 一次查询多天的概况(底层只查一次 SQLite)。
+    pub fn day_infos(&self, days: &[Date]) -> Out<Vec<DayInfo>> {
+        let mut slot_lists = Vec::with_capacity(days.len());
+        let mut spans = Vec::with_capacity(days.len());
+        for &day in days {
+            let slots = self.slots(day)?;
+            let span = match (slots.first(), slots.last()) {
+                (Some(&first), Some(&last)) => (first, last),
+                _ => (1, 0),
+            };
+            spans.push(span);
+            slot_lists.push(slots);
+        }
+        let stats = self.cache.span_stats_batch(&self.series, &spans)?;
+        let now = self.now();
+        Ok(days
+            .iter()
+            .zip(slot_lists)
+            .zip(stats)
+            .map(|((&day, slots), (settled, missing, newest, serial))| DayInfo {
+                date: day,
+                total: slots.len(),
+                settled,
+                missing,
+                ended: slots.iter().filter(|start| (**start + self.interval) as f64 <= now).count(),
+                complete: !slots.is_empty() && settled + missing == slots.len() as i64,
+                signature: signature(settled, missing, newest, serial),
+            })
+            .collect())
     }
 
     /// 缓存里有数据的日期(从最早有数据的那天到今天, 最多 limit 天), 从早到晚。
@@ -1049,11 +1094,11 @@ impl Engine {
         let Some((holder, rendered, whole)) = finished else {
             return Err(Fail::internal("缓存正在被频繁改写, 请稍后再试"));
         };
-        let mut boards = locked(&self.boards);
         if whole {
             self.cache.save_day(&self.series, first, last, &rendered.0, &rendered.1)?;
-            boards.shift_remove(&day);
+            locked(&self.boards).shift_remove(&day);
         } else {
+            let mut boards = locked(&self.boards);
             boards.shift_remove(&day);
             boards.insert(day, holder);
             while boards.len() > 3 {
@@ -1096,19 +1141,15 @@ impl Engine {
         if info.settled == 0 {
             return Ok(Some(DayTotals::empty(&info)));
         }
-        if let Some(known) = locked(&self.totals_cache).get(&day).filter(|known| known.signature == info.signature) {
-            return Ok(Some(known.clone()));
+        if let Some(known) = lru_get(&mut locked(&self.totals_cache), &day).filter(|known| known.signature == info.signature) {
+            return Ok(Some(known));
         }
         if !may_compute {
             return Ok(None);
         }
         let (signature, payload) = self.day_payload(day)?;
         let totals = DayTotals::from_payload(&signature, &payload, &self.zone)?;
-        let mut cache = locked(&self.totals_cache);
-        if cache.len() > 400 {
-            cache.clear();
-        }
-        cache.insert(day, totals.clone());
+        lru_put(&mut locked(&self.totals_cache), day, totals.clone(), 400);
         Ok(Some(totals))
     }
 
@@ -1118,19 +1159,15 @@ impl Engine {
         if info.settled == 0 {
             return Ok(Some(DayRounds::empty(&info, self.utc_offset(day), self.interval)));
         }
-        if let Some(known) = locked(&self.rounds_cache).get(&day).filter(|known| known.signature == info.signature) {
-            return Ok(Some(known.clone()));
+        if let Some(known) = lru_get(&mut locked(&self.rounds_cache), &day).filter(|known| known.signature == info.signature) {
+            return Ok(Some(known));
         }
         if !may_compute {
             return Ok(None);
         }
         let (signature, payload) = self.day_payload(day)?;
         let rounds = DayRounds::from_payload(&signature, &payload)?;
-        let mut cache = locked(&self.rounds_cache);
-        if cache.len() > 120 {
-            cache.clear();
-        }
-        cache.insert(day, rounds.clone());
+        lru_put(&mut locked(&self.rounds_cache), day, rounds.clone(), 120);
         Ok(Some(rounds))
     }
 
@@ -1141,8 +1178,8 @@ impl Engine {
         if info.settled == 0 {
             return Ok(Some(DayPeople { info, rows: Arc::default(), market: MarketVolume::default() }));
         }
-        if let Some(known) = locked(&self.people_cache).get(&day).filter(|known| known.info.signature == info.signature) {
-            return Ok(Some(DayPeople { info, rows: known.rows.clone(), market: known.market }));
+        if let Some(known) = lru_get(&mut locked(&self.people_cache), &day).filter(|known| known.info.signature == info.signature) {
+            return Ok(Some(DayPeople { info, rows: known.rows, market: known.market }));
         }
         if !may_compute {
             return Ok(None);
@@ -1162,11 +1199,7 @@ impl Engine {
             })
             .collect();
         let found = DayPeople { info, rows: Arc::new(rows), market: MarketVolume::of(&parsed_rounds) };
-        let mut cache = locked(&self.people_cache);
-        if cache.len() > 40 {
-            cache.clear();
-        }
-        cache.insert(day, found.clone());
+        lru_put(&mut locked(&self.people_cache), day, found.clone(), 40);
         Ok(Some(found))
     }
 
@@ -1226,18 +1259,14 @@ impl Engine {
 
     /// 某一天排行榜里出现过的全部地址(小写)。`may_compute` 为 false 时只读内存缓存, 没算过的返回 `None`。
     fn day_active(&self, day: Date, info: &DayInfo, may_compute: bool) -> Out<Option<Arc<HashSet<String>>>> {
-        if let Some((sig, set)) = locked(&self.active_cache).get(&day) {
-            if *sig == info.signature {
-                return Ok(Some(set.clone()));
+        if let Some((sig, set)) = lru_get(&mut locked(&self.active_cache), &day) {
+            if sig == info.signature {
+                return Ok(Some(set));
             }
         }
         if let Some(known) = locked(&self.people_cache).get(&day).filter(|known| known.info.signature == info.signature) {
             let set = Arc::new(known.rows.iter().map(|row| row.address.to_ascii_lowercase()).collect::<HashSet<_>>());
-            let mut cache = locked(&self.active_cache);
-            if cache.len() > 150 {
-                cache.clear();
-            }
-            cache.insert(day, (known.info.signature.clone(), set.clone()));
+            lru_put(&mut locked(&self.active_cache), day, (known.info.signature.clone(), set.clone()), 150);
             return Ok(Some(set));
         }
         if !may_compute {
@@ -1247,11 +1276,7 @@ impl Engine {
         let raw = gunzip(&payload).map_err(Fail::internal)?;
         let slim: SlimDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let set = Arc::new(slim.rows.into_iter().filter_map(|row| row.address.map(|addr| addr.to_ascii_lowercase())).collect::<HashSet<_>>());
-        let mut cache = locked(&self.active_cache);
-        if cache.len() > 150 {
-            cache.clear();
-        }
-        cache.insert(day, (signature, set.clone()));
+        lru_put(&mut locked(&self.active_cache), day, (signature, set.clone()), 150);
         Ok(Some(set))
     }
 
@@ -1262,19 +1287,15 @@ impl Engine {
         let began = Instant::now();
         let mut computed = false;
         let days = self.available_days(MAX_ADDRESS_DAYS as i64)?;
+        let infos = self.day_infos(&days)?;
         let (mut covered, mut pending, mut failed) = (0usize, 0usize, 0usize);
         let (mut from, mut to): (Option<Date>, Option<Date>) = (None, None);
         let mut dates: Vec<Date> = Vec::new();
         // 从最近往早算: 未汇总的日子多时先把近几天的算出来
-        for &day in days.iter().rev() {
-            let info = match self.day_info(day) {
-                Ok(info) if info.settled == 0 => continue,
-                Ok(info) => info,
-                Err(_) => {
-                    failed += 1;
-                    continue;
-                }
-            };
+        for (&day, info) in days.iter().zip(infos).rev() {
+            if info.settled == 0 {
+                continue;
+            }
             let mut attempt = || -> Out<Option<Arc<HashSet<String>>>> {
                 let found = self.day_active(day, &info, false)?;
                 if found.is_some() || (computed && began.elapsed().as_secs_f64() >= wait) {
@@ -1310,6 +1331,19 @@ impl Engine {
     }
 
     // -- 地址明细 ----------------------------------------------------------- //
+    /// 只查这个地址在单轮(`start`)里的排行记录(不带 `start`), 用于单轮对手方查询，避免解整天 288 轮。
+    pub fn address_round(&self, start: i64, address: &str) -> Out<Option<Vec<i64>>> {
+        let rows = self.cache.raw_rounds(&self.series, &[start], true)?;
+        let Some(row) = rows.first().filter(|row| row.state == State::Settled.as_str()) else {
+            return Ok(None);
+        };
+        let Some(blob) = row.data.as_deref().filter(|blob| !blob.is_empty()) else {
+            return Ok(None);
+        };
+        let key = address.to_lowercase();
+        Ok(find_records(blob, &[key.as_str()])?.swap_remove(&key))
+    }
+
     /// 这些地址在某一天每一轮的记录: 小写地址 -> [[开始时间, ...FIELDS], ...](按时间先后)。
     pub fn address_days(&self, day: Date, addresses: &[String]) -> Out<IndexMap<String, Vec<Vec<i64>>>> {
         let slots = self.slots(day)?;
@@ -1452,12 +1486,12 @@ impl Engine {
     /// 这几天合计盈利最多的地址(至少参与 min_rounds 轮), 实时监控里当作"聪明钱"来盯。
     pub fn top_addresses(&self, days: &[Date], count: usize, min_rounds: i64) -> Out<Arc<Vec<Value>>> {
         let mut key = String::new();
-        for day in days {
-            key.push_str(&format!("{day}={};", self.day_info(*day)?.signature));
+        for (day, info) in days.iter().zip(self.day_infos(days)?) {
+            let _ = write!(key, "{day}={};", info.signature);
         }
-        key.push_str(&format!("{count};{min_rounds}"));
-        if let Some(cached) = locked(&self.top_cache).get(&key) {
-            return Ok(cached.clone());
+        let _ = write!(key, "{count};{min_rounds}");
+        if let Some(cached) = lru_get(&mut locked(&self.top_cache), &key) {
+            return Ok(cached);
         }
         let mut merged: IndexMap<String, (String, i64, i64)> = IndexMap::new();
         for day in days {
@@ -1486,11 +1520,7 @@ impl Engine {
                 .map(|(_, (address, pnl, rounds))| json!({"address": address, "pnl": pnl, "rounds": rounds}))
                 .collect(),
         );
-        let mut cache = locked(&self.top_cache);
-        if cache.len() > 8 {
-            cache.clear();
-        }
-        cache.insert(key, result.clone());
+        lru_put(&mut locked(&self.top_cache), key, result.clone(), 16);
         Ok(result)
     }
 

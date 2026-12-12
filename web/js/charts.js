@@ -3,6 +3,17 @@
   'use strict';
   var PB = window.PB, h = PB.h, s = PB.s;
   var charts = PB.charts = {};
+  charts.extent = function (values) {
+    var min = Infinity, max = -Infinity, any = false;
+    for (var i = 0; i < values.length; i++) {
+      var v = values[i];
+      if (v == null || v !== v) continue;
+      if (!any || v < min) min = v;
+      if (!any || v > max) max = v;
+      any = true;
+    }
+    return any ? { min: min, max: max } : null;
+  };
 
   // ---------- 提示框 ----------
   var tipNode = null;
@@ -173,12 +184,20 @@
       var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '折线图' });
       root.appendChild(svg);
       if (!series.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有数据')); return; }
-      var xs = [], ys = [];
-      series.forEach(function (item) { item.points.forEach(function (point) { xs.push(point[0]); ys.push(point[1]); }); });
-      var xLow = Math.min.apply(null, xs), xHigh = Math.max.apply(null, xs);
+      var xLow = Infinity, xHigh = -Infinity, yLow = Infinity, yHigh = -Infinity;
+      for (var si = 0; si < series.length; si++) {
+        var pts = series[si].points;
+        for (var pi = 0; pi < pts.length; pi++) {
+          var pt = pts[pi];
+          if (pt[0] < xLow) xLow = pt[0];
+          if (pt[0] > xHigh) xHigh = pt[0];
+          if (pt[1] < yLow) yLow = pt[1];
+          if (pt[1] > yHigh) yHigh = pt[1];
+        }
+      }
       if (options.xDomain) { xLow = options.xDomain[0]; xHigh = options.xDomain[1]; }
       if (xLow === xHigh) { xLow -= 1; xHigh += 1; }
-      var domain = options.yDomain || padRange(Math.min.apply(null, ys), Math.max.apply(null, ys), options.zero);
+      var domain = options.yDomain || padRange(yLow, yHigh, options.zero);
       var yTicks = options.yTicks || ticks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
       if (!options.yDomain) { domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])]; }
       var plotW = width - left - right, plotH = height - top - bottom;
@@ -266,16 +285,38 @@
       function move(event) {
         var box = svg.getBoundingClientRect();
         var x = xLow + (PB.clamp(event.clientX - box.left, left, left + plotW) - left) / plotW * (xHigh - xLow);
-        var rows = [], anchor = null, anchorIndex = 0;
-        series.forEach(function (item, position) {
+        var picked = series.map(function (item) {
           var index = nearest(item.points, x), point = item.points[index];
-          // 鼠标落在这条线断开的地方(离最近的点比 gap 还远): 这条线这里没有数, 不拿旁边的数冒充
-          if (options.gap && Math.abs(point[0] - x) > options.gap) {
+          return { index: index, point: point, dist: Math.abs(point[0] - x) };
+        });
+        var anchor = null, anchorIndex = 0, bestDist = Infinity;
+        picked.forEach(function (entry) {
+          if (options.gap && entry.dist > options.gap) return;
+          if (entry.dist < bestDist) {
+            bestDist = entry.dist;
+            anchor = entry.point[0];
+            anchorIndex = entry.index;
+          }
+        });
+        var rows = [];
+        series.forEach(function (item, position) {
+          var entry = picked[position], index = entry.index, point = entry.point;
+          var missing = anchor == null;
+          if (!missing && series.length > 1) {
+            index = nearest(item.points, anchor);
+            point = item.points[index];
+            var pts = item.points, firstX = pts[0][0], lastX = pts[pts.length - 1][0];
+            if (options.gap) missing = Math.abs(point[0] - anchor) > options.gap * 0.5 && Math.abs(point[0] - anchor) > 1e-6;
+            else missing = anchor < firstX || anchor > lastX;
+          } else if (!missing && options.gap && entry.dist > options.gap) {
+            missing = true;
+          }
+          // 鼠标落在这条线断开的地方(或这段时间内没有点): 这条线这里没有数, 不拿旁边的数冒充
+          if (missing) {
             dots[position].classList.add('hidden');
             rows.push({ label: item.name, value: '–', cls: 'bg-' + item.cls });
             return;
           }
-          if (anchor == null) { anchor = point[0]; anchorIndex = index; }
           dots[position].setAttribute('cx', px(point[0]));
           dots[position].setAttribute('cy', py(point[1]));
           dots[position].classList.remove('hidden');
@@ -329,9 +370,19 @@
       var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '柱状图' });
       root.appendChild(svg);
       if (!items.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有数据')); return; }
-      var values = items.map(function (item) { return item.value; });
-      if (options.guide != null) values.push(options.guide);
-      var domain = padRange(Math.min.apply(null, values), Math.max.apply(null, values), true);
+      var min = Infinity, max = -Infinity, any = false;
+      for (var bi = 0; bi < items.length; bi++) {
+        var v = items[bi].value;
+        if (v == null || v !== v) continue;
+        if (!any || v < min) min = v;
+        if (!any || v > max) max = v;
+        any = true;
+      }
+      if (options.guide != null) {
+        if (!any || options.guide < min) min = options.guide;
+        if (!any || options.guide > max) max = options.guide;
+      }
+      var domain = padRange(min, max, true);
       var yTicks = barTicks(domain[0], domain[1], Math.max(2, Math.round(height / 55)));
       domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
       var plotW = width - left - right, plotH = height - top - bottom;
@@ -424,10 +475,18 @@
       var height = top + priceH + laneGap + laneH + bottom, plotW = width - left - right;
       var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '走势图' });
       root.appendChild(svg);
-      var prices = [];
-      options.items.forEach(function (item) { if (item) prices.push(item.open, item.close); });
-      if (!prices.length) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有价格数据')); return; }
-      var domain = padRange(Math.min.apply(null, prices), Math.max.apply(null, prices), false);
+      var min = Infinity, max = -Infinity, any = false;
+      for (var ci = 0; ci < options.items.length; ci++) {
+        var citem = options.items[ci];
+        if (!citem) continue;
+        if (!any || citem.open < min) min = citem.open;
+        if (citem.open > max) max = citem.open;
+        if (citem.close < min) min = citem.close;
+        if (citem.close > max) max = citem.close;
+        any = true;
+      }
+      if (!any) { svg.appendChild(s('text', { x: width / 2, y: height / 2, 'text-anchor': 'middle' }, '没有价格数据')); return; }
+      var domain = padRange(min, max, false);
       var yTicks = ticks(domain[0], domain[1], Math.max(2, Math.round(priceH / 50)));
       domain = [Math.min(domain[0], yTicks[0]), Math.max(domain[1], yTicks[yTicks.length - 1])];
       var step = yTicks.length > 1 ? yTicks[1] - yTicks[0] : 1, digits = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
@@ -557,9 +616,16 @@
     options = options || {};
     var width = options.width || 84, height = options.height || 22;
     var svg = s('svg', { class: 'spark', width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, 'aria-hidden': 'true' });
-    var numbers = values.filter(function (value) { return value != null; });
-    if (!numbers.length) return svg;
-    var low = Math.min.apply(null, numbers.concat([0])), high = Math.max.apply(null, numbers.concat([0]));
+    var low = 0, high = 0, any = false, last = 0;
+    for (var si = 0; si < values.length; si++) {
+      var val = values[si];
+      if (val == null || val !== val) continue;
+      if (val < low) low = val;
+      if (val > high) high = val;
+      last = val;
+      any = true;
+    }
+    if (!any) return svg;
     if (low === high) high = low + 1;
     function py(value) { return 1 + (1 - (value - low) / (high - low)) * (height - 2); }
     if (options.kind === 'line') {
@@ -570,7 +636,7 @@
         started = true;
       });
       svg.appendChild(s('line', { class: 'gridline', x1: 0, x2: width, y1: py(0), y2: py(0) }));
-      var tone = options.cls ? 'stroke-' + options.cls : (numbers[numbers.length - 1] >= 0 ? 'stroke-gain' : 'stroke-loss');
+      var tone = options.cls ? 'stroke-' + options.cls : (last >= 0 ? 'stroke-gain' : 'stroke-loss');
       svg.appendChild(s('path', { class: tone, d: path, fill: 'none', 'stroke-width': 1.5, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
     } else {
       var band = width / values.length, barW = Math.max(1, Math.min(10, band - 1)), zero = py(0);

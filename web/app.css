@@ -1014,13 +1014,14 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .tbl th, .tbl td { padding: 7px 8px; }
 }
 @media (max-width: 480px) {
-  /* 手机顶栏: 市场下拉框控制最大宽度, 保证搜索框放得下"搜地址"不截断半个字 */
+  /* 手机顶栏: 市场下拉框控制最大宽度, 保证搜索框放得下"搜地址"不截断半个字; 16px 字号避免移动端浏览器自动放大 */
+  input.input, select.input, textarea.input { font-size: 16px; min-width: 0; max-width: 100%; box-sizing: border-box; }
   .brand { gap: 6px; }
-  select.market-pick { max-width: 128px; font-size: 14px; }
-  .search { flex: 1 1 78px; }
-  .search input { padding: 0 8px; }
+  select.market-pick { max-width: 128px; font-size: 16px; min-width: 0; box-sizing: border-box; }
+  .search { flex: 1 1 78px; min-width: 0; max-width: 100%; }
+  .search input { padding: 0 8px; font-size: 16px; min-width: 0; max-width: 100%; box-sizing: border-box; }
   /* 日期控件收紧宽度, 保证"统计范围: 截止到 < 日期 >"留在同一行不掉出孤立的 > 按钮 */
-  input[type="date"].input { max-width: 142px; padding: 0 6px; font-size: 14px; }
+  input[type="date"].input { max-width: 142px; padding: 0 6px; font-size: 16px; min-width: 0; box-sizing: border-box; }
   .rangebar .group { gap: 4px; }
   /* 手机上轮次地图的格子窄: 小时和涨跌数那两栏也收窄 */
   .daymap { grid-template-columns: 20px repeat(var(--per-hour), minmax(0, 1fr)) 44px; }

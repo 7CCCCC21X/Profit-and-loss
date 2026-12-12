@@ -165,7 +165,7 @@ fn page_glue_for_fetching_is_in_place() {
             "return jobs.some(function (job) { return job.date === date && (job.state === 'queued' || job.state === 'running'); });",
             "(job.total ? ' · ' + fmt.int(job.done) + ' / ' + fmt.int(job.total) + ' 轮' : ' · 排队中') +",
             "(progress.days > 1 ? ' · 还有 ' + (progress.days - 1) + ' 天排队' : '')));",
-            "if (PB.meta.online && !PB.meta.snapshot && behind.lag > 3) {",
+            "if (PB.meta.online && !PB.meta.snapshot && (behind.lag > 3 || hasPast)) {",
             "}, '补拉缺的 ' + behind.dates.length + ' 天');",
             "button.disabled = true;",
             "PB.data.fetchDays(behind.dates);",

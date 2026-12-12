@@ -563,7 +563,7 @@
           function (value) { PB.setTieScope(value); close(); }, '平局提醒看哪些市场')));
       }
       // 服务端 Telegram 机器人平局提醒(关闭网页后后台依然会推)
-      var tgBox = h('div', { class: 'tg-settings' });
+      var tgBox = h('div', { class: 'tg-settings' }), tgToken = 0;
       function drawTg(tg) {
         PB.clear(tgBox);
         if (!tg || !tg.configured) {
@@ -573,12 +573,15 @@
         var tgToggle = h('input', { type: 'checkbox' });
         tgToggle.checked = !!tg.enabled;
         tgToggle.addEventListener('change', function () {
+          var mine = ++tgToken;
           tgToggle.disabled = true;
           PB.source.setTelegram({ enabled: tgToggle.checked }).then(function (next) {
+            if (mine !== tgToken) return;
             PB.meta.telegram = next;
             if (tgBox.isConnected) drawTg(next);
             PB.toast(next.enabled ? '已开启 Telegram 平局提醒' : '已暂停 Telegram 平局提醒');
           }, function (error) {
+            if (mine !== tgToken) return;
             tgToggle.disabled = false;
             tgToggle.checked = !tgToggle.checked;
             PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
@@ -588,22 +591,31 @@
         if (severalMarkets() && cryptoNames()) {
           tgBox.appendChild(h('div', { class: 'row tie-scope' }, ui.seg([{ value: 'crypto', label: '只看 ' + cryptoNames() }, { value: 'all', label: '全部市场' }], tg.scope === 'all' ? 'all' : 'crypto',
             function (value) {
+              var mine = ++tgToken;
               PB.source.setTelegram({ scope: value }).then(function (next) {
+                if (mine !== tgToken) return;
                 PB.meta.telegram = next;
                 if (tgBox.isConnected) drawTg(next);
                 PB.toast('Telegram 平局提醒范围已改为' + (value === 'all' ? '全部市场' : cryptoNames() + ' 的市场'));
-              }, function (error) { PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad'); });
+              }, function (error) {
+                if (mine !== tgToken) return;
+                if (tgBox.isConnected) drawTg(PB.meta.telegram);
+                PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
+              });
             }, 'Telegram 平局提醒范围')));
         }
         var testBtn = h('button', { class: 'btn small', type: 'button', title: '立刻向已配置的 Telegram 会话发一条测试消息' }, '发测试消息');
         testBtn.addEventListener('click', function () {
+          var mine = ++tgToken;
           testBtn.disabled = true;
           testBtn.textContent = '发送中…';
           PB.source.testTelegram().then(function (reply) {
+            if (mine !== tgToken) return;
             if (reply && reply.status) PB.meta.telegram = reply.status;
             if (tgBox.isConnected) drawTg(PB.meta.telegram);
             PB.toast(reply && reply.warning ? '部分会话发送成功(' + reply.delivered + '/' + reply.total + '): ' + reply.warning : 'Telegram 测试消息已发送');
           }, function (error) {
+            if (mine !== tgToken) return;
             if (tgBox.isConnected) { testBtn.disabled = false; testBtn.textContent = '发测试消息'; }
             PB.toast((error && error.message) || '发送失败', 'bad', 8000);
           });
@@ -614,7 +626,8 @@
         if (tg.lastError) tgBox.appendChild(h('p', { class: 'note loss tg-meta' }, '最近失败: ' + tg.lastError));
       }
       drawTg(PB.meta.telegram);
-      PB.source.telegram().then(function (fresh) { PB.meta.telegram = fresh; if (tgBox.isConnected) drawTg(fresh); }, function () {});
+      var initTg = ++tgToken;
+      PB.source.telegram().then(function (fresh) { if (initTg === tgToken && tgBox.isConnected) { PB.meta.telegram = fresh; drawTg(fresh); } }, function () {});
       left.appendChild(tgBox);
     }
     if (!PB.meta.snapshot) {
@@ -958,6 +971,7 @@
   PB.on('flags', PB.throttle(function () {
     var view = PB.views[route.view];
     if (view && view.ownsRefresh) return;
+    if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('flags')) return;
     if (!typing() && !document.querySelector('.popover')) repaint();
   }, 2000));
   // 看板服务和这个页面都查不了"是不是 API 用户"(predict.fun 拒绝了): 提醒一下可以照引导自己查, 一天最多提醒一次
@@ -984,11 +998,11 @@
   // 平时 12 秒问一次; 有拉取任务时 4 秒; 每一轮收盘后结果快到的那一分多钟里 3 秒(见 calc.statusWait)
   function pollStatus() {
     clearTimeout(statusTimer);
-    if (PB.meta.snapshot) return;
+    if (PB.meta.snapshot || document.hidden) return;
     var busy = ((PB.status.sync && PB.status.sync.jobs) || []).some(function (job) { return job.state === 'queued' || job.state === 'running'; });
     var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));
     statusTimer = setTimeout(function () {
-      if (document.hidden) { pollStatus(); return; }
+      if (document.hidden) return;
       PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);
     }, wait);
   }
@@ -999,14 +1013,14 @@
   var liveAt = 0;
   function schedulePoll() {
     clearTimeout(liveTimer);
-    if (!liveWanted()) return;
+    if (!liveWanted() || (document.hidden && !settings.alerts)) return;
     var view = PB.views[route.view], wants = !!(view && view.wantsLive);
-    var wait = route.view === 'live' ? 3000 : wants ? 5000 : 7000;
-    if (wants && Date.now() - liveAt > wait) wait = 150;       // 刚切到要看实时数据的页面: 马上问一次
+    var wait = document.hidden ? 7000 : route.view === 'live' ? 3000 : wants ? 5000 : 7000;
+    if (!document.hidden && wants && Date.now() - liveAt > wait) wait = 150;       // 刚切到要看实时数据的页面: 马上问一次
     liveTimer = setTimeout(pollLive, wait);
   }
   function pollLive() {
-    if (liveBusy || !liveWanted()) { schedulePoll(); return; }
+    if (liveBusy || !liveWanted() || (document.hidden && !settings.alerts)) { schedulePoll(); return; }
     liveBusy = true;
     liveAt = Date.now();
     PB.source.live().then(function (data) {
@@ -1061,13 +1075,16 @@
     if (!severalMarkets()) return '';
     return tieScope() === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场';
   }
+  function tiesBackground() {
+    return !!(window.Notification && Notification.permission === 'granted');
+  }
   function scheduleTies(wait) {
     clearTimeout(ties.timer);
-    if (!tiesWanted()) return;
+    if (!tiesWanted() || (document.hidden && !tiesBackground())) return;
     ties.timer = setTimeout(pollTies, wait == null ? PB.calc.tieWait(PB.now()) : wait);
   }
   function pollTies() {
-    if (ties.busy || !tiesWanted()) { scheduleTies(); return; }
+    if (ties.busy || !tiesWanted() || (document.hidden && !tiesBackground())) { scheduleTies(); return; }
     ties.busy = true;
     PB.source.ties(2).then(function (reply) {
       if (!tiesWanted()) return;
@@ -1155,7 +1172,7 @@
   // 平局记录: 各个市场最近几天每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
   var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
   PB.openTieLog = function (days) {
-    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0;
+    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null;
     var body = h('div', { class: 'tie-log' });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', function () { ui.closeModal(); });
@@ -1163,7 +1180,7 @@
     function load() {
       var mine = ++token;
       PB.clear(body).appendChild(h('p', { class: 'note' }, '正在读…'));
-      PB.source.ties(count).then(function (reply) { if (mine === token && body.isConnected) draw(reply); }, function (error) {
+      PB.source.ties(count).then(function (reply) { if (mine === token && body.isConnected) { lastReply = reply; draw(reply); } }, function (error) {
         if (mine !== token || !body.isConnected) return;
         PB.clear(body).appendChild(ui.empty('平局记录没读出来', (error && error.message) || String(error)));
       });
@@ -1174,7 +1191,7 @@
       var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(TIE_LOG_DAYS, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
       if (severalMarkets() && cryptoNames()) {
         bar.appendChild(ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], tieScope(),
-          function (value) { PB.setTieScope(value); load(); }, '看哪些市场'));
+          function (value) { PB.setTieScope(value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场'));
       }
       var tg = PB.meta.telegram;
       if (tg && tg.configured) {
@@ -1258,7 +1275,11 @@
   });
 
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && !PB.meta.snapshot) PB.data.refreshStatus().catch(function () {});
+    if (!document.hidden && !PB.meta.snapshot) {
+      clearTimeout(statusTimer);
+      PB.data.refreshStatus().catch(function () {}).then(pollStatus);
+    }
+    if (!document.hidden && liveWanted() && !liveBusy) schedulePoll();
     if (!document.hidden && !ties.busy) scheduleTies(300);       // 切回来时马上看一眼有没有新的平局
   });
 

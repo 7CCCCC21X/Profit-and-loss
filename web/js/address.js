@@ -62,8 +62,8 @@
       if (!position) out.cum.push([item.start, 0]);
       out.total += item.pnl;
       out.cum.push([item.start + interval, out.total]);
-      if (!out.best || item.pnl > out.best.pnl) out.best = item;
-      if (!out.worst || item.pnl < out.worst.pnl) out.worst = item;
+      if (item.pnl > 0 && (!out.best || item.pnl > out.best.pnl)) out.best = item;
+      if (item.pnl < 0 && (!out.worst || item.pnl < out.worst.pnl)) out.worst = item;
       var now = item.pnl > 0 ? 1 : item.pnl < 0 ? -1 : 0;
       run = now !== 0 && now === sign ? run + 1 : (now === 0 ? 0 : 1);
       sign = now;
@@ -131,7 +131,11 @@
           if (named === current) PB.toast(text ? '观察备注已保存' : '观察备注已清除');
         }
       }
-      else if (join.checked) PB.watch.add(address, '', text);
+      else if (join.checked) {
+        PB.watch.add(address, '', text).then(function (ok) {
+          if (ok && named === current) PB.toast('已加入观察列表' + (text ? '并保存备注' : ''));
+        });
+      }
     }
     save.addEventListener('click', finish);
     name.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); finish(); } });
@@ -441,8 +445,8 @@
       return button;
     }
     var box = h('div', { class: 'trend-facts hour-facts' });
-    if (view.best) box.appendChild(h('span', null, '赚得最多 ', pick(view.best.hour), ' ', h('b', { class: 'gain' }, fmt.signed(view.best.pnl))));
-    if (view.worst) box.appendChild(h('span', null, '亏得最多 ', pick(view.worst.hour), ' ', h('b', { class: 'loss' }, fmt.signed(view.worst.pnl))));
+    if (view.best && view.best.pnl > 0) box.appendChild(h('span', null, '赚得最多 ', pick(view.best.hour), ' ', h('b', { class: 'gain' }, fmt.signed(view.best.pnl))));
+    if (view.worst && view.worst.pnl < 0) box.appendChild(h('span', null, '亏得最多 ', pick(view.worst.hour), ' ', h('b', { class: 'loss' }, fmt.signed(view.worst.pnl))));
     box.appendChild(h('span', null, '有成交 ', h('b', null, view.active + ' / 24'), ' 个小时',
       view.active ? '(赚 ' + view.up + ' 个 · 亏 ' + view.down + ' 个' + (view.active > view.up + view.down ? ' · 不赚不亏 ' + (view.active - view.up - view.down) + ' 个' : '') + ')' : ''));
     if (view.active >= 22) box.appendChild(h('span', null, '几乎全天都在, 多半是程序在跑'));
@@ -803,13 +807,14 @@
     function missing(reply) { return reply && !reply.failedRequest ? Math.max(0, (reply.rounds || 0) - (reply.levelsDone || 0)) : 0; }
     // peek: 只看缓存里有的(打开页面时); 不然去拉还没有的(点了"拉取"以后, 拉全了的日子不再问)
     function ask(peek) {
-      return Promise.all(range.dates.map(function (date) {
+      return PB.mapLimit(range.dates, 3, function (date) {
+        if (!card.isConnected && body.parentNode) return Promise.resolve();
         var known = replies[date];
         if (!peek && known && !known.failedRequest && !missing(known)) return Promise.resolve(known);
         return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {
           replies[date] = { failedRequest: true, error: (error && error.message) || String(error) };
         });
-      }));
+      });
     }
     function pull(resume) {
       if (!card.isConnected || (!resume && pulling)) return;
@@ -818,7 +823,7 @@
       ask(false).then(function () {
         if (!card.isConnected) return;
         var waiting = range.dates.some(function (date) { return replies[date] && replies[date].pending > 0; });
-        if (waiting && tries++ < LEVEL_TRIES) { paint(); setTimeout(function () { pull(true); }, 500); return; }
+        if (waiting && tries++ < LEVEL_TRIES) { paint(); setTimeout(function () { if (card.isConnected) pull(true); }, document.hidden ? 2000 : 500); return; }
         pulling = false;
         paint();
       });
@@ -891,7 +896,27 @@
   // 看板管着几个市场时: 这个地址所选日期在各个市场各赚亏多少(看板合起来算, 一个请求); 点市场名换到那个市场看它。
   // 在正在看的市场里没有成交时也放: 一眼看出它在别的市场有没有成交
   var MARKET_TRIES = 60;
+  var marketReqCache = new Map();
   function severalMarkets() { return !PB.meta.snapshot && (PB.meta.markets || []).length > 1; }
+  function fetchAddressOverall(address, end, days) {
+    var key = address.toLowerCase() + '|' + end + '|' + days;
+    var cached = marketReqCache.get(key), now = Date.now();
+    if (cached && cached.promise) return cached.promise;
+    if (cached && cached.reply && !cached.reply.pending && now - cached.at < 5000) return Promise.resolve(cached.reply);
+    var entry = { at: now, reply: null, promise: null };
+    entry.promise = PB.source.overall(end, days, address).then(function (reply) {
+      entry.promise = null;
+      entry.at = Date.now();
+      entry.reply = reply;
+      return reply;
+    }, function (error) {
+      if (marketReqCache.get(key) === entry) marketReqCache.delete(key);
+      throw error;
+    });
+    if (marketReqCache.size > 24) marketReqCache.clear();
+    marketReqCache.set(key, entry);
+    return entry.promise;
+  }
   function drawMarkets(address, range) {
     var markets = PB.meta.markets || [];
     var body = h('div', { class: 'markets-body' }, h('p', { class: 'note', role: 'status' }, '正在看它在别的市场…'));
@@ -905,10 +930,16 @@
       return parts.length ? '?' + parts.join('&') : '';
     }
     function ask() {
-      PB.source.overall(end, range.dates.length, address).then(function (reply) {
+      fetchAddressOverall(address, end, range.dates.length).then(function (reply) {
         if (!card.isConnected) return;
         paint(reply);
-        if (reply.pending && tries++ < MARKET_TRIES) setTimeout(function () { if (card.isConnected) ask(); }, 1000);
+        if (reply.pending && tries++ < MARKET_TRIES) {
+          setTimeout(function retry() {
+            if (!card.isConnected) return;
+            if (document.hidden) { setTimeout(retry, 2000); return; }
+            ask();
+          }, 1000);
+        }
       }, function (error) {
         if (card.isConnected) PB.clear(body).appendChild(h('p', { class: 'note' }, '没读出来: ' + error.message));
       });
@@ -1021,7 +1052,7 @@
         var wait = answer && ACCOUNT_AGAIN[answer.state];
         if (wait && ++tries > ACCOUNT_TRIES) { show({ state: 'slow' }); return; }
         show(answer);
-        if (wait) window.setTimeout(ask, wait);
+        if (wait) window.setTimeout(function () { if (tile.isConnected) ask(); }, document.hidden ? Math.max(wait, 4000) : wait);
       }, function (error) {
         if (tile.isConnected) show({ state: 'failed', error: error.message || String(error) });
       });
@@ -1141,6 +1172,12 @@
         // 退回所选区间(如老版服务端或请求报错), 明确标明只算所选天数
         mktValue.appendChild(document.createTextNode(view.covered ? fmt.int(view.active) + ' / ' + fmt.int(view.covered) + ' 天' : '–'));
         mktNote.appendChild(document.createTextNode(view.covered ? '仅统计所选 ' + span + ' 天(活跃率 ' + fmt.pct(view.active / view.covered, 0) + ')' : '所选日期还没有数据'));
+        if (answer && answer.local === null && PB.meta.online && !PB.meta.snapshot) {
+          var retryLocal = h('button', { type: 'button', class: 'link account-again' }, '重试');
+          retryLocal.addEventListener('click', function () { load(days, true); });
+          mktNote.appendChild(document.createTextNode(' · '));
+          mktNote.appendChild(retryLocal);
+        }
         return;
       }
       if (!loc.covered) {
@@ -1186,7 +1223,7 @@
             return;
           }
           paintPlatform(answer);
-          if (wait) poll = window.setTimeout(function () { ask(false); }, wait);
+          if (wait) poll = window.setTimeout(function () { if (platTile.isConnected && run === seq) ask(false); }, document.hidden ? Math.max(wait, 4000) : wait);
         }, function (error) {
           if (!platTile.isConnected || run !== seq) return;
           var msg = (error && error.message) || String(error);
@@ -1204,7 +1241,7 @@
       onAccount: function (info) {
         if (!info) return;
         accountState = info.state || accountState;
-        if (info.firstDate) firstDate = info.firstDate;
+        firstDate = info.firstDate || null;
         if (latest && platTile.isConnected) paintPlatform(latest);
       }
     };
@@ -1905,7 +1942,7 @@
           picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
         main.disabled = !!picked && !picked.length;
         main.addEventListener('click', function () {
-          if (filtering()) exportRounds(address, range, pickRounds(range, rounds), true, detail.failed);
+          if (picked) exportRounds(address, range, picked, true, detail.failed);
           else exportRounds(address, range, rounds, false, detail.failed);
         });
         exports.appendChild(main);

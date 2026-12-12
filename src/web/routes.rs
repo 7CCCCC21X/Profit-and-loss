@@ -190,8 +190,23 @@ fn serve_static(site: &Site, request: &Request, path: &str) -> Out<Reply> {
         return Err(Fail::not_found("没有这个页面"));
     }
     let name = path.trim_start_matches('/');
-    let text = site.app.assets.read(name)?;
     let kind = content_type(name).ok_or_else(|| Fail::not_found("没有这个页面"))?;
+    if !name.ends_with(".html") {
+        if let Some(cached) = site.app.assets.embedded_cached(name) {
+            let fresh = assets::still_fresh(request.header("if-none-match"), &cached.etag);
+            let extra = vec![("Cache-Control", "private, no-cache".to_string()), ("ETag", cached.etag.clone())];
+            if fresh {
+                return Ok(Reply { extra, ..Reply::new(304, Vec::new(), kind) });
+            }
+            let accepts = request.header("accept-encoding").to_ascii_lowercase().contains("gzip");
+            let (body, gzipped) = match (accepts, &cached.zipped) {
+                (true, Some(zipped)) => (Body::Shared(zipped.clone()), true),
+                _ => (Body::Shared(cached.raw.clone()), false),
+            };
+            return Ok(Reply { body, gzipped, extra, ..Reply::new(200, Vec::new(), kind) });
+        }
+    }
+    let text = site.app.assets.read(name)?;
     if name.ends_with(".html") {
         // 页面本身每次都整个重新给: 同一个地址, 没登录时给的是登录页, 登录了给的是看板
         return Ok(Reply::new(200, text.into_owned().into_bytes(), kind));
@@ -293,7 +308,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 "" => None,
                 text => Some(clean_addresses(&json!([text]), 1)?.into_iter().next().ok_or_else(|| Fail::bad(WRONG_ADDRESS))?),
             };
-            app.overall(end, count as usize, address.as_deref(), TOTALS_WAIT)?
+            match address.as_deref() {
+                None => {
+                    return Ok(Reply {
+                        body: Body::Shared(app.overall_gzip(end, count as usize, TOTALS_WAIT)?),
+                        gzipped: true,
+                        ..Reply::new(200, Vec::new(), JSON_TYPE)
+                    });
+                }
+                Some(addr) => app.overall(end, count as usize, Some(addr), TOTALS_WAIT)?,
+            }
         }
         // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
         "rounds" => {

@@ -1,6 +1,8 @@
 //! 实时监控: 盯住正在进行的这一轮。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
@@ -118,6 +120,8 @@ pub struct LiveRound {
     /// 结束后已经补拉过最后一次
     pub finished: bool,
     pub polled_at: f64,
+    /// 状态每次变动递增(用于缓存 describe 结果)
+    pub version: u64,
     /// 挂单明细还没写全、正等着的那一笔成交
     stalled: Option<Stalled>,
 }
@@ -151,6 +155,7 @@ impl LiveRound {
             primed: false,
             finished: false,
             polled_at: 0.0,
+            version: 0,
             stalled: None,
         }
     }
@@ -178,7 +183,9 @@ impl LiveRound {
                     break;
                 }
             }
-            self.add(event)?;
+            if self.add(event)? {
+                self.version = self.version.wrapping_add(1);
+            }
         }
         self.stalled = stalled;
         Ok(())
@@ -253,6 +260,7 @@ impl LiveRound {
                 self.ticks.push((offset, as_side_a.to_f64(), shares.to_f64()));
             }
         }
+        self.version = self.version.wrapping_add(1);
         Ok(true)
     }
 
@@ -337,6 +345,14 @@ impl Tracks {
     }
 }
 
+type DescribeKey = (i64, u64, u64);
+
+#[derive(Default)]
+struct DescribeCache {
+    round: Option<(DescribeKey, Map<String, Value>)>,
+    prev: Option<(DescribeKey, Map<String, Value>)>,
+}
+
 pub struct LiveTracker {
     engine: Arc<Engine>,
     api: SharedApi,
@@ -344,6 +360,7 @@ pub struct LiveTracker {
     pub pause: f64,
     pub linger: f64,
     tracks: Mutex<Tracks>,
+    describe_cache: Mutex<DescribeCache>,
     wanted_until: Mutex<f64>,
     error: Mutex<Option<String>>,
     signal: Signal,
@@ -358,6 +375,7 @@ impl LiveTracker {
             pause: LIVE_POLL,
             linger: LIVE_LINGER,
             tracks: Mutex::default(),
+            describe_cache: Mutex::default(),
             wanted_until: Mutex::new(0.0),
             error: Mutex::new(None),
             signal: Signal::new(),
@@ -393,19 +411,26 @@ impl LiveTracker {
         }
         let fresh: Vec<Box<RawValue>> =
             paginate(self.api.as_ref(), "/orders/matches", query, PAGE_SIZE).raw().collect::<Result<_, _>>()?;
+        let newest_market = fresh
+            .first()
+            .map(|newest| parse_item(newest).map(|item| Market::slim(&item["market"])))
+            .transpose()?;
         let mut tracks = locked(&self.tracks);
         let Some(target) = tracks.slot(slot) else {
             return Ok(());
         };
+        let was_resolved = target.book.market.as_ref().is_some_and(|known| known.status_upper() == "RESOLVED");
         target.absorb(&fresh, self.engine.now())?;
-        if let Some(newest) = fresh.first() {
-            let snapshot = Market::slim(&parse_item(newest)?["market"]);
-            if target.book.market.as_ref().is_none_or(|known| py::equal(&snapshot.id, &known.id)) {
-                target.book.market = Some(Arc::new(snapshot)); // 用最新的市场快照(是否已结算以它为准)
+        if let Some(snapshot) = newest_market {
+            let replace = target.book.market.as_ref().is_none_or(|known| py::equal(&snapshot.id, &known.id))
+                && !(was_resolved && snapshot.status_upper() != "RESOLVED");
+            if replace {
+                target.book.market = Some(Arc::new(snapshot)); // 用最新的市场快照(先前已 RESOLVED 时不被旧副本覆盖)
             }
         }
         target.primed = true;
         target.polled_at = self.engine.now();
+        target.version = target.version.wrapping_add(1);
         Ok(())
     }
 
@@ -482,7 +507,7 @@ impl LiveTracker {
                 *locked(&self.error) = error;
             }
             // 有页面在看的时候按节拍来; 没有的时候歇着, 页面一来问(`touch`)就醒
-            let stop = if wanted { self.signal.pause(self.rest()) } else { self.signal.wait(self.pause) };
+            let stop = if wanted { self.signal.pause(self.rest()) } else { self.signal.wait(3600.0) };
             if stop {
                 break;
             }
@@ -547,10 +572,46 @@ impl LiveTracker {
         for address in watch {
             groups.insert(address.to_lowercase(), "watch"); // 既在观察列表又是聪明钱的算观察
         }
+        let mut hasher = DefaultHasher::new();
+        groups.len().hash(&mut hasher);
+        for (key, group) in &groups {
+            key.hash(&mut hasher);
+            group.hash(&mut hasher);
+        }
+        let groups_hash = hasher.finish();
         let (current, mut previous) = {
             let tracks = locked(&self.tracks);
-            let current = tracks.round.as_ref().map(|round| describe(round, &groups, false)).transpose()?;
-            let previous = tracks.prev.as_ref().map(|round| describe(round, &groups, true)).transpose()?;
+            let mut cache = locked(&self.describe_cache);
+            let current = tracks
+                .round
+                .as_ref()
+                .map(|round| -> Res<Map<String, Value>> {
+                    let key = (round.start, round.version, groups_hash);
+                    if let Some((cached_key, cached)) = &cache.round {
+                        if *cached_key == key {
+                            return Ok(cached.clone());
+                        }
+                    }
+                    let built = describe(round, &groups, false)?;
+                    cache.round = Some((key, built.clone()));
+                    Ok(built)
+                })
+                .transpose()?;
+            let previous = tracks
+                .prev
+                .as_ref()
+                .map(|round| -> Res<Map<String, Value>> {
+                    let key = (round.start, round.version, groups_hash);
+                    if let Some((cached_key, cached)) = &cache.prev {
+                        if *cached_key == key {
+                            return Ok(cached.clone());
+                        }
+                    }
+                    let built = describe(round, &groups, true)?;
+                    cache.prev = Some((key, built.clone()));
+                    Ok(built)
+                })
+                .transpose()?;
             (current, previous)
         };
         if let Some(previous) = previous.as_mut() {

@@ -451,3 +451,83 @@ fn many_rounds_are_read_in_batches() {
     });
     assert_eq!((stopped, count), (Err(Error::usage("够了")), 5));
 }
+
+#[test]
+fn read_pool_batch_space_invalidation_and_flags_version() {
+    use indexmap::IndexMap;
+    use std::sync::Arc;
+    use crate::clock::Zone;
+    use crate::fixtures::{d, make_market, taker_buy_at, FakeApi, ME, MIDNIGHT, OTHER, SERIES, UP};
+    use crate::rounds::fetch_round;
+    use crate::store::tests::TempDir;
+
+    let dir = TempDir::new("cache-pool-batch");
+    let cache = Arc::new(Cache::open(&dir.0.join("cache.sqlite3")).unwrap());
+    let rate = d("0.25");
+    let iso = |sec: i64| Zone::utc().format(sec * 1_000_000, "%Y-%m-%dT%H:%M:%S.000Z");
+    let mk = |start: i64, id: i64| {
+        let market = make_market(id, start, Some("Up"));
+        let ev = taker_buy_at(market, ME, UP, "100", "0.5", &iso(start + 60));
+        let api = FakeApi::new().round(start, vec![ev]);
+        fetch_round(&api, SERIES, start, &rate, None, 300).unwrap()
+    };
+
+    let s1 = MIDNIGHT;
+    let s2 = s1 + 300;
+    let s3 = s1 + 7200;
+    cache.save_round(&mk(s1, 101), (s1 + 400) as f64).unwrap();
+    cache.save_round(&mk(s2, 102), (s2 + 400) as f64).unwrap();
+    cache.save_round(&mk(s3, 103), (s3 + 400) as f64).unwrap();
+
+    // 1. WAL 下写连接持锁开启未提交事务时, ReadPool 读连接仍可并发读取
+    {
+        let writer = cache.db();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let reader = Arc::clone(&cache);
+        let (loaded, batched) = std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| reader.load_rounds(SERIES, &[s1, s2, s3]));
+            let t2 = scope.spawn(|| reader.span_stats_batch(SERIES, &[(s1, s2 + 300), (s3, s3 + 300)]));
+            (t1.join().unwrap().unwrap(), t2.join().unwrap().unwrap())
+        });
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(batched.len(), 2);
+        writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    // 2. span_stats_batch 与逐段 span_stats 完全一致
+    let spans = [(s1, s1 + 299), (s1, s2 + 299), (s3, s3 + 299), (s3 + 900, s3 + 1200)];
+    let single: Vec<_> = spans.iter().map(|&(a, b)| cache.span_stats(SERIES, a, b).unwrap()).collect();
+    let batch = cache.span_stats_batch(SERIES, &spans).unwrap();
+    assert_eq!(batch, single);
+    assert_eq!(batch[0].0, 1);
+    assert_eq!(batch[1].0, 2);
+    assert_eq!(batch[2].0, 1);
+    assert_eq!(batch[3].0, 0);
+
+    // 3. save_pairs_and_levels 在同一事务写入对手方与价位明细并可读回
+    let pairs = IndexMap::from([(OTHER.to_string(), vec![1, 50_000_000, 0, 50_000_000, 100_000_000, 50_000_000, 60, 60])]);
+    let levels = vec![vec![500, 0, 1, 1, 100_000_000, 50_000_000, 100_000_000, 100_000_000]];
+    cache.save_pairs_and_levels(SERIES, ME, s1, &pairs, true, 1, (s1 + 400) as f64, "1", &levels).unwrap();
+    let got_pairs = cache.get_pairs(SERIES, ME, &[s1]).unwrap();
+    let got_levels = cache.get_levels(SERIES, ME, &[s1]).unwrap();
+    assert_eq!(got_pairs.len(), 1);
+    assert_eq!(got_levels.len(), 1);
+
+    // 4. space() 缓存应在 delete_rounds 与 prune_before 后失效重算
+    let sp0 = cache.space();
+    cache.delete_rounds(SERIES, &[s3]).unwrap();
+    assert_eq!(cache.load_rounds(SERIES, &[s1, s2, s3]).unwrap().len(), 2);
+    assert_eq!(cache.space().is_some(), sp0.is_some());
+
+    cache.prune_before(SERIES, s2, s1 + 1000, 10).unwrap();
+    let left = cache.load_rounds(SERIES, &[s1, s2]).unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left.contains_key(&s2));
+    assert_eq!(cache.space().is_some(), sp0.is_some());
+
+    // 5. flags_version 随 save_flags 递增
+    let v0 = cache.flags_version();
+    cache.save_flags(&[(ME.to_string(), 1)], "test", 1_700_000_000.0).unwrap();
+    assert!(cache.flags_version() > v0);
+}
+

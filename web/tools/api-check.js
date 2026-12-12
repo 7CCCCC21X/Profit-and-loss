@@ -664,6 +664,7 @@
   ui.names.onchange = describe;
   ui.workers.oninput = describe;
   ui.gap.oninput = describe;
+  ui.input.oninput = () => { source = ''; describe(); };
 
   if (PRESET.length) {
     ui.input.value = PRESET.join('\n');

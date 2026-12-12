@@ -8,11 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use jiff::civil::Date;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Res};
@@ -28,6 +30,10 @@ pub const NAME_TTL: i64 = 7 * 86400;
 const WAL_KEEP_BYTES: i64 = 32 * 1024 * 1024;
 /// 清理过期缓存时, 一批最多删的对手方数据是轮次的这么多倍(一条只是一个地址在一轮里的, 很小)
 const PAIRS_PER_ROUND: usize = 20;
+/// WAL 只读连接池大小
+const READ_POOL_SIZE: usize = 6;
+/// 磁盘空间统计缓存时长
+const SPACE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS rounds (
@@ -134,6 +140,20 @@ const SCHEMA: &str = "
         checked_at INTEGER NOT NULL,
         PRIMARY KEY (address, tz, day)
     );
+    CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_state_start
+        ON rounds(series, version, state, start);
+    CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_start_stats
+        ON rounds(series, version, start, state, fetched_at);
+    CREATE INDEX IF NOT EXISTS idx_rounds_prune
+        ON rounds(series, start, fetched_at);
+    CREATE INDEX IF NOT EXISTS idx_pairs_prune
+        ON pairs(series, start, fetched_at);
+    CREATE INDEX IF NOT EXISTS idx_pair_basis_prune
+        ON pair_basis(series, start, address);
+    CREATE INDEX IF NOT EXISTS idx_pair_levels_prune
+        ON pair_levels(series, start, address);
+    CREATE INDEX IF NOT EXISTS idx_api_users_source
+        ON api_users(source, fetched_at);
 ";
 
 fn db_error(err: rusqlite::Error) -> Error {
@@ -300,10 +320,57 @@ pub fn find_record(blob: &[u8], address: &str) -> Res<Option<Vec<i64>>> {
     Ok(find_records(blob, &[address])?.swap_remove(&address.to_lowercase()))
 }
 
+struct ReadPool {
+    conns: Mutex<Vec<Connection>>,
+    ready: Condvar,
+}
+
+struct CheckedOut<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Drop for CheckedOut<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.conns.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(conn);
+            self.pool.ready.notify_one();
+        }
+    }
+}
+
+impl ReadPool {
+    fn open(path: &Path) -> Res<ReadPool> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conns = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let conn = Connection::open_with_flags(path, flags).map_err(db_error)?;
+            conn.busy_timeout(Duration::from_secs(5)).map_err(db_error)?;
+            conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -8000; PRAGMA temp_store = MEMORY;")
+                .map_err(db_error)?;
+            conns.push(conn);
+        }
+        Ok(ReadPool { conns: Mutex::new(conns), ready: Condvar::new() })
+    }
+
+    fn checkout(&self) -> CheckedOut<'_> {
+        let mut conns = self.conns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(conn) = conns.pop() {
+                return CheckedOut { pool: self, conn: Some(conn) };
+            }
+            conns = self.ready.wait(conns).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
 pub struct Cache {
     db: Mutex<Connection>,
+    readers: Option<ReadPool>,
     /// 缓存文件所在的目录(看磁盘还剩多少用); 只在内存里的是 `None`
     folder: Option<PathBuf>,
+    space_cache: Mutex<Option<(Instant, Option<Space>)>>,
+    flags_version: AtomicU64,
 }
 
 /// 一个地址在一些轮次里存着的对手方数据: 开始时间 -> (和记录对得上吗, 对手 -> 数值, 拉的时候照着的记录)。
@@ -356,22 +423,24 @@ impl Cache {
         }
         let db = Connection::open(path).map_err(|err| Error::usage(format!("打不开缓存 {}: {err}", path.display())))?;
         let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
-        Cache::prepare(db, Some(folder))
+        Cache::prepare(db, Some(folder), Some(path))
     }
 
     /// 只放在内存里的缓存(测试用)。
     #[cfg(test)]
     pub fn memory() -> Res<Cache> {
-        Cache::prepare(Connection::open_in_memory().map_err(db_error)?, None)
+        Cache::prepare(Connection::open_in_memory().map_err(db_error)?, None, None)
     }
 
-    fn prepare(db: Connection, folder: Option<PathBuf>) -> Res<Cache> {
-        db.busy_timeout(std::time::Duration::from_secs(5)).map_err(db_error)?;
+    fn prepare(db: Connection, folder: Option<PathBuf>, path: Option<&Path>) -> Res<Cache> {
+        db.busy_timeout(Duration::from_secs(5)).map_err(db_error)?;
         // 预写日志: 写的时候, 别的线程、别的进程(比如同时跑着的 predict rank)照样能读, 不用等。
         // 改不了(比如文件在只读的目录里)就照旧用原来的方式, 不影响别的。
         // synchronous 保持默认(FULL): 每次写完都落盘 —— 退出登录作废的凭证也记在这里, 不能因为断电就丢
         let _ = db.pragma_update(None, "journal_mode", "WAL");
         let _ = db.pragma_update(None, "journal_size_limit", WAL_KEEP_BYTES);
+        let _ = db.pragma_update(None, "cache_size", -32000i64);
+        let _ = db.pragma_update(None, "temp_store", "MEMORY");
         let columns: Vec<String> = db
             .prepare("PRAGMA table_info(rounds)")
             .and_then(|mut query| query.query_map([], |row| row.get::<_, String>(1))?.collect())
@@ -383,21 +452,65 @@ impl Cache {
         db.execute_batch(SCHEMA).map_err(db_error)?;
         // 旧版本算出来的轮次缺少现在要用的字段, 读不了, 留着只占地方; 用到时会重新拉取
         db.execute("DELETE FROM rounds WHERE version <> ?", [CACHE_VERSION]).map_err(db_error)?;
-        Ok(Cache { db: Mutex::new(db), folder })
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap_or_default();
+        let readers = match path {
+            Some(path) if mode.eq_ignore_ascii_case("wal") => Some(ReadPool::open(path)?),
+            _ => None,
+        };
+        Ok(Cache {
+            db: Mutex::new(db),
+            readers,
+            folder,
+            space_cache: Mutex::default(),
+            flags_version: AtomicU64::new(0),
+        })
+    }
+
+    pub fn flags_version(&self) -> u64 {
+        self.flags_version.load(Ordering::Acquire)
+    }
+
+    fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
+        match &self.readers {
+            Some(pool) => {
+                let checked = pool.checkout();
+                let conn = checked.conn.as_ref().expect("checked out connection");
+                read(conn)
+            }
+            None => {
+                let db = self.db();
+                read(&db)
+            }
+        }
+    }
+
+    fn invalidate_space(&self) {
+        *self.space_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// 缓存文件里空着、可以直接再用的字节数(删掉的数据腾出来的; 文件本身不会变小)。
     pub fn spare_bytes(&self) -> Res<u64> {
-        let db = self.db();
-        let pages: i64 = db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).map_err(db_error)?;
-        let size: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0)).map_err(db_error)?;
-        Ok(pages.max(0) as u64 * size.max(0) as u64)
+        self.with_reader(|db| {
+            let pages: i64 = db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).map_err(db_error)?;
+            let size: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0)).map_err(db_error)?;
+            Ok(pages.max(0) as u64 * size.max(0) as u64)
+        })
     }
 
     /// 缓存眼下的空间: 盘上剩的, 加上文件里空着的。只在内存里、或者盘的情况读不出来时是 `None`。
     pub fn space(&self) -> Option<Space> {
         let folder = self.folder.as_deref()?;
-        Space::of(folder, self.spare_bytes().unwrap_or(0))
+        {
+            let guard = self.space_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((at, cached)) = &*guard {
+                if at.elapsed() < SPACE_CACHE_TTL {
+                    return *cached;
+                }
+            }
+        }
+        let fresh = Space::of(folder, self.spare_bytes().unwrap_or(0));
+        *self.space_cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), fresh));
+        fresh
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -466,35 +579,36 @@ impl Cache {
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
         let column = if with_data { "data" } else { "NULL" };
-        let db = self.db();
-        let mut query = db
-            .prepare_cached(&format!(
-                "SELECT start, state, market_id, result, events, accounts, meta, {column} FROM rounds
-                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start"
-            ))
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![series, CACHE_VERSION, first, last], |row| {
-                Ok(RawRound {
-                    start: row.get(0)?,
-                    state: row.get(1)?,
-                    market_id: row.get(2)?,
-                    result: row.get(3)?,
-                    events: row.get(4)?,
-                    accounts: row.get(5)?,
-                    meta: row.get(6)?,
-                    data: row.get(7)?,
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(&format!(
+                    "SELECT start, state, market_id, result, events, accounts, meta, {column} FROM rounds
+                     WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start"
+                ))
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                    Ok(RawRound {
+                        start: row.get(0)?,
+                        state: row.get(1)?,
+                        market_id: row.get(2)?,
+                        result: row.get(3)?,
+                        events: row.get(4)?,
+                        accounts: row.get(5)?,
+                        meta: row.get(6)?,
+                        data: row.get(7)?,
+                    })
                 })
-            })
-            .map_err(db_error)?;
-        let mut found = Vec::new();
-        for row in rows {
-            let row = row.map_err(db_error)?;
-            if wanted.contains(&row.start) {
-                found.push(row);
+                .map_err(db_error)?;
+            let mut found = Vec::new();
+            for row in rows {
+                let row = row.map_err(db_error)?;
+                if wanted.contains(&row.start) {
+                    found.push(row);
+                }
             }
-        }
-        Ok(found)
+            Ok(found)
+        })
     }
 
     /// 逐个读出这些开始时间里已缓存的轮次, 按时间先后, 每读出一轮就交给 `each`。
@@ -523,49 +637,134 @@ impl Cache {
     }
 
     pub fn cached_starts(&self, series: &str, starts: &[i64]) -> Res<HashSet<i64>> {
-        Ok(self.raw_rounds(series, starts, false)?.into_iter().map(|row| row.start).collect())
+        if starts.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.with_reader(|db| {
+            let mut found = HashSet::new();
+            for chunk in starts.chunks(400) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let mut query = db
+                    .prepare_cached(&format!(
+                        "SELECT start FROM rounds WHERE series = ? AND version = ? AND start IN ({marks})"
+                    ))
+                    .map_err(db_error)?;
+                let params = std::iter::once(rusqlite::types::Value::from(series.to_string()))
+                    .chain(std::iter::once(rusqlite::types::Value::from(CACHE_VERSION)))
+                    .chain(chunk.iter().map(|start| rusqlite::types::Value::from(*start)));
+                let rows = query
+                    .query_map(rusqlite::params_from_iter(params), |row| row.get::<_, i64>(0))
+                    .map_err(db_error)?;
+                for row in rows {
+                    found.insert(row.map_err(db_error)?);
+                }
+            }
+            Ok(found)
+        })
     }
 
     pub fn delete_rounds(&self, series: &str, starts: &[i64]) -> Res<()> {
-        let mut db = self.db();
-        let batch = db.transaction().map_err(db_error)?;
         {
-            let mut delete = batch.prepare("DELETE FROM rounds WHERE series = ? AND start = ?").map_err(db_error)?;
-            for start in starts {
-                delete.execute(params![series, start]).map_err(db_error)?;
+            let mut db = self.db();
+            let batch = db.transaction().map_err(db_error)?;
+            {
+                let mut delete = batch.prepare("DELETE FROM rounds WHERE series = ? AND start = ?").map_err(db_error)?;
+                for start in starts {
+                    delete.execute(params![series, start]).map_err(db_error)?;
+                }
             }
+            batch.commit().map_err(db_error)?;
         }
-        batch.commit().map_err(db_error)
+        self.invalidate_space();
+        Ok(())
     }
 
     /// 开始时间在 [first, last] 里的轮次: (已结算几轮, 确认不存在几轮, 最近一次写入的时间, 最大的写入序号)。
     ///
     /// 不读明细, 很快。写入序号见 [`Cache::round_stamps`]: 这四个数都没变, 就说明这一段缓存没有变过。
     pub fn span_stats(&self, series: &str, first: i64, last: i64) -> Res<(i64, i64, i64, i64)> {
-        let db = self.db();
-        let mut query = db
-            .prepare_cached(
-                "SELECT state, COUNT(*), MAX(fetched_at), MAX(rowid) FROM rounds
-                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ? GROUP BY state",
-            )
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![series, CACHE_VERSION, first, last], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?))
-            })
-            .map_err(db_error)?;
-        let (mut settled, mut missing, mut newest, mut serial) = (0, 0, 0, 0);
-        for row in rows {
-            let (state, count, fetched, rowid) = row.map_err(db_error)?;
-            match State::parse(&state) {
-                Some(State::Settled) => settled = count,
-                Some(State::Missing) => missing = count,
-                _ => {}
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT state, COUNT(*), MAX(fetched_at), MAX(rowid) FROM rounds
+                     WHERE series = ? AND version = ? AND start BETWEEN ? AND ? GROUP BY state",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?))
+                })
+                .map_err(db_error)?;
+            let (mut settled, mut missing, mut newest, mut serial) = (0, 0, 0, 0);
+            for row in rows {
+                let (state, count, fetched, rowid) = row.map_err(db_error)?;
+                match State::parse(&state) {
+                    Some(State::Settled) => settled = count,
+                    Some(State::Missing) => missing = count,
+                    _ => {}
+                }
+                newest = newest.max(fetched.unwrap_or(0));
+                serial = serial.max(rowid.unwrap_or(0));
             }
-            newest = newest.max(fetched.unwrap_or(0));
-            serial = serial.max(rowid.unwrap_or(0));
+            Ok((settled, missing, newest, serial))
+        })
+    }
+
+    /// 一次查询多个区间的 `(已结算几轮, 确认不存在几轮, 最近一次写入时间, 最大写入序号)`，返回顺序与 `spans` 一一对应。
+    pub fn span_stats_batch(&self, series: &str, spans: &[(i64, i64)]) -> Res<Vec<(i64, i64, i64, i64)>> {
+        let mut out = vec![(0, 0, 0, 0); spans.len()];
+        let mut sorted: Vec<(i64, i64, usize)> = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, &(first, last))| first <= last)
+            .map(|(index, &(first, last))| (first, last, index))
+            .collect();
+        if sorted.is_empty() {
+            return Ok(out);
         }
-        Ok((settled, missing, newest, serial))
+        sorted.sort_unstable();
+        let min_first = sorted.iter().map(|item| item.0).min().unwrap_or(0);
+        let max_last = sorted.iter().map(|item| item.1).max().unwrap_or(0);
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, state, fetched_at, rowid FROM rounds
+                     WHERE series = ? AND version = ? AND start BETWEEN ? AND ? ORDER BY start",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, min_first, max_last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
+                })
+                .map_err(db_error)?;
+            let mut cursor = 0usize;
+            let mut active: Vec<(i64, usize)> = Vec::new();
+            for row in rows {
+                let (start, state, fetched, rowid) = row.map_err(db_error)?;
+                while cursor < sorted.len() && sorted[cursor].0 <= start {
+                    if sorted[cursor].1 >= start {
+                        active.push((sorted[cursor].1, sorted[cursor].2));
+                    }
+                    cursor += 1;
+                }
+                active.retain(|&(last, _)| last >= start);
+                if active.is_empty() {
+                    continue;
+                }
+                let kind = State::parse(&state);
+                for &(_, idx) in &active {
+                    let entry = &mut out[idx];
+                    match kind {
+                        Some(State::Settled) => entry.0 += 1,
+                        Some(State::Missing) => entry.1 += 1,
+                        _ => {}
+                    }
+                    entry.2 = entry.2.max(fetched);
+                    entry.3 = entry.3.max(rowid);
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// 开始时间在 [first, last] 里已经结算的轮次, 从早到晚: (开始时间, 判了平局的话是这一轮的 meta 文本)。
@@ -573,51 +772,54 @@ impl Cache {
     /// 平局是 result 那一列写着 [`TIE_LABEL`](crate::ledger::TIE_LABEL) 的(赢的不是正好一个方向, 两边每份各兑 0.5)。
     /// 按主键 (series, start) 只读这段时间的; 不是平局的只读开始时间, 不读 meta。看板的平局提醒用。
     pub fn settled_ties(&self, series: &str, first: i64, last: i64) -> Res<Vec<(i64, Option<String>)>> {
-        let db = self.db();
-        let mut query = db
-            .prepare_cached(
-                "SELECT start, CASE WHEN result = ? THEN meta END FROM rounds
-                 WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ? ORDER BY start",
-            )
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![crate::ledger::TIE_LABEL, series, CACHE_VERSION, State::Settled.as_str(), first, last], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-            })
-            .map_err(db_error)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, CASE WHEN result = ? THEN meta END FROM rounds
+                     WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ? ORDER BY start",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![crate::ledger::TIE_LABEL, series, CACHE_VERSION, State::Settled.as_str(), first, last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+        })
     }
 
     /// 开始时间在 [first, last] 里已缓存的轮次: 开始时间 -> (写入序号, 状态, 写入时间)。
     ///
     /// 同一轮每重新写入一次, 写入序号都会变大(SQLite 的 rowid), 所以拿它判断"这一轮是不是被重拉过"。
     pub fn round_stamps(&self, series: &str, first: i64, last: i64) -> Res<HashMap<i64, (i64, String, i64)>> {
-        let db = self.db();
-        let mut query = db
-            .prepare_cached(
-                "SELECT start, rowid, state, fetched_at FROM rounds
-                 WHERE series = ? AND version = ? AND start BETWEEN ? AND ?",
-            )
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![series, CACHE_VERSION, first, last], |row| {
-                Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
-            })
-            .map_err(db_error)?;
-        rows.collect::<Result<_, _>>().map_err(db_error)
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, rowid, state, fetched_at FROM rounds
+                     WHERE series = ? AND version = ? AND start BETWEEN ? AND ?",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, first, last], |row| {
+                    Ok((row.get::<_, i64>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)
+        })
     }
 
     /// 缓存里最早和最晚一轮已结算轮次的开始时间; 一轮都没有时返回 `None`。
     pub fn settled_span(&self, series: &str) -> Res<Option<(i64, i64)>> {
-        let span: (Option<i64>, Option<i64>) = self
-            .db()
-            .query_row(
-                "SELECT MIN(start), MAX(start) FROM rounds WHERE series = ? AND version = ? AND state = ?",
-                params![series, CACHE_VERSION, State::Settled.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(db_error)?;
-        Ok(span.0.zip(span.1))
+        self.with_reader(|db| {
+            let span: (Option<i64>, Option<i64>) = db
+                .query_row(
+                    "SELECT MIN(start), MAX(start) FROM rounds WHERE series = ? AND version = ? AND state = ?",
+                    params![series, CACHE_VERSION, State::Settled.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(db_error)?;
+            Ok(span.0.zip(span.1))
+        })
     }
 
     /// 清理过期的缓存: 删掉开始时间早于 `before` 的轮次 —— 但只删在 `fetched_before`(Unix 秒)之前拉的
@@ -678,20 +880,23 @@ impl Cache {
                 .map_err(db_error)?;
         }
         batch.commit().map_err(db_error)?;
+        drop(db);
+        self.invalidate_space();
         Ok(pruned)
     }
 
     // -- 整天的汇总(网页看板用) --------------------------------------------- //
     /// 某一天(第一轮和最后一轮的开始时间)存下来的汇总: (当时的数据签名, 内容)。
     pub fn get_day(&self, series: &str, first: i64, last: i64) -> Res<Option<(String, Vec<u8>)>> {
-        self.db()
-            .query_row(
+        self.with_reader(|db| {
+            db.query_row(
                 "SELECT signature, payload FROM days WHERE series = ? AND first = ? AND last = ?",
                 params![series, first, last],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(db_error)
+        })
     }
 
     pub fn save_day(&self, series: &str, first: i64, last: i64, signature: &str, payload: &[u8]) -> Res<()> {
@@ -704,12 +909,13 @@ impl Cache {
     // -- 系列信息 ----------------------------------------------------------- //
     /// 返回 (轮长秒数, 对齐偏移, 返佣万分比, 保存时间)。
     pub fn get_series_info(&self, series: &str) -> Res<Option<(i64, i64, i64, i64)>> {
-        self.db()
-            .query_row("SELECT interval, offset, rebate_bps, fetched_at FROM series_info WHERE series = ?", [series], |row| {
+        self.with_reader(|db| {
+            db.query_row("SELECT interval, offset, rebate_bps, fetched_at FROM series_info WHERE series = ?", [series], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()
             .map_err(db_error)
+        })
     }
 
     pub fn save_series_info(&self, series: &str, interval: i64, offset: i64, rebate_bps: i64, now: f64) -> Res<()> {
@@ -725,35 +931,37 @@ impl Cache {
     // -- 昵称 --------------------------------------------------------------- //
     /// 这些地址里昵称还没过期的: 小写地址 -> 昵称(查过但没有昵称的是空串)。
     pub fn get_names<A: AsRef<str>>(&self, addresses: &[A], now: f64) -> Res<HashMap<String, String>> {
-        let db = self.db();
-        let mut query = db.prepare_cached("SELECT name, fetched_at FROM names WHERE address = ?").map_err(db_error)?;
-        let mut names = HashMap::new();
-        for address in addresses {
-            let key = address.as_ref().to_lowercase();
-            let row: Option<(String, i64)> =
-                query.query_row([&key], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db_error)?;
-            if let Some((name, fetched)) = row {
-                if now - (fetched as f64) < NAME_TTL as f64 {
-                    names.insert(key, name);
+        self.with_reader(|db| {
+            let mut query = db.prepare_cached("SELECT name, fetched_at FROM names WHERE address = ?").map_err(db_error)?;
+            let mut names = HashMap::new();
+            for address in addresses {
+                let key = address.as_ref().to_lowercase();
+                let row: Option<(String, i64)> =
+                    query.query_row([&key], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(db_error)?;
+                if let Some((name, fetched)) = row {
+                    if now - (fetched as f64) < NAME_TTL as f64 {
+                        names.insert(key, name);
+                    }
                 }
             }
-        }
-        Ok(names)
+            Ok(names)
+        })
     }
 
     /// 缓存里所有查到过昵称的地址(小写) -> 昵称; 不管是否过期, 给看板显示用。
     pub fn all_names(&self) -> Res<IndexMap<String, String>> {
-        let db = self.db();
-        let mut query = db.prepare("SELECT address, name FROM names").map_err(db_error)?;
-        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(db_error)?;
-        let mut names = IndexMap::new();
-        for row in rows {
-            let (address, name) = row.map_err(db_error)?;
-            if !name.is_empty() {
-                names.insert(address, name);
+        self.with_reader(|db| {
+            let mut query = db.prepare("SELECT address, name FROM names").map_err(db_error)?;
+            let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(db_error)?;
+            let mut names = IndexMap::new();
+            for row in rows {
+                let (address, name) = row.map_err(db_error)?;
+                if !name.is_empty() {
+                    names.insert(address, name);
+                }
             }
-        }
-        Ok(names)
+            Ok(names)
+        })
     }
 
     /// 记下一批昵称: (地址, 昵称), 地址存成小写。
@@ -778,8 +986,7 @@ impl Cache {
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
         // 先把要的几行原样取出来就放开库; 解压、解析在锁外面做(一个地址一天的对手方数据能有几百轮)
-        let raw: Vec<(i64, i64, Vec<u8>, Option<String>)> = {
-            let db = self.db();
+        let raw: Vec<(i64, i64, Vec<u8>, Option<String>)> = self.with_reader(|db| {
             let mut query = db
                 .prepare_cached(
                     "SELECT p.start, p.ok, p.data, b.basis FROM pairs p LEFT JOIN pair_basis b
@@ -799,8 +1006,8 @@ impl Cache {
                     raw.push(row);
                 }
             }
-            raw
-        };
+            Ok(raw)
+        })?;
         let mut pairs = IndexMap::new();
         for (start, ok, blob, basis) in raw {
             let stats: Stats = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("对手方数据", err))?;
@@ -810,6 +1017,7 @@ impl Cache {
     }
 
     /// 存一个地址在一轮里的对手方数据。`basis`: 拉的时候照着的那份排行记录(见 [`Cache::get_pairs`]), 和它一起存。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn save_pairs(&self, series: &str, address: &str, start: i64, pairs: &Stats, ok: bool, events: i64, now: f64, basis: &str) -> Res<()> {
         let blob = encode_stats(pairs);
@@ -829,6 +1037,7 @@ impl Cache {
     }
 
     /// 存一个地址在一轮里按价位的账(和对手方数据同一次拉的), 带着拉的时候照着的那份记录。
+    #[cfg(test)]
     pub fn save_levels(&self, series: &str, address: &str, start: i64, basis: &str, levels: &[Vec<i64>]) -> Res<()> {
         let blob = compress(&serde_json::to_string(levels).map_err(|err| data_error("按价位的账", err))?);
         self.db()
@@ -837,14 +1046,47 @@ impl Cache {
         Ok(())
     }
 
+    /// 同一次事务写入对手方、对照 basis 与按价位账，减少写锁争用。
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_pairs_and_levels(
+        &self,
+        series: &str,
+        address: &str,
+        start: i64,
+        pairs: &Stats,
+        ok: bool,
+        events: i64,
+        now: f64,
+        basis: &str,
+        levels: &[Vec<i64>],
+    ) -> Res<()> {
+        let pairs_blob = encode_stats(pairs);
+        let levels_blob = compress(&serde_json::to_string(levels).map_err(|err| data_error("按价位的账", err))?);
+        let key = address.to_lowercase();
+        let mut db = self.db();
+        let batch = db.transaction().map_err(db_error)?;
+        batch
+            .execute(
+                "INSERT OR REPLACE INTO pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![series, key, start, PAIR_VERSION, i64::from(ok), events, now as i64, pairs_blob],
+            )
+            .map_err(db_error)?;
+        batch
+            .execute("INSERT OR REPLACE INTO pair_basis VALUES (?, ?, ?, ?)", params![series, key, start, basis])
+            .map_err(db_error)?;
+        batch
+            .execute("INSERT OR REPLACE INTO pair_levels VALUES (?, ?, ?, ?, ?)", params![series, key, start, basis, levels_blob])
+            .map_err(db_error)?;
+        batch.commit().map_err(db_error)
+    }
+
     /// 一个地址在这几轮里按价位的账(存过的才有)。照着的记录对不对得上由调用方比(见 [`Cache::save_levels`])。
     pub fn get_levels(&self, series: &str, address: &str, starts: &[i64]) -> Res<LevelRows> {
         let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
             return Ok(IndexMap::new());
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
-        let raw: Vec<(i64, String, Vec<u8>)> = {
-            let db = self.db();
+        let raw: Vec<(i64, String, Vec<u8>)> = self.with_reader(|db| {
             let mut query = db
                 .prepare_cached("SELECT start, basis, data FROM pair_levels WHERE series = ? AND address = ? AND start BETWEEN ? AND ?")
                 .map_err(db_error)?;
@@ -860,8 +1102,8 @@ impl Cache {
                     raw.push(row);
                 }
             }
-            raw
-        };
+            Ok(raw)
+        })?;
         let mut levels = IndexMap::new();
         for (start, basis, blob) in raw {
             let rows: Vec<Vec<i64>> = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("按价位的账", err))?;
@@ -893,14 +1135,17 @@ impl Cache {
     // -- 收盘后的核对(网页看板用) --------------------------------------------- //
     /// 还没核对的轮次: (开始时间, 什么时候核对, 拉的时候最新那笔成交, 出错后又试了几次)。
     pub fn round_checks(&self, series: &str) -> Res<Vec<RoundCheck>> {
-        let db = self.db();
-        let mut query = db.prepare("SELECT start, due, newest, tries FROM round_checks WHERE series = ? ORDER BY start").map_err(db_error)?;
-        let rows = query
-            .query_map([series], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?.clamp(0, 1_000) as u32))
-            })
-            .map_err(db_error)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare("SELECT start, due, newest, tries FROM round_checks WHERE series = ? ORDER BY start")
+                .map_err(db_error)?;
+            let rows = query
+                .query_map([series], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?.clamp(0, 1_000) as u32))
+                })
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+        })
     }
 
     /// 记下(或者更新)一轮要再核对。
@@ -920,61 +1165,68 @@ impl Cache {
     // -- 是不是 API 用户(网页看板用) ----------------------------------------- //
     /// 小写地址 -> (标记, 来源, 查到的时间); 不给地址就返回全部。
     pub fn get_flags<A: AsRef<str>>(&self, addresses: Option<&[A]>) -> Res<IndexMap<String, (i64, String, i64)>> {
-        let db = self.db();
-        let mut flags = IndexMap::new();
-        let mut read = |sql: &str, keys: &[String]| -> Res<()> {
-            let mut query = db.prepare(sql).map_err(db_error)?;
-            let rows = query
-                .query_map(rusqlite::params_from_iter(keys), |row| {
-                    Ok((row.get::<_, String>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
-                })
-                .map_err(db_error)?;
-            for row in rows {
-                let (address, flag) = row.map_err(db_error)?;
-                flags.insert(address, flag);
-            }
-            Ok(())
-        };
-        match addresses {
-            None => read("SELECT address, flag, source, fetched_at FROM api_users", &[])?,
-            Some(addresses) => {
-                let keys: Vec<String> = addresses.iter().map(|address| address.as_ref().to_lowercase()).collect();
-                for chunk in keys.chunks(400) {
-                    let marks = vec!["?"; chunk.len()].join(",");
-                    read(&format!("SELECT address, flag, source, fetched_at FROM api_users WHERE address IN ({marks})"), chunk)?;
+        self.with_reader(|db| {
+            let mut flags = IndexMap::new();
+            let mut read = |sql: &str, keys: &[String]| -> Res<()> {
+                let mut query = db.prepare(sql).map_err(db_error)?;
+                let rows = query
+                    .query_map(rusqlite::params_from_iter(keys), |row| {
+                        Ok((row.get::<_, String>(0)?, (row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?)))
+                    })
+                    .map_err(db_error)?;
+                for row in rows {
+                    let (address, flag) = row.map_err(db_error)?;
+                    flags.insert(address, flag);
+                }
+                Ok(())
+            };
+            match addresses {
+                None => read("SELECT address, flag, source, fetched_at FROM api_users", &[])?,
+                Some(addresses) => {
+                    let keys: Vec<String> = addresses.iter().map(|address| address.as_ref().to_lowercase()).collect();
+                    for chunk in keys.chunks(400) {
+                        let marks = vec!["?"; chunk.len()].join(",");
+                        read(&format!("SELECT address, flag, source, fetched_at FROM api_users WHERE address IN ({marks})"), chunk)?;
+                    }
                 }
             }
-        }
-        Ok(flags)
+            Ok(flags)
+        })
     }
 
     /// 记下一批标记: (地址, 标记), 地址存成小写。
     pub fn save_flags<A: AsRef<str>>(&self, flags: &[(A, i64)], source: &str, now: f64) -> Res<()> {
-        let mut db = self.db();
-        let batch = db.transaction().map_err(db_error)?;
         {
-            let mut insert = batch.prepare("INSERT OR REPLACE INTO api_users VALUES (?, ?, ?, ?)").map_err(db_error)?;
-            for (address, flag) in flags {
-                insert.execute(params![address.as_ref().to_lowercase(), flag, source, now as i64]).map_err(db_error)?;
+            let mut db = self.db();
+            let batch = db.transaction().map_err(db_error)?;
+            {
+                let mut insert = batch.prepare("INSERT OR REPLACE INTO api_users VALUES (?, ?, ?, ?)").map_err(db_error)?;
+                for (address, flag) in flags {
+                    insert.execute(params![address.as_ref().to_lowercase(), flag, source, now as i64]).map_err(db_error)?;
+                }
             }
+            batch.commit().map_err(db_error)?;
         }
-        batch.commit().map_err(db_error)
+        self.flags_version.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// 某个来源(比如 "import": 用户导入的)存下的标记: (最近一次存的时间, 现在还是这个来源的有几个); 一个都没有返回 None。
+    #[cfg(test)]
     pub fn flag_source(&self, source: &str) -> Res<Option<(i64, i64)>> {
-        self.db()
-            .query_row("SELECT MAX(fetched_at), COUNT(*) FROM api_users WHERE source = ?", params![source], |row| {
+        self.with_reader(|db| {
+            db.query_row("SELECT MAX(fetched_at), COUNT(*) FROM api_users WHERE source = ?", params![source], |row| {
                 Ok(row.get::<_, Option<i64>>(0)?.map(|latest| (latest, row.get::<_, i64>(1).unwrap_or(0))))
             })
             .map_err(db_error)
+        })
     }
 
     // -- 账号: 在 Predict 上的第一笔成交(网页看板用) --------------------------- //
     /// 某个地址查到的第一笔成交; 没查过返回 None。
     pub fn get_first_trade(&self, address: &str) -> Res<Option<FirstTrade>> {
-        self.db()
-            .query_row(
+        self.with_reader(|db| {
+            db.query_row(
                 "SELECT a.first_trade, a.fetched_at, e.first_trade FROM accounts a
                  LEFT JOIN first_trade_exact e ON e.address = a.address WHERE a.address = ?",
                 [address.to_lowercase()],
@@ -986,6 +1238,7 @@ impl Cache {
             )
             .optional()
             .map_err(db_error)
+        })
     }
 
     /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。存的都是一直找到底查到的。
@@ -1013,23 +1266,24 @@ impl Cache {
 
     /// 某个地址在 Predict 上 `[since, until]` 之间(按看板时区 `tz`)已经核对过的日子: 日期 -> (有没有成交, 核对时间)。
     pub fn get_account_activity(&self, address: &str, tz: &str, since: Date, until: Date) -> Res<HashMap<Date, (bool, i64)>> {
-        let db = self.db();
-        let mut query = db
-            .prepare_cached("SELECT day, active, checked_at FROM account_activity WHERE address = ? AND tz = ? AND day BETWEEN ? AND ?")
-            .map_err(db_error)?;
-        let rows = query
-            .query_map(params![address.to_lowercase(), tz, since.to_string(), until.to_string()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
-            })
-            .map_err(db_error)?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (day_text, active, checked) = row.map_err(db_error)?;
-            if let Ok(day) = day_text.parse::<Date>() {
-                out.insert(day, (active != 0, checked));
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached("SELECT day, active, checked_at FROM account_activity WHERE address = ? AND tz = ? AND day BETWEEN ? AND ?")
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![address.to_lowercase(), tz, since.to_string(), until.to_string()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+                })
+                .map_err(db_error)?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let (day_text, active, checked) = row.map_err(db_error)?;
+                if let Ok(day) = day_text.parse::<Date>() {
+                    out.insert(day, (active != 0, checked));
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// 记下某个地址在 Predict 上若干天(按看板时区 `tz`)有没有成交, 地址存成小写。

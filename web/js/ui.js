@@ -386,6 +386,7 @@
     options.forEach(function (option) {
       var button = h('button', { type: 'button', 'aria-pressed': String(option.value) === String(current) ? 'true' : 'false', title: option.title || null, 'data-value': String(option.value) }, option.label);
       button.addEventListener('click', function () {
+        if (button.getAttribute('aria-pressed') === 'true') return;
         // 先自己标出选了哪个: 调用方只重画受影响的那一块的话, 这一排按钮(和它上面的焦点)原样留着
         Array.prototype.forEach.call(box.children, function (other) { other.setAttribute('aria-pressed', other === button ? 'true' : 'false'); });
         onChange(option.value);

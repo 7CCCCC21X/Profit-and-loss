@@ -142,28 +142,10 @@ pub const OVERALL_DAILY_FIELDS: [&str; 11] = ["date", "pnl", "volume", "rounds",
 /// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数)
 pub const OVERALL_MARKET_FIELDS: [&str; 10] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "invested"];
 
-/// 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 后台同步照常拉; 后面的可以让一让(见 [`Market::new`])
+/// 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 后台同步照常拉; 后面的自动历史补拉可以让一让(见 [`Market::new`])
 pub const MAIN_MARKETS: usize = 3;
 /// 后面那些市场的后台同步同时拉几轮
 pub const BACKGROUND_WORKERS: usize = 2;
-
-/// 后面那些市场的后台同步用的接口: 请求照常发, 只是标成"可以让一让"(见 [`client::yielding`](crate::client::yielding))。
-struct Yielding(SharedApi);
-
-impl crate::client::Api for Yielding {
-    fn get(&self, path: &str, query: &crate::client::Query) -> Result<Value, crate::api::ApiError> {
-        crate::client::yielding(|| self.0.get(path, query))
-    }
-
-    fn get_page(&self, path: &str, query: &crate::client::Query) -> Result<crate::client::Page, crate::api::ApiError> {
-        crate::client::yielding(|| self.0.get_page(path, query))
-    }
-
-    #[cfg(test)]
-    fn requests(&self) -> u64 {
-        self.0.requests()
-    }
-}
 
 /// 运行窗口里的话前面写上是哪个市场的(看板同时管几个市场时才写)。
 fn tagged(log: &Log, label: &str) -> Log {
@@ -186,26 +168,51 @@ pub struct Market {
     pub versus: Versus,
     log: Log,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
-    status_cache: Mutex<Option<(Instant, Arc<Value>)>>,
+    status_cache: Arc<Mutex<Option<(Instant, Arc<Value>)>>>,
 }
 
 impl Market {
-    /// `main`: 排在前面的常用市场(见 [`MAIN_MARKETS`])。别的市场的后台同步可以让一让: 限流额度剩得不多时等下一个窗口
+    /// `main`: 排在前面的常用市场(见 [`MAIN_MARKETS`])。别的市场的自动历史补拉可以让一让: 限流额度剩得不多时等下一个窗口
     /// (见 [`client::yielding`](crate::client::yielding)), 同时只拉 [`BACKGROUND_WORKERS`] 轮 —— 十几个市场一起补拉时,
-    /// 常用的那几个照样一收盘就有结果。页面上点的(实时监控、对手方、拉取某一天)照常发。
-    fn new(parts: MarketParts, api: &Option<SharedApi>, settings: &Settings, log: Log, main: bool) -> Market {
+    /// 常用的那几个和所有刚收盘的轮次照样一收盘就有结果。页面上点的(实时监控、对手方、拉取某一天)和刚收盘探测照常发。
+    fn new(
+        parts: MarketParts,
+        api: &Option<SharedApi>,
+        settings: &Settings,
+        log: Log,
+        main: bool,
+        ties: &Arc<Ties>,
+        telegram: &Arc<TelegramNotifier>,
+    ) -> Market {
         let MarketParts { engine, lab, rebate_rate } = parts;
         let label = market_label(&engine.series, engine.interval);
+        let status_cache: Arc<Mutex<Option<(Instant, Arc<Value>)>>> = Arc::new(Mutex::new(None));
         let syncer = api.as_ref().map(|api| {
             let workers = if main { settings.workers } else { settings.workers.min(BACKGROUND_WORKERS) };
             let settings = Settings { rebate_rate: rebate_rate.clone(), workers, ..settings.clone() };
-            let api: SharedApi = if main { api.clone() } else { Arc::new(Yielding(api.clone())) };
-            Arc::new(Syncer::new(engine.clone(), api, settings, log.clone()))
+            let settled_cache = Arc::clone(&status_cache);
+            let settled_ties = Arc::clone(ties);
+            let settled_tg = Arc::clone(telegram);
+            let on_settled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                *locked(&settled_cache) = None;
+                settled_ties.invalidate();
+                settled_tg.notify_settled();
+            });
+            let early_tg = Arc::clone(telegram);
+            let on_early_tie: Arc<dyn Fn(&str, i64, i64, Option<f64>, Option<f64>) + Send + Sync> =
+                Arc::new(move |series, start, interval, sp, ep| {
+                    early_tg.note_early_tie(series, start, interval, sp, ep);
+                });
+            Arc::new(
+                Syncer::new(engine.clone(), api.clone(), settings, log.clone())
+                    .with_yield_backfill(!main)
+                    .with_hooks(Some(on_settled), Some(on_early_tie)),
+            )
         });
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
         let versus = Versus::new(engine.clone(), api.clone(), settings.workers, log.clone());
-        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache: Mutex::new(None) }
+        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache }
     }
 
     pub fn series(&self) -> &str {
@@ -243,10 +250,8 @@ impl Market {
         let engine = &self.engine;
         let now = engine.now();
         let today = engine.today();
-        let mut days = Vec::new();
-        for day in engine.available_days(120)? {
-            days.push(engine.day_info(day)?.json());
-        }
+        let available = engine.available_days(120)?;
+        let days: Vec<Value> = engine.day_infos(&available)?.into_iter().map(|info| info.json()).collect();
         let sync = match &self.syncer {
             Some(syncer) => syncer.status(),
             None => idle_sync(),
@@ -407,6 +412,11 @@ impl Market {
     }
 }
 
+struct CachedOverall {
+    sigs: Arc<Vec<Vec<String>>>,
+    packed: Arc<Vec<u8>>,
+}
+
 pub struct App {
     /// 第一个(默认的)市场的数据引擎。缓存、时钟这些各个市场共用的东西也从这里拿
     pub engine: Arc<Engine>,
@@ -423,8 +433,11 @@ pub struct App {
     pub accounts: Accounts,
     /// 导出全部地址一次只算一份(见 address_list)
     address_lock: Mutex<()>,
+    /// 总览页缓存与单飞锁(见 overall_gzip)
+    overall_cache: Mutex<IndexMap<String, CachedOverall>>,
+    overall_lock: Mutex<()>,
     /// 各个市场最近判了平局的轮次(平局提醒用, 见 [`App::recent_ties`])
-    pub ties: Ties,
+    pub ties: Arc<Ties>,
     /// 平局 Telegram 机器人提醒
     pub telegram: Arc<TelegramNotifier>,
     started: AtomicBool,
@@ -437,12 +450,22 @@ impl App {
         let Parts { engine, watchlist, remarks, api, rebate_rate, workers, auto_days, keep_days, assets, log, api_check, poster, lab, more, telegram, tg_poster } = parts;
         let settings = Settings { workers, auto_days, keep_days, ..Settings::new(rebate_rate.clone()) };
         let several = !more.is_empty();
-        let mut markets = Vec::with_capacity(1 + more.len());
+        let market_count = 1 + more.len();
+        let ties = Arc::new(Ties::default());
+        let telegram = Arc::new(TelegramNotifier::new(
+            telegram,
+            tg_poster,
+            engine.zone.clone(),
+            engine.series.clone(),
+            market_count,
+            log.clone(),
+        ));
+        let mut markets = Vec::with_capacity(market_count);
         for (index, parts) in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more).enumerate() {
             // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
             let label = market_label(&parts.engine.series, parts.engine.interval);
             let market_log = if several { tagged(&log, &label) } else { log.clone() };
-            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS));
+            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS, &ties, &telegram));
         }
         let accounts = Accounts::new(engine.clone(), api.clone());
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
@@ -453,14 +476,6 @@ impl App {
             None => None,
         };
         let flags = Arc::new(ApiUsers::new(engine.cache.clone(), engine.clock.clone(), check, poster, log.clone()));
-        let telegram = Arc::new(TelegramNotifier::new(
-            telegram,
-            tg_poster,
-            engine.zone.clone(),
-            engine.series.clone(),
-            markets.len(),
-            log.clone(),
-        ));
         App {
             engine,
             markets,
@@ -473,7 +488,9 @@ impl App {
             flags,
             accounts,
             address_lock: Mutex::new(()),
-            ties: Ties::default(),
+            overall_cache: Mutex::new(IndexMap::new()),
+            overall_lock: Mutex::new(()),
+            ties,
             telegram,
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
@@ -511,6 +528,7 @@ impl App {
             address: String,
             total: Sums,
             markets: Vec<(usize, Sums)>,
+            last_market: usize,
         }
         // 写进回答: 一个市场的是 [第几个市场, 九个数]; 一个地址、一天的是 [地址或日期, 前八个数, 各个市场的, 投入]
         // (投入是后来加的, 放在最后面, 以前各列的位置不动)
@@ -534,12 +552,13 @@ impl App {
         let mut daily: Vec<DaySums> = vec![([0; 9], Vec::new()); dates.len()];
         let (mut pending, mut broken) = (0usize, Vec::<String>::new());
         let mut summaries = Vec::with_capacity(self.markets.len());
+        let mut buf = [0u8; 64];
         for (index, market) in self.markets.iter().enumerate() {
             let engine = &market.engine;
             let mut sums: Sums = [0; 9];
             let mut flows = MarketVolume::default();
             let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut addresses = 0usize;
             for (day_at, &day) in dates.iter().enumerate() {
                 let mut attempt = || -> Out<Option<DayPeople>> {
                     let found = engine.day_people(day, false)?;
@@ -568,24 +587,48 @@ impl App {
                 flows.add(found.market);
                 for row in found.rows.iter() {
                     // 只要一个地址的时候别的地址也得加: 排第几要按全部地址的总盈亏排
-                    let key = row.address.to_ascii_lowercase();
+                    let owned;
+                    let key_ref: &str = if row.address.is_ascii() && row.address.len() <= buf.len() {
+                        let bytes = row.address.as_bytes();
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        buf[..bytes.len()].make_ascii_lowercase();
+                        std::str::from_utf8(&buf[..bytes.len()]).expect("ascii")
+                    } else {
+                        owned = row.address.to_ascii_lowercase();
+                        &owned
+                    };
                     let cells: Sums = [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills, row.invested];
                     for (sum, cell) in sums.iter_mut().zip(cells) {
                         *sum += cell;
                     }
-                    if wanted.as_ref().is_some_and(|wanted| *wanted == key) {
+                    let is_wanted = wanted.as_ref().is_some_and(|wanted| wanted == key_ref);
+                    if is_wanted {
                         let (total, markets) = &mut daily[day_at];
                         total.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell);
                         markets.push((index, cells));
                     }
-                    seen.insert(key.clone());
-                    let person = people.entry(key).or_insert_with(|| Person { address: row.address.clone(), total: [0; 9], markets: Vec::new() });
+                    let person = if let Some(person) = people.get_mut(key_ref) {
+                        person
+                    } else {
+                        people.entry(key_ref.to_string()).or_insert_with(|| Person {
+                            address: row.address.clone(),
+                            total: [0; 9],
+                            markets: Vec::new(),
+                            last_market: usize::MAX,
+                        })
+                    };
+                    if person.last_market != index {
+                        person.last_market = index;
+                        addresses += 1;
+                    }
                     for (sum, cell) in person.total.iter_mut().zip(cells) {
                         *sum += cell;
                     }
-                    match person.markets.iter_mut().find(|(at, _)| *at == index) {
-                        Some((_, own)) => own.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell),
-                        None => person.markets.push((index, cells)),
+                    if wanted.is_none() || is_wanted {
+                        match person.markets.iter_mut().find(|(at, _)| *at == index) {
+                            Some((_, own)) => own.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell),
+                            None => person.markets.push((index, cells)),
+                        }
                     }
                 }
             }
@@ -593,7 +636,7 @@ impl App {
             let (name, group) = market_asset(engine.series.as_str());
             summaries.push(json!({
                 "series": engine.series, "label": market.label, "name": name, "group": group, "interval": engine.interval,
-                "settled": settled, "total": total, "ended": ended, "missing": missing, "addresses": seen.len(),
+                "settled": settled, "total": total, "ended": ended, "missing": missing, "addresses": addresses,
                 "pnl": sums[0], "volume": sums[1], "fees": sums[5], "rebates": sums[6], "invested": sums[8], "pending": waiting, "failed": failed,
                 "market": flows.market, "pre": flows.pre, "preRounds": flows.pre_rounds, "preBase": flows.pre_base,
             }));
@@ -602,9 +645,6 @@ impl App {
             (self.log)(&format!("[注意] 汇总页有 {} 个市场的日子读不出来, 比如 {first}", broken.len()));
         }
         let count_all = people.len();
-        let mut order: Vec<&Person> = people.values().collect();
-        // 总盈亏多的在前; 一样的成交额大的在前, 再按地址
-        order.sort_by(|a, b| b.total[0].cmp(&a.total[0]).then(b.total[1].cmp(&a.total[1])).then_with(|| a.address.cmp(&b.address)));
         let line = |person: &Person| {
             let mut markets = person.markets.clone();
             markets.sort_by(|a, b| b.1[0].abs().cmp(&a.1[0].abs()).then(a.0.cmp(&b.0)));
@@ -616,18 +656,26 @@ impl App {
         });
         match wanted {
             Some(wanted) => {
-                let rank = order.iter().position(|person| person.address.to_ascii_lowercase() == wanted);
-                reply["rows"] = Value::from(rank.map(|at| vec![line(order[at])]).unwrap_or_default());
-                reply["rank"] = rank.map_or(Value::Null, |at| Value::from(at + 1));
-                // 按成交额排第几(一样的按总盈亏、再按地址, 和页面上按成交额排的一样)
-                reply["volumeRank"] = rank.map_or(Value::Null, |at| {
-                    let me = order[at];
-                    let ahead = order.iter().filter(|other| {
-                        (other.total[1], other.total[0]) > (me.total[1], me.total[0])
-                            || ((other.total[1], other.total[0]) == (me.total[1], me.total[0]) && other.address < me.address)
-                    });
-                    Value::from(ahead.count() + 1)
-                });
+                if let Some(me) = people.get(&wanted) {
+                    let me_pnl = (me.total[0], me.total[1], std::cmp::Reverse(me.address.as_str()));
+                    let me_vol = (me.total[1], me.total[0], std::cmp::Reverse(me.address.as_str()));
+                    let (mut ahead_pnl, mut ahead_vol) = (0usize, 0usize);
+                    for other in people.values() {
+                        if (other.total[0], other.total[1], std::cmp::Reverse(other.address.as_str())) > me_pnl {
+                            ahead_pnl += 1;
+                        }
+                        if (other.total[1], other.total[0], std::cmp::Reverse(other.address.as_str())) > me_vol {
+                            ahead_vol += 1;
+                        }
+                    }
+                    reply["rows"] = Value::from(vec![line(me)]);
+                    reply["rank"] = Value::from(ahead_pnl + 1);
+                    reply["volumeRank"] = Value::from(ahead_vol + 1);
+                } else {
+                    reply["rows"] = Value::from(Vec::<Value>::new());
+                    reply["rank"] = Value::Null;
+                    reply["volumeRank"] = Value::Null;
+                }
                 // 每一天(从早到晚, 没有成交的日子也在, 是 0): 合计, 和它那天在各个市场的(成交额大的在前)
                 reply["daily"] = Value::from(
                     dates
@@ -642,9 +690,75 @@ impl App {
                 );
                 reply["dailyFields"] = json!(OVERALL_DAILY_FIELDS);
             }
-            None => reply["rows"] = Value::from(order.iter().map(|person| line(person)).collect::<Vec<_>>()),
+            None => {
+                let mut order: Vec<&Person> = people.values().collect();
+                // 总盈亏多的在前; 一样的成交额大的在前, 再按地址
+                order.sort_by(|a, b| b.total[0].cmp(&a.total[0]).then(b.total[1].cmp(&a.total[1])).then_with(|| a.address.cmp(&b.address)));
+                reply["rows"] = Value::from(order.iter().map(|person| line(person)).collect::<Vec<_>>());
+            }
         }
         Ok(reply)
+    }
+
+    fn cached_overall(&self, key: &str, dates: &[Date]) -> Option<Arc<Vec<u8>>> {
+        let entry = {
+            let mut cache = locked(&self.overall_cache);
+            let found = cache.shift_remove(key)?;
+            let sigs = found.sigs.clone();
+            let packed = found.packed.clone();
+            cache.insert(key.to_string(), found);
+            (sigs, packed)
+        };
+        if entry.0.len() != self.markets.len() {
+            return None;
+        }
+        let still_valid = self.markets.iter().zip(entry.0.iter()).all(|(market, expected)| {
+            expected.len() == dates.len()
+                && market.engine.day_infos(dates).ok().is_some_and(|infos| {
+                    infos.len() == expected.len() && infos.iter().zip(expected).all(|(info, sig)| info.signature == *sig)
+                })
+        });
+        still_valid.then_some(entry.1)
+    }
+
+    /// 汇总页整份响应(无单一地址过滤): 用各市场日期签名校验缓存, 并单飞压缩成 gzip 字节流。
+    pub fn overall_gzip(&self, end: Date, count: usize, wait: f64) -> Out<Arc<Vec<u8>>> {
+        let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
+        let key = format!("{end}:{count}");
+        if let Some(hit) = self.cached_overall(&key, &dates) {
+            return Ok(hit);
+        }
+        let _flight = locked(&self.overall_lock);
+        if let Some(hit) = self.cached_overall(&key, &dates) {
+            return Ok(hit);
+        }
+        let data = self.overall(end, count, None, wait)?;
+        let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
+        let complete = data["pending"].as_u64() == Some(0)
+            && !data["markets"].as_array().is_some_and(|ms| ms.iter().any(|m| m["failed"].as_u64().unwrap_or(0) > 0));
+        if complete {
+            let mut sigs = Vec::with_capacity(self.markets.len());
+            let mut ok = true;
+            for market in &self.markets {
+                match market.engine.day_infos(&dates) {
+                    Ok(infos) if infos.len() == dates.len() => {
+                        sigs.push(infos.into_iter().map(|info| info.signature).collect());
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && sigs.len() == self.markets.len() {
+                let mut cache = locked(&self.overall_cache);
+                if cache.len() >= 8 {
+                    cache.shift_remove_index(0);
+                }
+                cache.insert(key, CachedOverall { sigs: Arc::new(sigs), packed: packed.clone() });
+            }
+        }
+        Ok(packed)
     }
 
     /// 页面要看的市场: `series` 是系列名, 空的是第一个(默认的)市场; 看板没管这个市场的不认。
@@ -698,6 +812,9 @@ impl App {
     }
 
     pub fn stop(&self) {
+        if let Some(api) = &self.api {
+            api.stop();
+        }
         for market in &self.markets {
             market.stop();
         }

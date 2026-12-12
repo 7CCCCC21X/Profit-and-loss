@@ -4,12 +4,14 @@
 //! 一连几轮平局、几个市场同一时刻收盘的都平, 多半是价格源停了(一直报同一个价, 或者干脆不报), 页面据此提醒先别下单。
 //! 只读本地缓存(后台同步写进来的结果), 不另外问 predict.fun。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
+use crate::cache::parse_meta;
 use crate::clock;
 
 use super::app::{market_asset, Market};
@@ -79,36 +81,39 @@ pub fn collect_ties(sources: &[TieSource], days: usize) -> Out<TieSnapshot> {
     let mut list = Vec::with_capacity(sources.len());
     for source in sources {
         let engine = &source.engine;
-        // 每一天的第一轮和最后一轮(开始时间); 这一天没有轮次是 None
-        let mut spans: Vec<Option<(i64, i64)>> = Vec::with_capacity(dates.len());
+        // 每一天的本地日历起止秒 [begin, end_excl): 既包含常规 day_slots, 也兼容夏令时换时/日线偏移
+        let mut bounds: Vec<(i64, i64)> = Vec::with_capacity(dates.len());
         for day in &dates {
-            let slots = engine.slots(*day)?;
-            spans.push(slots.first().copied().zip(slots.last().copied()));
+            let begin = engine.zone.day_start_plus(*day, 0).unwrap_or(0).div_euclid(1_000_000);
+            let end_excl = clock::shift_date(*day, 1)
+                .and_then(|next| engine.zone.day_start_plus(next, 0))
+                .map(|us| us.div_euclid(1_000_000))
+                .unwrap_or_else(|| begin.saturating_add(86400));
+            bounds.push((begin, end_excl.max(begin)));
         }
         let mut daily = vec![[0i64; 2]; dates.len()];
         let (mut ties, mut latest) = (Vec::new(), None::<i64>);
-        let first = spans.iter().flatten().map(|span| span.0).min();
-        let last = spans.iter().flatten().map(|span| span.1).max();
-        if let (Some(first), Some(last)) = (first, last) {
-            let mut at = 0;
-            for (start, meta) in engine.cache.settled_ties(&engine.series, first, last)? {
-                // 轮次从早到晚, 日子也从早到晚: 往后找它落在哪一天
-                while at < spans.len() && spans[at].is_none_or(|(_, end)| start > end) {
-                    at += 1;
-                }
-                let Some(Some((day_first, _))) = spans.get(at) else {
-                    break;
-                };
-                if start < *day_first {
-                    continue;
-                }
-                latest = Some(start);
-                daily[at][0] += 1;
-                if let Some(meta) = meta {
-                    daily[at][1] += 1;
-                    let meta: Value = serde_json::from_str(&meta).unwrap_or(Value::Null);
-                    let price = |key: &str| meta.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
-                    ties.push(TieRound { start, start_price: price("startPrice"), end_price: price("endPrice") });
+        if let (Some((first, _)), Some((_, last_excl))) = (bounds.first().copied(), bounds.last().copied()) {
+            if last_excl > first {
+                let mut at = 0;
+                for (start, meta) in engine.cache.settled_ties(&engine.series, first, last_excl - 1)? {
+                    while at < bounds.len() && start >= bounds[at].1 {
+                        at += 1;
+                    }
+                    let Some(&(day_begin, _)) = bounds.get(at) else {
+                        break;
+                    };
+                    if start < day_begin {
+                        continue;
+                    }
+                    latest = Some(start);
+                    daily[at][0] += 1;
+                    if let Some(meta) = meta {
+                        daily[at][1] += 1;
+                        let meta = parse_meta(&meta).unwrap_or_default();
+                        let price = |key: &str| meta.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
+                        ties.push(TieRound { start, start_price: price("startPrice"), end_price: price("endPrice") });
+                    }
                 }
             }
         }
@@ -128,8 +133,8 @@ pub fn collect_ties(sources: &[TieSource], days: usize) -> Out<TieSnapshot> {
 
 #[derive(Default)]
 pub struct Ties {
-    /// (算的时间, 几天, 回答)
-    cache: Mutex<Option<(Instant, usize, Arc<Value>)>>,
+    /// days -> (算的时间, 回答)
+    cache: Mutex<HashMap<usize, (Instant, Arc<Value>)>>,
 }
 
 impl Ties {
@@ -140,8 +145,8 @@ impl Ties {
     /// 回答: `{"now", "today", "dates", "dayFields", "tieFields", "markets": [{"series", "label", "group", "interval", "latest",
     /// "days", "ties"}]}`。dates 从早到晚, days 和它一一对应; markets 按看板管的先后, group 是标的的分组(crypto 是加密货币)。
     pub fn recent(&self, markets: &[Market], days: usize) -> Out<Arc<Value>> {
-        if let Some((stamp, count, cached)) = &*locked(&self.cache) {
-            if *count == days && stamp.elapsed().as_secs_f64() < FRESH {
+        if let Some((stamp, cached)) = locked(&self.cache).get(&days) {
+            if stamp.elapsed().as_secs_f64() < FRESH {
                 return Ok(cached.clone());
             }
         }
@@ -179,13 +184,18 @@ impl Ties {
             "tieFields": TIE_FIELDS,
             "markets": list,
         }));
-        *locked(&self.cache) = Some((began, days, data.clone()));
+        locked(&self.cache).insert(days, (began, data.clone()));
         Ok(data)
+    }
+
+    /// 让下一次重新算(后台新结算了轮次时立即失效)。
+    pub fn invalidate(&self) {
+        locked(&self.cache).clear();
     }
 
     /// 让下一次重新算(测试里用)。
     #[cfg(test)]
     pub fn forget(&self) {
-        *locked(&self.cache) = None;
+        self.invalidate();
     }
 }

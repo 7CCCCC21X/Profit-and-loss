@@ -54,7 +54,7 @@
     } else {
       parts.clock.textContent = '已收盘';
       parts.bar.style.width = '100%';
-      if (!initial && Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
+      if (!initial && !document.hidden && left >= -60 && Date.now() - state.nudged > 2500) { state.nudged = Date.now(); PB.pollLiveNow(); }   // 换轮的时候多问一次, 不干等
     }
     var stamp = PB.calc.liveStamp(latest, PB.now());
     parts.stamp.textContent = stamp.text;
@@ -578,12 +578,13 @@
     clearTimeout(bookTimer);
     bookTimer = setTimeout(pollBook, delay);
   }
+  var bookVis = false;
   function pollBook() {
     clearTimeout(bookTimer);
     bookTimer = null;
     if (!parts || !parts.book || !parts.box.isConnected) return;      // 页面换掉了, 不再问
     if (bookBusy) return;                                              // 正在问: 回来以后会排下一次
-    if (document.hidden) { scheduleBook(1000); return; }
+    if (document.hidden) return;
     bookBusy = true;
     var asked = book.next;
     PB.source.book(asked).then(function (data) {
@@ -593,23 +594,27 @@
       bookBusy = false;
       if (!parts || !parts.book || !parts.box.isConnected) return;
       drawBook();
+      if (document.hidden) return;
       // 问的时候换成了另一轮: 这一份不是要的, 马上按新的再问一次
       scheduleBook(asked === book.next ? 1000 : 0);
     });
   }
+  if (!bookVis && typeof document !== 'undefined' && document.addEventListener) {
+    bookVis = true;
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && parts && parts.book && parts.box.isConnected) scheduleBook(0);
+    });
+  }
   function bookCard() {
     var controls = h('div', { class: 'addr-row' }), spend = h('input', { class: 'input num', type: 'number', min: 1, step: 100, value: book.spend, 'aria-label': '试算用多少 USDT', style: { width: '84px', height: '26px' } });
-    function drawControls() {
-      PB.clear(controls);
-      controls.appendChild(ui.seg([{ value: 'now', label: '本轮' }, { value: 'next', label: '下一轮', title: '下一轮开盘前就已经可以挂单和成交了' }],
-        book.next ? 'next' : 'now', function (value) {
-          book.next = value === 'next'; bookData = null; drawControls(); drawBook(true);
-          scheduleBook(0);
-        }, '看哪一轮的订单簿'));
-      controls.appendChild(ui.seg([{ value: 0, label: 'Up' }, { value: 1, label: 'Down' }], book.side, function (value) {
-        book.side = +value; saveBook(); drawControls(); drawBook(true);
-      }, '从哪个方向看'));
-    }
+    controls.appendChild(ui.seg([{ value: 'now', label: '本轮' }, { value: 'next', label: '下一轮', title: '下一轮开盘前就已经可以挂单和成交了' }],
+      book.next ? 'next' : 'now', function (value) {
+        book.next = value === 'next'; bookData = null; drawBook(true);
+        scheduleBook(0);
+      }, '看哪一轮的订单簿'));
+    controls.appendChild(ui.seg([{ value: 0, label: 'Up' }, { value: 1, label: 'Down' }], book.side, function (value) {
+      book.side = +value; saveBook(); drawBook(true);
+    }, '从哪个方向看'));
     // 打字时停一下就按新的数算(以前要回车或点别处才算); 离开输入框时写不对的改回 500
     spend.addEventListener('input', PB.debounce(function () {
       var value = Math.round(Number(spend.value));
@@ -625,7 +630,6 @@
       saveBook();
       drawBook(true);
     });
-    drawControls();
     parts.bookStamp = h('span', { class: 'sub' }, '');
     parts.bookHit = h('span', null, '');
     parts.bookSide = h('span', null, 'USDT 市价买入');
@@ -730,14 +734,14 @@
   function whoCard() {
     var tabs = h('div'), sub = h('p', { class: 'note who-sub' });
     var panes = { now: parts.positions, prev: parts.prev, smart: parts.smart };
-    function show() {
-      PB.clear(tabs).appendChild(ui.seg(WHO_TABS.map(function (tab) { return { value: tab.value, label: tab.label }; }), state.who, function (value) { state.who = value; show(); }, '看哪一块'));
+    function sync() {
       WHO_TABS.forEach(function (tab) {
         panes[tab.value].classList.toggle('hidden', tab.value !== state.who);
         if (tab.value === state.who) sub.textContent = tab.sub;
       });
     }
-    show();
+    tabs.appendChild(ui.seg(WHO_TABS.map(function (tab) { return { value: tab.value, label: tab.label }; }), state.who, function (value) { state.who = value; sync(); }, '看哪一块'));
+    sync();
     var find = h('button', { class: 'btn small', type: 'button', title: '粘贴任意一个地址, 看它这一轮和谁成交了' }, '查对手方…');
     find.addEventListener('click', function () { openPeers('', state.who === 'prev' ? 'prev' : 'now'); });
     return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, '观察的地址和聪明钱'), h('div', { class: 'addr-row' }, tabs, find)), sub, parts.positions, parts.prev, parts.smart);
@@ -776,11 +780,8 @@
       // 顶上一行是现在的情况; 下面左边宽的一栏是价格、钱往哪边走、观察的地址, 右边窄的一栏是盘口和逐笔成交
       parts.box.appendChild(parts.hero);
       var tabs = h('div');
-      function drawTabs() {
-        PB.clear(tabs).appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '观察' }, { value: 'smart', label: '聪明钱' }, { value: 'big', label: '大单' }],
-          state.fills, function (value) { state.fills = value; drawTabs(); if (latest && latest.round) drawFills(latest.round, true); }, '筛选成交'));
-      }
-      drawTabs();
+      tabs.appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '观察' }, { value: 'smart', label: '聪明钱' }, { value: 'big', label: '大单' }],
+        state.fills, function (value) { state.fills = value; if (latest && latest.round) drawFills(latest.round, true); }, '筛选成交'));
       // 两栏各自往下排(不互相撑高); 手机上合成一栏, 按 走势 → 订单簿 → 钱往哪边走 → 观察的地址 → 成交动态 排(见 .live-cols)
       var chartInterval = (data && data.interval) || PB.meta.interval || 300;
       var chartSub = chartInterval >= 3600 ? '按时间段统计的成交均价; 可以当成"市场认为收涨的概率"' : '每 5 秒一个点, 是这段时间里的成交均价; 可以当成"市场认为收涨的概率"';

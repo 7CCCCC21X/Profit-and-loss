@@ -372,7 +372,8 @@ fn page_glue_for_the_counterparty_analysis_is_in_place() {
     let flow = embedded("js/flow.js");
     for line in [
         "  flow.timeline = function (options) {",
-        "      var top = Math.max.apply(null, (single.length ? single : graph.edges).map(function (line) { return line.amount; }).concat([1]));",
+        "      var single = graph.edges.filter(function (line) { return !line.fold; }), list = single.length ? single : graph.edges, top = 1;",
+        "      for (var ei = 0; ei < list.length; ei++) { if (list[ei].amount > top) top = list[ei].amount; }",
         "      if (state.failed[node.key] && !loading) detail.appendChild(h('p', { class: 'note loss', role: 'alert' }, '没能拉到它的对手方: ' + state.failed[node.key] + '。点\"展开它的对手方\"再试一次。'));",
     ] {
         assert!(flow.contains(line), "flow.js 里没有这一句: {line}");

@@ -342,8 +342,10 @@
         current = { reply: reply, rows: parts.rows, unchecked: parts.unchecked };
         show();
       }, function (error) {
+        var msg = (error && error.message) || '请求失败';
+        PB.toast('读取全部地址失败: ' + msg, 'bad');
         if (mine !== asked) return;
-        status.textContent = '没能数出来: ' + ((error && error.message) || '请求失败');
+        status.textContent = '没能数出来: ' + msg;
       });
     }
     txtButton.addEventListener('click', function () {

@@ -233,3 +233,117 @@ fn page_glue_for_activity_is_in_place() {
     );
     expect("js/ui.js", &["      var key = row.key != null ? row.key : row.date, name = row.head != null ? row.head : row.date;"]);
 }
+
+/// 离线快照里的本地活跃统计, 以及 refreshStatus/applyStatus 遇到已有日期签名变化或新出现有结算/缺失轮次日期时都能识别。
+#[test]
+fn snapshot_activity_and_apply_status_handle_new_dates() {
+    use super::page::embedded;
+    use crate::fixtures::{ME, OTHER};
+    use crate::web::snapshot::pack;
+
+    let day1 = pack(&json!({"date": "2026-12-01", "slots": 288, "settled": 2, "missing": 0, "complete": true, "rounds": [[1796054400]], "rows": [[ME, 10]]}));
+    let day2 = pack(&json!({"date": "2026-12-02", "slots": 288, "settled": 2, "missing": 0, "complete": true, "rounds": [[1796140800]], "rows": [[OTHER, 5]]}));
+    let body = r#"
+        const vm = require('vm');
+        global.location = { pathname: '/', search: '', reload: () => {} };
+        global.document = {
+          getElementById: (id) => id === 'snapshot-data' ? { textContent: JSON.stringify(input.blob) } : null
+        };
+        const emitted = [];
+        (async () => {
+          vm.runInThisContext(input.inflate);
+          vm.runInThisContext(input.data);
+          PB.on('status', (changed) => emitted.push(changed));
+          await PB.data.init();
+          const day = await PB.source.day('2026-12-01');
+          const snapAct = await PB.source.activity(input.me, 30);
+          const localSummary = PB.calc.localActivity(snapAct.local);
+
+          let step = 0;
+          PB.source.status = () => {
+            step += 1;
+            if (step === 1) {
+              return Promise.resolve({
+                now: 1796313660, today: '2026-12-05', sync: { enabled: false, jobs: [] },
+                days: [
+                  { date: '2026-12-01', signature: 's1', settled: 2, missing: 0 },
+                  { date: '2026-12-02', signature: 's2-changed', settled: 2, missing: 0 },
+                  { date: '2026-12-03', signature: 's3', settled: 4, missing: 0 },
+                  { date: '2026-12-04', signature: 's4', settled: 0, missing: 2 },
+                  { date: '2026-12-05', signature: 's5', settled: 0, missing: 0 }
+                ]
+              });
+            }
+            return Promise.resolve({
+              now: 1796313720, today: '2026-12-05', sync: { enabled: false, jobs: [] },
+              days: [
+                { date: '2026-12-01', signature: 's1', settled: 2, missing: 0 },
+                { date: '2026-12-02', signature: 's2-changed', settled: 2, missing: 0 },
+                { date: '2026-12-03', signature: 's3', settled: 4, missing: 0 },
+                { date: '2026-12-04', signature: 's4', settled: 0, missing: 2 },
+                { date: '2026-12-05', signature: 's5-active', settled: 1, missing: 0 }
+              ]
+            });
+          };
+          const firstRefresh = await PB.data.refreshStatus();
+          const secondRefresh = await PB.data.refreshStatus();
+          output({
+            dayRows: (day.rows || []).length,
+            platformState: snapAct.platform.state,
+            local: snapAct.local,
+            localActive: localSummary.active,
+            firstRefresh,
+            secondRefresh,
+            emitted
+          });
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let blob = json!({
+        "meta": {
+            "series": "btc-updown-5m",
+            "timezone": "Asia/Shanghai",
+            "utcOffset": 28800,
+            "snapshot": true,
+            "fields": ["address", "pnl"],
+            "recordFields": ["pnl"],
+            "roundFields": ["start"]
+        },
+        "status": {
+            "now": 1796313600,
+            "today": "2026-12-03",
+            "sync": { "enabled": false, "jobs": [] },
+            "days": [
+                { "date": "2026-12-01", "signature": "s1", "settled": 2, "missing": 0 },
+                { "date": "2026-12-02", "signature": "s2", "settled": 2, "missing": 0 }
+            ]
+        },
+        "days": {
+            "2026-12-01": day1,
+            "2026-12-02": day2
+        }
+    });
+    let Some(found) = run_node(&page(body), &json!({"inflate": embedded("js/inflate.js"), "data": embedded("js/data.js"), "blob": blob, "me": ME})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    assert_eq!(found["dayRows"], json!(1));
+    assert_eq!(found["platformState"], json!("snapshot"));
+    assert_eq!(
+        found["local"],
+        json!({
+            "series": "btc-updown-5m",
+            "covered": 2,
+            "total": 2,
+            "pending": 0,
+            "failed": 0,
+            "from": "2026-12-01",
+            "to": "2026-12-02",
+            "dates": ["2026-12-01"]
+        })
+    );
+    assert_eq!(found["localActive"], json!(1));
+    assert_eq!(found["firstRefresh"], json!(["2026-12-02", "2026-12-03", "2026-12-04"]));
+    assert_eq!(found["secondRefresh"], json!(["2026-12-05"]));
+    assert_eq!(found["emitted"], json!([["2026-12-02", "2026-12-03", "2026-12-04"], ["2026-12-05"]]));
+}
+

@@ -110,6 +110,47 @@ impl HttpReply {
 /// 发 HTTP 请求的那一层: 给完整的网址和请求头, 拿回状态码、响应头、响应体。连不上、超时返回 `Err(原因)`。
 pub trait Http: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, String)], timeout: f64) -> Result<HttpReply, String>;
+
+    fn stop(&self) {}
+}
+
+/// 停止开关: 正在等限流重置或失败退避的线程收到通知后立刻醒来退出。
+#[derive(Default)]
+pub struct StopGate {
+    stopped: Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl StopGate {
+    pub fn new() -> StopGate {
+        StopGate::default()
+    }
+
+    pub fn trigger(&self) {
+        *self.stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 最多等 `seconds` 秒; 若已要求停止则立刻返回 `true`。
+    pub fn sleep(&self, seconds: f64) -> bool {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return self.is_stopped();
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds.min(3600.0));
+        let mut guard = self.stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*guard {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            guard = self.changed.wait_timeout(guard, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        *guard
+    }
 }
 
 /// 真正走 HTTPS 的传输层。
@@ -173,6 +214,9 @@ pub struct Throttle {
     yield_below: f64,
     clock: Clock,
     sleep: Sleep,
+    custom_sleep: bool,
+    jitter: bool,
+    stop: Arc<StopGate>,
     /// 两份额度各自要等到什么时候: [成交接口, 其他接口]
     resume: Mutex<[f64; 2]>,
     /// 两份额度最近一次看到的 (还剩多少, 什么时候重新计数)
@@ -184,6 +228,10 @@ pub const YIELD_BELOW: f64 = 300.0;
 
 thread_local! {
     static YIELDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static THREAD_JITTER: f64 = {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        (NEXT.fetch_add(1, Ordering::Relaxed) % 20) as f64 * 0.1
+    };
 }
 
 /// 在 `work` 里发的请求是"可以让一让"的(排在后面的那些市场的后台补拉): 限流额度剩得不多时等到下一个窗口再发,
@@ -218,9 +266,16 @@ impl Throttle {
             yield_below: YIELD_BELOW,
             clock: Box::new(monotonic),
             sleep: Box::new(real_sleep),
+            custom_sleep: false,
+            jitter: true,
+            stop: Arc::new(StopGate::new()),
             resume: Mutex::new([0.0; 2]),
             seen: Mutex::new([(f64::INFINITY, 0.0); 2]),
         }
+    }
+
+    pub fn stop(&self) {
+        self.stop.trigger();
     }
 
     /// 换掉时钟和"等待"的做法(测试用)。
@@ -232,6 +287,8 @@ impl Throttle {
     ) -> Throttle {
         self.clock = Box::new(clock);
         self.sleep = Box::new(sleep);
+        self.custom_sleep = true;
+        self.jitter = false;
         self
     }
 
@@ -244,19 +301,27 @@ impl Throttle {
     pub fn before(&self, url: &str) {
         let bucket = Throttle::bucket(url);
         let yields = YIELDING.with(std::cell::Cell::get);
+        let spread = if yields && self.jitter { THREAD_JITTER.with(|j| *j) } else { 0.0 };
         loop {
+            if self.stop.is_stopped() {
+                return;
+            }
             let now = (self.clock)();
             let mut delay = self.resume.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket] - now;
             if yields {
                 let (left, reset_at) = self.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[bucket];
-                if left < self.yield_below && reset_at > now && reset_at - now > delay {
-                    delay = reset_at - now;
+                if left < self.yield_below && reset_at > now && reset_at + spread - now > delay {
+                    delay = reset_at + spread - now;
                 }
             }
             if delay <= 0.0 || delay.is_nan() {
                 return;
             }
-            (self.sleep)(delay);
+            if self.custom_sleep {
+                (self.sleep)(delay);
+            } else if self.stop.sleep(delay) {
+                return;
+            }
         }
     }
 
@@ -298,11 +363,19 @@ impl<H: Http> Http for Throttled<H> {
         self.throttle.after(url, &reply);
         Ok(reply)
     }
+
+    fn stop(&self) {
+        self.throttle.stop();
+        self.inner.stop();
+    }
 }
 
 /// 统计用到的接口只有"按路径和参数取一个 JSON"这一种; 测试里换成假的。
 pub trait Api: Sync {
     fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError>;
+
+    /// 通知客户端立刻中断限流等待与重试睡眠(退出看板时用)。
+    fn stop(&self) {}
 
     /// 取列表接口的一页, 里面的每一条先只留着原文(见 [`Page`])。
     ///
@@ -330,8 +403,12 @@ pub struct PredictClient {
     api_key: Option<String>,
     pub timeout: f64,
     pub max_retries: u32,
+    /// 200 返回后剩余额度见底时是否立刻在返回前睡完窗口; 外层已经套了 [`Throttled`] 时可关闭, 把等待挪到下一次发请求前
+    pub pace_after: bool,
     http: Box<dyn Http>,
     sleep: Sleep,
+    custom_sleep: bool,
+    stop: Arc<StopGate>,
     requests: AtomicU64,
 }
 
@@ -343,8 +420,11 @@ impl PredictClient {
             api_key: api_key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty()),
             timeout: 30.0,
             max_retries: 5,
+            pace_after: true,
             http,
             sleep: Box::new(|seconds| std::thread::sleep(Duration::from_secs_f64(seconds.max(0.0)))),
+            custom_sleep: false,
+            stop: Arc::new(StopGate::new()),
             requests: AtomicU64::new(0),
         }
     }
@@ -358,6 +438,7 @@ impl PredictClient {
     #[cfg(test)]
     pub fn with_sleep(mut self, sleep: impl Fn(f64) + Send + Sync + 'static) -> PredictClient {
         self.sleep = Box::new(sleep);
+        self.custom_sleep = true;
         self
     }
 
@@ -365,6 +446,15 @@ impl PredictClient {
     pub fn with_retries(mut self, max_retries: u32) -> PredictClient {
         self.max_retries = max_retries;
         self
+    }
+
+    fn pause(&self, seconds: f64) -> bool {
+        if self.custom_sleep {
+            (self.sleep)(seconds);
+            self.stop.is_stopped()
+        } else {
+            self.stop.sleep(seconds)
+        }
     }
 
     fn retry_wait(reply: &HttpReply, delay: f64) -> f64 {
@@ -378,9 +468,9 @@ impl PredictClient {
 
     /// 额度快用完时主动等到下一个限流窗口, 避免触发 429。
     fn pace(&self, reply: &HttpReply) {
-        if reply.seconds("ratelimit-remaining").is_some_and(|remaining| remaining <= 1.0) {
+        if self.pace_after && reply.seconds("ratelimit-remaining").is_some_and(|remaining| remaining <= 1.0) {
             let reset = reply.seconds("ratelimit-reset").unwrap_or(1.0);
-            (self.sleep)((reset.max(0.0) + 0.5).min(65.0));
+            let _ = self.pause((reset.max(0.0) + 0.5).min(65.0));
         }
     }
 }
@@ -436,19 +526,25 @@ impl PredictClient {
         let fail = |status: u16, message: String| ApiError { status, message, reset: None };
         let mut delay = 1.0f64;
         for attempt in 0..=self.max_retries {
+            if self.stop.is_stopped() {
+                return Err(fail(0, "请求已取消".into()));
+            }
             let last_attempt = attempt == self.max_retries;
-            let retry = |wait: f64, delay: &mut f64| {
-                (self.sleep)(wait);
+            let retry = |wait: f64, delay: &mut f64| -> bool {
+                let stopped = self.pause(wait);
                 *delay = (*delay * 2.0).min(30.0);
+                stopped
             };
             self.requests.fetch_add(1, Ordering::Relaxed);
             let mut reply = match self.http.get(&url, &headers, self.timeout) {
                 Ok(reply) => reply,
                 Err(reason) => {
-                    if last_attempt {
+                    if last_attempt || self.stop.is_stopped() {
                         return Err(fail(0, format!("网络请求失败: {reason}")));
                     }
-                    retry(delay, &mut delay);
+                    if retry(delay, &mut delay) {
+                        return Err(fail(0, "请求已取消".into()));
+                    }
                     continue;
                 }
             };
@@ -459,7 +555,9 @@ impl PredictClient {
                         if last_attempt {
                             return Err(fail(reply.status, format!("响应解压失败: {reason}")));
                         }
-                        retry(delay, &mut delay);
+                        if retry(delay, &mut delay) {
+                            return Err(fail(0, "请求已取消".into()));
+                        }
                         continue;
                     }
                 }
@@ -469,7 +567,9 @@ impl PredictClient {
                     if last_attempt {
                         return Err(bad_json(reply.status));
                     }
-                    retry(delay, &mut delay);
+                    if retry(delay, &mut delay) {
+                        return Err(fail(0, "请求已取消".into()));
+                    }
                     continue;
                 };
                 if refused {
@@ -479,7 +579,9 @@ impl PredictClient {
                 return Ok(payload);
             }
             if RETRY_STATUS.contains(&reply.status) && !last_attempt {
-                retry(PredictClient::retry_wait(&reply, delay), &mut delay);
+                if retry(PredictClient::retry_wait(&reply, delay), &mut delay) {
+                    return Err(fail(0, "请求已取消".into()));
+                }
                 continue;
             }
             return Err(fail(reply.status, error_message(reply.status, &reply.body)));
@@ -495,6 +597,11 @@ impl Api for PredictClient {
             let refused = payload.get("success") == Some(&Value::Bool(false));
             Some((payload, refused))
         })
+    }
+
+    fn stop(&self) {
+        self.stop.trigger();
+        self.http.stop();
     }
 
     fn get_page(&self, path: &str, query: &Query) -> Result<Page, ApiError> {

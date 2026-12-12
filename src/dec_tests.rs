@@ -195,3 +195,35 @@ fn sum_adds_from_zero_in_order() {
     assert_eq!(s(Dec::sum(values.iter())), "0.25");
     assert_eq!(s(Dec::sum(std::iter::empty())), "0");
 }
+
+#[test]
+fn parse_wei_matches_scaled_parse_across_edge_cases() {
+    let scale = dec("1000000000000000000");
+    let cases = [
+        "0",
+        "-0",
+        "0000",
+        "1",
+        "-1",
+        "42",
+        "1000000000000000000",
+        "-500000000000000000",
+        "000012345600000000000000",
+        "12345678901234567890123456",
+        "-98765432109876543210987654",
+        "  -000123  ",
+        "+1000000000000000000",
+        "1.5",
+        "1e18",
+        "2.5e20",
+    ];
+    for raw in cases {
+        let got = Dec::parse_wei(raw).unwrap_or_else(|| panic!("应能解析 {raw}"));
+        let expected = Dec::parse(raw).unwrap() / &scale;
+        assert_eq!(got, expected, "数值不等: {raw}");
+        assert_eq!(got.is_negative(), expected.is_negative(), "符号不等: {raw}");
+    }
+    for bad in ["", "   ", "abc", "12.34.56", "NaN"] {
+        assert_eq!(Dec::parse_wei(bad), None, "非法输入应返回 None: {bad:?}");
+    }
+}

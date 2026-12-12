@@ -363,7 +363,8 @@ fn page_glue_for_the_hourly_volume_card_is_in_place() {
     expect(
         "js/charts.js",
         &[
-            "if (options.guide != null) values.push(options.guide);",
+            "      if (options.guide != null) {",
+            "        if (!any || options.guide > max) max = options.guide;",
             "svg.appendChild(s('line', { class: 'guide', x1: left, x2: width - right, y1: guide, y2: guide }));",
             "if (options.labels && item.text && band >= (options.labelMin || 0)) {",
             "Math.floor(plotW / (options.labelWidth || 64))",

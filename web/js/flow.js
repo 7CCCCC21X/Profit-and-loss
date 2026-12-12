@@ -74,14 +74,18 @@
       var limit = options.limit || TIMELINE_LIMIT, picked = all;
       if (all.length > limit) picked = all.slice().sort(function (a, b) { return (b.buy + b.sell) - (a.buy + a.sell); }).slice(0, limit);
       picked = picked.slice().sort(function (a, b) { return a.first - b.first || (b.buy + b.sell) - (a.buy + a.sell); });
-      var start = options.start, early = Math.min.apply(null, picked.map(function (row) { return row.first - start; }));
-      var late = Math.max.apply(null, picked.map(function (row) { return (row.last == null ? row.first : row.last) - start; }));
+      var start = options.start, early = Infinity, late = -Infinity, top = 1;
+      for (var i = 0; i < picked.length; i++) {
+        var row = picked[i], e = row.first - start, l = (row.last == null ? row.first : row.last) - start, amt = row.buy + row.sell;
+        if (e < early) early = e;
+        if (l > late) late = l;
+        if (amt > top) top = amt;
+      }
       var low = Math.min(0, early), high = Math.max(interval, late), span = Math.max(1, high - low);
       low -= span * 0.02;
       high += span * 0.02;
       span = high - low;
       function at(seconds) { return ((seconds - low) / span * 100).toFixed(2) + '%'; }
-      var top = Math.max.apply(null, picked.map(function (row) { return row.buy + row.sell; }).concat([1]));
       var preOpen = all.filter(function (row) { return row.first < start; }).length, lastMinute = all.filter(function (row) { return row.last != null && row.last >= start + interval - 60; }).length;
       root.appendChild(h('p', { class: 'note' }, fmt.int(all.length) + ' 个对手(按和它第一笔成交的先后排' + (all.length > picked.length ? ', 列了成交额最大的 ' + picked.length + ' 个' : '') + ') · ' +
         '开盘前就成交的 ' + fmt.int(preOpen) + ' 个 · 收盘前最后一分钟还在成交的 ' + fmt.int(lastMinute) + ' 个' + (self ? ' · 自成交没画' : '')));
@@ -277,8 +281,8 @@
       PB.clear(edgeLayer);
       PB.clear(labelLayer);
       // 线的粗细按单个对手里最大的那个算: "其余 N 个"合起来的金额常常比单个大得多, 拿它当标尺别的线都成了细线; 它自己封顶(淡一些)
-      var single = graph.edges.filter(function (line) { return !line.fold; });
-      var top = Math.max.apply(null, (single.length ? single : graph.edges).map(function (line) { return line.amount; }).concat([1]));
+      var single = graph.edges.filter(function (line) { return !line.fold; }), list = single.length ? single : graph.edges, top = 1;
+      for (var ei = 0; ei < list.length; ei++) { if (list[ei].amount > top) top = list[ei].amount; }
       graph.edges.forEach(function (line) {
         var p = pathOf(line), d = 'M' + p[0] + ',' + p[1] + ' C' + p[2] + ',' + p[3] + ' ' + p[4] + ',' + p[5] + ' ' + p[6] + ',' + p[7];
         var width = line.cross ? 1.4 : 1.5 + 5 * Math.sqrt(Math.min(1, line.amount / top)), kind = lineTone(line);
@@ -971,15 +975,18 @@
     }
     // 第一次挂到页面上、或者大小变了(铺满窗口、换了横竖屏): 重新定高, 没动过的重新放好
     if (window.ResizeObserver) {
-      var lastWidth = 0, lastSize = '';
-      new ResizeObserver(function () {
+      var lastWidth = 0, lastSize = '', mounted = false;
+      var ro = new ResizeObserver(function () {
+        if (stage.isConnected) mounted = true;
+        else if (mounted) { ro.disconnect(); return; }
         if (!stage.clientWidth) return;
         if (stage.clientWidth !== lastWidth) { lastWidth = stage.clientWidth; sizeStage(); }
         var now = stage.clientWidth + 'x' + stage.clientHeight;
         if (now === lastSize) return;
         lastSize = now;
         if (!state.moved) applyFit();
-      }).observe(stage);
+      });
+      ro.observe(stage);
     }
     render();
     var api = {

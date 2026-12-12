@@ -432,7 +432,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
     // 实时页: 大单两边的昵称都要; 后台标签页不问订单簿; 浮层关了马上补画
     expect(
         "js/live.js",
-        &["if (document.hidden) { scheduleBook(1000); return; }", "PB.on('overlay', refill);", "scheduleBook(0);"],
+        &["if (document.hidden) return;", "document.addEventListener('visibilitychange', function () {", "PB.on('overlay', refill);", "scheduleBook(0);"],
     );
     // 对手方: 进度条按天累计; 弹窗只问碰到过的那几天(几天一起问, 哪天没读出来只重试那几天)、关了就停; 键盘也能打开明细
     expect(

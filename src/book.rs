@@ -45,6 +45,34 @@ impl Level {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct LevelIter<'a> {
+    levels: std::slice::Iter<'a, Level>,
+    forward: bool,
+    invert_scale: Option<u16>,
+}
+
+impl Iterator for LevelIter<'_> {
+    type Item = Level;
+
+    #[inline]
+    fn next(&mut self) -> Option<Level> {
+        let level = if self.forward { self.levels.next()? } else { self.levels.next_back()? };
+        Some(match self.invert_scale {
+            Some(scale) => Level { tick: scale.saturating_sub(level.tick), qty: level.qty },
+            None => *level,
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.levels.size_hint()
+    }
+}
+
+impl ExactSizeIterator for LevelIter<'_> {}
+impl std::iter::FusedIterator for LevelIter<'_> {}
+
 /// 某一时刻的订单簿(Up 的报价)。两边都按档位从低到高排:
 /// 最优买价是 bids 的最后一个, 最优卖价是 asks 的第一个。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -133,33 +161,35 @@ impl Book {
     }
 
     /// 买入某个方向时能吃到的卖盘, 从便宜到贵。价格已经换算成那个方向自己的档位。
-    pub fn asks_for(&self, outcome: Outcome, scale: u16) -> Box<dyn Iterator<Item = Level> + '_> {
+    pub fn asks_for(&self, outcome: Outcome, scale: u16) -> LevelIter<'_> {
         match outcome {
-            Outcome::Up => Box::new(self.asks.iter().copied()),
-            Outcome::Down => Box::new(
-                self.bids.iter().rev().map(move |level| Level { tick: scale.saturating_sub(level.tick), qty: level.qty }),
-            ),
+            Outcome::Up => LevelIter { levels: self.asks.iter(), forward: true, invert_scale: None },
+            Outcome::Down => LevelIter { levels: self.bids.iter(), forward: false, invert_scale: Some(scale) },
         }
     }
 
     /// 卖出某个方向时能砸到的买盘, 从贵到便宜。
-    pub fn bids_for(&self, outcome: Outcome, scale: u16) -> Box<dyn Iterator<Item = Level> + '_> {
+    pub fn bids_for(&self, outcome: Outcome, scale: u16) -> LevelIter<'_> {
         match outcome {
-            Outcome::Up => Box::new(self.bids.iter().rev().copied()),
-            Outcome::Down => Box::new(
-                self.asks.iter().map(move |level| Level { tick: scale.saturating_sub(level.tick), qty: level.qty }),
-            ),
+            Outcome::Up => LevelIter { levels: self.bids.iter(), forward: false, invert_scale: None },
+            Outcome::Down => LevelIter { levels: self.asks.iter(), forward: true, invert_scale: Some(scale) },
         }
     }
 
     /// 某个方向的最优卖价(买它最便宜要多少)。
     pub fn best_ask_for(&self, outcome: Outcome, scale: u16) -> Option<Level> {
-        self.asks_for(outcome, scale).next()
+        match outcome {
+            Outcome::Up => self.asks.first().copied(),
+            Outcome::Down => self.bids.last().map(|level| Level { tick: scale.saturating_sub(level.tick), qty: level.qty }),
+        }
     }
 
     /// 某个方向的最优买价(卖它最多能拿多少)。
     pub fn best_bid_for(&self, outcome: Outcome, scale: u16) -> Option<Level> {
-        self.bids_for(outcome, scale).next()
+        match outcome {
+            Outcome::Up => self.bids.last().copied(),
+            Outcome::Down => self.asks.first().map(|level| Level { tick: scale.saturating_sub(level.tick), qty: level.qty }),
+        }
     }
 
     /// Up 的中间价(两边都有报价时)。
@@ -223,8 +253,7 @@ impl Book {
 
     /// 距离最优价 `within` 档以内(含)的挂单总量, 单位是份。
     pub fn depth_shares(&self, outcome: Outcome, scale: u16, buying: bool, within: u16) -> f64 {
-        let levels: Box<dyn Iterator<Item = Level> + '_> =
-            if buying { self.asks_for(outcome, scale) } else { self.bids_for(outcome, scale) };
+        let levels = if buying { self.asks_for(outcome, scale) } else { self.bids_for(outcome, scale) };
         let mut best: Option<u16> = None;
         let mut total = 0.0;
         for level in levels {

@@ -2,9 +2,28 @@
 //! 改页面的时候可以用 `--web-dir` 指向源码里的 web/ 目录, 不用每次重新编译。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
 
 use super::{Fail, Out};
+
+pub struct CachedAsset {
+    pub etag: String,
+    pub raw: Arc<Vec<u8>>,
+    pub zipped: Option<Arc<Vec<u8>>>,
+}
+
+static EMBEDDED_CACHE: LazyLock<HashMap<&'static str, CachedAsset>> = LazyLock::new(|| {
+    let mut map = HashMap::with_capacity(EMBEDDED.len());
+    for &(path, text) in EMBEDDED {
+        let etag = fingerprint(text);
+        let bytes = text.as_bytes();
+        let zipped = (bytes.len() > 1024).then(|| Arc::new(super::gzip(bytes, 5)));
+        map.insert(path, CachedAsset { etag, raw: Arc::new(bytes.to_vec()), zipped });
+    }
+    map
+});
 
 /// 打进程序里的页面文件: (相对于 web/ 的路径, 内容)。
 pub const EMBEDDED: &[(&str, &str)] = &[
@@ -76,6 +95,13 @@ pub enum Assets {
 }
 
 impl Assets {
+    pub fn embedded_cached(&self, name: &str) -> Option<&'static CachedAsset> {
+        match self {
+            Assets::Embedded => EMBEDDED_CACHE.get(name),
+            Assets::Folder(_) => None,
+        }
+    }
+
     pub fn read(&self, name: &str) -> Out<Cow<'static, str>> {
         let missing = || Fail::not_found(format!("页面文件缺失: {name}"));
         match self {
