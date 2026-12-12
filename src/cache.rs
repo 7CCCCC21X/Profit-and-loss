@@ -557,6 +557,26 @@ impl Cache {
         Ok((settled, missing, newest, serial))
     }
 
+    /// 开始时间在 [first, last] 里已经结算的轮次, 从早到晚: (开始时间, 判了平局的话是这一轮的 meta 文本)。
+    ///
+    /// 平局是 result 那一列写着 [`TIE_LABEL`](crate::ledger::TIE_LABEL) 的(赢的不是正好一个方向, 两边每份各兑 0.5)。
+    /// 按主键 (series, start) 只读这段时间的; 不是平局的只读开始时间, 不读 meta。看板的平局提醒用。
+    pub fn settled_ties(&self, series: &str, first: i64, last: i64) -> Res<Vec<(i64, Option<String>)>> {
+        let db = self.db();
+        let mut query = db
+            .prepare_cached(
+                "SELECT start, CASE WHEN result = ? THEN meta END FROM rounds
+                 WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ? ORDER BY start",
+            )
+            .map_err(db_error)?;
+        let rows = query
+            .query_map(params![crate::ledger::TIE_LABEL, series, CACHE_VERSION, State::Settled.as_str(), first, last], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(db_error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+
     /// 开始时间在 [first, last] 里已缓存的轮次: 开始时间 -> (写入序号, 状态, 写入时间)。
     ///
     /// 同一轮每重新写入一次, 写入序号都会变大(SQLite 的 rowid), 所以拿它判断"这一轮是不是被重拉过"。

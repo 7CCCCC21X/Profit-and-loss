@@ -20,6 +20,7 @@ use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
 use super::sync::{Settings, Syncer};
+use super::ties::Ties;
 use super::remarks::Remarks;
 use super::versus::Versus;
 use super::watch::Watchlist;
@@ -417,6 +418,8 @@ pub struct App {
     pub accounts: Accounts,
     /// 导出全部地址一次只算一份(见 address_list)
     address_lock: Mutex<()>,
+    /// 各个市场最近判了平局的轮次(平局提醒用, 见 [`App::recent_ties`])
+    pub ties: Ties,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -455,9 +458,15 @@ impl App {
             flags,
             accounts,
             address_lock: Mutex::new(()),
+            ties: Ties::default(),
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }
+    }
+
+    /// 平局提醒: 到今天为止 `days` 天, 各个市场判了平局的轮次和每天结算了几轮、平了几轮(见 [`Ties::recent`])。
+    pub fn recent_ties(&self, days: usize) -> Out<Arc<Value>> {
+        self.ties.recent(&self.markets, days)
     }
 
     /// 第一个(默认的)市场。

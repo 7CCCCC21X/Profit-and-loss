@@ -285,6 +285,8 @@
   }
 
   function drawBanner() {
+    // 横幅隔几秒就重画一次: 焦点在横幅的按钮上(用键盘的人)时, 重画以后放回同一个按钮上
+    var focused = document.activeElement && nodes.banner.contains(document.activeElement) ? document.activeElement.textContent : null;
     PB.clear(nodes.banner);
     var meta = PB.meta, sync = PB.status.sync || {};
     if (meta.snapshot) {
@@ -309,6 +311,12 @@
       reload.addEventListener('click', function () { window.location.reload(); });
       nodes.banner.appendChild(h('div', { class: 'banner update-note', role: 'status' }, h('strong', null, '看板更新了'),
         '已经换成新版本' + (/^[0-9a-f]{7}$/.test(running) ? '(提交 ' + running + ')' : '') + ', 这个页面还是更新前打开的(' + versionTag() + '): 刷新一下就能用上新的。', reload));
+    }
+    var tie = tieBanner();
+    if (tie) nodes.banner.appendChild(tie);
+    if (focused) {
+      var again = Array.prototype.filter.call(nodes.banner.querySelectorAll('button'), function (button) { return button.textContent === focused; })[0];
+      if (again) again.focus();
     }
   }
 
@@ -531,6 +539,22 @@
       box.addEventListener('change', function () { PB.setAlerts(box.checked); });
       left.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
       if (PB.alertScope()) left.appendChild(h('p', { class: 'note', style: { margin: '0 4px 4px' } }, PB.alertScope()));
+      // 平局提醒(默认开着): 看哪些市场、看平局记录
+      var tieBox = h('input', { type: 'checkbox' });
+      tieBox.checked = tiesOn();
+      tieBox.addEventListener('change', function () { PB.setTieAlerts(tieBox.checked); });
+      left.appendChild(h('label', { title: '收盘价和开盘价一样就判平局, 两边每份各兑 0.5。连着平局、几个市场同时平, 多半是价格源停了, 会加重提醒。需要这个页面开着' },
+        tieBox, '有一轮判了平局时提示我(连着平局时提醒先别下单)'));
+      if (severalMarkets() && cryptoNames()) {
+        left.appendChild(h('div', { class: 'row tie-scope' }, ui.seg([{ value: 'crypto', label: '只看 ' + cryptoNames() }, { value: 'all', label: '全部市场' }], tieScope(),
+          function (value) { PB.setTieScope(value); close(); }, '平局提醒看哪些市场')));
+      }
+    }
+    if (!PB.meta.snapshot) {
+      if (!PB.meta.online) left.appendChild(h('h3', null, '平局'));
+      var tieLog = h('button', { class: 'btn small', type: 'button', title: '各个市场最近几天每天几轮平局, 和平局的是哪几轮' }, '看平局记录…');
+      tieLog.addEventListener('click', function () { close(); PB.openTieLog(); });
+      left.appendChild(h('div', { class: 'row' }, tieLog));
     }
     if (!PB.meta.snapshot) {
       right.appendChild(h('h3', null, 'API 用户标记'));
@@ -938,6 +962,200 @@
     } catch (error) { /* 通知发不出去就只在页面里提示 */ }
   }
 
+  // ---------- 平局提醒 ----------
+  // 看板管的市场新结算的一轮判了平局时提示(默认开着, 设置里能关; 默认只看加密货币的市场, 也可以看全部市场)。连着平局、
+  // 几个市场同一时刻收盘的都平, 多半是价格源停了: 红色提示停留久一些, 切到别的窗口时发浏览器通知(允许了的话)。
+  // 页头横幅: 最近 1 小时有平局就一直挂着, 点"知道了"收起, 有更晚的平局再出来。只问看板(读它的缓存), 不另外问 predict.fun
+  var ties = { timer: null, busy: false, seen: null, view: null, toast: null };
+  function tiesOn() { return settings.ties !== false; }
+  function tieScope() { return settings.tieScope === 'all' ? 'all' : 'crypto'; }
+  function tiesWanted() { return started && PB.meta.online && !PB.meta.snapshot && tiesOn(); }
+  // 看板管的加密货币市场的币种("BTC / ETH / BNB"); 一个都没管是空的
+  function cryptoNames() {
+    var names = [];
+    (PB.meta.markets || []).forEach(function (market) {
+      var name = market.name || market.symbol;
+      if (market.group === 'crypto' && name && names.indexOf(name) < 0) names.push(name);
+    });
+    return names.join(' / ');
+  }
+  function tieScopeText() {
+    if (!severalMarkets()) return '';
+    return tieScope() === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场';
+  }
+  function scheduleTies(wait) {
+    clearTimeout(ties.timer);
+    if (!tiesWanted()) return;
+    ties.timer = setTimeout(pollTies, wait == null ? PB.calc.tieWait(PB.now()) : wait);
+  }
+  function pollTies() {
+    if (ties.busy || !tiesWanted()) { scheduleTies(); return; }
+    ties.busy = true;
+    PB.source.ties(2).then(function (reply) {
+      if (!tiesWanted()) return;
+      var now = PB.now(), view = PB.calc.tieView(reply, tieScope(), now);
+      var first = !ties.seen;           // 刚打开页面(或者刚换了看哪些市场): 之前的平局不算新的, 横幅里看得到
+      var fresh = first ? [] : PB.calc.freshTies(view, ties.seen, now);
+      if (first) ties.seen = {};
+      view.markets.forEach(function (market) { market.ties.forEach(function (tie) { ties.seen[tie.series + ':' + tie.start] = true; }); });
+      ties.view = view;
+      if (fresh.length) alertTies(view, fresh);
+      drawBanner();
+    }, function () { /* 看板暂时连不上: 下次再问 */ }).then(function () { ties.busy = false; scheduleTies(); });
+  }
+  PB.pollTiesNow = function () { if (!ties.busy) scheduleTies(0); };
+  function alertTies(view, fresh) {
+    var alert = PB.calc.tieAlert(view, fresh);
+    if (!alert) return;
+    // 平局的提示只留最新的一条(连着几轮平局时不一条条摞起来挡住页面)
+    if (ties.toast && ties.toast.isConnected) ties.toast.remove();
+    ties.toast = PB.toast(alert.text, alert.bad ? 'bad' : '', alert.bad ? 20000 : 10000);
+    try {      // 切到别的窗口时发一条系统通知; 开着几个标签页时 tag 一样, 只留一条
+      var last = fresh[fresh.length - 1];
+      if (window.Notification && Notification.permission === 'granted' && document.hidden) {
+        new Notification(alert.title, { body: alert.text, tag: 'predict-tie-' + last.series + '-' + last.start });
+      }
+    } catch (error) { /* 通知发不出去就只在页面里提示 */ }
+  }
+  PB.setTieAlerts = function (on) {
+    settings.ties = !!on;
+    saveSettings();
+    if (on && window.Notification && Notification.permission === 'default') {
+      try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
+    }
+    ties.seen = null;
+    ties.view = null;
+    if (on) scheduleTies(0); else clearTimeout(ties.timer);
+    drawBanner();
+    PB.toast(on ? '已开启平局提醒: ' + (tieScopeText() ? tieScopeText() + '里' : '') + '新结算的一轮判了平局时会提示' : '已关闭平局提醒');
+    PB.emit('settings');
+  };
+  PB.setTieScope = function (scope) {
+    settings.tieScope = scope === 'all' ? 'all' : 'crypto';
+    saveSettings();
+    ties.seen = null;              // 换了看哪些市场: 重新记一遍, 不把刚加进来的市场里早先的平局当成新的
+    ties.view = null;
+    scheduleTies(0);
+    drawBanner();
+    PB.emit('settings');
+  };
+  // 页头横幅(drawBanner 里放): 最近 1 小时(按收盘时间)有平局就挂着; 点"知道了"收起, 收盘更晚的平局出来了再挂
+  function tieBanner() {
+    var view = ties.view, calc = PB.calc;
+    if (!tiesWanted() || !view || !view.recent.length) return null;
+    var newest = view.recent[0].end;
+    if (PB.store.get('tie-dismissed', 0) >= newest) return null;
+    var bad = view.alarm === 'outage', lines = [];
+    view.markets.forEach(function (market) {
+      var mine = view.recent.filter(function (tie) { return tie.series === market.series; });
+      if (!mine.length) return;
+      lines.push(market.label + ' ' + mine.length + ' 轮' + (market.run >= 2 ? '(最多连着 ' + market.run + ' 轮)' : '') + ', 最近一轮 ' + calc.tieSpan(mine[0]));
+    });
+    var together = view.together[0];
+    var text = lines.join('; ') + '。' +
+      (together ? together.labels.join('、') + ' ' + PB.fmt.clock(together.end, PB.meta.utcOffset || 0) + ' 收盘的那一轮都是平局。' : '') +
+      (bad ? (view.ongoing ? '最近结算的一轮还是平局, 先别下单。' : '最近结算的一轮已经正常了。') : '') + '平局时两边每份各兑 0.5。';
+    var log = h('button', { class: 'btn small', type: 'button', title: '各个市场最近几天每天几轮平局, 和平局的是哪几轮' }, '看平局记录');
+    log.addEventListener('click', function () { PB.openTieLog(); });
+    var done = h('button', { class: 'btn small', type: 'button', title: '收起这条; 有更晚的平局时再出来' }, '知道了');
+    done.addEventListener('click', function () { PB.store.set('tie-dismissed', newest); drawBanner(); });
+    var notify = null;
+    if (window.Notification && Notification.permission === 'default') {
+      notify = h('button', { class: 'btn small', type: 'button', title: '浏览器会问要不要允许通知; 允许了以后, 这个页面开着、切到别的窗口时也能收到平局提醒' }, '切到别的窗口也提醒我');
+      notify.addEventListener('click', function () {
+        try {
+          var asked = Notification.requestPermission(function () { drawBanner(); });
+          if (asked && asked.then) asked.then(function () { drawBanner(); });
+        } catch (error) { /* 不支持 */ }
+      });
+    }
+    // 不设 role: 横幅隔几秒就重画, 读屏软件会一遍遍念; 新的平局右下角的提示会念
+    return h('div', { class: 'banner tie-note' + (bad ? ' bad' : '') },
+      h('strong', null, bad ? '可能是价格源断了: 连着平局' : '最近 1 小时有平局'), h('span', null, text), log, notify, done);
+  }
+
+  // 平局记录: 各个市场最近几天每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
+  var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
+  PB.openTieLog = function (days) {
+    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0;
+    var body = h('div', { class: 'tie-log' });
+    var close = h('button', { class: 'btn', type: 'button' }, '关闭');
+    close.addEventListener('click', function () { ui.closeModal(); });
+    ui.modal('平局记录', body, [close], 'table');
+    function load() {
+      var mine = ++token;
+      PB.clear(body).appendChild(h('p', { class: 'note' }, '正在读…'));
+      PB.source.ties(count).then(function (reply) { if (mine === token && body.isConnected) draw(reply); }, function (error) {
+        if (mine !== token || !body.isConnected) return;
+        PB.clear(body).appendChild(ui.empty('平局记录没读出来', (error && error.message) || String(error)));
+      });
+    }
+    function draw(reply) {
+      var view = calc.tieView(reply, tieScope(), PB.now()), daysList = calc.tieDays(view), rows = calc.tieRows(view);
+      PB.clear(body);
+      var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(TIE_LOG_DAYS, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
+      if (severalMarkets() && cryptoNames()) {
+        bar.appendChild(ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], tieScope(),
+          function (value) { PB.setTieScope(value); load(); }, '看哪些市场'));
+      }
+      body.appendChild(bar);
+      var total = daysList.reduce(function (sum, day) { return sum + day.ties; }, 0);
+      var settled = daysList.reduce(function (sum, day) { return sum + day.settled; }, 0);
+      var worst = daysList.reduce(function (best, day) { return !best || day.ties > best.ties ? day : best; }, null);
+      var scope = severalMarkets() ? (tieScope() === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场') : PB.marketLabel();
+      body.appendChild(h('p', { class: 'tie-log-sum' }, total
+        ? (TIE_LOG_DAYS.filter(function (item) { return item.value === count; })[0] || { label: count + ' 天' }).label + ' ' + scope + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
+          PB.fmt.int(settled) + ' 轮, 占 ' + PB.fmt.part(total / Math.max(1, settled), 2) + ')' + (worst && worst.ties ? '; 最多的一天是 ' + worst.date + ', ' + PB.fmt.int(worst.ties) + ' 轮' : '') + '。'
+        : '这几天 ' + scope + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
+      body.appendChild(h('p', { class: 'note' }, '平局: 收盘价和开盘价一样, 两边每份各兑 0.5。正常行情里很少; 连着几轮平局、几个市场同一时刻收盘的都平, 多半是价格源停了。只算看板缓存里有的轮次。'));
+      if (!total) return;
+      body.appendChild(h('h3', null, '每天几轮'));
+      body.appendChild(ui.table({
+        columns: [
+          { key: 'date', title: '日期', align: 'left', cls: 'nowrap', cell: function (day) { return day.date; } },
+          { key: 'ties', title: '平局', cell: function (day) { return day.ties ? PB.fmt.int(day.ties) + ' 轮' : '–'; } },
+          { key: 'settled', title: '结算了', tip: '看板缓存里这一天结算了几轮(平局只能从这些里面数)', cell: function (day) { return day.settled ? PB.fmt.int(day.settled) + ' 轮' : '–'; } },
+          { key: 'share', title: '占结算的', tip: '平局的轮数 ÷ 这一天结算了的轮数', cell: function (day) { return day.ties && day.settled ? PB.fmt.part(day.ties / day.settled, 2) : '–'; } },
+          { key: 'markets', title: '哪些市场', align: 'left', cls: 'tie-markets', cell: function (day) {
+            if (!day.markets.length) return '–';
+            // 一个市场的"名字 轮数"不拆开换行, 只在市场之间换行
+            var cell = h('span');
+            day.markets.forEach(function (item, index) {
+              if (index) cell.appendChild(document.createTextNode('、'));
+              cell.appendChild(h('span', { class: 'nowrap' }, item.label + ' ' + item.ties));
+            });
+            return cell;
+          } }
+        ],
+        rows: daysList.filter(function (day) { return day.settled > 0; }).reverse(),
+        rowClass: function (day) { return day.ties ? '' : 'dim'; }
+      }));
+      // 缓存里一轮都没有的日子(没拉过, 或者已经清掉了)不一行行列出来
+      var blank = daysList.filter(function (day) { return !day.settled; }).length;
+      if (blank) body.appendChild(h('p', { class: 'note' }, '另外 ' + blank + ' 天看板缓存里没有结算了的轮次(没拉过, 或者已经清掉了), 没列出来。'));
+      body.appendChild(h('h3', null, '平局的是哪几轮' + (rows.length > 300 ? '(最近 300 轮)' : '')));
+      body.appendChild(ui.table({
+        columns: [
+          { key: 'when', title: '时间', align: 'left', cls: 'nowrap', cell: function (row) {
+            var link = h('a', { class: 'link', href: PB.marketHref(row.tie.series, '/round/' + row.tie.start), title: '看这一轮全部地址的盈亏' }, calc.tieSpan(row.tie, true));
+            link.addEventListener('click', function () { ui.closeModal(); });
+            return link;
+          } },
+          { key: 'market', title: '市场', align: 'left', cls: 'nowrap', cell: function (row) { return row.tie.label; } },
+          { key: 'price', title: '起止价', align: 'left', cls: 'nowrap', cell: function (row) {
+            var tie = row.tie;
+            if (tie.startPrice == null || tie.endPrice == null) return '–';
+            return tie.startPrice === tie.endPrice ? calc.tiePrice(tie.startPrice) + '(没变)' : calc.tiePrice(tie.startPrice) + ' → ' + calc.tiePrice(tie.endPrice);
+          } },
+          { key: 'run', title: '连着', tip: '这个市场连着几轮都是平局(这一轮在里面)', cell: function (row) { return row.run > 1 ? row.run + ' 轮' : '–'; } },
+          { key: 'with', title: '同一时刻也平的', align: 'left', cls: 'tie-markets', cell: function (row) { return row.with.join('、') || '–'; } }
+        ],
+        rows: rows.slice(0, 300)
+      }));
+    }
+    load();
+  };
+
   // 快捷键: / 搜地址, ← → 换日期(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
   document.addEventListener('keydown', function (event) {
     if (!started || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -956,6 +1174,7 @@
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && !PB.meta.snapshot) PB.data.refreshStatus().catch(function () {});
+    if (!document.hidden && !ties.busy) scheduleTies(300);       // 切回来时马上看一眼有没有新的平局
   });
 
   // ---------- 启动 ----------
@@ -976,6 +1195,7 @@
     drawBanner();
     render({});
     pollStatus();
+    scheduleTies(0);
     if (PB.marketMissing) PB.toast('看板没有管 ' + PB.marketMissing + ' 这个市场, 现在看的是 ' + PB.marketLabel(), 'bad', 8000);
     // 观察列表、备注名、昵称、API 用户标记: 页面画出来以后在后台读, 读到了各自补上(慢的不拖着整个页面)
     PB.data.loadRest().then(function () {

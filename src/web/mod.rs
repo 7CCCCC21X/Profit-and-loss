@@ -28,6 +28,7 @@ pub mod routes;
 pub mod run;
 pub mod snapshot;
 pub mod sync;
+pub mod ties;
 pub mod versus;
 pub mod watch;
 

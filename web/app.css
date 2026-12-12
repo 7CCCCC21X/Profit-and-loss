@@ -208,6 +208,18 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .banner strong { color: var(--text); font-weight: 600; }
 .banner strong.loss { color: var(--loss-text); }
 .banner .btn { align-self: center; }
+/* 平局提醒: 琥珀色的边; 连着平局(可能是价格源断了)是红色的边, 标题写红色(和盈亏配色无关) */
+.banner.tie-note { border-left: 4px solid var(--series-4); }
+.banner.tie-note.bad { border-left-color: var(--red); }
+.banner.tie-note.bad strong { color: var(--red-text); }
+.banner.tie-note > span { flex: 1 1 320px; }
+.tie-log h3 { margin: 16px 0 8px; font-size: 14px; }
+.tie-log-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 10px; }
+.tie-log-sum { margin: 6px 0; font-weight: 600; }
+.tie-log tr.dim td { color: var(--text-2); }
+.tie-log td.tie-markets { white-space: normal; min-width: 160px; }
+.tie-log td.nowrap, .tie-log td .nowrap { white-space: nowrap; }
+.tie-scope { margin: 2px 4px 6px; }
 .rangebar { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin-bottom: 14px; }
 .rangebar .group { display: flex; align-items: center; gap: 6px; }
 .rangebar .spacer { flex: 1; }

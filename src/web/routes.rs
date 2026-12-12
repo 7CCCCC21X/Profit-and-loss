@@ -9,6 +9,7 @@ use crate::py::{self, dumps, Json};
 use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
 use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
+use super::ties::{MAX_TIE_DAYS, TIE_DAYS};
 use super::watch::Saved;
 use super::{
     clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS,
@@ -226,6 +227,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             meta
         }
         "status" => return Ok(json_reply(&*market()?.status()?)),
+        // 平局提醒: 看板管的各个市场到今天为止 days 天(不给是今天和昨天)判了平局的轮次, 和每天结算了几轮、平了几轮
+        "ties" => {
+            let count = match given(query, "days") {
+                "" => TIE_DAYS as i64,
+                text => py::parse_int(text)
+                    .filter(|count| (1..=MAX_TIE_DAYS as i64).contains(count))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TIE_DAYS} 天")))?,
+            };
+            return Ok(json_reply(&*app.recent_ties(count as usize)?));
+        }
         "day" => {
             let day = parse_iso_day(given(query, "date"))?;
             if too_late(site, day) {

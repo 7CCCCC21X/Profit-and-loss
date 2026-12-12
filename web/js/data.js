@@ -77,6 +77,8 @@
       saveRemarks: function (changes) { return post('/api/remarks', { set: changes }); },
       sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
       live: function () { return request('/api/live'); },
+      // 平局提醒: 看板管的各个市场到今天为止 days 天判了平局的轮次, 每天结算了几轮、平了几轮(和看的是哪个市场无关)
+      ties: function (days) { return request('/api/ties?days=' + days); },
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -197,6 +199,8 @@
           };
         });
       },
+      // 快照里没带平局记录(设置里也不给打开)
+      ties: function () { return Promise.reject(new Error('离线快照里没有平局记录, 运行 predict web 可以看')); },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },
@@ -2616,6 +2620,172 @@
       summary: newest.length ? text(newest[0]) + (newest.length > 1 ? ' · 这次一共 ' + newest.length + ' 笔' : '') : ''
     };
   };
+  // ---------- 平局提醒 ----------
+  // 一轮收盘价和开盘价一样就判平局, 两边每份各兑 0.5(吃单的手续费白付)。正常行情里很少; 一连几轮平局、几个市场同一时刻
+  // 收盘的都平, 多半是价格源停了(一直报同一个价, 或者不报)。看板的 /api/ties 给出各个市场最近几天的平局, 这里算出提醒用的样子。
+  calc.TIE_RECENT = 3600;     // 页头横幅: 收盘在最近 1 小时里的平局
+  calc.TIE_FRESH = 1800;      // 弹提示: 收盘 30 分钟以内的才算新出来的(看板补拉到的几小时前的平局不弹)
+  // scope: 'crypto' 只看加密货币的市场(BTC / ETH / BNB 的价格源是一类, 断报时会一起平), 'all' 看板管的全部市场;
+  // 看板没管加密货币的市场时就是全部。回答:
+  //   markets: [{ series, label, group, interval, latest, streak(最近结算的那几轮连着几轮平局, 0 = 最近一轮没平),
+  //              run(最近 1 小时里最长连着几轮), ties: [{ series, label, start, end, startPrice, endPrice }](从早到晚),
+  //              days: [{ date, settled, ties }](从早到晚) }]
+  //   recent: 最近 1 小时的平局(收盘晚的在前); together: 同一时刻收盘、几个市场都平的 [{ end, labels }](晚的在前);
+  //   streak: 现在还连着平局最多的市场 { label, count }(没有连着 2 轮以上的是 null); ongoing: 有市场最近结算的一轮是平局;
+  //   alarm: 'outage'(最近 1 小时有连着平局的, 或者几个市场同时平) / 'recent'(只是有平局) / null
+  calc.tieView = function (reply, scope, now) {
+    var all = (reply && reply.markets) || [], at = { start: 0, startPrice: 1, endPrice: 2 };
+    ((reply && reply.tieFields) || []).forEach(function (name, index) { at[name] = index; });
+    var crypto = all.filter(function (market) { return market.group === 'crypto'; });
+    var chosen = scope === 'all' || !crypto.length ? all : crypto, dates = (reply && reply.dates) || [];
+    var since = now - calc.TIE_RECENT;
+    var markets = chosen.map(function (market) {
+      var interval = market.interval > 0 ? market.interval : 300;
+      var ties = (market.ties || []).map(function (line) {
+        var start = line[at.start];
+        return { series: market.series, label: market.label, start: start, end: start + interval,
+          startPrice: line[at.startPrice] == null ? null : line[at.startPrice], endPrice: line[at.endPrice] == null ? null : line[at.endPrice] };
+      });
+      var starts = new Set(ties.map(function (tie) { return tie.start; }));
+      var streak = 0;
+      if (market.latest != null) while (starts.has(market.latest - streak * interval)) streak++;
+      var run = 0, current = 0, previous = null;
+      ties.forEach(function (tie) {
+        if (tie.end <= since) return;
+        current = previous != null && tie.start - previous === interval ? current + 1 : 1;
+        previous = tie.start;
+        run = Math.max(run, current);
+      });
+      return { series: market.series, label: market.label, group: market.group, interval: interval, latest: market.latest == null ? null : market.latest,
+        streak: streak, run: run, ties: ties,
+        days: dates.map(function (date, index) { var cells = (market.days || [])[index] || [0, 0]; return { date: date, settled: cells[0] || 0, ties: cells[1] || 0 }; }) };
+    });
+    var order = {};
+    markets.forEach(function (market, index) { order[market.series] = index; });
+    var recent = [];
+    markets.forEach(function (market) { market.ties.forEach(function (tie) { if (tie.end > since) recent.push(tie); }); });
+    recent.sort(function (a, b) { return b.end - a.end || order[a.series] - order[b.series]; });
+    var byEnd = new Map();
+    recent.forEach(function (tie) {
+      var list = byEnd.get(tie.end) || [];
+      if (!list.some(function (other) { return other.series === tie.series; })) list.push(tie);
+      byEnd.set(tie.end, list);
+    });
+    var together = [];
+    byEnd.forEach(function (list, end) {
+      if (list.length < 2) return;
+      list.sort(function (a, b) { return order[a.series] - order[b.series]; });
+      together.push({ end: end, labels: list.map(function (tie) { return tie.label; }) });
+    });
+    together.sort(function (a, b) { return b.end - a.end; });
+    var top = null;
+    markets.forEach(function (market) { if (market.streak >= 2 && (!top || market.streak > top.count)) top = { label: market.label, count: market.streak }; });
+    var outage = markets.some(function (market) { return market.run >= 2; }) || together.length > 0;
+    return { markets: markets, recent: recent, together: together, streak: top,
+      ongoing: markets.some(function (market) { return market.streak > 0; }), alarm: outage ? 'outage' : recent.length ? 'recent' : null };
+  };
+  // 这次新出来的平局(seen 里没记过的, 键是"系列名:开始时间"): 收盘 30 分钟以内的才算, 从早到晚
+  calc.freshTies = function (view, seen, now) {
+    var out = [];
+    ((view && view.markets) || []).forEach(function (market) {
+      market.ties.forEach(function (tie) { if (!seen[tie.series + ':' + tie.start] && tie.end >= now - calc.TIE_FRESH) out.push(tie); });
+    });
+    return out.sort(function (a, b) { return a.end - b.end; });
+  };
+  // 一轮的时间段 "12:10–12:15"(dated: 前面带上日期 "12-11 12:10–12:15")
+  calc.tieSpan = function (tie, dated) {
+    var fmt = PB.fmt, offset = PB.meta.utcOffset || 0;
+    return (dated ? fmt.monthDay(tie.start, offset) + ' ' : '') + fmt.clock(tie.start, offset) + '–' + fmt.clock(tie.end, offset);
+  };
+  // 价格: 有几位小数写几位(最多 3 位), 带千分位
+  calc.tiePrice = function (value) {
+    if (value == null || !isFinite(value)) return '–';
+    return PB.fmt.num(value, 3).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  };
+  // 起止价那一句: 一样的写"起止价都是 X, 价格没变"; 不知道的不写
+  calc.tiePriceNote = function (tie) {
+    if (tie.startPrice == null || tie.endPrice == null) return '';
+    return tie.startPrice === tie.endPrice ? '起止价都是 ' + calc.tiePrice(tie.startPrice) + ', 价格没变'
+      : '起止价 ' + calc.tiePrice(tie.startPrice) + ' → ' + calc.tiePrice(tie.endPrice);
+  };
+  // 新出来的平局(fresh, calc.freshTies 给的)怎么提示: { bad(连着平局、几个市场同时平: 可能是价格源断了), title(浏览器通知的标题), text }
+  calc.tieAlert = function (view, fresh) {
+    if (!fresh || !fresh.length) return null;
+    var markets = (view && view.markets) || [], groups = [];
+    markets.forEach(function (market) {
+      var mine = fresh.filter(function (tie) { return tie.series === market.series; });
+      if (mine.length) groups.push({ market: market, ties: mine });
+    });
+    var ends = new Map();
+    fresh.forEach(function (tie) { ends.set(tie.end, (ends.get(tie.end) || 0) + 1); });
+    var together = [];
+    ends.forEach(function (count) { if (count > 1) together.push(count); });
+    var bad = together.length > 0 || groups.some(function (group) { return group.market.streak >= 2 || group.market.run >= 2; });
+    var parts = groups.map(function (group) {
+      var market = group.market, ties = group.ties, last = ties[ties.length - 1];
+      if (market.streak >= 2) return market.label + '连着 ' + market.streak + ' 轮平局(最近一轮 ' + calc.tieSpan(last) + ')';
+      var note = calc.tiePriceNote(last);
+      return market.label + ' ' + ties.map(function (tie) { return calc.tieSpan(tie); }).join('、') + (ties.length > 1 ? ' 这 ' + ties.length + ' 轮' : ' 这一轮') +
+        '判了平局' + (note ? '(' + note + ')' : '');
+    });
+    var shown = parts.length > 3 ? parts.slice(0, 3).concat(['另外还有 ' + (parts.length - 3) + ' 个市场']) : parts;
+    return {
+      bad: bad,
+      title: bad ? '可能是价格源断了: 连着平局' : fresh.length > 1 ? '有 ' + fresh.length + ' 轮判了平局' : '有一轮判了平局',
+      text: (bad ? '可能是价格源断了。' : '') + shown.join('; ') + '。平局时两边每份各兑 0.5' + (bad ? ', 先别下单, 等恢复正常再说。' : '。')
+    };
+  };
+  // 平局记录的"每天几轮": 每一天(从早到晚) { date, ties, settled, markets: [{ label, ties }](这一天有平局的市场, 按看板管的先后) }
+  calc.tieDays = function (view) {
+    var markets = (view && view.markets) || [];
+    if (!markets.length) return [];
+    return markets[0].days.map(function (day, index) {
+      var out = { date: day.date, ties: 0, settled: 0, markets: [] };
+      markets.forEach(function (market) {
+        var cell = market.days[index] || { ties: 0, settled: 0 };
+        out.ties += cell.ties;
+        out.settled += cell.settled;
+        if (cell.ties) out.markets.push({ label: market.label, ties: cell.ties });
+      });
+      return out;
+    });
+  };
+  // 平局记录的"平局的是哪几轮": 收盘晚的在前, 每轮 { tie, run(这个市场连着几轮都是平局, 这一轮在里面),
+  // with(同一时刻收盘也平局的别的市场, 按看板管的先后) }
+  calc.tieRows = function (view) {
+    var markets = (view && view.markets) || [], rows = [], byEnd = new Map(), order = {};
+    markets.forEach(function (market, index) {
+      order[market.series] = index;
+      var block = [];
+      function flush() {
+        block.forEach(function (tie) { rows.push({ tie: tie, run: block.length, with: [] }); });
+        block = [];
+      }
+      market.ties.forEach(function (tie) {
+        if (block.length && tie.start - block[block.length - 1].start !== market.interval) flush();
+        block.push(tie);
+      });
+      flush();
+    });
+    rows.forEach(function (row) {
+      var list = byEnd.get(row.tie.end) || [];
+      list.push(row);
+      byEnd.set(row.tie.end, list);
+    });
+    rows.forEach(function (row) {
+      row.with = byEnd.get(row.tie.end).filter(function (other) { return other.tie.series !== row.tie.series; }).map(function (other) { return other.tie.label; });
+    });
+    return rows.sort(function (a, b) { return b.tie.end - a.tie.end || order[a.tie.series] - order[b.tie.series]; });
+  };
+  // 过多久再问一次平局(毫秒): 每一轮收盘后第 15 ~ 120 秒(结果陆续到的时候)5 秒一次, 平时 20 秒; 快到那段时间了就等到那时候
+  calc.tieWait = function (now) {
+    if (!isFinite(now)) return 20000;
+    var since = ((now % 300) + 300) % 300;
+    if (since >= 15 && since < 120) return 5000;
+    var until = (since < 15 ? 15 - since : 300 - since + 15) * 1000;
+    return Math.max(1000, Math.min(20000, Math.ceil(until)));
+  };
+
   // 按价位的账(/api/versus 回答里的 levelFields + levels): 每个(价位, 方向, 买卖)一行 ->
   // [{ price(0.49), side(0 Up / 1 Down), buy, rounds, fills, shares, usd, worth, taker, edge }](份数、金额照旧是百万分之一, 和别处一样交给 fmt)。
   // edge 是拿到结算的输赢: 买入的 = 结算时值多少 − 花了多少, 卖出的 = 收了多少 − 结算时值多少(不含手续费和返佣)
