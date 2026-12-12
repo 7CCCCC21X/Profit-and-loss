@@ -460,6 +460,31 @@ fn expected_against_actual_on_the_page() {
     assert_eq!(found["sigma"], json!(["+0.4σ", "−2.0σ", "–"]));
 }
 
+/// 收藏(观察列表的星标)防误点: ☆ 点一下就加入; ★ 点一下先问(小框挂在页面最外层, 默认的按钮是"保留"; 点外面、Esc、滚动、
+/// 再点一次星标都算保留), 点"移除"才移除, 提示里能撤销; 观察列表变了页面上所有星标跟着变(界面另用无头浏览器实际走过)。
+#[test]
+fn page_glue_for_unstarring_is_in_place() {
+    let ui = embedded("js/ui.js");
+    for line in [
+        "      if (PB.watch.has(address)) { askRemove(button, address); return; }",
+        "      PB.watch.add(address).then(function (saved) {",
+        "    if (starAsk && starAsk.button === button) { closeStarAsk(true); return; }",
+        "    var keep = h('button', { class: 'btn small primary', type: 'button' }, '保留');",
+        "    keep.focus({ preventScroll: true });",
+        "    document.body.appendChild(panel);",
+        "      if (event.key === 'Escape') { event.stopPropagation(); closeStarAsk(true); return; }",
+        "    if (starAsk && !starAsk.panel.contains(event.target) && !starAsk.button.contains(event.target)) closeStarAsk(false);",
+        "      var toast = PB.toast(['已从观察列表移除 ' + name + (severalMarkets() ? '(各市场共用)' : '') + ' ', undo], '', 10000);",
+        "        PB.watch.restore([item]).then(function (back) {",
+        "      paintStar(button, PB.watch.has(button.getAttribute('data-star')));",
+    ] {
+        assert!(ui.contains(line), "ui.js 里没有这一句: {line}");
+    }
+    assert!(!ui.contains("PB.watch.toggle(address)"), "星标不再一点就切换");
+    let css = embedded("app.css");
+    assert!(css.contains(".popover.star-ask { position: fixed;"));
+}
+
 /// 按价位的盈亏这几处的写法(界面另用无头浏览器实际走过)。
 #[test]
 fn page_glue_for_price_levels_is_in_place() {

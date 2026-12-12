@@ -56,29 +56,107 @@
     return h('span', { class: 'muted' }, text || '–');
   };
 
+  // 观察列表的星标: ☆ 点一下就加入; ★(已经在观察列表里)点一下先问一声要不要移除(取消收藏容易误点), 移除以后提示里能撤销
+  function paintStar(button, lit) {
+    button.className = 'star' + (lit ? ' on' : '');
+    button.textContent = lit ? '★' : '☆';
+    button.setAttribute('aria-pressed', lit ? 'true' : 'false');
+    button.title = lit ? '已在观察列表里; 点一下会先问要不要移除' : '加入观察列表';
+  }
   ui.star = function (address) {
-    var on = PB.watch.has(address);
-    var button = h('button', {
-      class: 'star' + (on ? ' on' : ''), type: 'button',
-      title: on ? '已在观察列表里, 点一下移除' : '加入观察列表', 'aria-pressed': on ? 'true' : 'false'
-    }, on ? '★' : '☆');
-    function paint(lit) {
-      button.className = 'star' + (lit ? ' on' : '');
-      button.textContent = lit ? '★' : '☆';
-      button.setAttribute('aria-pressed', lit ? 'true' : 'false');
-    }
+    var button = h('button', { class: 'star', type: 'button', 'data-star': address });
+    paintStar(button, PB.watch.has(address));
     button.addEventListener('click', function (event) {
       event.stopPropagation();
-      var now = !PB.watch.has(address);
-      paint(now);
+      if (PB.watch.has(address)) { askRemove(button, address); return; }
+      paintStar(button, true);
       // 存上了才说"已加入"; 没存上(观察列表那边会说原因)就把星标改回去
-      PB.watch.toggle(address).then(function (saved) {
-        if (saved) PB.toast((now ? '已加入观察列表' : '已从观察列表移除') + ((PB.meta.markets || []).length > 1 ? '(各市场共用)' : ''));
-        else paint(PB.watch.has(address));
+      PB.watch.add(address).then(function (saved) {
+        if (saved) PB.toast('已加入观察列表' + (severalMarkets() ? '(各市场共用)' : ''));
+        else paintStar(button, PB.watch.has(address));
       });
     });
     return button;
   };
+  function severalMarkets() { return (PB.meta.markets || []).length > 1; }
+  // 观察列表变了(在哪儿改的都算, 也包括撤销): 页面上所有星标照着改, 同一个地址出现几次的都一样
+  PB.on('watch', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('button.star[data-star]'), function (button) {
+      paintStar(button, PB.watch.has(button.getAttribute('data-star')));
+    });
+  });
+
+  // 要不要移除的小框: 挂在页面最外层(表格是能横着滑的框, 挂在里面会被裁掉), 贴着星标; 默认的按钮是"保留"。
+  // 点外面、按 Esc、页面滚动都算保留; 框开着时再点一次星标也是关掉 —— 连点两下不会移除("移除"不在星标的位置上)
+  var starAsk = null;
+  function closeStarAsk(refocus) {
+    if (!starAsk) return;
+    var ask = starAsk;
+    starAsk = null;
+    ask.panel.remove();
+    ask.button.setAttribute('aria-expanded', 'false');
+    if (refocus && ask.button.isConnected) ask.button.focus({ preventScroll: true });
+  }
+  ui.closeStarAsk = closeStarAsk;
+  document.addEventListener('pointerdown', function (event) {
+    if (starAsk && !starAsk.panel.contains(event.target) && !starAsk.button.contains(event.target)) closeStarAsk(false);
+  }, true);
+  window.addEventListener('scroll', function (event) {
+    if (starAsk && !(event.target instanceof Node && starAsk.panel.contains(event.target))) closeStarAsk(false);
+  }, true);
+  window.addEventListener('resize', function () { closeStarAsk(false); });
+  function askRemove(button, address) {
+    if (starAsk && starAsk.button === button) { closeStarAsk(true); return; }
+    closeStarAsk(false);
+    var item = PB.watch.get(address) || {}, name = PB.nameOf(address) || fmt.short(address);
+    var keep = h('button', { class: 'btn small primary', type: 'button' }, '保留');
+    var drop = h('button', { class: 'btn small danger', type: 'button' }, '移除');
+    var panel = h('div', { class: 'popover star-ask', role: 'dialog', 'aria-label': '从观察列表移除 ' + name + '?' },
+      h('p', { class: 'ask-title' }, '从观察列表移除 ', h('b', null, name), '?'),
+      item.note ? h('p', { class: 'note' }, '它的观察备注会一起删掉(备注名留着); 移除以后提示里可以撤销。') : h('p', { class: 'note' }, '移除以后提示里可以撤销。'),
+      severalMarkets() ? h('p', { class: 'note' }, '观察列表各市场共用: 移除以后所有市场都不再观察它。') : null,
+      h('div', { class: 'actions' }, keep, drop));
+    keep.addEventListener('click', function () { closeStarAsk(true); });
+    drop.addEventListener('click', function () {
+      closeStarAsk(true);
+      removeWithUndo(address, name);
+    });
+    panel.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape') { event.stopPropagation(); closeStarAsk(true); return; }
+      if (event.key !== 'Tab') return;
+      // Tab 在两个按钮之间转
+      event.preventDefault();
+      (document.activeElement === keep ? drop : keep).focus({ preventScroll: true });
+    });
+    document.body.appendChild(panel);
+    // 放在星标下面(下面放不下就放上面), 左边和星标对齐, 不伸出屏幕
+    var edge = button.getBoundingClientRect(), width = panel.offsetWidth, height = panel.offsetHeight;
+    var room = document.documentElement.clientWidth, tall = window.innerHeight;
+    var top = edge.bottom + 6;
+    if (top + height > tall - 8 && edge.top - 6 - height >= 8) top = edge.top - 6 - height;
+    panel.style.top = Math.round(Math.max(8, top)) + 'px';
+    panel.style.left = Math.round(Math.max(8, Math.min(edge.left, room - 8 - width))) + 'px';
+    button.setAttribute('aria-expanded', 'true');
+    starAsk = { panel: panel, button: button, address: address };
+    keep.focus({ preventScroll: true });
+  }
+  // 移除, 提示里给"撤销"(观察备注一起放回来); 没存上的观察列表那边会说原因, 星标跟着 watch 事件改回去
+  function removeWithUndo(address, name) {
+    var item = PB.watch.get(address);
+    if (!item) return;
+    PB.watch.remove(address).then(function (saved) {
+      if (!saved) return;
+      var undo = h('button', { class: 'link toast-undo', type: 'button' }, '撤销');
+      var toast = PB.toast(['已从观察列表移除 ' + name + (severalMarkets() ? '(各市场共用)' : '') + ' ', undo], '', 10000);
+      undo.addEventListener('click', function () {
+        undo.disabled = true;
+        PB.watch.restore([item]).then(function (back) {
+          toast.remove();
+          PB.toast(back ? '已放回观察列表' + (item.note ? '(观察备注也回来了)' : '') : '没放回去, 观察列表那边写着原因', back ? '' : 'bad');
+        });
+      });
+    });
+  }
 
   // "API 用户"标记: 平时显示"API"(是)和"待查"(没查过、也没导入过; 查过不是的什么都不写); full 为真时, "不是 / 查不到"也写出来
   var WAIT_TIP = '待查: 还没查过这个地址是不是 API 用户, 也没导入过。右上角"设置"里可以导出还没查的地址, 拿去 predict.fun 查完再导回来';

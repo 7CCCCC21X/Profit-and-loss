@@ -271,6 +271,14 @@ textarea.input { height: auto; padding: 8px 10px; width: 100%; resize: vertical;
 .star { border: 0; background: none; padding: 2px 4px; font-size: 15px; line-height: 1; color: var(--axis); }
 .star:hover { color: var(--text-2); }
 .star.on { color: var(--series-4); }
+/* 取消收藏先问一声: 贴着星标的小框(挂在页面最外层, 不会被能横着滑的表格裁掉) */
+.popover.star-ask { position: fixed; z-index: 60; min-width: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); padding: 10px 12px; }
+.star-ask .ask-title { margin: 0 0 4px; font-size: 13.5px; }
+.star-ask .note { margin: 0 0 4px; }
+.star-ask .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.btn.danger { color: var(--loss-text); border-color: color-mix(in srgb, var(--loss) 45%, var(--border)); }
+.btn.danger:hover { background: color-mix(in srgb, var(--loss) 10%, var(--surface)); }
+.toast .toast-undo { margin-left: 6px; font-weight: 650; color: inherit; text-decoration: underline; }
 .link { color: var(--accent); cursor: pointer; background: none; border: 0; padding: 0; }
 .link:hover { text-decoration: underline; }
 .tag {

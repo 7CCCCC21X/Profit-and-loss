@@ -398,8 +398,9 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
             "else if (!event.shiftKey && (at === last || !box.contains(at))) { event.preventDefault(); first.focus(); }",
             "if (node === openModal || node.classList.contains('toasts') || node.inert) return;",
             "PB.emit('overlay');",
-            "if (saved) PB.toast((now ? '已加入观察列表' : '已从观察列表移除') + ((PB.meta.markets || []).length > 1 ? '(各市场共用)' : ''));",
-            "else paint(PB.watch.has(address));",
+            // 星标: 存上了才说"已加入", 没存上改回去(取消收藏先问一声, 见 page_ux 里的那条)
+            "if (saved) PB.toast('已加入观察列表' + (severalMarkets() ? '(各市场共用)' : ''));",
+            "else paintStar(button, PB.watch.has(address));",
             "if (!control.id) control.id = 'field-' + (++formRows);",
             "return h('div', { class: 'form-row' }, h('label', { for: control.id }, text), control);",
             // 一排胶囊自己标出选了哪个(调用方只重画受影响的那一块时, 这排按钮和上面的焦点原样留着)

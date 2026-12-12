@@ -136,7 +136,7 @@
       nick ? h('p', { class: 'note' }, 'Predict 上的昵称: ' + nick) : null,
       join ? h('label', { class: 'check' }, join, '同时加入观察列表, 写观察备注') : null,
       noteRow,
-      h('p', { class: 'note' }, watched ? '备注名和观察备注都只存在这个看板里。从观察列表移除点地址前面的 ★(备注名留着)。'
+      h('p', { class: 'note' }, watched ? '备注名和观察备注都只存在这个看板里。从观察列表移除: 点地址前面的 ★, 再点"移除"(备注名留着)。'
         : '只起备注名不会把地址加进观察列表; 观察备注存在观察列表里。都只存在这个看板里。')), [cancel, save]);
     name.select();
   }
