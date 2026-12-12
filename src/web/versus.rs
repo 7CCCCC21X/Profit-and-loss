@@ -595,7 +595,7 @@ impl Versus {
         }
         if let Some(peer) = peer {
             let peer_key = peer.to_lowercase();
-            let mut order: Vec<(&i64, &(bool, IndexMap<String, Vec<i64>>))> = have.iter().collect();
+            let mut order: Vec<_> = have.iter().collect();
             order.sort_by_key(|(start, _)| **start);
             let mut rows: Vec<Value> = Vec::new();
             for (start, (_, pairs)) in order {

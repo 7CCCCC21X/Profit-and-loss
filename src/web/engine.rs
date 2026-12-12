@@ -867,6 +867,8 @@ fn lru_put<K: Eq + std::hash::Hash, V>(cache: &mut IndexMap<K, V>, key: K, value
     }
 }
 
+type ActiveCache = Mutex<IndexMap<Date, (String, Arc<HashSet<String>>)>>;
+
 pub struct Engine {
     pub cache: Arc<Cache>,
     pub series: String,
@@ -888,7 +890,7 @@ pub struct Engine {
     /// 每天每个地址一行(汇总页用, 连同这一天的概况)
     people_cache: Mutex<IndexMap<Date, DayPeople>>,
     /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
-    active_cache: Mutex<IndexMap<Date, (String, Arc<HashSet<String>>)>>,
+    active_cache: ActiveCache,
 }
 
 impl Engine {

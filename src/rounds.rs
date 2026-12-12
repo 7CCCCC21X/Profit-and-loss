@@ -815,6 +815,9 @@ struct Note {
 /// 两方之间是零和的: 不管是一买一卖, 还是两边各买一个方向(互补撮合)、各卖一个方向, 一方按
 /// 结算价算出来赚的, 正好是另一方亏的。把一个地址对所有对手的输赢加起来, 再扣掉它付的手续费、
 /// 加上它拿的返佣, 就是它这一轮的盈亏。
+/// 对手 -> (方向, 是否买入) -> (份额, 金额)
+type PairCells = IndexMap<String, IndexMap<(i64, bool), (Dec, Dec)>>;
+
 #[derive(Clone, Debug)]
 pub struct PairBook {
     /// 这个地址(小写)
@@ -823,7 +826,7 @@ pub struct PairBook {
     seen: HashSet<String>,
     spelling: HashMap<String, String>,
     /// 对手 -> (方向, 是否买入) -> (份额, 金额)
-    cells: IndexMap<String, IndexMap<(i64, bool), (Dec, Dec)>>,
+    cells: PairCells,
     notes: HashMap<String, Note>,
     /// (方向, 是否买入, 成交价 × 1000) -> 这个价位上的账
     levels: IndexMap<(i64, bool, i64), Level>,

@@ -524,7 +524,7 @@ impl Eq for Dec {}
 
 impl PartialOrd for Dec {
     fn partial_cmp(&self, other: &Dec) -> Option<Ordering> {
-        Some(self.compare(other))
+        Some(self.cmp(other))
     }
 }
 

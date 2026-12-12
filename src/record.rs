@@ -1205,7 +1205,9 @@ pub mod tests {
             .collect()
     }
 
-    fn recorder(clock: Arc<FakeClock>, api: Arc<FakeApi>, dir: &TempDir, settings: Settings) -> (Recorder, Arc<Mutex<Store>>, Arc<Mutex<Vec<String>>>) {
+    type TestRecorder = (Recorder, Arc<Mutex<Store>>, Arc<Mutex<Vec<String>>>);
+
+    fn recorder(clock: Arc<FakeClock>, api: Arc<FakeApi>, dir: &TempDir, settings: Settings) -> TestRecorder {
         let store = Arc::new(Mutex::new(Store::open(&dir.db()).unwrap()));
         let (log, lines) = collecting_logger();
         let launch: Launcher = Box::new(|_round| Ok(None));

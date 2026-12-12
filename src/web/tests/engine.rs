@@ -331,7 +331,7 @@ fn rows_written_straight_to_text_match_the_tree() {
     let written = String::from_utf8(gunzip(&payload).unwrap()).unwrap();
     let parsed: Value = serde_json::from_str(&written).unwrap();
     assert_eq!(parsed["rows"], Value::Array(rows));
-    assert_eq!(parsed.as_object().unwrap().keys().last().map(String::as_str), Some("rows"));
+    assert_eq!(parsed.as_object().unwrap().keys().next_back().map(String::as_str), Some("rows"));
     assert_eq!(written, dumps(&parsed, Json::COMPACT));
 
     // 一行都没有的时候

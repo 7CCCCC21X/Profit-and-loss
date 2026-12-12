@@ -154,6 +154,9 @@ fn tagged(log: &Log, label: &str) -> Log {
     Arc::new(move |message: &str| log(&format!("{tag}{message}")))
 }
 
+type StatusCache = Arc<Mutex<Option<(Instant, Arc<Value>)>>>;
+type EarlyTieHook = Arc<dyn Fn(&str, i64, i64, Option<f64>, Option<f64>) + Send + Sync>;
+
 /// 一个市场: 它自己的数据引擎、后台同步、实时监控、订单簿、对手方和策略实验室。缓存、观察列表、备注名、昵称、
 /// API 用户标记这些和市场无关的, 各个市场共用(在 `App` 上)。
 pub struct Market {
@@ -168,7 +171,7 @@ pub struct Market {
     pub versus: Versus,
     log: Log,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
-    status_cache: Arc<Mutex<Option<(Instant, Arc<Value>)>>>,
+    status_cache: StatusCache,
 }
 
 impl Market {
@@ -186,7 +189,7 @@ impl Market {
     ) -> Market {
         let MarketParts { engine, lab, rebate_rate } = parts;
         let label = market_label(&engine.series, engine.interval);
-        let status_cache: Arc<Mutex<Option<(Instant, Arc<Value>)>>> = Arc::new(Mutex::new(None));
+        let status_cache: StatusCache = Arc::new(Mutex::new(None));
         let syncer = api.as_ref().map(|api| {
             let workers = if main { settings.workers } else { settings.workers.min(BACKGROUND_WORKERS) };
             let settings = Settings { rebate_rate: rebate_rate.clone(), workers, ..settings.clone() };
@@ -199,10 +202,9 @@ impl Market {
                 settled_tg.notify_settled();
             });
             let early_tg = Arc::clone(telegram);
-            let on_early_tie: Arc<dyn Fn(&str, i64, i64, Option<f64>, Option<f64>) + Send + Sync> =
-                Arc::new(move |series, start, interval, sp, ep| {
-                    early_tg.note_early_tie(series, start, interval, sp, ep);
-                });
+            let on_early_tie: EarlyTieHook = Arc::new(move |series, start, interval, sp, ep| {
+                early_tg.note_early_tie(series, start, interval, sp, ep);
+            });
             Arc::new(
                 Syncer::new(engine.clone(), api.clone(), settings, log.clone())
                     .with_yield_backfill(!main)

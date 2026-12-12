@@ -38,7 +38,7 @@ pub enum BookCommand {
     Analyze(AnalyzeArgs),
     /// 按规则在录下来的订单簿上回测吃单策略(参数给多个值就是批量比较)
     #[command(help_template = HELP_TEMPLATE, next_help_heading = "选项")]
-    Backtest(BacktestArgs),
+    Backtest(Box<BacktestArgs>),
     /// 把录下来的订单簿导出成 CSV 或 JSON Lines, 自己拿去分析
     #[command(help_template = HELP_TEMPLATE, next_help_heading = "选项")]
     Export(ExportArgs),

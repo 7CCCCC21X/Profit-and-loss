@@ -133,6 +133,16 @@ fn contiguous_gaps(missing: &[Date]) -> Vec<(Date, Date)> {
 /// 如果一页装不下且全在同一天(高频地址), 改成每天只要一笔, 看到某一天有成交就直接跳到这一天零点以前,
 /// 跳过当天剩余成交。`to` 是今天(或更晚)时上界取 `min(now_ms + 1, (to + 1) 零点)`, 避免跨午夜边界越界。
 /// 中途出错时把已经核实完的那些天随错误一起交回, 下次不用重复问。
+type ActiveDays = Vec<(Date, bool)>;
+type ActiveDaysResult = Result<(ActiveDays, bool), (ActiveDays, ApiError)>;
+
+struct ActiveWindow {
+    from: Date,
+    to: Date,
+    today: Date,
+    now_ms: i64,
+}
+
 #[cfg(test)]
 pub fn active_days_between(
     api: &dyn Api,
@@ -142,20 +152,18 @@ pub fn active_days_between(
     to: Date,
     today: Date,
     now_ms: i64,
-) -> Result<Vec<(Date, bool)>, (Vec<(Date, bool)>, ApiError)> {
-    active_days_between_until(api, address, zone, from, to, today, now_ms, None).map(|(days, _)| days)
+) -> Result<ActiveDays, (ActiveDays, ApiError)> {
+    active_days_between_until(api, address, zone, ActiveWindow { from, to, today, now_ms }, None).map(|(days, _)| days)
 }
 
 fn active_days_between_until(
     api: &dyn Api,
     address: &str,
     zone: &Zone,
-    from: Date,
-    to: Date,
-    today: Date,
-    now_ms: i64,
+    window: ActiveWindow,
     deadline: Option<Instant>,
-) -> Result<(Vec<(Date, bool)>, bool), (Vec<(Date, bool)>, ApiError)> {
+) -> ActiveDaysResult {
+    let ActiveWindow { from, to, today, now_ms } = window;
     if from > to {
         return Ok((Vec::new(), false));
     }
@@ -517,7 +525,8 @@ impl Accounts {
                 break;
             }
             let now_now = self.engine.now();
-            match active_days_between_until(api.as_ref(), &key, zone, gap_from, gap_to, today, (now_now * 1000.0) as i64, Some(deadline)) {
+            let window = ActiveWindow { from: gap_from, to: gap_to, today, now_ms: (now_now * 1000.0) as i64 };
+            match active_days_between_until(api.as_ref(), &key, zone, window, Some(deadline)) {
                 Ok((entries, hit_budget)) => {
                     if !entries.is_empty() {
                         cache.save_account_activity(&key, tz, &entries, now_now)?;

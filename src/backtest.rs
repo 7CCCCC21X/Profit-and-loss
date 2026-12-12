@@ -128,7 +128,7 @@ impl Strategy {
         if self.latency_ms < 0 || self.latency_ms > 60_000 {
             return Err("下单延迟(--latency)要在 0 到 60 秒之间".into());
         }
-        if self.side.needs_lookback() && (self.lookback_s <= 0 || !(self.min_move > 0.0)) {
+        if self.side.needs_lookback() && (self.lookback_s <= 0 || !self.min_move.is_finite() || self.min_move <= 0.0) {
             return Err("追涨/抄底需要 --lookback(秒)和 --min-move(价格变动)都大于 0".into());
         }
         for (name, value) in [("--take-profit", self.take_profit), ("--stop-loss", self.stop_loss), ("--max-spread", self.max_spread)] {
@@ -1205,6 +1205,8 @@ mod tests {
         assert!(Strategy { min_price: 0.9, max_price: 0.8, ..Strategy::default() }.validate().is_err());
         assert!(Strategy { stake: 0.0, ..Strategy::default() }.validate().is_err());
         assert!(Strategy { side: SideRule::Momentum, min_move: 0.0, ..Strategy::default() }.validate().is_err());
+        assert!(Strategy { side: SideRule::Momentum, min_move: f64::INFINITY, ..Strategy::default() }.validate().is_err());
+        assert!(Strategy { side: SideRule::Momentum, min_move: f64::NAN, ..Strategy::default() }.validate().is_err());
         assert!(Strategy { take_profit: Some(0.0), ..Strategy::default() }.validate().is_err());
         assert!(Strategy { latency_ms: -1, ..Strategy::default() }.validate().is_err());
         assert!(Strategy { exit_at_s: Some(10), ..Strategy::default() }.validate().is_err(), "平仓时刻要在进场窗口之后");

@@ -299,7 +299,7 @@ impl Lab {
 /// 命令行上这句话会显示成"错误: ...": 页面上只要最后一行、不带前面那两个字。
 fn last_line(message: &str) -> String {
     let shown = format!("错误: {message}");
-    let last = shown.lines().map(py::strip).filter(|line| !line.is_empty()).next_back().unwrap_or_default();
+    let last = shown.lines().map(py::strip).rfind(|line| !line.is_empty()).unwrap_or_default();
     last.strip_prefix("错误: ").unwrap_or(last).to_string()
 }
 

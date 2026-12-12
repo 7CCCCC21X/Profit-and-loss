@@ -245,6 +245,7 @@ pub fn makers_complete(taker: &Value, makers: &[Value]) -> Res<bool> {
 ///      吃单方价格(份额返佣再除以 p)。
 ///   3. 一条事件里所有挂单的返佣合计不超过"返佣比例 × 吃单方实付手续费", 超出时
 ///      按比例缩减(一笔吃单吃到多个价位时才会出现)。
+///
 /// 费率取吃单方实际被收取的费率: 有邀请折扣的账户低于市场的 feeRateBps(实测为九折),
 /// 这里用实付手续费反推折扣, 取到百分位以消除舍入误差。
 pub fn maker_rebates(taker: &Value, makers: &[Value], fee_rate_bps: &Value, rebate_rate: &Dec) -> Res<Vec<(Dec, Dec)>> {

@@ -304,16 +304,12 @@ pub fn is_tg_button_url(url: &str) -> bool {
         return false;
     }
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
+    !(lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
         || !lower.contains('.')
-        || lower.parse::<std::net::Ipv4Addr>().is_ok()
-    {
-        return false;
-    }
-    true
+        || lower.parse::<std::net::Ipv4Addr>().is_ok())
 }
 
 /// 一个市场经过分析后的平局情况。
@@ -420,7 +416,7 @@ fn format_alert_for_chat(
         .filter(|(end, labels)| labels.len() >= 2 && fresh_ends.contains(end))
         .map(|(end, labels)| (*end, labels.clone()))
         .collect();
-    together.sort_by(|a, b| b.0.cmp(&a.0));
+    together.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let fresh_consecutive = groups.iter().any(|(m, mine)| {
         m.streak >= 2
@@ -617,6 +613,8 @@ fn probe_category(api: &dyn crate::client::Api, series: &str, start: i64) -> Pro
     if any_settled { ProbeOutcome::SettledOther } else { ProbeOutcome::Retry }
 }
 
+type EarlyTieMap = HashMap<(String, i64), (Option<f64>, Option<f64>, i64)>;
+
 struct TgState {
     enabled: bool,
     scope: TieScope,
@@ -633,7 +631,7 @@ struct TgState {
     /// (series, start, chat_index) -> end_ts(用于定期清理 48 小时以前的记录)
     delivered: HashMap<(String, i64, usize), i64>,
     /// 后台同步在 peek_round 或快探测阶段抢先看到的平局(整轮明细尚未写完 SQLite 时就先唤醒推送)
-    early_ties: HashMap<(String, i64), (Option<f64>, Option<f64>, i64)>,
+    early_ties: EarlyTieMap,
     sent: u64,
     last_sent_at: Option<f64>,
     last_error: Option<String>,
@@ -1188,7 +1186,8 @@ impl TelegramNotifier {
             return Ok(0);
         }
 
-        let outcomes: Vec<(usize, Vec<(String, i64, i64)>, bool, SendOutcome)> =
+        type DispatchOutcome = (usize, Vec<(String, i64, i64)>, bool, SendOutcome);
+        let outcomes: Vec<DispatchOutcome> =
             if alerts.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
                 std::thread::scope(|thread_scope| {
                     let handles: Vec<_> = alerts

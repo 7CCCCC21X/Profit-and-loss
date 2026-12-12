@@ -77,7 +77,7 @@ fn snapshot_data_can_be_unpacked_in_the_page() {
         .map(|_| {
             let address = format!("{:016x}{:016x}{:08x}", dice.next(), dice.next(), dice.next() as u32);
             let amount = (dice.next() % 2_000_000_000_001) as i64 - 1_000_000_000_000;
-            json!([address, amount, dice.next() % 2 == 0, null])
+            json!([address, amount, dice.next().is_multiple_of(2), null])
         })
         .collect();
     let noise: Vec<u8> = (0..90000).map(|_| dice.next() as u8).collect();
