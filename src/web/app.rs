@@ -455,6 +455,7 @@ impl App {
         let telegram = Arc::new(TelegramNotifier::new(
             telegram,
             tg_poster,
+            api.clone(),
             engine.zone.clone(),
             engine.series.clone(),
             market_count,

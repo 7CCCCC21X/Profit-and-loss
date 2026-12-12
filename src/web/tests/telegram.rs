@@ -471,3 +471,197 @@ fn tie_links_cover_dated_series_no_board_url_local_button_guard_and_railway_env(
     assert_eq!(railway.tg_board_url.as_deref(), Some("https://demo.up.railway.app"));
 }
 
+#[test]
+fn fast_category_probe_pushes_ties_without_trade_records_and_dedups_with_sync() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, RwLock};
+    use serde_json::{json, Value};
+
+    use crate::api::ApiError;
+    use crate::client::{Api, HttpReply, Query};
+    use crate::clock::round_slug;
+    use crate::web::engine::Engine;
+    use crate::web::flags::Poster;
+    use crate::web::telegram::{TelegramConfig, TelegramNotifier};
+    use crate::web::ties::TieSource;
+    use crate::web::SharedApi;
+
+    #[derive(Default)]
+    struct MockProbeApi {
+        categories: RwLock<HashMap<String, Value>>,
+        fails: RwLock<HashMap<String, u16>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl MockProbeApi {
+        fn set_category(&self, series: &str, start: i64, markets: Vec<Value>) {
+            let slug = round_slug(series, start);
+            self.categories.write().unwrap().insert(slug.clone(), json!({"slug": slug, "markets": markets}));
+        }
+
+        fn set_fail(&self, path: &str, status: u16) {
+            self.fails.write().unwrap().insert(path.to_string(), status);
+        }
+
+        fn path_count(&self, path: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|called| *called == path).count()
+        }
+
+        fn prefix_count(&self, prefix: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|called| called.starts_with(prefix)).count()
+        }
+
+        fn contains_count(&self, needle: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|called| called.contains(needle)).count()
+        }
+    }
+
+    impl Api for MockProbeApi {
+        fn get(&self, path: &str, _query: &Query) -> Result<Value, ApiError> {
+            self.calls.lock().unwrap().push(path.to_string());
+            if let Some(&status) = self.fails.read().unwrap().get(path) {
+                return Err(ApiError { status, message: format!("mock status {status}"), reset: None });
+            }
+            if let Some(slug) = path.strip_prefix("/categories/") {
+                return match self.categories.read().unwrap().get(slug) {
+                    Some(category) => Ok(json!({"data": category.clone()})),
+                    None => Err(ApiError { status: 404, message: "not found".into(), reset: None }),
+                };
+            }
+            if path == "/orders/matches" {
+                return Ok(json!({"success": true, "cursor": null, "data": []}));
+            }
+            Err(ApiError { status: 404, message: "unexpected".into(), reset: None })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturePoster(Arc<Mutex<Vec<Value>>>);
+
+    impl CapturePoster {
+        fn sent(&self) -> Vec<Value> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Poster for CapturePoster {
+        fn post(&self, _url: &str, body: &[u8], _headers: &[(&str, &str)], _timeout: f64) -> Result<HttpReply, String> {
+            let payload: Value = serde_json::from_slice(body).expect("TG body should be JSON");
+            self.0.lock().unwrap().push(payload);
+            answer(json!({"ok": true, "result": {"message_id": 1}}))
+        }
+    }
+
+    let bench = Bench::new("tg_fast_probe");
+    let clock = FakeClock::new((MIDNIGHT + 300 - 10) as f64);
+    let btc = Arc::new(Engine::new(bench.cache.clone(), SERIES, shanghai(), 300, 0, clock.clock()));
+    let eth = Arc::new(Engine::new(bench.cache.clone(), "eth-updown-5m", shanghai(), 300, 0, clock.clock()));
+    let nvda = Arc::new(Engine::new(bench.cache.clone(), "nvda-updown-15m", shanghai(), 900, 0, clock.clock()));
+    let sources = vec![
+        TieSource { engine: btc, label: "BTC 5 分钟".into() },
+        TieSource { engine: eth, label: "ETH 5 分钟".into() },
+        TieSource { engine: nvda, label: "NVDA 15 分钟".into() },
+    ];
+
+    let api = Arc::new(MockProbeApi::default());
+    let poster = CapturePoster::default();
+    let lines = Lines::default();
+    let config = TelegramConfig::from_inputs(
+        Some("123456:FastProbeToken"),
+        Some("-100999"),
+        Some("crypto"),
+        None,
+        Some("https://board.example"),
+    )
+    .unwrap()
+    .unwrap();
+    let tg = TelegramNotifier::new(
+        Some(config),
+        Some(Arc::new(poster.clone())),
+        Some(api.clone() as SharedApi),
+        shanghai(),
+        SERIES.into(),
+        sources.len(),
+        lines.log(),
+    );
+
+    // 1) 启动首次 check_now 仅建基线, 不推送也不请求 /categories/
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(api.prefix_count("/categories/"), 0);
+    assert_eq!(poster.sent().len(), 0);
+
+    // 2) 收盘后 0.5s (尚未到 FAST_FIRST_DELAY = 1.0s): next_wait < 0.7s 且尚不发请求
+    clock.set(MIDNIGHT as f64 + 300.5);
+    let wait_before_first = tg.next_wait(&sources);
+    assert!(wait_before_first < 0.7, "expected next_wait < 0.7s, got {wait_before_first}");
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(api.prefix_count("/categories/"), 0);
+
+    // 3) 放入未结算的 BTC 与已分出胜负的 ETH (无任何 /orders/matches 成交数据); 收盘后 1.2s 探测
+    let btc_slug_path = format!("/categories/{}", round_slug(SERIES, MIDNIGHT));
+    let eth_slug_path = format!("/categories/{}", round_slug("eth-updown-5m", MIDNIGHT));
+    api.set_category(SERIES, MIDNIGHT, vec![make_market(2001, MIDNIGHT, None)]);
+    api.set_category(
+        "eth-updown-5m",
+        MIDNIGHT,
+        vec![market(MarketSpec { id: 2002, start: MIDNIGHT, winner: Some("Up"), series: "eth-updown-5m", status: None })],
+    );
+    clock.set(MIDNIGHT as f64 + 301.2);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(poster.sent().len(), 0);
+    assert_eq!(api.path_count(&btc_slug_path), 1);
+    assert_eq!(api.path_count(&eth_slug_path), 1);
+    assert_eq!(api.contains_count("nvda-updown-15m"), 0, "TieScope::Crypto should skip nvda-updown-15m");
+    let wait_retry = tg.next_wait(&sources);
+    assert!((1.3..=1.7).contains(&wait_retry), "expected early retry ~1.5s, got {wait_retry}");
+
+    // 4) 收盘后 2.8s BTC 结算为平局(99,500.25 没变), 立刻推 TG, 全程零 /orders/matches 请求且不再重复问 ETH
+    let mut btc_tie = make_market(2001, MIDNIGHT, Some("tie"));
+    btc_tie["variantData"] = json!({"startPrice": 99500.25, "endPrice": 99500.25});
+    api.set_category(SERIES, MIDNIGHT, vec![btc_tie.clone()]);
+    clock.set(MIDNIGHT as f64 + 302.8);
+    assert_eq!(tg.check_now(&sources).unwrap(), 1);
+    assert_eq!(api.prefix_count("/orders/matches"), 0, "should not query trade records");
+    assert_eq!(api.path_count(&btc_slug_path), 2);
+    assert_eq!(api.path_count(&eth_slug_path), 1, "settled ETH round should stay Done");
+
+    let sent = poster.sent();
+    assert_eq!(sent.len(), 1);
+    let payload_str = sent[0].to_string();
+    assert!(payload_str.contains("BTC") && payload_str.contains("平局"), "unexpected payload: {payload_str}");
+    assert!(payload_str.contains("99,500.25（没变）"), "missing unchanged price: {payload_str}");
+    assert!(
+        payload_str.contains("https://predict.fun/zh-cn/market/btc-updown-5m-1796227200"),
+        "missing Predict link: {payload_str}"
+    );
+    assert!(
+        payload_str.contains("https://board.example/#/round/1796227200"),
+        "missing board link: {payload_str}"
+    );
+
+    // 5) 随后 Syncer 把同一轮写入 SQLite 缓存, check_now 不得重复推送也不会再快探测该轮
+    settle_events(
+        &bench.cache,
+        MIDNIGHT,
+        vec![taker_buy_at(btc_tie, ME, UP, "100", "0.5", &iso(MIDNIGHT + 60))],
+    );
+    clock.set(MIDNIGHT as f64 + 315.0);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(poster.sent().len(), 1);
+    assert_eq!(api.path_count(&btc_slug_path), 2);
+
+    // 6) 下一轮(MIDNIGHT + 300, 收盘于 MIDNIGHT + 600): BTC 缺货 404 立刻停止, ETH 返回 401 触发 60 秒冷却
+    let btc_next_path = format!("/categories/{}", round_slug(SERIES, MIDNIGHT + 300));
+    let eth_next_path = format!("/categories/{}", round_slug("eth-updown-5m", MIDNIGHT + 300));
+    api.set_fail(&eth_next_path, 401);
+    clock.set(MIDNIGHT as f64 + 601.5);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(api.path_count(&btc_next_path), 1);
+    assert_eq!(api.path_count(&eth_next_path), 1);
+
+    clock.set(MIDNIGHT as f64 + 606.5);
+    assert_eq!(tg.check_now(&sources).unwrap(), 0);
+    assert_eq!(api.path_count(&btc_next_path), 1, "404 round should stop fast polling");
+    assert_eq!(api.path_count(&eth_next_path), 1, "401 should cool down for 60s");
+}
+
