@@ -313,6 +313,43 @@
       paint();
     }
     var box = h('div', { class: 'all-board' }), card = null;
+    var lastList = [], lastRanks = Object.create(null);
+    var exportBtn = h('button', { class: 'btn', type: 'button', title: '导出当前筛选和排序后的跨市场地址榜(所有页)' }, '导出 CSV');
+    function exportAllCsv() {
+      if (!lastList.length) return;
+      var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
+      var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
+      var dates = reply.dates || [];
+      var filters = [];
+      if (state.scope === 'multi') filters.push('只看玩了 2 个市场以上');
+      else if (state.scope === 'watch') filters.push('只看观察列表');
+      if (state.market !== '') {
+        var pickedMarket = markets[+state.market];
+        if (pickedMarket) filters.push('市场: ' + pickedMarket.label);
+      }
+      if (state.minVolume > 0) filters.push('成交额 ≥ ' + fmt.int(state.minVolume) + ' USDT');
+      if (state.query) filters.push('搜索: ' + state.query);
+      var pending = (reply.pending || []).length, failed = (reply.failed || []).length;
+      var notes = [
+        ['统计范围', '全部市场 · ' + rangeText(reply)],
+        ['时区', PB.meta.timezone || ''],
+        ['导出时间', fmt.dateTime(PB.now(), PB.meta.utcOffset || 0)],
+        ['排序', boardTitle() + ' · ' + (state.sort.dir === 'asc' ? '从小到大' : '从大到小')],
+        filters.length ? ['筛选条件', filters.join('; ')] : null,
+        ['地址数', lastList.length + ' 个' + (lastList.length < rows.length ? '(全部 ' + rows.length + ' 个里符合条件的)' : '')],
+        pending || failed ? ['说明', (pending ? pending + ' 个市场还在整理中' : '') + (pending && failed ? '; ' : '') + (failed ? failed + ' 个市场读不出来' : '')] : null,
+        ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
+      ].filter(Boolean);
+      var header = ['排名', '地址', '名称', '总盈亏', '投入', 'ROI', '成交额', '轮数', '盈利轮数', '胜率', '手续费', '返佣', '市场数', '各市场盈亏'];
+      var body = lastList.map(function (row) {
+        var breakdown = row.markets.map(function (item) { return shortName(item) + ' ' + fmt.signed(item.pnl); }).join(' / ');
+        return [lastRanks[row.address.toLowerCase()] || '', row.address, PB.nameOf(row.address), usd(row.pnl), usd(row.invested), ratio(roiOf(row)),
+          usd(row.volume), row.rounds, row.wins, ratio(winRate(row)), usd(row.fees), usd(row.rebates), row.markets.length, breakdown];
+      });
+      var tag = dates.length ? dates[0] + (dates.length > 1 ? '_' + dates[dates.length - 1] : '') : PB.today();
+      PB.csv(PB.partialName('predict-all-' + tag + '.csv', pending > 0 || failed > 0), header, body, notes);
+    }
+    exportBtn.addEventListener('click', exportAllCsv);
     search.addEventListener('input', PB.debounce(function () { state.query = search.value.trim(); state.pager.page = 1; paint(); }, 200));
     function filtered() {
       var text = state.query.toLowerCase(), market = state.market === '' ? null : +state.market;
@@ -343,6 +380,10 @@
       }
       var ranked = sortCache.ranked, ranks = sortCache.ranks, keep = filtered(), wanted = new Set(keep);
       var list = ranked.filter(function (row) { return wanted.has(row); });
+      lastList = list;
+      lastRanks = ranks;
+      exportBtn.disabled = !list.length;
+      exportBtn.textContent = list.length < rows.length ? '导出筛选结果(' + fmt.int(list.length) + ')' : '导出 CSV';
       Array.prototype.forEach.call(order.querySelectorAll('button'), function (button) {
         button.setAttribute('aria-pressed', button.getAttribute('data-value') === state.sort.key ? 'true' : 'false');
       });
@@ -400,7 +441,7 @@
     }
     var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
     card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
-      h('div', { class: 'toolbar' }, order, search, scope, only, least), box);
+      h('div', { class: 'toolbar' }, order, search, scope, only, least, h('span', { class: 'spacer' }), exportBtn), box);
     paint();
     return card;
   }

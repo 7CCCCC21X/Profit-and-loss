@@ -1125,8 +1125,9 @@
     ];
   }
 
-  function drawEntries(holder, entries) {
-    var state = roundState, columns = entryColumns(), query = state.query.trim().toLowerCase();
+  function pickEntries(entries, columns) {
+    var state = roundState, query = state.query.trim().toLowerCase();
+    columns = columns || entryColumns();
     var rows = entries.filter(function (item) {
       if (state.quick === 'watch' && !PB.watch.has(item.address)) return false;
       if (state.quick === 'win' && !(item.pnl > 0)) return false;
@@ -1144,6 +1145,43 @@
       if (y == null) return -1;
       return x === y ? b.pnl - a.pnl : (x < y ? -sign : sign);
     });
+    return rows;
+  }
+
+  var ROUND_QUICK_NAMES = { watch: '只看观察列表', win: '只看盈利', lose: '只看亏损', up: '只看净买 Up', down: '只看净买 Down' };
+  function exportRoundEntries(start, day, round, shown, totalCount, interval, offset, partial) {
+    var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
+    var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
+    var sideName = function (value) { return value === 0 ? 'Up' : value === 1 ? 'Down' : '两边一样'; };
+    var filters = [];
+    if (roundState.quick !== 'all') filters.push(ROUND_QUICK_NAMES[roundState.quick] || roundState.quick);
+    if (roundState.query.trim()) filters.push('搜索: ' + roundState.query.trim());
+    var notes = [
+      ['市场', PB.marketLabel()],
+      ['轮次', (day ? day.date + ' ' : '') + span(start, offset, interval)],
+      ['结果', round ? sideResult(round[PB.D.win]) : '未结算'],
+      ['时区', PB.meta.timezone || ''],
+      ['导出时间', fmt.dateTime(PB.now(), offset)],
+      filters.length ? ['筛选条件', filters.join('; ')] : null,
+      ['地址数', shown.length + ' 个' + (shown.length < totalCount ? '(本轮共 ' + totalCount + ' 个里符合条件的)' : '')],
+      ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
+    ].filter(Boolean);
+    var header = ['序号', '地址', '名称', '净盈亏', '净方向', '买入Up金额', '买入Up均价', '买入Down金额', '买入Down均价', '卖出金额', '成交额', '首笔(秒)', '末笔(秒)', '笔数', '挂单占比'];
+    var body = shown.map(function (item, index) {
+      return [index + 1, item.address, PB.nameOf(item.address), usd(item.pnl), sideName(item.side),
+        usd(item.buyA), ratio(item.buySharesA > 0 ? item.buyA / item.buySharesA : null),
+        usd(item.buyB), ratio(item.buySharesB > 0 ? item.buyB / item.buySharesB : null),
+        usd(item.sell), usd(item.volume), item.first, item.last, item.fills,
+        ratio(item.volume ? item.makerVolume / item.volume : null)];
+    });
+    var file = 'predict-round-' + PB.fileTag() + (day ? day.date + '-' : '') + fmt.clock(start, offset).replace(':', '') + '.csv';
+    PB.csv(PB.partialName(file, !!partial), header, body, notes);
+  }
+
+  function drawEntries(holder, entries, onRows) {
+    var state = roundState, columns = entryColumns();
+    var rows = pickEntries(entries, columns);
+    if (typeof onRows === 'function') onRows(rows);
     var pages = Math.max(1, Math.ceil(rows.length / state.size));
     if (state.page > pages) state.page = pages;
     var from = (state.page - 1) * state.size, slice = rows.slice(from, from + state.size);
@@ -1159,12 +1197,12 @@
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;
-        drawEntries(holder, entries);
+        drawEntries(holder, entries, onRows);
       },
       onRow: function (item) { PB.go('/address/' + item.address); },
       rowClass: function (item) { return PB.watch.has(item.address) ? 'is-watch' : ''; }
     }));
-    holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries); }));
+    holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows); }));
   }
 
   PB.views.round = {
@@ -1194,8 +1232,8 @@
           h('h1', null, (day ? day.date + ' ' : '') + span(start, offset, interval) + ' 这一轮'),
           h('div', { class: 'sub' }, round ? ['结果: ', ui.side(round[D.win], sideResult(round[D.win]))] : '还没有结算')),
         h('div', { class: 'addr-row' },
-          PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮' }, '‹ 上一轮'),
-          PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮' }, '下一轮 ›'),
+          PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮 (←)' }, '‹ 上一轮'),
+          PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮 (→)' }, '下一轮 ›'),
           // 订单簿是录制器录的(策略页): 开着录制才有; 快照里没有
           PB.meta.snapshot ? null : PB.link('/strategy/' + start, { class: 'btn', title: '看这一轮逐秒的买一卖一和完整订单簿(看板开着录制才有)' }, '回放订单簿'),
           back)));
@@ -1281,18 +1319,28 @@
           onRow: function (item) { PB.go('/address/' + item.address); }
         }) : ui.empty('观察列表里的地址这一轮都没有参与'))));
 
-      var holder = h('div');
+      var holder = h('div'), shownRows = entries;
+      var exportBtn = h('button', { class: 'btn', type: 'button', title: '导出这一轮当前筛选和排序后的地址明细(所有页)' }, '导出 CSV');
+      exportBtn.addEventListener('click', function () {
+        if (shownRows.length) exportRoundEntries(start, day, round, shownRows, entries.length, interval, offset, data.detail && data.detail.partial);
+      });
+      function syncExport(rows) {
+        shownRows = rows;
+        exportBtn.disabled = !rows.length;
+        exportBtn.textContent = rows.length < entries.length ? '导出筛选结果(' + fmt.int(rows.length) + ')' : '导出 CSV';
+      }
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址' });
-      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries); }, 180));
+      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries, syncExport); }, 180));
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' },
           h('h2', { style: { 'font-size': '14px' } }, '这一轮的全部地址'), h('span', { class: 'muted' }, '共 ' + fmt.int(entries.length) + ' 个'),
           search,
           ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
             { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
-            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries); }, '筛选地址')),
+            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries, syncExport); }, '筛选地址'),
+          h('span', { class: 'spacer' }), exportBtn),
         holder));
-      drawEntries(holder, entries);
+      drawEntries(holder, entries, syncExport);
     }
   };
 })();

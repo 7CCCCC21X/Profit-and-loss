@@ -481,21 +481,58 @@
   }
 
   // ---------- 订单簿 ----------
+  var BOOK_PRESETS = [100, 500, 1000, 5000];
+  function syncBookPresets() {
+    if (!parts || !parts.bookPresets) return;
+    parts.bookPresets.forEach(function (item) {
+      var on = book.spend === item.amount;
+      item.node.classList.toggle('active', on);
+      item.node.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+  function setBookSpend(amount) {
+    var value = Math.max(1, Math.min(1e7, Math.round(Number(amount) || 0)));
+    book.spend = value;
+    if (parts && parts.bookSpend) parts.bookSpend.value = value;
+    syncBookPresets();
+    saveBook();
+    drawBook(true);
+  }
   function bookStat(label, value, note, title) {
     return h('div', { title: title || null }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value, note ? h('small', null, note) : null));
   }
-  function ladderRows(levels, kind, count, top, digits) {
-    var rows = [], total = 0;
+  function ladderRows(levels, kind, count, top, digits, onPick) {
+    var rows = [], total = 0, totalUsd = 0;
     for (var i = 0; i < count; i++) {
       var level = levels[i];
       if (!level) { rows.push(h('div', { class: 'ladder-row none' }, i === 0 ? (kind === 'ask' ? '没有卖盘' : '没有买盘') : '')); continue; }
-      total += level[1];
-      rows.push(h('div', { class: 'ladder-row ' + kind },
+      var price = level[0], size = level[1], usd = price * size;
+      total += size;
+      totalUsd += usd;
+      var clickable = kind === 'ask' && typeof onPick === 'function' && totalUsd > 0;
+      var need = clickable ? Math.max(1, Math.floor(totalUsd + 1e-6)) : 0;
+      var attrs = clickable ? {
+        class: 'ladder-row ' + kind + ' clickable',
+        role: 'button',
+        tabindex: 0,
+        title: '点这一档: 把试算金额设为 ' + fmt.num(need, 0) + ' USDT(吃到 ' + price.toFixed(digits) + ', 共 ' + (i + 1) + ' 档)'
+      } : { class: 'ladder-row ' + kind };
+      var row = h('div', attrs,
         h('i', { class: 'depth', style: { width: (top > 0 ? total / top * 100 : 0).toFixed(1) + '%' } }),
-        h('span', { class: 'price' }, level[0].toFixed(digits)),
-        h('span', null, fmt.num(level[1], 0)),
-        h('span', null, fmt.num(level[0] * level[1], 0)),
-        h('span', null, fmt.num(total, 0))));
+        h('span', { class: 'price' }, price.toFixed(digits)),
+        h('span', null, fmt.num(size, 0)),
+        h('span', null, fmt.num(usd, 0)),
+        h('span', null, fmt.num(total, 0)));
+      if (clickable) {
+        (function (pickAmount) {
+          function pick() { onPick(pickAmount); }
+          row.addEventListener('click', pick);
+          row.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); pick(); }
+          });
+        })(need);
+      }
+      rows.push(row);
     }
     return rows;
   }
@@ -515,6 +552,7 @@
     if (!raw) {
       parts.bookSide.textContent = 'USDT 市价买入 ' + sideName + ':';
       parts.bookHit.textContent = '–';
+      if (parts.bookEdge) { parts.bookEdge.textContent = ''; parts.bookEdge.className = 'book-edge num'; }
       box.appendChild(ui.empty(data && data.error ? '暂时拿不到盘口' : '正在获取盘口…',
         data && data.error ? data.error + (book.next ? '。下一轮的市场一般在开盘前几分钟才建出来。' : '') : ''));
       return;
@@ -549,6 +587,19 @@
     var hit = PB.calc.sweep(asks, book.spend);
     parts.bookSide.textContent = 'USDT 市价买入 ' + sideName + ':';
     parts.bookHit.textContent = PB.calc.sweepText(hit, ask, digits, doubtful);
+    if (parts.bookEdge) {
+      if (hit.shares > 0 && hit.spent > 0) {
+        var winProfit = hit.shares - hit.spent, winRoi = winProfit / hit.spent;
+        parts.bookEdge.textContent = '若 ' + sideName + ' 赢: 兑付 ' + fmt.num(hit.shares, 0) + ' USDT · 净赚 ' +
+          (winProfit >= 0 ? '+' : '') + fmt.num(winProfit, 0) + ' USDT (' + (winRoi >= 0 ? '+' : '') + fmt.pct(winRoi, 1) +
+          ') · 若输亏 ' + fmt.num(hit.spent, 0) + ' USDT';
+        parts.bookEdge.className = 'book-edge num ' + (winProfit > 0 ? 'gain' : winProfit < 0 ? 'loss' : 'muted');
+      } else {
+        parts.bookEdge.textContent = '';
+        parts.bookEdge.className = 'book-edge num';
+      }
+    }
+    syncBookPresets();
 
     // 档位: 卖盘在上(离成交价最近的在最下面), 买盘在下; 实际挂单不足 count 档时不塞空行, 免得上方留一大片空白把买盘挤出首屏
     var count = book.rows, shown = function (levels) { return PB.sum(levels.slice(0, count), function (level) { return level[1]; }); };
@@ -556,7 +607,7 @@
     var askRows = Math.min(count, Math.max(asks.length, 1)), bidRows = Math.min(count, Math.max(bids.length, 1));
     var ladder = h('div', { class: 'ladder' },
       h('div', { class: 'ladder-head' }, h('span', null, sideName + ' 价格'), h('span', null, '份数'), h('span', { title: '价格 × 份数(USDT)' }, '金额(USDT)'), h('span', { title: '从最优价到这一档一共多少份; 底色的长度就是它' }, '累计份数')),
-      ladderRows(asks, 'ask', askRows, top, digits).reverse(),
+      ladderRows(asks, 'ask', askRows, top, digits, setBookSpend).reverse(),
       h('div', { class: 'ladder-mid' },
         h('span', null, '中间价 ', h('b', { class: 'num' }, mid == null ? '–' : mid.toFixed(3))),
         h('span', null, '价差 ', h('b', { class: 'num' }, spread == null ? '–' : spread.toFixed(digits))),
@@ -620,6 +671,7 @@
       var value = Math.round(Number(spend.value));
       if (!(value >= 1 && value <= 1e7) || value === book.spend) return;
       book.spend = value;
+      syncBookPresets();
       saveBook();
       drawBook(true);
     }, 300));
@@ -627,18 +679,34 @@
       var value = Math.round(Number(spend.value));
       book.spend = value >= 1 && value <= 1e7 ? value : 500;
       spend.value = book.spend;
+      syncBookPresets();
       saveBook();
       drawBook(true);
+    });
+    parts.bookSpend = spend;
+    parts.bookPresets = BOOK_PRESETS.map(function (amount) {
+      var text = amount >= 1000 ? (amount / 1000) + 'K' : String(amount);
+      var btn = h('button', { class: 'btn small book-preset' + (book.spend === amount ? ' active' : ''), type: 'button',
+        'aria-pressed': book.spend === amount ? 'true' : 'false', title: '把试算金额设为 ' + fmt.int(amount) + ' USDT' }, text);
+      btn.addEventListener('click', function () { setBookSpend(amount); });
+      return { amount: amount, node: btn };
     });
     parts.bookStamp = h('span', { class: 'sub' }, '');
     parts.bookHit = h('span', null, '');
     parts.bookSide = h('span', null, 'USDT 市价买入');
-    return h('section', { class: 'card' },
+    parts.bookEdge = h('div', { class: 'book-edge num' }, '');
+    var card = h('section', { class: 'card' },
       h('div', { class: 'card-head', style: { 'margin-bottom': '4px' } }, h('h2', null, '订单簿'), controls),
       h('div', { class: 'card-head' }, parts.bookStamp),
       parts.book,
+      h('div', { class: 'book-try-tools' },
+        h('span', { class: 'muted' }, '快捷金额:'),
+        h('span', { class: 'book-presets', role: 'group', 'aria-label': '快捷试算金额' }, parts.bookPresets.map(function (item) { return item.node; })),
+        h('span', { class: 'muted book-try-hint' }, '点卖盘档位可直接试算吃到该价')),
       h('label', { class: 'book-try', title: '按现在的卖盘, 从最便宜的一档开始一档档往上吃, 算出来的结果(没算手续费)' },
         h('span', null, '试算: 用'), spend, parts.bookSide, parts.bookHit, h('small', { class: 'muted' }, ' · 未含手续费')));
+    card.appendChild(parts.bookEdge);
+    return card;
   }
 
   function drawPrev(data) {

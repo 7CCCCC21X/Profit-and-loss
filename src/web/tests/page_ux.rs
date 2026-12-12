@@ -679,3 +679,70 @@ fn batch3_helpers_and_large_extent_and_tie_labels() {
     assert_eq!(found["ext"], json!({ "min": -42.5, "max": 999.25 }));
     assert_eq!(found["spans"], json!(["1 小时", "2 小时", "24 小时", "1 分 30 秒", "45 秒", "30 秒"]));
 }
+
+/// 功能性体验优化回归检查: 实时盘口快捷试算/点档吃单/潜在盈亏、顶栏最近查看与切页清理、
+/// 全部市场与单轮复盘 CSV 导出、地址逐轮明细平局筛选、单轮 ←/→ 翻轮、快捷键帮助、回到顶部按钮。
+#[test]
+fn functional_ux_upgrades_are_in_place() {
+    for file in ["js/live.js", "js/app.js", "js/all.js", "js/rounds.js", "js/address.js"] {
+        let src = embedded(file);
+        assert!(!src.contains("innerHTML"), "{file} 不应使用 innerHTML");
+        assert!(!src.contains("outerHTML"), "{file} 不应使用 outerHTML");
+        assert!(!src.contains("insertAdjacentHTML"), "{file} 不应使用 insertAdjacentHTML");
+    }
+    let live = embedded("js/live.js");
+    for line in [
+        "var BOOK_PRESETS = [100, 500, 1000, 5000];",
+        "class: 'ladder-row ' + kind + ' clickable'",
+        "ladderRows(asks, 'ask', askRows, top, digits, setBookSpend).reverse()",
+        "parts.bookEdge = h('div', { class: 'book-edge num' }, '');",
+    ] {
+        assert!(live.contains(line), "live.js 缺少: {line}");
+    }
+    let app = embedded("js/app.js");
+    for line in [
+        "PB.store.get('recent-addresses', [])",
+        "if (changed && nodes.search && document.activeElement !== nodes.search && nodes.search.value) nodes.search.value = '';",
+        "nodes.backTop = h('button', { class: 'btn back-top',",
+        "PB.openShortcuts = function () {",
+        "if (event.key === '?') { event.preventDefault(); PB.openShortcuts(); return; }",
+        "if (route.view === 'round' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {",
+    ] {
+        assert!(app.contains(line), "app.js 缺少: {line}");
+    }
+    let all = embedded("js/all.js");
+    for line in [
+        "function exportAllCsv() {",
+        "PB.csv(PB.partialName('predict-all-' + tag + '.csv', pending > 0 || failed > 0), header, body, notes);",
+    ] {
+        assert!(all.contains(line), "all.js 缺少: {line}");
+    }
+    let rounds = embedded("js/rounds.js");
+    for line in [
+        "function exportRoundEntries(start, day, round, shown, totalCount, interval, offset, partial) {",
+        "PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮 (←)' }, '‹ 上一轮'),",
+        "PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮 (→)' }, '下一轮 ›'),",
+    ] {
+        assert!(rounds.contains(line), "rounds.js 缺少: {line}");
+    }
+    let address = embedded("js/address.js");
+    for line in [
+        "if (state.filter === 'tie') return item.win === 2;",
+        "tie: '只看平局的轮次'",
+        "{ value: 'tie', label: tieCount ? '平局(' + fmt.int(tieCount) + ')' : '平局',",
+    ] {
+        assert!(address.contains(line), "address.js 缺少: {line}");
+    }
+    let css = embedded("app.css");
+    for line in [
+        ".ladder-row.ask.clickable",
+        ".book-presets",
+        ".book-edge",
+        ".search-results .search-head",
+        ".back-top.is-show",
+        ".kbd-grid",
+    ] {
+        assert!(css.contains(line), "app.css 缺少: {line}");
+    }
+}
+

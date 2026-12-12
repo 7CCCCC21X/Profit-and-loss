@@ -73,16 +73,34 @@
       if (window.location.hash !== lastHash) { window.location.hash = lastHash; tagEntry(); }
     } catch (error) { /* 有的环境不让改, 不影响使用 */ }
   }
+  // ---------- 最近查看的地址 ----------
+  var RECENT_MAX = 8;
+  function recentAddresses() {
+    var raw = PB.store.get('recent-addresses', []);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (item) { return typeof item === 'string' && PB.isAddress(item); }).slice(0, RECENT_MAX);
+  }
+  function recordRecent(address) {
+    if (!PB.isAddress(address)) return;
+    var key = address.toLowerCase();
+    var next = [address].concat(recentAddresses().filter(function (item) { return item.toLowerCase() !== key; })).slice(0, RECENT_MAX);
+    PB.store.set('recent-addresses', next);
+  }
+  function clearRecent() { PB.store.set('recent-addresses', []); }
+
   // 记着自己参数的页面(keepsParams, 比如排行榜的榜单和筛选)上次的参数: 从导航、"返回排行榜"进去时接着用, 不会被清掉。
   // 别的页面(比如回放某一轮)的参数只管那一次
   var lastParams = {};
   function keeps(view) { return !!(PB.views[view] && PB.views[view].keepsParams); }
   function setRoute(parsed, explicit) {
     var params = explicit ? parsed.params : (keeps(parsed.view) && lastParams[parsed.view]) || {};
+    var changed = parsed.view !== route.view || parsed.arg !== route.arg;
     // 换了页面: 上一页"填的地址不对"这类提示一起收起来
     if (parsed.view !== route.view || parsed.arg !== route.arg) PB.clearPageToasts();
+    if (changed && nodes.search && document.activeElement !== nodes.search && nodes.search.value) nodes.search.value = '';
     route = { view: parsed.view, arg: parsed.arg, params: params };
     if (keeps(parsed.view)) lastParams[parsed.view] = params;
+    if ((parsed.view === 'address' || parsed.view === 'versus' || parsed.view === 'all') && PB.isAddress(parsed.arg)) recordRecent(parsed.arg);
   }
   // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }。
   // path 里带了参数(比如 /strategy/123?at=5)就用它的, 没带就接着用这个页面上次的
@@ -134,6 +152,10 @@
   }
   try { if ('scrollRestoration' in window.history) window.history.scrollRestoration = 'manual'; } catch (error) { /* 不支持就让浏览器自己管 */ }
   window.addEventListener('scroll', function () { if (entryKey) scrolls[entryKey] = window.scrollY; }, { passive: true });
+  function syncBackTop() {
+    if (nodes.backTop) nodes.backTop.classList.toggle('is-show', window.scrollY > 480);
+  }
+  window.addEventListener('scroll', syncBackTop, { passive: true });
   function applySpan(patch) {
     if ('end' in patch) span.end = patch.end && patch.end < PB.today() ? patch.end : null;
     if ('days' in patch) span.days = patch.days;
@@ -166,7 +188,7 @@
     var compact = !!(window.matchMedia && window.matchMedia('(max-width: 480px)').matches);
     // 组合框(读屏软件按标准的"输入框 + 候选列表"念): 候选列表开着时 aria-expanded, 方向键选到的那一个用 aria-activedescendant 指着
     nodes.search = h('input', { class: 'input', type: 'search', placeholder: compact ? '搜地址' : narrow ? '搜地址/备注' : '搜地址、昵称或备注 ( / )', 'aria-label': '查找地址',
-      title: '粘贴完整地址, 或搜平台昵称 / 备注名; 按 / 可直接跳到这里; 按 ← → 换日期', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
+      title: '粘贴完整地址, 或搜平台昵称 / 备注名; 聚焦空框显示最近查看; 按 / 聚焦; 按 ? 看全部快捷键', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
     function isDark() {
@@ -193,7 +215,13 @@
     nodes.foot = h('footer', { class: 'app-foot' }, ((PB.meta.snapshot ? PB.marketLabel() + ' · 离线快照, 生成它的看板' : PB.marketLabel() + '盈亏看板') + ' · ' + versionLine()).split(' · ').map(function (part, i) {
       return [i ? ' · ' : null, h('span', null, part)];
     }));
+    nodes.backTop = h('button', { class: 'btn back-top', type: 'button', 'aria-label': '回到页面顶部', title: '回到页面顶部' }, '↑ 顶部');
+    nodes.backTop.addEventListener('click', function () {
+      var reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
+    });
     app.appendChild(h('div', { class: 'shell' }, nodes.banner, nodes.rangebar, nodes.view, nodes.foot));
+    app.appendChild(nodes.backTop);
   }
 
   // ---------- 市场 ----------
@@ -276,13 +304,20 @@
     return parts.join(' · ');
   }
 
-  function drawNav() {
-    PB.clear(nodes.nav);
+  function visibleNav() {
+    var out = [];
     NAV.forEach(function (item) {
       if (item.view === 'live' && !PB.meta.online) return;
       // 全部市场的汇总: 看板只管一个市场、离线快照(只带一个市场)里不要
       if (item.view === 'all' && (PB.meta.snapshot || (PB.meta.markets || []).length < 2)) return;
       if ((item.view === 'versus' || item.view === 'strategy') && PB.meta.snapshot) return;
+      out.push(item);
+    });
+    return out;
+  }
+  function drawNav() {
+    PB.clear(nodes.nav);
+    visibleNav().forEach(function (item) {
       var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
       var query = paramsQuery(lastParams[item.view]);
       nodes.nav.appendChild(PB.link('/' + item.view + (query.length ? '?' + query.join('&') : ''), { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
@@ -429,18 +464,60 @@
       else nodes.search.removeAttribute('aria-activedescendant');
     }
     function choose(item) { close(); picks = []; pickedFor = null; nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }
+    function renderPicks(label, headNode) {
+      list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': label });
+      if (headNode) list.appendChild(headNode);
+      if (!picks.length) {
+        list.appendChild(h('div', { class: 'empty', role: 'status' }, PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(完整的 0x 地址可以直接粘贴)' : '没找到。可以直接粘贴完整的 0x 地址。'));
+      }
+      active = 0;
+      picks.forEach(function (item, index) {
+        // 选中用 click(鼠标、触屏、读屏软件的"点一下"、按钮上的空格都会触发); mousedown 只是不让输入框先失去焦点、把列表收起来
+        var row = h('button', { type: 'button', role: 'option', id: LIST_ID + '-' + index, tabindex: -1 },
+          ui.address(item.address, { star: false, link: false, card: false }), h('span', { class: 'muted' }, item.why));
+        row.addEventListener('mousedown', function (event) { event.preventDefault(); });
+        row.addEventListener('click', function () { choose(item); });
+        list.appendChild(row);
+      });
+      nodes.searchBox.appendChild(list);
+      // 候选框不超出屏幕左右(手机上搜索框在中间, 照右边对齐会越过屏幕左边): 宽度和位置按屏幕夹一下
+      var box = nodes.searchBox.getBoundingClientRect(), width = Math.min(360, window.innerWidth - 16);
+      var left = Math.max(8, Math.min(box.right - width, window.innerWidth - 8 - width));
+      list.style.setProperty('width', width + 'px');
+      list.style.setProperty('right', 'auto');
+      list.style.setProperty('left', Math.round(left - box.left) + 'px');
+      nodes.search.setAttribute('aria-expanded', 'true');
+      nodes.search.setAttribute('aria-controls', LIST_ID);
+      mark();
+    }
     function suggest() {
       var text = nodes.search.value.trim(), lower = text.toLowerCase();
       picks = [];
       pickedFor = text;
       close();
-      if (!text) return;
       var seen = {};
       function push(address, why) {
         var key = address.toLowerCase();
         if (seen[key] || picks.length >= 8) return;
         seen[key] = true;
         picks.push({ address: address, why: why });
+      }
+      if (!text) {
+        // 空框聚焦时列出最近查看的地址与观察列表, 高频反复看同一批地址不用每次重输
+        var recent = recentAddresses();
+        recent.forEach(function (address) { push(address, '最近查看'); });
+        PB.watch.items.forEach(function (item) { push(item.address, '观察列表'); });
+        if (!picks.length) return;
+        if (PB.data && PB.data.wantNames) PB.data.wantNames(picks.map(function (item) { return item.address; }));
+        var clearBtn = recent.length ? h('button', { type: 'button', class: 'search-clear', tabindex: -1 }, '清空记录') : null;
+        if (clearBtn) {
+          clearBtn.addEventListener('mousedown', function (event) { event.preventDefault(); });
+          clearBtn.addEventListener('click', function () { clearRecent(); suggest(); });
+        }
+        var head = h('div', { class: 'search-head', role: 'presentation' },
+          h('span', null, recent.length ? '最近查看 / 观察列表' : '观察列表'), clearBtn);
+        renderPicks('快速打开地址', head);
+        return;
       }
       if (PB.isAddress(text)) push(text, '打开这个地址');
       PB.watch.items.forEach(function (item) {
@@ -474,29 +551,7 @@
           if ((lower.length >= 2 && name && name.toLowerCase().indexOf(lower) >= 0) || (hex && key.indexOf(lower) >= 0)) push(key, name ? outside : (range ? '不在这一页的日期里' : '地址'));
         });
       }
-      list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': '找到的地址' });
-      if (!picks.length) {
-        list.appendChild(h('div', { class: 'empty', role: 'status' }, PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(完整的 0x 地址可以直接粘贴)' : '没找到。可以直接粘贴完整的 0x 地址。'));
-      }
-      active = 0;
-      picks.forEach(function (item, index) {
-        // 选中用 click(鼠标、触屏、读屏软件的"点一下"、按钮上的空格都会触发); mousedown 只是不让输入框先失去焦点、把列表收起来
-        var row = h('button', { type: 'button', role: 'option', id: LIST_ID + '-' + index, tabindex: -1 },
-          ui.address(item.address, { star: false, link: false, card: false }), h('span', { class: 'muted' }, item.why));
-        row.addEventListener('mousedown', function (event) { event.preventDefault(); });
-        row.addEventListener('click', function () { choose(item); });
-        list.appendChild(row);
-      });
-      nodes.searchBox.appendChild(list);
-      // 候选框不超出屏幕左右(手机上搜索框在中间, 照右边对齐会越过屏幕左边): 宽度和位置按屏幕夹一下
-      var box = nodes.searchBox.getBoundingClientRect(), width = Math.min(360, window.innerWidth - 16);
-      var left = Math.max(8, Math.min(box.right - width, window.innerWidth - 8 - width));
-      list.style.setProperty('width', width + 'px');
-      list.style.setProperty('right', 'auto');
-      list.style.setProperty('left', Math.round(left - box.left) + 'px');
-      nodes.search.setAttribute('aria-expanded', 'true');
-      nodes.search.setAttribute('aria-controls', LIST_ID);
-      mark();
+      renderPicks('找到的地址', null);
     }
     nodes.search.addEventListener('input', PB.debounce(suggest, 120));
     nodes.search.addEventListener('focus', suggest);
@@ -513,10 +568,11 @@
         active = (active + (event.key === 'ArrowDown' ? 1 : picks.length - 1)) % picks.length;
         mark();
       } else if (event.key === 'Escape') {
-        // 先收起候选; 已经收起了再按一次才清空框里的字。焦点一直留在框里(不掉到正文上去)
+        // 先收起候选; 已经收起了再按一次清空框里的字; 已空则失焦回到页面快捷键
         event.preventDefault();
         if (list) close();
         else if (nodes.search.value) { nodes.search.value = ''; pickedFor = null; }
+        else nodes.search.blur();
       }
     });
   }
@@ -630,11 +686,16 @@
       PB.source.telegram().then(function (fresh) { if (initTg === tgToken && tgBox.isConnected) { PB.meta.telegram = fresh; drawTg(fresh); } }, function () {});
       left.appendChild(tgBox);
     }
+    var keysButton = h('button', { class: 'btn small', type: 'button', title: '查看全站键盘快捷键 (按 ? 也能打开)' }, '快捷键 (?)');
+    keysButton.addEventListener('click', function () { close(); PB.openShortcuts(); });
     if (!PB.meta.snapshot) {
       if (!PB.meta.online) left.appendChild(h('h3', null, '平局'));
       var tieLog = h('button', { class: 'btn small', type: 'button', title: '各个市场最近几天每天几轮平局, 和平局的是哪几轮' }, '看平局记录…');
       tieLog.addEventListener('click', function () { close(); PB.openTieLog(); });
-      left.appendChild(h('div', { class: 'row' }, tieLog));
+      left.appendChild(h('div', { class: 'row' }, tieLog, keysButton));
+    } else {
+      left.appendChild(h('h3', null, '操作'));
+      left.appendChild(h('div', { class: 'row' }, keysButton));
     }
     if (!PB.meta.snapshot) {
       right.appendChild(h('h3', null, 'API 用户标记'));
@@ -872,6 +933,7 @@
     nodes.view.inert = false;
     loadingBar(false);
     PB.charts.flush();
+    syncBackTop();
   }
   function showError(error, token) {
     if (token !== renderToken) return;
@@ -1271,13 +1333,55 @@
     load();
   };
 
-  // 快捷键: / 搜地址, ← → 换日期(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
+  // ---------- 快捷键说明 ----------
+  PB.openShortcuts = function () {
+    var navs = visibleNav();
+    var navList = navs.map(function (item, idx) { return (idx + 1) + ' ' + item.label; }).join(' · ');
+    function row(keys, title, detail) {
+      return h('div', { class: 'kbd-row' },
+        h('div', { class: 'kbd-keys' }, keys.map(function (k) { return h('kbd', null, k); })),
+        h('div', { class: 'kbd-desc' }, h('strong', null, title), detail ? ' — ' + detail : ''));
+    }
+    var body = h('div', null,
+      h('div', { class: 'kbd-grid' },
+        row(['/'], '聚焦地址搜索', '空框聚焦直接显示最近查看和观察列表，方向键选择，回车打开'),
+        navs.length ? row(['1', '…', String(navs.length)], '切换主页面', navList) : null,
+        row(['←', '→'], '切日期 / 切轮次', '榜单、复盘、地址页切上一天 / 下一天；单轮复盘页切上一轮 / 下一轮'),
+        row(['↑', '↓'], '在列表或格子间移动', '搜索候选列表上下选择，或在热力图、轮次地图的格子间移动'),
+        row(['Esc'], '关闭或清空', '关闭弹窗；搜索框内依次收起候选、清空输入、退出焦点'),
+        row(['?'], '快捷键说明', '随时打开或查看本页')),
+      h('p', { class: 'note', style: { 'margin-top': '10px' } }, '在输入框内打字或弹窗打开时，单键页面快捷键会自动暂停，避免误触。'));
+    var closeBtn = h('button', { class: 'btn primary', type: 'button' }, '知道了');
+    closeBtn.addEventListener('click', ui.closeModal);
+    ui.modal('键盘快捷键', body, closeBtn);
+  };
+
+  // 快捷键: / 搜地址, ? 看快捷键, 1-7 切页, ← → 换日期或单轮复盘换轮次(页面里的控件已经用掉了的键不算, 比如在热力图的格子间走)
   document.addEventListener('keydown', function (event) {
     if (!started || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     var target = event.target;
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+    if (target && target.isContentEditable) return;
     if (document.querySelector('.modal-back')) return;
     if (event.key === '/') { event.preventDefault(); nodes.search.focus(); return; }
+    if (event.key === '?') { event.preventDefault(); PB.openShortcuts(); return; }
+    if (!event.shiftKey && /^[1-9]$/.test(event.key)) {
+      var navs = visibleNav(), picked = navs[Number(event.key) - 1];
+      if (picked) {
+        event.preventDefault();
+        var query = paramsQuery(lastParams[picked.view]);
+        PB.go('/' + picked.view + (query.length ? '?' + query.join('&') : ''));
+      }
+      return;
+    }
+    if (route.view === 'round' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      var curStart = parseInt(route.arg, 10), step = (PB.meta && PB.meta.interval) || 300;
+      if (curStart > 0 && step > 0) {
+        var nextStart = curStart + (event.key === 'ArrowLeft' ? -step : step);
+        if (nextStart > 0) { event.preventDefault(); PB.go('/round/' + nextStart); }
+      }
+      return;
+    }
     var view = PB.views[route.view];
     if (!view || !view.usesRange || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
     var known = (PB.status.days || []).map(function (info) { return info.date; });

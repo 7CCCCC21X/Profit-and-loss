@@ -1752,6 +1752,7 @@
       if (state.filter === 'lose') return item.pnl < 0;
       if (state.filter === 'up') return item.side === 0;
       if (state.filter === 'down') return item.side === 1;
+      if (state.filter === 'tie') return item.win === 2;
       return true;
     });
     var column = columns.filter(function (item) { return item.key === state.sort; })[0] || columns[0];
@@ -1787,7 +1788,7 @@
     return 'predict-address-' + PB.fileTag() + address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') +
       (filtered ? '-filtered' : '') + '.csv';
   }
-  var FILTER_NAMES = { win: '只看盈利的轮次', lose: '只看亏损的轮次', up: '只看净买 Up 的', down: '只看净买 Down 的' };
+  var FILTER_NAMES = { win: '只看盈利的轮次', lose: '只看亏损的轮次', up: '只看净买 Up 的', down: '只看净买 Down 的', tie: '只看平局的轮次' };
   // missing: 这几天的逐轮明细没读出来(见 missingDays), 文件里写明、文件名标 -partial
   function exportRounds(address, range, rounds, filtered, missing) {
     var usd = function (value) { return (value / PB.MICRO).toFixed(6); };
@@ -1928,7 +1929,12 @@
       // 表头一行: 标题、几轮(只看某个钟点时写明是哪个小时、哪一天的, 给一个"看全部")、筛选、导出。
       // 换筛选只重画会变的那几块, 筛选按钮(和上面的焦点)原样留着
       var info = h('span', { class: 'bits' }), exports = h('span', { class: 'bits' });
-      var filter = ui.seg([{ value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }, { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
+      var tieCount = rounds.filter(function (item) { return item.win === 2; }).length;
+      var filter = ui.seg([
+        { value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
+        { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' },
+        { value: 'tie', label: tieCount ? '平局(' + fmt.int(tieCount) + ')' : '平局', title: '只看收盘价与开盘价相同的平局轮次' }
+      ],
         state.filter, function (value) {
           state.filter = value;
           state.page = 1;
