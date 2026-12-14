@@ -123,6 +123,7 @@
     var clean = {};
     Object.keys(params || {}).forEach(function (key) { if (params[key] !== '' && params[key] != null) clean[key] = String(params[key]); });
     route.params = clean;
+    if (current && current.route === route.view + '/' + route.arg && current.ctx) current.ctx.params = clean;
     if (keeps(route.view)) lastParams[route.view] = clean;
     lastHash = buildHash();
     try { window.history.replaceState(window.history.state, '', lastHash); } catch (error) { /* 不让改就算了, 不影响使用 */ }

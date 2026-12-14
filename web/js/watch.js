@@ -171,11 +171,17 @@
   }
 
   // 每个地址的逐轮记录按"这几天的数据(range.key) + 地址"记着(正在取的、取到的、没取到的都是一个 Promise):
-  // 页面重画(名字、标记变了)时接着用, 不再发一遍同样的请求; 没取到的一直标着出错, 点"重试"才重新取(见 forgetFailed)
-  var roundJobs = { key: null, map: new Map(), failed: new Set() };
+  // 同时同步缓存已解出的结果(values / errors), 切换「观察列表 / 全部备注」或局部重画时立刻可用, 不闪烁也不重复等待
+  var roundJobs = { key: null, map: new Map(), values: new Map(), errors: new Map(), failed: new Set() };
   function roundJobsFor(range) {
-    if (roundJobs.key !== range.key) roundJobs = { key: range.key, map: new Map(), failed: new Set() };
+    if (roundJobs.key !== range.key) roundJobs = { key: range.key, map: new Map(), values: new Map(), errors: new Map(), failed: new Set() };
     return roundJobs;
+  }
+  // 近期状态(当天 vs 近 7 天基线)按 range.key 记住算好的结果、基线 Range 和在途请求, 切页签回来 0ms 复用, 不重复拉/合并 7 天榜单
+  var momentumCache = { key: null, base: null, failed: false, map: new Map(), inflight: null };
+  function momentumCacheFor(range) {
+    if (momentumCache.key !== range.key) momentumCache = { key: range.key, base: null, failed: false, map: new Map(), inflight: null };
+    return momentumCache;
   }
   // 这几个地址的逐轮记录: 一个地址一个 Promise; 还没有的一起发一次请求
   function roundsJob(range, entries) {
@@ -183,8 +189,16 @@
     if (need.length) {
       var batch = roundsOf(range, need.map(function (entry) { return entry.address; }));
       need.forEach(function (entry) {
-        var job = batch.then(function (details) { return details.get(entry.key); });
-        job.catch(function () { jobs.failed.add(entry.key); });
+        var job = batch.then(function (details) {
+          var found = details.get(entry.key);
+          jobs.values.set(entry.key, found);
+          jobs.errors.delete(entry.key);
+          return found;
+        });
+        job.catch(function (error) {
+          jobs.failed.add(entry.key);
+          jobs.errors.set(entry.key, (error && error.message) || String(error));
+        });
         jobs.map.set(entry.key, job);
       });
     }
@@ -192,17 +206,30 @@
   }
   function forgetFailed(range) {
     var jobs = roundJobsFor(range);
-    jobs.failed.forEach(function (key) { jobs.map.delete(key); });
+    jobs.failed.forEach(function (key) { jobs.map.delete(key); jobs.errors.delete(key); });
     jobs.failed.clear();
   }
 
   // ---------- 画 ----------
   // rounds: undefined 还没取到(或没取); null 读不到(只读模式里没存过); 数组是这几天的逐轮记录。error: 上次取的时候出的错
   function buildRows(range) {
+    var jobs = roundJobsFor(range), mom = momentumCacheFor(range);
     return PB.watch.items.map(function (item) {
       var row = range.row(item.address), key = item.address.toLowerCase();
       var standing = row ? range.standing(item.address) : null;
-      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: undefined, error: null, momentum: undefined };
+      var cachedRounds = jobs.values.has(key) ? jobs.values.get(key) : undefined;
+      var cachedErr = jobs.errors.get(key) || null;
+      var cachedMom;
+      if (!range.multi && row) {
+        if (mom.map.has(key)) cachedMom = mom.map.get(key);
+        else if (mom.base) {
+          cachedMom = calc.watchMomentum(row, range, mom.base.row(item.address), mom.base);
+          mom.map.set(key, cachedMom);
+        } else if (mom.failed) {
+          cachedMom = null;
+        }
+      }
+      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: cachedRounds, error: cachedErr, momentum: cachedMom };
     });
   }
   // 表格里"近期状态"一格(当天 vs 近 7 天基线): 后台读到 7 天基线后只换这一格, 不打断备注输入
@@ -654,7 +681,9 @@
         if (state.tab === next) return;
         state.tab = next;
         writtenTab = next === 'remarks' ? 'remarks' : '';
-        PB.setParams(next === 'remarks' ? { tab: 'remarks' } : {});
+        var nextParams = next === 'remarks' ? { tab: 'remarks' } : {};
+        if (ctx) ctx.params = nextParams;
+        PB.setParams(nextParams);
         ctx.redraw();
       }
 
@@ -871,10 +900,26 @@
       }
       function fetchMomentum() {
         if (!active.length || range.multi) return;
-        PB.data.range(range.end, 7).then(function (base) {
+        var mom = momentumCacheFor(range);
+        if (mom.base || mom.failed) return;
+        if (!mom.inflight) {
+          mom.inflight = PB.data.range(range.end, 7).then(function (base) {
+            mom.base = base;
+            mom.inflight = null;
+            return base;
+          }, function () {
+            mom.failed = true;
+            mom.inflight = null;
+            return null;
+          });
+        }
+        mom.inflight.then(function (base) {
           if (!box.isConnected) return;
           rows.forEach(function (entry) {
-            entry.momentum = entry.row ? calc.watchMomentum(entry.row, range, base.row(entry.address), base) : null;
+            if (!entry.row) return;
+            var val = base ? calc.watchMomentum(entry.row, range, base.row(entry.address), base) : null;
+            entry.momentum = val;
+            mom.map.set(entry.key, val);
           });
           if (state.sort === 'momentum' && !holder.contains(document.activeElement)) {
             drawTable();
@@ -882,10 +927,6 @@
           } else {
             fillMomentum();
           }
-        }, function () {
-          if (!box.isConnected) return;
-          rows.forEach(function (entry) { entry.momentum = null; });
-          fillMomentum();
         });
       }
       // 表格这一页上的(按现在的排序、搜索)

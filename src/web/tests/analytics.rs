@@ -287,6 +287,14 @@ fn analytics_frontend_calc_and_safety_checks() {
         assert!(!src.contains("outerHTML"), "{file} 不应使用 outerHTML");
         assert!(!src.contains("insertAdjacentHTML"), "{file} 不应使用 insertAdjacentHTML");
     }
+    let app_src = embedded("js/app.js");
+    assert!(
+        app_src.contains("if (current && current.route === route.view + '/' + route.arg && current.ctx) current.ctx.params = clean;"),
+        "PB.setParams 必须同步更新 current.ctx.params, 否则页内 redraw 会读到旧 tab/筛选参数"
+    );
+    let watch_src = embedded("js/watch.js");
+    assert!(watch_src.contains("function momentumCacheFor(range)"), "watch.js 应缓存近期状态基线避免切页签重复合并 7 天榜单");
+    assert!(watch_src.contains("jobs.values.set(entry.key, found)"), "watch.js 应同步缓存已解析逐轮结果避免切页签闪烁");
 
     let mut script = String::from(
         "global.window = global; global.addEventListener = () => {}; global.document = { addEventListener: () => {} };",
