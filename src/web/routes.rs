@@ -304,6 +304,38 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             super::analytics::cohorts(&market.engine, address, end, count as usize)?
         }
+        // 指定双钱包(A vs B)集群与成交时间比对(纯本地 SQLite)
+        "pair" => {
+            let a = given(query, "a");
+            let b = given(query, "b");
+            if !is_address(a) || !is_address(b) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            let market = market()?;
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = match given(query, "days") {
+                "" => 7,
+                text => py::parse_int(text)
+                    .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
+            };
+            let window = match (given(query, "from"), given(query, "to")) {
+                ("", "") => None,
+                (x, y) if !x.is_empty() && !y.is_empty() => {
+                    let from_ts = py::parse_int(x).filter(|v| *v > 0).ok_or_else(|| Fail::bad("from 参数无效"))?;
+                    let to_ts = py::parse_int(y).filter(|v| *v > from_ts && *v - from_ts <= 31 * 86400).ok_or_else(|| Fail::bad("to 参数无效"))?;
+                    Some((from_ts, to_ts))
+                }
+                _ => return Err(Fail::bad("from 和 to 需要同时提供")),
+            };
+            super::analytics::pair_compare(&market.engine, a, b, end, count as usize, window)?
+        }
         // 同周期跨市场同向联动统计
         "correlate" => {
             let market = market()?;

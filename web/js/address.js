@@ -170,6 +170,7 @@
         item && item.note ? h('p', { class: 'sub', style: { 'margin-top': '6px', 'max-width': '720px' } }, '备注: ' + item.note) : null),
       h('div', { class: 'addr-row' },
         PB.meta.snapshot ? null : PB.link('/versus/' + address, { class: 'btn', title: '看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁' }, '查看对手方'),
+        PB.meta.snapshot ? null : PB.link('/versus?mode=pair&a=' + address, { class: 'btn', title: '选另一个钱包逐轮对比成交时间、方向、作息与集群特征' }, '集群对比'),
         PB.link('/rounds/' + address, { class: 'btn', title: '在一天的轮次地图上标出这个地址每一轮的盈亏' }, '在轮次地图上看'),
         PB.backLink('board', { class: 'btn ghost' }, '← 返回排行榜')));
   }

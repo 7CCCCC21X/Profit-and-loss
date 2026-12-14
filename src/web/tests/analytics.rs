@@ -428,3 +428,82 @@ fn hedged_pair_is_excluded_from_directional_exposure_and_copycheck_respects_wind
     assert_eq!(empty_win["totalDirectional"], json!(0), "{empty_win}");
 }
 
+#[test]
+fn pair_compare_distinguishes_sync_same_opp_rotation_and_signal_only() {
+    let board = Kit::new("analytics-pair-forensics").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let opp_wallet = "0x4444444444444444444444444444444444444444";
+    let rot_a = "0x5555555555555555555555555555555555555555";
+    let rot_b = "0x6666666666666666666666666666666666666666";
+    let late_wallet = "0x7777777777777777777777777777777777777777";
+
+    // 10 轮:
+    // - ALICE vs BOB: 每轮同向, BOB 稳定比 ALICE 晚 +2s, 买入额为 ALICE 的 0.5x -> sync_same
+    // - ALICE vs opp_wallet: 每轮反向, 时差 +1s -> sync_opp
+    // - ALICE vs late_wallet: 每轮同向, 但时差分散在 +45s..+135s -> signal_only
+    // - rot_a vs rot_b: 偶数轮只 rot_a 打(t=20s), 奇数轮只 rot_b 打(t=22s), 同小时同节奏 0 重合 -> rotation
+    for i in 0..10i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        let side = if i % 2 == 0 { "Up" } else { "Down" };
+        let opp_side = if side == "Up" { "Down" } else { "Up" };
+        let mut evs = vec![
+            fill_event((i * 10 + 1) as usize, st, 20, ALICE, maker, side, "Up", 200, 50),
+            fill_event((i * 10 + 2) as usize, st, 22, BOB, maker, side, "Up", 100, 50),
+            fill_event((i * 10 + 3) as usize, st, 21, opp_wallet, maker, opp_side, "Up", 150, 50),
+            fill_event((i * 10 + 4) as usize, st, 65 + i * 10, late_wallet, maker, side, "Up", 100, 50),
+        ];
+        if i % 2 == 0 {
+            evs.push(fill_event((i * 10 + 5) as usize, st, 20, rot_a, maker, "Up", "Up", 100, 50));
+        } else {
+            evs.push(fill_event((i * 10 + 6) as usize, st, 22, rot_b, maker, "Up", "Up", 100, 50));
+        }
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+
+    // 1) 同向同步 + 固定 0.5x 仓位倍数 + 稳定 B 滞后 A (+2s 且 10/10 轮 A 先动手)
+    let same = board.get_json(&format!("/api/pair?a={ALICE}&b={BOB}&end={}&days=1", day()));
+    assert_eq!(same["verdict"]["code"], json!("sync_same"), "{same}");
+    assert!(same["verdict"]["label"].as_str().unwrap().contains("B 滞后 A"), "{same}");
+    assert_eq!(same["summary"]["overlapRounds"], json!(10));
+    assert_eq!(same["summary"]["sameSide"], json!(10));
+    assert_eq!(same["summary"]["sync5s"], json!(10));
+    assert!((same["summary"]["medianGap"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+    assert!((same["summary"]["medianSizeRatio"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert!((same["summary"]["hourCosine"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(same["histogram"][5]["same"], json!(10), "+1~+5s 桶应聚集全部 10 轮同向");
+    assert_eq!(same["rounds"][0]["win"], json!(0), "Up 结算的轮次 win 应为 0(与 cache.rs 口径一致)");
+    assert_eq!(same["rounds"][0]["bucket"], json!(5));
+
+    // 2) 同步反向对冲/对敲
+    let opp = board.get_json(&format!("/api/pair?a={ALICE}&b={opp_wallet}&end={}&days=1", day()));
+    assert_eq!(opp["verdict"]["code"], json!("sync_opp"), "{opp}");
+    assert_eq!(opp["summary"]["oppSide"], json!(10));
+    assert_eq!(opp["summary"]["sync5s"], json!(10));
+
+    // 3) 同向但时差分散(公共信号, 非集群)
+    let sig = board.get_json(&format!("/api/pair?a={ALICE}&b={late_wallet}&end={}&days=1", day()));
+    assert_eq!(sig["verdict"]["code"], json!("signal_only"), "{sig}");
+    assert_eq!(sig["summary"]["sameSide"], json!(10));
+    assert_eq!(sig["summary"]["sync15s"], json!(0));
+
+    // 4) 轮换分号(0 重合但相邻轮次交替切换 + 作息与入场节奏一致)
+    let rot = board.get_json(&format!("/api/pair?a={rot_a}&b={rot_b}&end={}&days=1", day()));
+    assert_eq!(rot["verdict"]["code"], json!("rotation"), "{rot}");
+    assert_eq!(rot["summary"]["overlapRounds"], json!(0));
+    assert_eq!(rot["summary"]["adjacentSwitches"], json!(9));
+    assert!((rot["summary"]["hourCosine"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    // 5) 窗口截取(from/to)
+    let sub = board.get_json(&format!(
+        "/api/pair?a={ALICE}&b={BOB}&end={}&days=1&from={}&to={}",
+        day(),
+        MIDNIGHT + 300,
+        MIDNIGHT + 1200
+    ));
+    assert_eq!(sub["summary"]["overlapRounds"], json!(3), "{sub}");
+
+    // 6) 相同地址应返回 400
+    assert_eq!(board.get(&format!("/api/pair?a={ALICE}&b={ALICE}&end={}&days=1", day())).status, 400);
+}
+
+

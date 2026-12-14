@@ -343,11 +343,18 @@
       yFormat: PB.charts.axisMoney, valueFormat: function (value) { return fmt.signed(value); },
       head: function (x) { return fmt.dateTime(x, offset); }
     });
-    return ui.card('对比', '累计盈亏(USDT), 每一轮结算后更新',
+    var pairLink = !PB.meta.snapshot && chosen.length >= 2
+      ? PB.link('/versus?mode=pair&a=' + chosen[0].row.address + '&b=' + chosen[1].row.address,
+        { class: 'btn small', title: '逐轮比对前两个对比地址的成交时间、方向、作息与集群相似度' },
+        '比对 ' + series[0].name + ' vs ' + series[1].name + ' 成交时间 →')
+      : null;
+    var card = ui.card('对比', '累计盈亏(USDT), 每一轮结算后更新',
       ui.legend(series.map(function (item) { return { cls: 'bg-' + item.cls, label: item.name, line: true }; })), chart,
       inactive && clearIdle ? h('p', { class: 'note' }, '另有 ' + inactive + ' 个已选地址在所选日期没有成交 ', clearIdle) : null,
       loading ? h('p', { class: 'note', role: 'status' }, '还有 ' + loading + ' 个地址的逐轮记录在读, 读到了加进来…') : null,
       failed ? h('p', { class: 'note' }, h('span', { class: 'loss' }, '有地址的逐轮记录没读出来(' + failed + ') '), again) : null);
+    if (pairLink) card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, pairLink));
+    return card;
   }
 
   function drawUndo() {

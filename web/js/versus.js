@@ -894,9 +894,17 @@
     var holder = h('div', { style: { 'margin-top': '12px' } }, h('p', { class: 'note' }, '正在读取逐轮的往来…'));
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', ui.closeModal);
+    var compareBtn = item.self ? null : h('button', { class: 'btn small', type: 'button', title: '逐轮对比这两个钱包的成交时间、方向、作息与集群相似度' }, '比对成交时间');
+    if (compareBtn) {
+      compareBtn.addEventListener('click', function () {
+        ui.closeModal();
+        PB.go('/versus?mode=pair&a=' + current.address + '&b=' + item.address);
+      });
+    }
     ui.modal(item.self ? '它和自己的成交(自成交)' : '它和这个对手的往来', h('div', null,
       h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } },
         ui.address(item.address, { full: true }), ui.apiTag(item.address, true),
+        compareBtn,
         item.self ? null : PB.link('/versus/' + item.address, { class: 'btn small', title: '换成看这个对手的对手方' }, '看它的对手方')),
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
         '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔 · 相遇 ' + fmt.int(item.rounds) + ' 轮 · ' + label(current.address) + ' 对它的输赢 ', ui.pnl(item.edge)),
@@ -1037,7 +1045,9 @@
           } },
           { key: 'peerPnl', title: '对方重合盈亏', tip: '对方在重合轮次中的合计净盈亏', cell: function (r) { return ui.pnl(r.peerPnl); } },
           { key: 'act', title: '', align: 'right', cell: function (r) {
-            return PB.link('/versus/' + r.address, { class: 'btn small', title: '切换到看这个地址的对手方' }, '查对手');
+            return h('span', { class: 'pair-row-acts' },
+              PB.link('/versus?mode=pair&a=' + address + '&b=' + r.address, { class: 'btn small', title: '逐轮对比这两个钱包的成交时间、方向与集群特征' }, '比对时间'),
+              PB.link('/versus/' + r.address, { class: 'btn small', title: '切换到看这个地址的对手方' }, '查对手'));
           } }
         ],
         onRow: function (r) { PB.go('/address/' + r.address); }
@@ -1059,6 +1069,642 @@
     };
   }
 
+  // ---------- 双钱包集群对比 (A vs B) ----------
+  var PAIR_HISTORY_KEY = 'versus-pairs';
+  var pairState = { filter: 'auto', bucket: null, sort: 'start', dir: 'desc', pager: { page: 1, size: 50 }, lastKey: '' };
+  function recentPairs() {
+    var raw = PB.store.get(PAIR_HISTORY_KEY, []);
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (p) { return p && PB.isAddress(p.a) && PB.isAddress(p.b) && p.a.toLowerCase() !== p.b.toLowerCase(); }).slice(0, 6);
+  }
+  function rememberPair(a, b) {
+    if (!PB.isAddress(a) || !PB.isAddress(b) || a.toLowerCase() === b.toLowerCase()) return;
+    var ka = a.toLowerCase(), kb = b.toLowerCase();
+    var list = [{ a: a, b: b }].concat(recentPairs().filter(function (p) {
+      var pa = p.a.toLowerCase(), pb = p.b.toLowerCase();
+      return !((pa === ka && pb === kb) || (pa === kb && pb === ka));
+    })).slice(0, 6);
+    PB.store.set(PAIR_HISTORY_KEY, list);
+  }
+  function pairFmtGap(gap) {
+    if (gap == null || !isFinite(gap)) return '–';
+    if (gap === 0) return '0s 同秒';
+    var n = Math.abs(gap - Math.round(gap)) < 1e-6 ? String(Math.round(gap)) : fmt.num(gap, 1);
+    return (gap > 0 ? '+' : '') + n + 's';
+  }
+  function pairSideName(side) { return side === 0 ? 'Up' : side === 1 ? 'Down' : '对冲'; }
+  function pairWinText(win) {
+    if (win === 0) return h('span', { class: 'up' }, 'Up');
+    if (win === 1) return h('span', { class: 'down' }, 'Down');
+    if (win === 2) return h('span', { class: 'tie-tag' }, '平');
+    return h('span', { class: 'muted' }, '–');
+  }
+  function pairKindBadge(r) {
+    if (r.kind === 'same') {
+      var s = r.a && r.a.side === 0 ? 'Up' : 'Down';
+      return h('span', { class: 'chip ' + (s === 'Up' ? 'pair-same-up' : 'pair-same-down') }, '同向 ' + s);
+    }
+    if (r.kind === 'opp') return h('span', { class: 'chip pair-opp' }, '反向对冲');
+    if (r.kind === 'hedged') return h('span', { class: 'chip' }, '含对冲');
+    if (r.kind === 'only_a') return h('span', { class: 'chip pair-only-a' }, '仅 A');
+    if (r.kind === 'only_b') return h('span', { class: 'chip pair-only-b' }, '仅 B');
+    return h('span', { class: 'muted' }, '–');
+  }
+  // 轮内双轨时间轴: 蓝轨为 A 的 [首笔..末笔], 橙轨为 B 的 [首笔..末笔], 直观看出两者是否贴合
+  function pairTimelineBar(r, interval, offset) {
+    var iv = Math.max(60, interval || 300);
+    var prePad = 0.12;        // 左侧预留 12% 给开盘前成交, 0:00 对应 12%, 收盘对应 100%
+    function pos(sec) {
+      if (sec < 0) return Math.max(0, prePad + Math.max(-1, sec / (iv * 0.25)) * prePad);
+      return prePad + Math.min(1, sec / iv) * (1 - prePad);
+    }
+    function seg(rec, cls) {
+      if (!rec) return null;
+      var p1 = pos(rec.tFirst) * 100, p2 = pos(rec.tLast) * 100;
+      var left = Math.min(p1, p2), width = Math.max(0, Math.abs(p2 - p1));
+      return h('span', {
+        class: 'pair-tl-seg ' + cls,
+        style: { left: left.toFixed(1) + '%', width: (width < 2.5 ? 2.5 : width).toFixed(1) + '%' }
+      });
+    }
+    var tipParts = [];
+    if (r.a) tipParts.push('A: ' + fmt.openSpan(r.a.tFirst, r.a.tLast) + ' (' + fmt.clockSeconds(r.start + r.a.tFirst, offset) + ')');
+    if (r.b) tipParts.push('B: ' + fmt.openSpan(r.b.tFirst, r.b.tLast) + ' (' + fmt.clockSeconds(r.start + r.b.tFirst, offset) + ')');
+    if (r.gapFirst != null) tipParts.push('首笔时差 B−A: ' + pairFmtGap(r.gapFirst));
+    return h('div', { class: 'pair-tl', title: tipParts.join(' · ') },
+      h('span', { class: 'pair-tl-zero', style: { left: (prePad * 100) + '%' } }),
+      h('div', { class: 'pair-tl-track' }, seg(r.a, 'is-a')),
+      h('div', { class: 'pair-tl-track' }, seg(r.b, 'is-b')));
+  }
+
+  function pairCompareView(box, range, ctx) {
+    var params = (ctx && ctx.params) || {};
+    var addrA = PB.isAddress(params.a) ? params.a : (PB.isAddress(ctx.arg) ? ctx.arg : '');
+    var addrB = PB.isAddress(params.b) ? params.b : '';
+
+    var pickA = ui.addressInput({ placeholder: '钱包 A: 地址、备注名或昵称', value: addrA, 'aria-label': '钱包 A(地址、备注名或昵称)' });
+    var pickB = ui.addressInput({ placeholder: '钱包 B: 地址、备注名或昵称', value: addrB, 'aria-label': '钱包 B(地址、备注名或昵称)' });
+    var swapBtn = h('button', { class: 'btn pair-swap', type: 'button', title: '互换钱包 A 与钱包 B（翻转时差正负号）', 'aria-label': '互换钱包 A 和 B' }, '⇄');
+    var goBtn = h('button', { class: 'btn primary', type: 'button' }, '开始对比');
+
+    function submit() {
+      var ga = pickA.resolve(), gb = pickB.resolve();
+      if (ga.error) { PB.toast('钱包 A: ' + ga.error, 'bad', 0, true); pickA.input.focus(); return; }
+      if (gb.error) { PB.toast('钱包 B: ' + gb.error, 'bad', 0, true); pickB.input.focus(); return; }
+      if (ga.address.toLowerCase() === gb.address.toLowerCase()) {
+        PB.toast('钱包 A 和钱包 B 不能是同一个地址', 'bad', 0, true);
+        pickB.input.focus();
+        return;
+      }
+      PB.go('/versus?mode=pair&a=' + ga.address + '&b=' + gb.address);
+    }
+    goBtn.addEventListener('click', submit);
+    [pickA.input, pickB.input].forEach(function (inp) {
+      inp.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); });
+    });
+    swapBtn.addEventListener('click', function () {
+      var va = pickA.input.value, vb = pickB.input.value;
+      pickA.input.value = vb;
+      pickB.input.value = va;
+      if (PB.isAddress(va.trim()) && PB.isAddress(vb.trim()) && va.trim().toLowerCase() !== vb.trim().toLowerCase()) {
+        PB.go('/versus?mode=pair&a=' + vb.trim() + '&b=' + va.trim());
+      }
+    });
+
+    var quickBox = h('div', { class: 'picks', style: { 'margin-top': '10px' } });
+    function fillSlot(address) {
+      var curA = pickA.input.value.trim(), curB = pickB.input.value.trim();
+      var low = address.toLowerCase();
+      if (curA.toLowerCase() === low || curB.toLowerCase() === low) {
+        PB.toast('这个地址已经在对比框里了', '', 0, true);
+        return;
+      }
+      if (!curA) {
+        pickA.input.value = address;
+        pickB.input.focus();
+      } else {
+        pickB.input.value = address;
+        if (PB.isAddress(curA)) PB.go('/versus?mode=pair&a=' + curA + '&b=' + address);
+      }
+    }
+    function paintQuick() {
+      var groups = [], seen = {};
+      var pairs = recentPairs();
+      if (pairs.length) {
+        PB.data.wantNames(pairs.reduce(function (acc, p) { acc.push(p.a, p.b); return acc; }, []));
+        groups.push(h('span', { class: 'picks' }, h('span', { class: 'muted' }, '最近对比'),
+          pairs.map(function (p) {
+            return PB.link('/versus?mode=pair&a=' + p.a + '&b=' + p.b, { class: 'link', title: p.a + ' vs ' + p.b }, label(p.a) + ' ⇄ ' + label(p.b));
+          })));
+      }
+      function addGroup(title, list) {
+        list = list.filter(function (item) {
+          var k = item.toLowerCase();
+          if (seen[k]) return false;
+          seen[k] = true;
+          return true;
+        }).slice(0, 6);
+        if (!list.length) return;
+        PB.data.wantNames(list);
+        groups.push(h('span', { class: 'picks' }, h('span', { class: 'muted' }, title),
+          list.map(function (item) {
+            var btn = h('button', { class: 'link', type: 'button', title: '点一下填入空位: ' + item }, label(item));
+            btn.addEventListener('click', function () { fillSlot(item); });
+            return btn;
+          })));
+      }
+      addGroup('观察列表', PB.watch.items.map(function (i) { return i.address; }));
+      if (PB.remarkEntries) addGroup('已备注', PB.remarkEntries().map(function (e) { return e.address; }));
+      addGroup(range.multi ? '区间盈利最多' : '当天盈利最多', range.rows.slice(0, 4).map(function (r) { return r[0]; }));
+      PB.clear(quickBox);
+      groups.forEach(function (g) { quickBox.appendChild(g); });
+      quickBox.classList.toggle('hidden', !groups.length);
+    }
+    paintQuick();
+
+    var pickerCard = h('section', { class: 'card' },
+      h('div', { class: 'pair-lookup' },
+        h('div', { class: 'pair-slot' }, h('span', { class: 'pair-dot is-a' }), pickA.input, pickA.list),
+        swapBtn,
+        h('div', { class: 'pair-slot' }, h('span', { class: 'pair-dot is-b' }), pickB.input, pickB.list),
+        goBtn),
+      h('p', { class: 'note', style: { 'margin-top': '8px' } },
+        '纯本地缓存毫秒级计算（零额外上游请求）：对比所选日期区间内两者的重合轮次、首笔/末笔秒级时差、方向关系、24 小时作息指纹、轮内入场节拍与仓位倍数。'),
+      quickBox);
+    box.appendChild(pickerCard);
+
+    var resultHost = h('div', { class: 'stack' });
+    box.appendChild(resultHost);
+
+    var seq = 0, lastReply = null;
+    function renderResult(reply) {
+      PB.clear(resultHost);
+      var s = reply.summary || {}, v = reply.verdict || {}, iv = reply.interval || PB.meta.interval || 300;
+      var aAddr = reply.a || addrA, bAddr = reply.b || addrB;
+      var nameA = label(aAddr), nameB = label(bAddr);
+
+      // 1) 客观研判横幅
+      var toneCls = v.tone === 'high' ? 'is-high' : v.tone === 'warn' ? 'is-warn' : v.tone === 'mid' ? 'is-mid' : 'is-muted';
+      var reasonsList = (v.reasons || []).length
+        ? h('ul', { class: 'pair-reasons' }, v.reasons.map(function (line) { return h('li', null, line); }))
+        : null;
+      var directNote = s.directPairs && s.directPairs.rounds > 0
+        ? h('span', { class: 'chip pair-opp', title: '本地已缓存对手方记录中，这两个钱包在重合轮次里曾直接互相成交' },
+            '直接互成交 ' + fmt.int(s.directPairs.rounds) + ' 轮 · ' + fmt.usd(s.directPairs.usd) + ' USDT')
+        : null;
+
+      resultHost.appendChild(h('section', { class: 'card pair-verdict ' + toneCls },
+        h('div', { class: 'pair-verdict-head' },
+          h('div', { class: 'pair-verdict-left' },
+            h('span', { class: 'chip pair-badge ' + toneCls }, v.label || '分析完成'),
+            directNote),
+          h('div', { class: 'pair-id-row' },
+            h('span', { class: 'pair-tag' }, h('span', { class: 'pair-dot is-a' }), h('b', null, 'A'), ui.address(aAddr)),
+            h('span', { class: 'muted' }, 'vs'),
+            h('span', { class: 'pair-tag' }, h('span', { class: 'pair-dot is-b' }), h('b', null, 'B'), ui.address(bAddr)))),
+        reasonsList,
+        h('p', { class: 'note', style: { 'margin-top': '6px' } },
+          '口径说明：时间精度为本地缓存每轮的首笔秒与末笔秒（开盘前为负，开盘后为正），不发额外上游 API。',
+          reply.totalTimelineRounds > reply.returnedRounds ? ' 下方逐轮表展示最近 ' + fmt.int(reply.returnedRounds) + ' / 共 ' + fmt.int(reply.totalTimelineRounds) + ' 轮，上方汇总指标覆盖全部轮次。' : '')));
+
+      // 2) 6 项核心法证 KPI
+      var sync5Pct = s.overlapRounds ? s.sync5s / s.overlapRounds : null;
+      var sync15Pct = s.overlapRounds ? s.sync15s / s.overlapRounds : null;
+      var oppDominant = s.oppSide > s.sameSide && s.oppRate != null;
+      var dirTitle = oppDominant ? '方向关系' : '方向一致率';
+      var dirText = oppDominant ? '反向 ' + fmt.pct(s.oppRate, 0) : (s.sameRate != null ? '同向 ' + fmt.pct(s.sameRate, 0) : '–');
+      var dirSub = s.overlapDirectional
+        ? '同向 ' + fmt.int(s.sameSide) + ' · 反向 ' + fmt.int(s.oppSide) + (s.hedgedOverlap ? ' · 对冲 ' + fmt.int(s.hedgedOverlap) : '')
+        : (s.hedgedOverlap ? '重合均含对冲 (' + fmt.int(s.hedgedOverlap) + ' 轮)' : '无重合定向轮');
+      var gapLead = s.overlapRounds
+        ? 'A先 ' + fmt.int(s.aFirstCount) + ' · 同秒 ' + fmt.int(s.tieTimeCount) + ' · B先 ' + fmt.int(s.bFirstCount)
+        : '无重合轮次';
+      var sizeMain = s.medianSizeRatio != null ? fmt.num(s.medianSizeRatio, 2) + '×' : '–';
+      var sizeSub = '挂单 A ' + (s.makerShareA != null ? fmt.pct(s.makerShareA, 0) : '–') + ' / B ' + (s.makerShareB != null ? fmt.pct(s.makerShareB, 0) : '–') +
+        (s.iqrSizeRatio != null ? ' · 倍数IQR ' + fmt.num(s.iqrSizeRatio, 2) : '');
+      var schedMain = s.hourCosine != null ? fmt.pct(s.hourCosine, 0) : '–';
+      var schedSub = '入场6段 ' + (s.phaseCosine != null ? fmt.pct(s.phaseCosine, 0) : '–') +
+        (s.medianEntryA != null && s.medianEntryB != null ? ' · 中位 ' + fmt.sinceOpen(Math.round(s.medianEntryA)) + ' / ' + fmt.sinceOpen(Math.round(s.medianEntryB)) : '');
+
+      resultHost.appendChild(h('div', { class: 'kpis pair-kpis' },
+        ui.kpi('轮次重合', fmt.int(s.overlapRounds) + ' 轮',
+          'A ' + fmt.int(s.roundsA) + ' · B ' + fmt.int(s.roundsB) + (s.overlapRateMin != null ? ' · 占小样本 ' + fmt.pct(s.overlapRateMin, 0) : '')),
+        ui.kpi(dirTitle, dirText, dirSub, { tone: s.sameRate != null && s.sameRate >= 0.7 ? 'gain' : s.oppRate != null && s.oppRate >= 0.7 ? 'loss' : '' }),
+        ui.kpi('首笔同步 (≤5s)', sync5Pct != null ? fmt.pct(sync5Pct, 0) : '–',
+          '≤5s ' + fmt.int(s.sync5s) + ' · ≤15s ' + fmt.int(s.sync15s) + (sync15Pct != null ? '(' + fmt.pct(sync15Pct, 0) + ')' : '') + ' · 同秒 ' + fmt.int(s.sync0s)),
+        ui.kpi('首笔时差 (B−A)', s.medianGap != null ? '中位 ' + pairFmtGap(s.medianGap) : '–',
+          (s.iqrGap != null ? 'IQR ' + fmt.num(s.iqrGap, 1) + 's · ' : '') + gapLead),
+        ui.kpi('24H 作息相似度', schedMain, schedSub),
+        ui.kpi('仓位倍数 (B/A)', sizeMain, sizeSub)));
+
+      // 先同步当前 pairKey 的默认筛选状态, 方便直方图与下方表格双向联动
+      var allRounds = reply.rounds || [];
+      var pairKey = aAddr + '|' + bAddr + '|' + range.key;
+      if (pairState.lastKey !== pairKey) {
+        pairState.lastKey = pairKey;
+        pairState.filter = s.overlapRounds > 0 ? 'overlap' : 'all';
+        pairState.bucket = null;
+        pairState.pager.page = 1;
+      }
+
+      // 3) 并排视觉诊断卡片: 有重合轮次时画可点击的首笔时差直方图; 0 重合时画入场时刻分布对比(服务轮换分号排查)
+      var hist = reply.histogram || [];
+      var histHost = h('div');
+      var histCard;
+      function paintHistogram() {
+        PB.clear(histHost);
+        var maxBin = 1;
+        for (var hi = 0; hi < hist.length; hi++) if (hist[hi].total > maxBin) maxBin = hist[hi].total;
+        histHost.appendChild(h('div', { class: 'pair-hist' }, hist.map(function (bin, idx) {
+          var center = idx >= 3 && idx <= 5;
+          var active = pairState.bucket === idx;
+          var wSame = (bin.same / maxBin * 100).toFixed(1) + '%';
+          var wOpp = (bin.opp / maxBin * 100).toFixed(1) + '%';
+          var other = Math.max(0, bin.total - bin.same - bin.opp);
+          var wOther = (other / maxBin * 100).toFixed(1) + '%';
+          var tag = bin.total > 0 ? 'button' : 'div';
+          var attrs = {
+            class: 'pair-hist-row' + (center ? ' is-center' : '') + (bin.total > 0 ? ' is-clickable' : '') + (active ? ' is-active' : ''),
+            title: bin.label + ': 共 ' + bin.total + ' 轮 (同向 ' + bin.same + ' · 反向 ' + bin.opp + (other ? ' · 对冲 ' + other : '') + ')' + (bin.total > 0 ? ' · 点一下只看这一档的轮次' : '')
+          };
+          if (tag === 'button') {
+            attrs.type = 'button';
+            attrs['aria-pressed'] = String(active);
+          }
+          var rowEl = h(tag, attrs,
+            h('span', { class: 'pair-hist-lbl num' }, bin.label),
+            h('div', { class: 'pair-hist-bar' },
+              bin.same ? h('span', { class: 'seg-same', style: { width: wSame } }) : null,
+              bin.opp ? h('span', { class: 'seg-opp', style: { width: wOpp } }) : null,
+              other ? h('span', { class: 'seg-other', style: { width: wOther } }) : null),
+            h('span', { class: 'pair-hist-cnt num' }, bin.total ? fmt.int(bin.total) : ''));
+          if (tag === 'button') {
+            rowEl.addEventListener('click', function () {
+              pairState.bucket = pairState.bucket === idx ? null : idx;
+              pairState.pager.page = 1;
+              paintHistogram();
+              paintBucketChip();
+              paintTable();
+            });
+          }
+          return rowEl;
+        })));
+      }
+      if (s.overlapRounds) {
+        paintHistogram();
+        histCard = ui.card('首笔时差分布（B − A 秒）',
+          '点任意柱条可筛选下表 · 负值=B先，0s=同秒，正值=B晚于A · 蓝=同向 橙=反向',
+          histHost,
+          h('p', { class: 'note', style: { 'margin-top': '8px' } },
+            '同秒 ' + fmt.int(s.sync0s) + ' 轮 · ≤3s ' + fmt.int(s.sync3s) + ' 轮 · ≤5s ' + fmt.int(s.sync5s) + ' 轮 · ≤15s ' + fmt.int(s.sync15s) + ' 轮 · 末笔 ≤15s ' + fmt.int(s.syncLast15s) + ' 轮'));
+      } else {
+        var eb = reply.entryBuckets || [];
+        var maxEb = 1;
+        for (var ei = 0; ei < eb.length; ei++) {
+          if ((eb[ei].a || 0) > maxEb) maxEb = eb[ei].a;
+          if ((eb[ei].b || 0) > maxEb) maxEb = eb[ei].b;
+        }
+        var ebBody = eb.length ? h('div', { class: 'pair-hist' }, eb.map(function (b) {
+          var wa = (b.a / maxEb * 100).toFixed(1) + '%', wb = (b.b / maxEb * 100).toFixed(1) + '%';
+          return h('div', { class: 'pair-hist-row', title: b.label + ' 首笔入场: A ' + b.a + ' 轮 / B ' + b.b + ' 轮' },
+            h('span', { class: 'pair-hist-lbl num' }, b.label),
+            h('div', { class: 'pair-eb-bars' },
+              h('div', { class: 'pair-eb-track' }, b.a ? h('span', { class: 'seg-same', style: { width: wa } }) : null),
+              h('div', { class: 'pair-eb-track' }, b.b ? h('span', { class: 'seg-opp', style: { width: wb } }) : null)),
+            h('span', { class: 'pair-hist-cnt num' }, (b.a || b.b) ? (b.a + '/' + b.b) : ''));
+        })) : h('p', { class: 'note' }, '所选区间内没有共同参与的重合轮次。');
+        histCard = ui.card('入场时刻分布对比（0 重合轮换分析）',
+          '同轮无重合 · 对比 A(蓝) 与 B(橙) 各自习惯在开盘后第几秒进场',
+          ebBody,
+          h('p', { class: 'note', style: { 'margin-top': '8px' } },
+            s.adjacentExclusivePairs
+              ? '相邻轮次间交替切换 ' + fmt.int(s.adjacentSwitches) + ' / ' + fmt.int(s.adjacentExclusivePairs) + ' 次（' + fmt.pct(s.adjacentSwitches / s.adjacentExclusivePairs, 0) + '）· 下表已自动切到「全部时间轴」'
+              : '两者未在相邻轮次连续交替，可切到下方「全部时间轴」核对各自出场节奏。'));
+      }
+
+      var hoursA = (reply.hours && reply.hours.a) || [], hoursB = (reply.hours && reply.hours.b) || [];
+      var maxHr = 1;
+      for (var hr = 0; hr < 24; hr++) {
+        if ((hoursA[hr] || 0) > maxHr) maxHr = hoursA[hr];
+        if ((hoursB[hr] || 0) > maxHr) maxHr = hoursB[hr];
+      }
+      var hourCols = [];
+      for (var hh = 0; hh < 24; hh++) {
+        var ca = hoursA[hh] || 0, cb = hoursB[hh] || 0;
+        var ha = ca ? Math.max(8, Math.round(ca / maxHr * 100)) : 0;
+        var hb = cb ? Math.max(8, Math.round(cb / maxHr * 100)) : 0;
+        hourCols.push(h('div', { class: 'pair-hr-col', title: PB.pad(hh) + ':00 · A ' + ca + ' 轮 / B ' + cb + ' 轮' },
+          h('div', { class: 'pair-hr-bars' },
+            h('span', { class: 'pair-hr-bar is-a', style: { height: ha + '%' } }),
+            h('span', { class: 'pair-hr-bar is-b', style: { height: hb + '%' } })),
+          h('span', { class: 'pair-hr-lbl num' }, hh % 3 === 0 ? PB.pad(hh) : '')));
+      }
+      var phaseLabels = ['开盘前', '前1/5', '2/5', '3/5', '4/5', '尾1/5'];
+      var pA = (reply.phases && reply.phases.a) || [], pB = (reply.phases && reply.phases.b) || [];
+      var phaseGrid = h('div', { class: 'pair-phases' }, phaseLabels.map(function (pl, idx) {
+        var va = pA[idx] || 0, vb = pB[idx] || 0;
+        return h('div', { class: 'pair-ph-item', title: pl + ' 买入占比: A ' + fmt.pct(va, 0) + ' / B ' + fmt.pct(vb, 0) },
+          h('span', { class: 'pair-ph-lbl' }, pl),
+          h('div', { class: 'pair-ph-bars' },
+            h('span', { class: 'pair-ph-line is-a', style: { width: Math.round(va * 100) + '%' } }),
+            h('span', { class: 'pair-ph-line is-b', style: { width: Math.round(vb * 100) + '%' } })),
+          h('span', { class: 'pair-ph-pct num muted' }, Math.round(va * 100) + '/' + Math.round(vb * 100) + '%'));
+      }));
+
+      var schedCard = ui.card('24 小时作息 & 轮内入场节拍',
+        '蓝=' + nameA + ' · 橙=' + nameB + (s.adjacentSwitches ? ' · 相邻轮交替切换 ' + fmt.int(s.adjacentSwitches) + ' 次' : ''),
+        h('div', { class: 'pair-hr-grid' }, hourCols),
+        h('div', { class: 'pair-subhead' }, '轮内 6 段买入节奏对比（相似度 ' + (s.phaseCosine != null ? fmt.pct(s.phaseCosine, 0) : '–') + '）'),
+        phaseGrid);
+
+      resultHost.appendChild(h('div', { class: 'pair-visuals' }, histCard, schedCard));
+
+      // 点某一行打开该轮全部参与地址的快速法证弹窗: A/B 置顶, 其余按距 A 首笔秒差从小到大排(顺手抓出第 3/4 个隐藏同集群地址!)
+      function openPairRoundModal(r) {
+        var off = range.offsetFor(r.start);
+        var titleText = fmt.dateTime(r.start, off) + ' 本轮全部参与地址';
+        var body = h('div', { class: 'stack' }, h('p', { class: 'note', role: 'status' }, '正在读取本轮缓存明细…'));
+        var openRound = h('button', { class: 'btn', type: 'button' }, '打开整轮复盘 →');
+        openRound.addEventListener('click', function () { ui.closeModal(); PB.go('/round/' + r.start); });
+        var openReplay = h('button', { class: 'btn', type: 'button', title: '看这一轮逐秒的录制订单簿(开着录制才有)' }, '回放订单簿');
+        openReplay.addEventListener('click', function () { ui.closeModal(); PB.go('/strategy/' + r.start); });
+        var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭');
+        closeBtn.addEventListener('click', ui.closeModal);
+        ui.modal(titleText, body, [openRound, openReplay, closeBtn], 'table');
+
+        PB.data.round(r.start).then(function (detail) {
+          if (!body.isConnected) return;
+          var joinDay = { roundIndex: new Map(), date: '', utcOffset: off };
+          var items = ((detail && detail.rows) || []).map(function (row) {
+            var entry = calc.join([r.start].concat(row.slice(1)), joinDay);
+            entry.address = row[0];
+            entry.low = row[0].toLowerCase();
+            return entry;
+          });
+          var lowA = aAddr.toLowerCase(), lowB = bAddr.toLowerCase();
+          var refFirst = r.a ? r.a.tFirst : (r.b ? r.b.tFirst : null);
+          var refName = r.a ? 'A' : 'B';
+          items.sort(function (x, y) {
+            var px = x.low === lowA ? 0 : x.low === lowB ? 1 : 2;
+            var py = y.low === lowA ? 0 : y.low === lowB ? 1 : 2;
+            if (px !== py) return px - py;
+            if (refFirst != null) {
+              var gx = Math.abs(x.first - refFirst), gy = Math.abs(y.first - refFirst);
+              if (gx !== gy) return gx - gy;
+            }
+            return y.buy - x.buy;
+          });
+          PB.data.wantNames(items.slice(0, 60).map(function (x) { return x.address; }));
+          var clock = function (sec) { return fmt.clockSeconds(r.start + sec, off); };
+          var nearOthers = refFirst != null ? items.filter(function (x) { return x.low !== lowA && x.low !== lowB && Math.abs(x.first - refFirst) <= 5; }).length : 0;
+          PB.clear(body).appendChild(h('p', { class: 'note' },
+            '本轮共 ' + fmt.int(items.length) + ' 个地址成交 · 结果 ', pairWinText(r.win),
+            refFirst != null ? ' · 其余地址已按距 ' + refName + ' 首笔秒差从小到大排序' + (nearOthers ? '（另有 ' + nearOthers + ' 个地址在 ±5 秒内出手，可直接点右侧与 ' + refName + ' 比对）' : '') : ''));
+          body.appendChild(ui.table({
+            rows: items.slice(0, 80),
+            columns: [
+              { key: 'who', title: '角色', align: 'center', cls: 'center', cell: function (x) {
+                if (x.low === lowA) return h('span', { class: 'pair-tag' }, h('span', { class: 'pair-dot is-a' }), h('b', null, 'A'));
+                if (x.low === lowB) return h('span', { class: 'pair-tag' }, h('span', { class: 'pair-dot is-b' }), h('b', null, 'B'));
+                return h('span', { class: 'muted' }, '–');
+              } },
+              { key: 'addr', title: '地址', align: 'left', cls: 'left', cell: function (x) { return ui.address(x.address); } },
+              { key: 'side', title: '净方向', align: 'center', cls: 'center', cell: function (x) { return pairSideName(x.side); } },
+              { key: 'span', title: '首笔→末笔', align: 'left', cls: 'left', cell: function (x) {
+                return h('span', { class: 'nowrap num', title: fmt.openSpan(x.first, x.last, clock) }, fmt.openSpan(x.first, x.last));
+              } },
+              { key: 'gap', title: '距 ' + refName + ' 首笔差', cell: function (x) {
+                if (refFirst == null || (r.a && x.low === lowA) || (!r.a && x.low === lowB)) return h('span', { class: 'muted' }, '基准');
+                var g = x.first - refFirst, ag = Math.abs(g);
+                var cls = ag === 0 ? 'pair-gap is-exact' : ag <= 5 ? 'pair-gap is-tight' : ag <= 15 ? 'pair-gap is-near' : 'num';
+                return h('span', { class: cls + ' nowrap' }, pairFmtGap(g));
+              } },
+              { key: 'buy', title: '买入额', cell: function (x) { return fmt.usd(x.buy); } },
+              { key: 'pnl', title: '盈亏', cell: function (x) { return ui.pnl(x.pnl); } },
+              { key: 'act', title: '', align: 'right', cell: function (x) {
+                if (x.low === lowA || x.low === lowB) return null;
+                var baseAddr = r.a ? aAddr : bAddr;
+                var cmp = h('button', { class: 'btn small', type: 'button', title: '把这个地址与 ' + refName + ' 做全区间双钱包集群对比' }, '与' + refName + '比对');
+                cmp.addEventListener('click', function () {
+                  ui.closeModal();
+                  PB.go('/versus?mode=pair&a=' + baseAddr + '&b=' + x.address);
+                });
+                return cmp;
+              } }
+            ]
+          }));
+          if (items.length > 80) body.appendChild(h('p', { class: 'note' }, '仅展示最接近的前 80 个地址，点下方「打开整轮复盘」可看全部 ' + fmt.int(items.length) + ' 个。'));
+        }, function (error) {
+          if (!body.isConnected) return;
+          PB.clear(body).appendChild(ui.empty('本轮地址明细读取失败', (error && error.message) || String(error)));
+        });
+      }
+
+      // 4) 逐轮成交时间对照表
+      var cOverlap = allRounds.filter(function (r) { return r.a && r.b; }).length;
+      var cSync5 = allRounds.filter(function (r) { return r.gapFirst != null && Math.abs(r.gapFirst) <= 5; }).length;
+      var cSync15 = allRounds.filter(function (r) { return r.gapFirst != null && Math.abs(r.gapFirst) <= 15; }).length;
+      var cOpp = allRounds.filter(function (r) { return r.kind === 'opp' || r.kind === 'hedged'; }).length;
+
+      var tableHolder = h('div', { class: 'watch-table' }), bucketChipSlot = h('span'), shownRounds = [];
+      var cols = [
+        { key: 'start', title: '轮次', align: 'left', cls: 'left', sort: true, sticky: true, value: function (r) { return r.start; }, cell: function (r) {
+          var off = range.offsetFor(r.start);
+          return h('span', { class: 'nowrap num' }, (range.multi ? fmt.dateTime(r.start, off) : fmt.clock(r.start, off)));
+        } },
+        { key: 'win', title: '结果', align: 'center', cls: 'center', cell: function (r) { return pairWinText(r.win); } },
+        { key: 'kind', title: '关系', align: 'left', cls: 'left', cell: function (r) {
+          var badge = pairKindBadge(r);
+          if (r.directUsd > 0) {
+            return h('span', { class: 'nowrap' }, badge, ' ', h('span', { class: 'chip pair-opp', title: '本地对手方缓存显示本轮直接互成交 ' + fmt.usd(r.directUsd) + ' USDT (' + r.directFills + ' 笔)' }, '互成交'));
+          }
+          return badge;
+        } },
+        { key: 'aTime', title: 'A 首笔→末笔', align: 'left', cls: 'left', tip: nameA + ' 相对开盘的首笔与末笔成交时刻(悬停看具体时分秒)', cell: function (r) {
+          if (!r.a) return h('span', { class: 'muted' }, '–');
+          var off = range.offsetFor(r.start);
+          var clock = function (sec) { return fmt.clockSeconds(r.start + sec, off); };
+          return h('span', { class: 'nowrap num', title: 'A (' + pairSideName(r.a.side) + '): ' + fmt.openSpan(r.a.tFirst, r.a.tLast, clock) + ' · ' + fmt.int(r.a.fills) + ' 笔' },
+            fmt.openSpan(r.a.tFirst, r.a.tLast), ' ', h('small', { class: 'muted' }, pairSideName(r.a.side)));
+        } },
+        { key: 'bTime', title: 'B 首笔→末笔', align: 'left', cls: 'left', tip: nameB + ' 相对开盘的首笔与末笔成交时刻(悬停看具体时分秒)', cell: function (r) {
+          if (!r.b) return h('span', { class: 'muted' }, '–');
+          var off = range.offsetFor(r.start);
+          var clock = function (sec) { return fmt.clockSeconds(r.start + sec, off); };
+          return h('span', { class: 'nowrap num', title: 'B (' + pairSideName(r.b.side) + '): ' + fmt.openSpan(r.b.tFirst, r.b.tLast, clock) + ' · ' + fmt.int(r.b.fills) + ' 笔' },
+            fmt.openSpan(r.b.tFirst, r.b.tLast), ' ', h('small', { class: 'muted' }, pairSideName(r.b.side)));
+        } },
+        { key: 'absGap', title: '首笔差 (B−A)', sort: true, tip: 'B 首笔秒 − A 首笔秒(点表头按绝对时差从小到大排，最贴近的轮次排在最前)',
+          value: function (r) { return r.gapFirst == null ? null : Math.abs(r.gapFirst); },
+          cell: function (r) {
+            if (r.gapFirst == null) return h('span', { class: 'muted' }, '–');
+            var ag = Math.abs(r.gapFirst);
+            var cls = ag === 0 ? 'pair-gap is-exact' : ag <= 5 ? 'pair-gap is-tight' : ag <= 15 ? 'pair-gap is-near' : 'num';
+            var lastTip = r.gapLast != null ? '末笔差 (B−A): ' + pairFmtGap(r.gapLast) : '';
+            return h('span', { class: cls + ' nowrap', title: lastTip }, pairFmtGap(r.gapFirst));
+          } },
+        { key: 'timeline', title: '轮内时间轴', align: 'center', cls: 'center', tip: '上轨蓝=A，下轨橙=B，竖虚线=开盘 0:00，一眼看两者是否重叠', cell: function (r) {
+          return pairTimelineBar(r, iv, range.offsetFor(r.start));
+        } },
+        { key: 'buy', title: '买入 (A / B)', sort: true, tip: '本轮 A 与 B 的买入金额(USDT)及 B/A 仓位倍数',
+          value: function (r) { return (r.a ? r.a.buy : 0) + (r.b ? r.b.buy : 0); },
+          cell: function (r) {
+            var aTxt = r.a ? fmt.compact(r.a.buy) : '–', bTxt = r.b ? fmt.compact(r.b.buy) : '–';
+            var ratio = r.sizeRatio != null ? ' (' + fmt.num(r.sizeRatio, 2) + '×)' : '';
+            return h('span', { class: 'nowrap num' }, aTxt + ' / ' + bTxt, ratio ? h('small', { class: 'muted' }, ratio) : null);
+          } },
+        { key: 'pnl', title: '盈亏 (A / B)', cell: function (r) {
+          return h('span', { class: 'nowrap num' },
+            r.a ? ui.pnl(r.a.pnl) : h('span', { class: 'muted' }, '–'),
+            h('span', { class: 'muted' }, ' / '),
+            r.b ? ui.pnl(r.b.pnl) : h('span', { class: 'muted' }, '–'));
+        } }
+      ];
+      // 手机窄屏优先把最核心的"首笔差"与"关系"挪到轮次后面, 不用横滑就看得到秒差
+      if (PB.narrow()) cols.splice(1, 0, cols.splice(5, 1)[0]);
+
+      function paintBucketChip() {
+        PB.clear(bucketChipSlot);
+        if (pairState.bucket == null || !hist[pairState.bucket]) return;
+        var chip = h('button', { class: 'filter-chip', type: 'button', title: '取消时差档位筛选' },
+          '时差桶: ' + hist[pairState.bucket].label, h('span', { class: 'x', 'aria-hidden': 'true' }, '×'));
+        chip.addEventListener('click', function () {
+          pairState.bucket = null;
+          pairState.pager.page = 1;
+          if (s.overlapRounds) paintHistogram();
+          paintBucketChip();
+          paintTable();
+        });
+        bucketChipSlot.appendChild(chip);
+      }
+
+      function paintTable() {
+        shownRounds = allRounds.filter(function (r) {
+          if (pairState.bucket != null) return r.bucket === pairState.bucket;
+          if (pairState.filter === 'overlap') return !!(r.a && r.b);
+          if (pairState.filter === 'sync5') return r.gapFirst != null && Math.abs(r.gapFirst) <= 5;
+          if (pairState.filter === 'sync15') return r.gapFirst != null && Math.abs(r.gapFirst) <= 15;
+          if (pairState.filter === 'opp') return r.kind === 'opp' || r.kind === 'hedged';
+          return true;
+        });
+        var col = cols.filter(function (c) { return c.key === pairState.sort; })[0] || cols[0];
+        var sign = pairState.dir === 'asc' ? 1 : -1;
+        shownRounds.sort(function (x, y) {
+          var vx = col.value(x), vy = col.value(y);
+          if (vx == null) return vy == null ? y.start - x.start : 1;
+          if (vy == null) return -1;
+          return vx === vy ? y.start - x.start : (vx < vy ? -sign : sign);
+        });
+        var pages = Math.max(1, Math.ceil(shownRounds.length / pairState.pager.size));
+        if (pairState.pager.page > pages) pairState.pager.page = pages;
+        var from = (pairState.pager.page - 1) * pairState.pager.size;
+        var slice = shownRounds.slice(from, from + pairState.pager.size);
+        PB.clear(tableHolder).appendChild(slice.length ? ui.table({
+          columns: cols, rows: slice, sort: { key: pairState.sort, dir: pairState.dir }, stickyHead: true,
+          onSort: function (key) {
+            if (pairState.sort === key) pairState.dir = pairState.dir === 'desc' ? 'asc' : 'desc';
+            else { pairState.sort = key; pairState.dir = key === 'absGap' ? 'asc' : 'desc'; }
+            pairState.pager.page = 1;
+            paintTable();
+          },
+          onRow: openPairRoundModal
+        }) : ui.empty('当前筛选条件下没有轮次', pairState.filter !== 'all' || pairState.bucket != null ? '切换到「全部时间轴」或取消时差桶筛选，可查看全部参与轮次。' : '这两个钱包在所选日期区间内均没有已结算成交。'));
+        if (shownRounds.length > pairState.pager.size) tableHolder.appendChild(ui.pager(shownRounds.length, pairState.pager, paintTable));
+      }
+
+      var filterSeg = ui.seg([
+        { value: 'overlap', label: '重合轮次 (' + fmt.int(cOverlap) + ')' },
+        { value: 'sync5', label: '≤5s 同步 (' + fmt.int(cSync5) + ')' },
+        { value: 'sync15', label: '≤15s 同步 (' + fmt.int(cSync15) + ')' },
+        { value: 'opp', label: '反向/对冲 (' + fmt.int(cOpp) + ')' },
+        { value: 'all', label: '全部时间轴 (' + fmt.int(allRounds.length) + ')' }
+      ], pairState.filter, function (val) {
+        pairState.filter = val;
+        pairState.bucket = null;
+        pairState.pager.page = 1;
+        if (s.overlapRounds) paintHistogram();
+        paintBucketChip();
+        paintTable();
+      }, '筛选对比轮次');
+
+      var csvBtn = h('button', { class: 'btn', type: 'button', title: '把当前筛选出的逐轮时间对照表导出成 CSV' }, '导出对照 CSV');
+      csvBtn.addEventListener('click', function () {
+        var usd = function (val) { return val == null ? '' : (val / PB.MICRO).toFixed(6); };
+        var filterDesc = pairState.bucket != null && hist[pairState.bucket]
+          ? '时差桶 ' + hist[pairState.bucket].label
+          : pairState.filter;
+        var info = PB.rangeNotes(range, [
+          ['对比钱包 A', aAddr + (PB.nameOf(aAddr) ? ' (' + PB.nameOf(aAddr) + ')' : '')],
+          ['对比钱包 B', bAddr + (PB.nameOf(bAddr) ? ' (' + PB.nameOf(bAddr) + ')' : '')],
+          ['集群研判', (v.label || '') + (v.reasons && v.reasons.length ? ' · ' + v.reasons.join('; ') : '')],
+          ['当前筛选', filterDesc + ' (' + shownRounds.length + ' 轮)']
+        ]);
+        var tag = range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+        var shortTag = function (addr) { return addr.slice(0, 6) + '_' + addr.slice(-4); };
+        PB.csv(PB.partialName('predict-pair-' + PB.fileTag() + shortTag(aAddr) + '-' + shortTag(bAddr) + '-' + tag + '.csv', info.partial),
+          ['轮次时间', '结果', '关系', 'A方向', 'A首笔秒', 'A末笔秒', 'A买入', 'A盈亏', 'B方向', 'B首笔秒', 'B末笔秒', 'B买入', 'B盈亏', '首笔时差(B-A秒)', '末笔时差(B-A秒)', '仓位倍数(B/A)'],
+          shownRounds.map(function (r) {
+            var off = range.offsetFor(r.start);
+            return [
+              fmt.dateTime(r.start, off),
+              r.win === 0 ? 'Up' : r.win === 1 ? 'Down' : r.win === 2 ? '平' : '',
+              r.kind,
+              r.a ? pairSideName(r.a.side) : '', r.a ? r.a.tFirst : '', r.a ? r.a.tLast : '', r.a ? usd(r.a.buy) : '', r.a ? usd(r.a.pnl) : '',
+              r.b ? pairSideName(r.b.side) : '', r.b ? r.b.tFirst : '', r.b ? r.b.tLast : '', r.b ? usd(r.b.buy) : '', r.b ? usd(r.b.pnl) : '',
+              r.gapFirst == null ? '' : r.gapFirst, r.gapLast == null ? '' : r.gapLast,
+              r.sizeRatio == null ? '' : r.sizeRatio.toFixed(4)
+            ];
+          }), info.notes);
+      });
+
+      paintBucketChip();
+      paintTable();
+      resultHost.appendChild(h('section', { class: 'card flush' },
+        h('div', { class: 'toolbar' },
+          h('h2', { style: { 'font-size': '14px' } }, '逐轮成交时间对照'),
+          filterSeg, bucketChipSlot,
+          h('span', { class: 'note' }, '点任意一行看本轮全部参与者(抓隐藏第 3 号)'),
+          h('span', { class: 'spacer' }), csvBtn),
+        tableHolder));
+    }
+
+    function runCompare() {
+      if (!addrA || !addrB) {
+        PB.clear(resultHost).appendChild(h('section', { class: 'card' }, ui.empty(
+          addrA ? '再填入第二个钱包 B 即可对比' : '输入两个钱包 A 和 B，一键鉴定是否同集群',
+          '支持直接粘贴 0x 地址，或搜索备注名 / 平台昵称；也可以直接点上方「观察列表 / 已备注 / 最近对比」快速填入。')));
+        return;
+      }
+      if (addrA.toLowerCase() === addrB.toLowerCase()) {
+        PB.clear(resultHost).appendChild(h('section', { class: 'card' }, ui.empty('钱包 A 和钱包 B 是同一个地址', '请更换其中一个地址后再对比。')));
+        return;
+      }
+      rememberPair(addrA, addrB);
+      PB.data.wantNames([addrA, addrB]);
+      var my = ++seq;
+      PB.clear(resultHost).appendChild(h('section', { class: 'card' }, h('p', { class: 'note', role: 'status' }, '正在计算两个钱包的逐轮成交时间与集群特征…')));
+      PB.source.pair(addrA, addrB, range.end, range.dates.length, range.rollingWindow).then(function (reply) {
+        if (!resultHost.isConnected || my !== seq) return;
+        lastReply = reply;
+        renderResult(reply);
+      }, function (error) {
+        if (!resultHost.isConnected || my !== seq) return;
+        var again = h('button', { class: 'btn primary', type: 'button' }, '重试');
+        again.addEventListener('click', function () { again.disabled = true; runCompare(); });
+        PB.clear(resultHost).appendChild(h('section', { class: 'card' },
+          ui.empty('双钱包对比加载失败', (error && error.message) || String(error), again)));
+      });
+    }
+
+    runCompare();
+    return {
+      refresh: function () {
+        if (quickBox.isConnected) ui.keepFocus(quickBox, paintQuick);
+        if (resultHost.isConnected && lastReply) ui.keepFocus(resultHost, function () { renderResult(lastReply); });
+      }
+    };
+  }
+
   var page = null;            // 现在页面上的: { box, refresh() } —— 名字、标记变了时只重画用到名字的那几块
   PB.views.versus = {
     title: '对手方',
@@ -1072,11 +1718,27 @@
     },
     draw: function (root, range, ctx) {
       PB.currentRange = range;
-      var address = PB.isAddress(ctx.arg) ? ctx.arg : '';
+      var params = (ctx && ctx.params) || {};
+      var pairMode = params.mode === 'pair' || (PB.isAddress(params.a) && PB.isAddress(params.b));
+      var address = PB.isAddress(ctx.arg) ? ctx.arg : (PB.isAddress(params.a) ? params.a : '');
       painter = null;
+
+      var modeSeg = PB.meta.snapshot ? null : ui.seg([
+        { value: 'versus', label: '查对手方', title: '查一个地址和谁成交最多、从谁赚、输给谁' },
+        { value: 'pair', label: '双钱包集群对比', title: '指定两个钱包 A vs B，逐轮比对成交时间、方向、作息与集群相似度' }
+      ], pairMode ? 'pair' : 'versus', function (next) {
+        if (next === 'pair') {
+          if (pairMode) return;
+          PB.go('/versus?mode=pair' + (address ? '&a=' + address : ''));
+        } else {
+          if (!pairMode) return;
+          PB.go(address ? '/versus/' + address : '/versus');
+        }
+      }, '切换对手方与双钱包集群对比');
+
       var who = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } });
       function paintWho() {
-        if (!address) return;
+        if (!address || pairMode) return;
         ui.keepFocus(who, function () {
           PB.clear(who);
           [ui.address(address, { full: true, tag: false }), ui.apiTag(address, true),
@@ -1085,14 +1747,22 @@
       }
       paintWho();
       root.appendChild(h('div', { class: 'page-head' },
-        h('div', null, h('h1', null, '对手方'),
-          h('div', { class: 'sub' }, '输入一个地址, 看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁')),
-        address ? who : null));
+        h('div', null,
+          h('div', { class: 'watch-head-row' }, h('h1', null, pairMode ? '双钱包集群对比' : '对手方'), modeSeg),
+          h('div', { class: 'sub' }, pairMode
+            ? '对比两个钱包的逐轮首笔/末笔成交时间、方向一致率、24 小时作息与仓位倍数，快速判断是否同集群或跟单关系'
+            : '输入一个地址, 看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁')),
+        !pairMode && address ? who : null));
       var box = h('div', { class: 'stack' });
       root.appendChild(box);
       page = null;
       if (PB.meta.snapshot) {
         box.appendChild(h('section', { class: 'card' }, ui.empty('快照里没有对手方数据', '快照是离线文件。要查对手方, 请在电脑上运行 predict web。')));
+        return;
+      }
+      if (pairMode) {
+        var pairCtrl = pairCompareView(box, range, ctx);
+        page = { box: box, refresh: function () { pairCtrl.refresh(); } };
         return;
       }
       var lookup = lookupCard(range, address);

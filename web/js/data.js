@@ -106,6 +106,12 @@
       cohorts: function (address, end, days) {
         return request('/api/cohorts?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days);
       },
+      // 双钱包集群与成交时间比对(A vs B, 纯本地缓存)
+      pair: function (a, b, end, days, win) {
+        var qs = '?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b) + '&end=' + end + '&days=' + days;
+        if (win && win.first > 0 && win.end > win.first) qs += '&from=' + win.first + '&to=' + win.end;
+        return request('/api/pair' + qs);
+      },
       // 同周期跨市场同向联动统计(如 BTC 5m vs ETH 5m)
       correlate: function (end, days) { return request('/api/correlate?end=' + end + '&days=' + days); },
       // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
@@ -245,6 +251,7 @@
       versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       recent: function () { return Promise.reject(new Error('快照是离线文件, 不支持滚动 24 小时。请运行 predict web 查看。')); },
       cohorts: function () { return Promise.reject(new Error('快照是离线文件, 没有同步下单数据。请运行 predict web 查看。')); },
+      pair: function () { return Promise.reject(new Error('快照是离线文件, 不支持双钱包集群对比。请运行 predict web 查看。')); },
       correlate: function () { return Promise.reject(new Error('快照是离线文件, 只带着一个市场。请运行 predict web 查看。')); },
       copycheck: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
