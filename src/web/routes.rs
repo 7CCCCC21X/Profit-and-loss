@@ -336,6 +336,30 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             super::analytics::pair_compare(&market.engine, a, b, end, count as usize, window)?
         }
+        // 单轮疑似同集群钱包自动识别(本轮首尾时间贴近 + 近期参与场次重合度交叉验证, 纯本地 SQLite)
+        "roundclusters" => {
+            let start = py::parse_int(given(query, "start"))
+                .filter(|s| (0..1i64 << 40).contains(s))
+                .ok_or_else(|| Fail::bad(WRONG_START))?;
+            let days = match given(query, "days") {
+                "" => 3,
+                text => py::parse_int(text)
+                    .filter(|c| (1..=14).contains(c))
+                    .ok_or_else(|| Fail::bad("days 应当是 1 ~ 14 天"))?,
+            };
+            let scope = match given(query, "scope") {
+                "" | "win" => "win",
+                "all" => "all",
+                _ => return Err(Fail::bad("scope 应当是 win 或 all")),
+            };
+            let max_gap = match given(query, "gap") {
+                "" => 15,
+                text => py::parse_int(text)
+                    .filter(|g| (1..=60).contains(g))
+                    .ok_or_else(|| Fail::bad("gap 应当是 1 ~ 60 秒"))?,
+            };
+            super::analytics::round_clusters(&market()?.engine, start, days as usize, scope, max_gap)?
+        }
         // 同周期跨市场同向联动统计
         "correlate" => {
             let market = market()?;

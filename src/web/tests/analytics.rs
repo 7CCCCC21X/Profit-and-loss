@@ -506,4 +506,155 @@ fn pair_compare_distinguishes_sync_same_opp_rotation_and_signal_only() {
     assert_eq!(board.get(&format!("/api/pair?a={ALICE}&b={ALICE}&end={}&days=1", day())).status, 400);
 }
 
+#[test]
+fn cohorts_and_pair_detect_last_trade_sync_and_session_jaccard() {
+    let board = Kit::new("analytics-last-jaccard").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let twin = "0x3333333333333333333333333333333333333333";
+    let spam_bot = "0x4444444444444444444444444444444444444444";
+    let finish_sync = "0x5555555555555555555555555555555555555555";
+
+    // 共 10 轮:
+    // - 前 5 轮: ALICE (首20s, 末120s), twin (首22s, 末122s, 只打这 5 轮 -> jaccard=1.0),
+    //            spam_bot (首22s, 末122s, 但 10 轮全打 -> jaccard=0.5),
+    //            finish_sync (首65s 差45s, 但末笔 121s 仅差 1s, 只打这 5 轮 -> 靠末笔收手同步也能被识别!)
+    // - 后 5 轮: 只有 spam_bot 在打
+    for i in 0..10i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        let mut evs = vec![
+            fill_event((i * 20 + 1) as usize, st, 22, spam_bot, maker, "Up", "Up", 100, 50),
+            fill_event((i * 20 + 2) as usize, st, 122, spam_bot, maker, "Up", "Up", 100, 52),
+        ];
+        if i < 5 {
+            evs.extend([
+                fill_event((i * 20 + 3) as usize, st, 20, ALICE, maker, "Up", "Up", 100, 50),
+                fill_event((i * 20 + 4) as usize, st, 120, ALICE, maker, "Up", "Up", 100, 52),
+                fill_event((i * 20 + 5) as usize, st, 22, twin, maker, "Up", "Up", 100, 50),
+                fill_event((i * 20 + 6) as usize, st, 122, twin, maker, "Up", "Up", 100, 52),
+                fill_event((i * 20 + 7) as usize, st, 65, finish_sync, maker, "Up", "Up", 100, 50),
+                fill_event((i * 20 + 8) as usize, st, 121, finish_sync, maker, "Up", "Up", 100, 52),
+            ]);
+        }
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+
+    // 1) cohorts 应同时识别 twin、spam_bot、finish_sync, 且 twin 因场次重合度 100% 排在 spam_bot (50%) 之前
+    let coh = board.get_json(&format!("/api/cohorts?address={ALICE}&end={}&days=1", day()));
+    let rows = coh["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "应识别 twin、spam_bot、finish_sync: {rows:?}");
+    assert_eq!(rows[0]["address"].as_str().unwrap().to_lowercase(), twin, "场次重合 100% 的 twin 应排首位: {rows:?}");
+    assert!((rows[0]["jaccard"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(rows[0]["closeBoth15s"], json!(5));
+    let by_addr: std::collections::HashMap<String, &Value> = rows
+        .iter()
+        .map(|r| (r["address"].as_str().unwrap().to_lowercase(), r))
+        .collect();
+    assert!((by_addr[spam_bot]["jaccard"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+    assert_eq!(by_addr[finish_sync]["close15s"], json!(0));
+    assert_eq!(by_addr[finish_sync]["closeLast15s"], json!(5));
+    assert!((by_addr[finish_sync]["avgGapLast"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    // 2) pair_compare 对比 ALICE vs finish_sync: 首笔差 +45s, 但末笔差 +1s -> 仍能识别为末笔收手同步并给出场次重合 100% 证据
+    let pair_fin = board.get_json(&format!("/api/pair?a={ALICE}&b={finish_sync}&end={}&days=1", day()));
+    assert_eq!(pair_fin["verdict"]["code"], json!("sync_same"), "{pair_fin}");
+    assert!(pair_fin["verdict"]["label"].as_str().unwrap().contains("末笔收手同步"), "{pair_fin}");
+    assert_eq!(pair_fin["summary"]["syncLast5s"], json!(5));
+    assert_eq!(pair_fin["summary"]["syncLast15s"], json!(5));
+    assert!((pair_fin["summary"]["medianGapLast"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((pair_fin["summary"]["jaccard"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    let reasons_joined = pair_fin["verdict"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(reasons_joined.contains("收手节奏同样同步"), "{reasons_joined}");
+    assert!(reasons_joined.contains("参与场次高度一致"), "{reasons_joined}");
+
+    // 3) pair_compare 对比 ALICE vs twin: 首尾双同步 5/5
+    let pair_twin = board.get_json(&format!("/api/pair?a={ALICE}&b={twin}&end={}&days=1", day()));
+    assert_eq!(pair_twin["summary"]["syncBoth5s"], json!(5));
+    assert_eq!(pair_twin["summary"]["syncBoth15s"], json!(5));
+}
+
+#[test]
+fn round_clusters_api_groups_winning_wallets_by_first_last_time_and_historical_sessions() {
+    let board = Kit::new("analytics-round-clusters").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let c1 = "0x1111111111111111111111111111111111111111";
+    let c2 = "0x2222222222222222222222222222222222222222";
+    let c3 = "0x3333333333333333333333333333333333333333";
+    let bystander = "0x4444444444444444444444444444444444444444";
+    let lose1 = "0x5555555555555555555555555555555555555555";
+    let lose2 = "0x6666666666666666666666666666666666666666";
+    let once1 = "0x7777777777777777777777777777777777777777";
+    let once2 = "0x8888888888888888888888888888888888888888";
+
+    // 构造 6 轮历史:
+    // - {c1, c2, c3} 在全部 6 轮均买 Up(赢), 首笔 20..23s, 末笔 110..113s -> 高度疑似集群 (Jaccard=100%, commonRounds=6)
+    // - {lose1, lose2} 在全部 6 轮均买 Down(输), 首笔 30..32s, 末笔 90..92s -> scope=win 时排除, scope=all 时为高度疑似集群
+    // - 在最后 1 轮 (target_start):
+    //   * bystander 也恰好在 22s..112s 买 Up 盈利, 但历史上仅打这 1 轮 -> 应被历史交叉验证拆出, 不稀释 {c1,c2,c3} 的重合率!
+    //   * once1/once2 仅在本轮 180s..184s 买 Up 盈利 -> 应归为 round_only, 绝不误判为 high!
+    let target_start = MIDNIGHT + 6 * 300;
+    for i in 1..=6i64 {
+        let st = MIDNIGHT + i * 300;
+        let mut evs = vec![
+            fill_event((i * 30 + 1) as usize, st, 20, c1, maker, "Up", "Up", 150, 50),
+            fill_event((i * 30 + 2) as usize, st, 110, c1, maker, "Up", "Up", 150, 52),
+            fill_event((i * 30 + 3) as usize, st, 22, c2, maker, "Up", "Up", 140, 50),
+            fill_event((i * 30 + 4) as usize, st, 112, c2, maker, "Up", "Up", 140, 52),
+            fill_event((i * 30 + 5) as usize, st, 23, c3, maker, "Up", "Up", 130, 50),
+            fill_event((i * 30 + 6) as usize, st, 113, c3, maker, "Up", "Up", 130, 52),
+            fill_event((i * 30 + 7) as usize, st, 30, lose1, maker, "Down", "Up", 100, 50),
+            fill_event((i * 30 + 8) as usize, st, 90, lose1, maker, "Down", "Up", 100, 50),
+            fill_event((i * 30 + 9) as usize, st, 32, lose2, maker, "Down", "Up", 100, 50),
+            fill_event((i * 30 + 10) as usize, st, 92, lose2, maker, "Down", "Up", 100, 50),
+        ];
+        if st == target_start {
+            evs.extend([
+                fill_event(901, st, 22, bystander, maker, "Up", "Up", 120, 50),
+                fill_event(902, st, 112, bystander, maker, "Up", "Up", 120, 52),
+                fill_event(903, st, 180, once1, maker, "Up", "Up", 100, 50),
+                fill_event(904, st, 184, once1, maker, "Up", "Up", 100, 51),
+                fill_event(905, st, 182, once2, maker, "Up", "Up", 100, 50),
+                fill_event(906, st, 185, once2, maker, "Up", "Up", 100, 51),
+            ]);
+        }
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+
+    // 1) scope=win: 仅盈利钱包 -> {c1, c2, c3} 排第一且 strength=high, {once1, once2} 为 round_only, {lose1, lose2} 不出现
+    let win_res = board.get_json(&format!("/api/roundclusters?start={target_start}&days=3&scope=win&gap=15"));
+    assert_eq!(win_res["available"], json!(true), "{win_res}");
+    let clusters = win_res["clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 2, "应识别出 {{c1,c2,c3}} 与 {{once1,once2}} 两组, bystander 被剔除不单独成组: {clusters:?}");
+    let top = &clusters[0];
+    assert_eq!(top["strength"], json!("high"), "{top}");
+    assert_eq!(top["memberCount"], json!(3), "bystander 应被拆分出去不污染 3 人核心集群: {top}");
+    assert_eq!(top["firstSpan"], json!(3));
+    assert_eq!(top["lastSpan"], json!(3));
+    assert_eq!(top["commonRounds"], json!(6));
+    assert!((top["avgJaccard"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((top["avgBothSyncRate"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    let second = &clusters[1];
+    assert_eq!(second["strength"], json!("round_only"), "仅重合本轮的 once1/once2 必须标为 round_only: {second}");
+    assert!(second["avgJaccard"].is_null(), "单轮巧合不应显示虚高重合率: {second}");
+
+    // 2) scope=all: 应把 {lose1, lose2} 也识别为高度疑似集群
+    let all_res = board.get_json(&format!("/api/roundclusters?start={target_start}&days=3&scope=all&gap=15"));
+    let all_clusters = all_res["clusters"].as_array().unwrap();
+    let high_clusters: Vec<&Value> = all_clusters.iter().filter(|c| c["strength"] == "high").collect();
+    assert_eq!(high_clusters.len(), 2, "scope=all 应同时检出盈利集群和亏损集群: {all_clusters:?}");
+
+    // 3) 非法参数应返回 400
+    board.ask("GET", "/api/roundclusters?start=abc").expect(400);
+    board.ask("GET", &format!("/api/roundclusters?start={target_start}&days=99")).expect(400);
+    board.ask("GET", &format!("/api/roundclusters?start={target_start}&scope=bogus")).expect(400);
+    board.ask("GET", &format!("/api/roundclusters?start={target_start}&gap=0")).expect(400);
+}
+
+
 

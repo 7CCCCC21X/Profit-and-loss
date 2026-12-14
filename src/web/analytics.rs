@@ -1,11 +1,12 @@
 //! 深度研究分析接口(纯本地 SQLite 计算, 不发外部网络请求):
-//! - `cohorts`: 同步下单关联地址识别(同一批轮次、净敞口同方向、入场时刻相近的地址)
+//! - `cohorts`: 同步下单关联地址识别(同一批轮次、净敞口同方向、首笔/末笔时刻相近且场次高度重合的地址)
 //! - `pair_compare`: 指定双钱包(A vs B)逐轮成交时间、方向、作息、仓位与集群特征比对
+//! - `round_clusters`: 单轮疑似同集群钱包自动识别(本轮同向且首尾时间接近 + 近期参与场次重合度交叉验证)
 //! - `correlate`: 同周期跨市场同向联动统计(如 BTC 5m vs ETH/SOL/BNB 5m)
 //! - `copy_check`: 基于已录制订单簿(`predict_book.sqlite3`)的 +0s/+2s/+5s/+10s 真实延迟跟单测算
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
@@ -27,7 +28,7 @@ const COHORT_MAX_ROUNDS: usize = 120;
 const COHORT_MIN_OVERLAP: usize = 3;
 /// 同方向比例门槛(百分比)
 const COHORT_MIN_SAME_PCT: usize = 70;
-/// 视为"几乎同时进场"的首笔时间差上限(秒)
+/// 视为"几乎同时进场/收手"的时间差上限(秒)
 const COHORT_CLOSE_SECS: i64 = 15;
 /// 最多返回多少个疑似同步关联地址
 const COHORT_LIMIT: usize = 20;
@@ -51,11 +52,11 @@ fn net_exposure_side(values: &[i64]) -> Option<usize> {
     }
 }
 
-/// 同步下单关联地址识别: 找出在选定日期范围内与 `address` 高度同轮、同方向、相近秒数进场的地址。
+/// 同步下单关联地址识别: 找出在选定日期范围内与 `address` 高度同轮、同方向、首笔或末笔时刻相近且场次高度重合的地址。
 pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<Value> {
     let target = address.to_ascii_lowercase();
     let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
-    let mut target_rounds: Vec<(i64, usize, i64)> = Vec::new();
+    let mut target_rounds: Vec<(i64, usize, i64, i64)> = Vec::new();
     for &day in &dates {
         if engine.day_info(day)?.settled == 0 {
             continue;
@@ -63,20 +64,21 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
         let mut found = engine.address_days(day, std::slice::from_ref(&target))?;
         if let Some(rows) = found.swap_remove(&target) {
             for row in rows {
-                if row.len() < 1 + f::T_FIRST + 1 {
+                if row.len() < 1 + f::T_LAST + 1 {
                     continue;
                 }
                 let start = row[0];
                 let values = &row[1..];
                 if let Some(side) = net_exposure_side(values) {
-                    target_rounds.push((start, side, values[f::T_FIRST]));
+                    target_rounds.push((start, side, values[f::T_FIRST], values[f::T_LAST]));
                 }
             }
         }
     }
     let total_directional = target_rounds.len();
-    if target_rounds.len() > COHORT_MAX_ROUNDS {
-        let skip = target_rounds.len() - COHORT_MAX_ROUNDS;
+    let truncated = total_directional > COHORT_MAX_ROUNDS;
+    if truncated {
+        let skip = total_directional - COHORT_MAX_ROUNDS;
         target_rounds.drain(0..skip);
     }
     let scanned = target_rounds.len();
@@ -91,26 +93,36 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     }
 
     struct Acc {
+        key: String,
         spelling: String,
         overlap: usize,
         same_side: usize,
         close_15s: usize,
+        close_last_15s: usize,
+        close_both_15s: usize,
         peer_pnl: i64,
         peer_buy: i64,
         gap_sum: i64,
+        gap_last_sum: i64,
+        peer_rounds: Option<usize>,
+        jaccard: Option<f64>,
     }
-    let by_start: HashMap<i64, (usize, i64)> = target_rounds.iter().map(|&(s, side, first)| (s, (side, first))).collect();
-    let starts: Vec<i64> = target_rounds.iter().map(|&(s, _, _)| s).collect();
+    let by_start: HashMap<i64, (usize, i64, i64)> =
+        target_rounds.iter().map(|&(s, side, first, last)| (s, (side, first, last))).collect();
+    let starts: Vec<i64> = target_rounds.iter().map(|&(s, _, _, _)| s).collect();
     let mut peers: HashMap<String, Acc> = HashMap::new();
 
     for row in engine.cache.raw_rounds_exact(&engine.series, &starts, true)? {
         if row.state != State::Settled.as_str() {
             continue;
         }
-        let Some(&(target_side, target_first)) = by_start.get(&row.start) else {
+        let Some(&(target_side, target_first, target_last)) = by_start.get(&row.start) else {
             continue;
         };
         for (addr, values) in decode_stats(row.data.as_deref())? {
+            if values.len() <= f::T_LAST {
+                continue;
+            }
             let key = addr.to_ascii_lowercase();
             if key == target {
                 continue;
@@ -120,14 +132,21 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
             };
             let same = side == target_side;
             let signed_gap = values[f::T_FIRST] - target_first;
-            let acc = peers.entry(key).or_insert_with(|| Acc {
+            let signed_gap_last = values[f::T_LAST] - target_last;
+            let acc = peers.entry(key.clone()).or_insert_with(|| Acc {
+                key,
                 spelling: addr,
                 overlap: 0,
                 same_side: 0,
                 close_15s: 0,
+                close_last_15s: 0,
+                close_both_15s: 0,
                 peer_pnl: 0,
                 peer_buy: 0,
                 gap_sum: 0,
+                gap_last_sum: 0,
+                peer_rounds: None,
+                jaccard: None,
             });
             acc.overlap += 1;
             acc.peer_pnl += values[f::PNL];
@@ -135,8 +154,17 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
             if same {
                 acc.same_side += 1;
                 acc.gap_sum += signed_gap;
-                if signed_gap.abs() <= COHORT_CLOSE_SECS {
+                acc.gap_last_sum += signed_gap_last;
+                let close_first = signed_gap.abs() <= COHORT_CLOSE_SECS;
+                let close_last = signed_gap_last.abs() <= COHORT_CLOSE_SECS;
+                if close_first {
                     acc.close_15s += 1;
+                }
+                if close_last {
+                    acc.close_last_15s += 1;
+                }
+                if close_first && close_last {
+                    acc.close_both_15s += 1;
                 }
             }
         }
@@ -145,13 +173,96 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     let mut matched: Vec<Acc> = peers
         .into_values()
         .filter(|acc| {
+            let first_ok = acc.close_15s >= 2 && acc.close_15s * 100 >= acc.same_side * 30;
+            let last_ok = acc.close_last_15s >= 2 && acc.close_last_15s * 100 >= acc.same_side * 30;
             acc.overlap >= COHORT_MIN_OVERLAP
                 && acc.same_side * 100 >= acc.overlap * COHORT_MIN_SAME_PCT
-                && acc.close_15s >= 2
-                && acc.close_15s * 100 >= acc.same_side * 30
+                && (first_ok || last_ok)
         })
         .collect();
-    matched.sort_by_key(|acc| (Reverse(acc.close_15s), Reverse(acc.same_side), Reverse(acc.overlap), Reverse(acc.peer_buy)));
+
+    // 先粗排截取前 60 个候选, 再计算精确的双方场次重合度(Jaccard), 避免全量做市机器人霸榜
+    matched.sort_by_key(|acc| {
+        (
+            Reverse(acc.close_both_15s),
+            Reverse(acc.close_15s.max(acc.close_last_15s)),
+            Reverse(acc.same_side),
+            Reverse(acc.overlap),
+            Reverse(acc.peer_buy),
+        )
+    });
+    matched.truncate(COHORT_LIMIT * 3);
+
+    if !matched.is_empty() {
+        let cand_keys: HashSet<String> = matched.iter().map(|a| a.key.clone()).collect();
+        if !truncated {
+            // 未截断时, 直接读内存缓存的 day_people 累加各候选地址在选定日期内的总参与轮数(零额外 BLOB 解压)
+            let mut totals: HashMap<String, usize> = HashMap::new();
+            for &day in &dates {
+                if let Some(people) = engine.day_people(day, true)? {
+                    for person in people.rows.iter() {
+                        let k = person.address.to_ascii_lowercase();
+                        if k == target || cand_keys.contains(&k) {
+                            *totals.entry(k).or_insert(0) += person.rounds.max(0) as usize;
+                        }
+                    }
+                }
+            }
+            let target_total = totals.get(&target).copied().unwrap_or(scanned).max(scanned);
+            for acc in &mut matched {
+                let p_rounds = totals.get(&acc.key).copied().unwrap_or(acc.overlap).max(acc.overlap);
+                let t_eff = target_total.max(acc.overlap);
+                let union = (t_eff + p_rounds).saturating_sub(acc.overlap).max(1);
+                acc.peer_rounds = Some(p_rounds);
+                acc.jaccard = Some((acc.overlap as f64 / union as f64).min(1.0));
+            }
+        } else if let (Some(&(first_s, _, _, _)), Some(&(last_s, _, _, _))) = (target_rounds.first(), target_rounds.last()) {
+            // 截断至最近 120 轮时, 仅当跨度不超过 3 天才精确统计同时间窗内候选地址的定向轮数
+            let span_days: BTreeSet<Date> = target_rounds.iter().map(|&(s, _, _, _)| engine.day_of(s)).collect();
+            if span_days.len() <= 3 {
+                let cand_addrs: Vec<String> = matched.iter().map(|a| a.key.clone()).collect();
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for day in span_days {
+                    let found = engine.address_days(day, &cand_addrs)?;
+                    for (k, rows) in found {
+                        let cnt = rows
+                            .iter()
+                            .filter(|r| {
+                                r.len() > f::T_LAST
+                                    && r[0] >= first_s
+                                    && r[0] <= last_s
+                                    && net_exposure_side(&r[1..]).is_some()
+                            })
+                            .count();
+                        *counts.entry(k).or_insert(0) += cnt;
+                    }
+                }
+                for acc in &mut matched {
+                    let p_rounds = counts.get(&acc.key).copied().unwrap_or(acc.overlap).max(acc.overlap);
+                    let t_eff = scanned.max(acc.overlap);
+                    let union = (t_eff + p_rounds).saturating_sub(acc.overlap).max(1);
+                    acc.peer_rounds = Some(p_rounds);
+                    acc.jaccard = Some((acc.overlap as f64 / union as f64).min(1.0));
+                }
+            }
+        }
+    }
+
+    // 综合首尾双同步、首/末同步和双方场次重合度(Jaccard)排序, 优先突出真正同场次同节奏的集群号
+    matched.sort_by_key(|acc| {
+        let j_bps = (acc.jaccard.unwrap_or(0.0) * 1000.0).round() as usize;
+        let sync_strength = acc.close_both_15s * 3 + acc.close_15s + acc.close_last_15s;
+        let weighted = sync_strength * (500 + j_bps);
+        (
+            Reverse(weighted),
+            Reverse(acc.close_both_15s),
+            Reverse(acc.close_15s),
+            Reverse(acc.close_last_15s),
+            Reverse(acc.same_side),
+            Reverse(acc.overlap),
+            Reverse(acc.peer_buy),
+        )
+    });
     matched.truncate(COHORT_LIMIT);
 
     let out_rows: Vec<Value> = matched
@@ -160,7 +271,9 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
             let same_rate = acc.same_side as f64 / acc.overlap as f64;
             let overlap_rate = acc.overlap as f64 / scanned as f64;
             let close_rate = if acc.same_side > 0 { acc.close_15s as f64 / acc.same_side as f64 } else { 0.0 };
+            let close_last_rate = if acc.same_side > 0 { acc.close_last_15s as f64 / acc.same_side as f64 } else { 0.0 };
             let avg_gap = if acc.same_side > 0 { Some(acc.gap_sum as f64 / acc.same_side as f64) } else { None };
+            let avg_gap_last = if acc.same_side > 0 { Some(acc.gap_last_sum as f64 / acc.same_side as f64) } else { None };
             json!({
                 "address": acc.spelling,
                 "overlap": acc.overlap,
@@ -168,8 +281,14 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                 "sameRate": same_rate,
                 "close15s": acc.close_15s,
                 "closeRate": close_rate,
+                "closeLast15s": acc.close_last_15s,
+                "closeLastRate": close_last_rate,
+                "closeBoth15s": acc.close_both_15s,
                 "overlapRate": overlap_rate,
+                "peerRounds": acc.peer_rounds,
+                "jaccard": acc.jaccard,
                 "avgGap": avg_gap,
+                "avgGapLast": avg_gap_last,
                 "peerPnl": acc.peer_pnl,
                 "peerBuy": acc.peer_buy,
             })
@@ -802,9 +921,15 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     let mut sync5s = 0usize;
     let mut sync15s = 0usize;
     let mut sync30s = 0usize;
+    let mut sync_last_5s = 0usize;
     let mut sync_last_15s = 0usize;
+    let mut sync_both_5s = 0usize;
+    let mut sync_both_15s = 0usize;
     let mut sync5_same = 0usize;
     let mut sync15_same = 0usize;
+    let mut sync_last_5_same = 0usize;
+    let mut sync_last_15_same = 0usize;
+    let mut sync_both_15_same = 0usize;
     let mut sync5_opp = 0usize;
     let mut sync15_opp = 0usize;
     let mut a_first_count = 0usize;
@@ -815,6 +940,8 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     let mut abs_gaps_all: Vec<f64> = Vec::with_capacity(overlap_rounds);
     let mut abs_gaps_same: Vec<f64> = Vec::new();
     let mut gaps_same: Vec<f64> = Vec::new();
+    let mut gaps_last_all: Vec<f64> = Vec::with_capacity(overlap_rounds);
+    let mut gaps_last_same: Vec<f64> = Vec::new();
     let mut abs_gaps_opp: Vec<f64> = Vec::new();
     let mut abs_gaps_last: Vec<f64> = Vec::with_capacity(overlap_rounds);
     let mut size_ratios: Vec<f64> = Vec::new();
@@ -894,6 +1021,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 let agl = gl.abs();
                 gaps_all.push(gf as f64);
                 abs_gaps_all.push(agf as f64);
+                gaps_last_all.push(gl as f64);
                 abs_gaps_last.push(agl as f64);
 
                 if gf > 0 {
@@ -918,8 +1046,17 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 if agf <= 30 {
                     sync30s += 1;
                 }
+                if agl <= 5 {
+                    sync_last_5s += 1;
+                }
                 if agl <= 15 {
                     sync_last_15s += 1;
+                }
+                if agf <= 5 && agl <= 5 {
+                    sync_both_5s += 1;
+                }
+                if agf <= 15 && agl <= 15 {
+                    sync_both_15s += 1;
                 }
 
                 let bi = gap_bucket(gf);
@@ -930,6 +1067,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                         hist_same[bi] += 1;
                         gaps_same.push(gf as f64);
                         abs_gaps_same.push(agf as f64);
+                        gaps_last_same.push(gl as f64);
                         if gf > 0 {
                             same_a_first += 1;
                         } else if gf < 0 {
@@ -940,6 +1078,15 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                         }
                         if agf <= 15 {
                             sync15_same += 1;
+                        }
+                        if agl <= 5 {
+                            sync_last_5_same += 1;
+                        }
+                        if agl <= 15 {
+                            sync_last_15_same += 1;
+                        }
+                        if agf <= 15 && agl <= 15 {
+                            sync_both_15_same += 1;
                         }
                     }
                     (Some(_), Some(_)) => {
@@ -999,6 +1146,8 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     let median_gap = median_f64(&gaps_all);
     let iqr_gap = iqr_f64(&gaps_all);
     let median_abs_gap = median_f64(&abs_gaps_all);
+    let median_gap_last = median_f64(&gaps_last_all);
+    let iqr_gap_last = iqr_f64(&gaps_last_all);
     let median_abs_gap_last = median_f64(&abs_gaps_last);
     let hour_cosine = cosine_sim(&hours_a, &hours_b);
     let phase_cosine = cosine_sim(&phases_a, &phases_b);
@@ -1017,26 +1166,45 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
 
     // 客观数据驱动的集群特征判定(不凭空下结论, 每条理由均给出确切样本与数值)
     let mut reasons: Vec<String> = Vec::new();
+    let first_sync_strong =
+        sync15_same * 100 >= same_side.max(1) * 40 || (sync5_same >= 2 && median_f64(&abs_gaps_same).is_some_and(|m| m <= 8.0));
+    let last_sync_strong = sync_last_15_same >= 2 && sync_last_15_same * 100 >= same_side.max(1) * 40;
     let (verdict_code, verdict_label, verdict_tone) = if rounds_a < 3 || rounds_b < 3 {
         reasons.push(format!("A 仅参与 {rounds_a} 轮、B 仅参与 {rounds_b} 轮，样本太少不足以判断是否同集群"));
         ("thin", "样本不足", "muted")
-    } else if overlap_dir >= 3
-        && same_side * 100 >= overlap_dir * 70
-        && (sync15_same * 100 >= same_side * 40
-            || (sync5_same >= 2 && median_f64(&abs_gaps_same).is_some_and(|m| m <= 8.0)))
-    {
+    } else if overlap_dir >= 3 && same_side * 100 >= overlap_dir * 70 && (first_sync_strong || last_sync_strong) {
         let med_same = median_f64(&gaps_same).unwrap_or(0.0);
         let pct_same = (same_side as f64 / overlap_dir as f64) * 100.0;
         let pct_15 = (sync15_same as f64 / same_side as f64) * 100.0;
         reasons.push(format!(
-            "重合定向 {overlap_dir} 轮中 {same_side} 轮同向 ({pct_same:.0}%)，其中 {sync5_same} 轮 ≤5 秒同步、{sync15_same} 轮 ≤15 秒同步 ({pct_15:.0}%)"
+            "重合定向 {overlap_dir} 轮中 {same_side} 轮同向 ({pct_same:.0}%)，首笔 ≤5 秒同步 {sync5_same} 轮、≤15 秒同步 {sync15_same} 轮 ({pct_15:.0}%)"
         ));
-        let b_trails_a = med_same > 2.0 || (med_same > 0.0 && same_a_first >= 3 && same_a_first >= same_b_first * 3);
-        let a_trails_b = med_same < -2.0 || (med_same < 0.0 && same_b_first >= 3 && same_b_first >= same_a_first * 3);
+        if sync_both_15_same >= 2 || last_sync_strong {
+            let med_last = median_f64(&gaps_last_same).unwrap_or(0.0);
+            reasons.push(format!(
+                "收手节奏同样同步：同向末笔 ≤5 秒 {sync_last_5_same} 轮、≤15 秒 {sync_last_15_same} 轮（首尾双 ≤15 秒 {sync_both_15_same} 轮，末笔差中位 {med_last:+.1}s）"
+            ));
+        }
+        if overlap_rounds >= 3 {
+            if let Some(j) = jaccard {
+                if j >= 0.65 {
+                    reasons.push(format!(
+                        "参与场次高度一致：A 共 {rounds_a} 轮、B 共 {rounds_b} 轮，共同参与 {overlap_rounds} 轮（双方场次重合度 {:.0}%）",
+                        j * 100.0
+                    ));
+                }
+            }
+        }
+        let b_trails_a = first_sync_strong
+            && (med_same > 2.0 || (med_same > 0.0 && same_a_first >= 3 && same_a_first >= same_b_first * 3));
+        let a_trails_b = first_sync_strong
+            && (med_same < -2.0 || (med_same < 0.0 && same_b_first >= 3 && same_b_first >= same_a_first * 3));
         let lead = if b_trails_a {
             "B 稳定滞后于 A（疑似主从分仓或跟单）"
         } else if a_trails_b {
             "A 稳定滞后于 B（疑似主从分仓或跟单）"
+        } else if !first_sync_strong && last_sync_strong {
+            "首笔略分散但收手时间高度一致（疑似同一策略统一截单 / 批处理）"
         } else {
             "几乎同时出手（疑似并行分仓 / 同源脚本）"
         };
@@ -1053,6 +1221,8 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
             "高度疑似同源 / 跟单集群（B 滞后 A）"
         } else if a_trails_b {
             "高度疑似同源 / 跟单集群（A 滞后 B）"
+        } else if !first_sync_strong && last_sync_strong {
+            "高度疑似同源集群（末笔收手同步）"
         } else {
             "高度疑似同源集群（同步并行）"
         };
@@ -1067,6 +1237,16 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         reasons.push(format!(
             "重合定向 {overlap_dir} 轮中 {opp_side} 轮押相反方向 ({pct_opp:.0}%)，其中 {sync5_opp} 轮 ≤5 秒同步、{sync15_opp} 轮 ≤15 秒同步 ({pct_15:.0}%)"
         ));
+        if overlap_rounds >= 3 {
+            if let Some(j) = jaccard {
+                if j >= 0.65 {
+                    reasons.push(format!(
+                        "双方参与场次重合度 {:.0}%（A {rounds_a} 轮 · B {rounds_b} 轮 · 重合 {overlap_rounds} 轮）",
+                        j * 100.0
+                    ));
+                }
+            }
+        }
         if direct_rounds > 0 {
             reasons.push(format!(
                 "已缓存对手方记录中两者直接互成交 {direct_rounds} 轮（{direct_fills} 笔，{:.2} USDT）",
@@ -1096,14 +1276,28 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         let pct_same = (same_side as f64 / overlap_dir as f64) * 100.0;
         let med_abs = median_f64(&abs_gaps_same).unwrap_or(0.0);
         reasons.push(format!(
-            "重合定向 {overlap_dir} 轮中 {same_side} 轮同向 ({pct_same:.0}%)，但首笔绝对时差中位数 {med_abs:.1}s 较分散（≤15s 仅 {sync15_same} 轮）"
+            "重合定向 {overlap_dir} 轮中 {same_side} 轮同向 ({pct_same:.0}%)，但首笔绝对时差中位数 {med_abs:.1}s 较分散（首笔 ≤15s 仅 {sync15_same} 轮、末笔 ≤15s 仅 {sync_last_15_same} 轮）"
         ));
-        reasons.push("更可能是对同一市场信号各自独立判断，而非同一集群同步下单".into());
+        if overlap_rounds >= 4 && jaccard.is_some_and(|j| j >= 0.65) {
+            reasons.push(format!(
+                "但双方参与场次重合度高达 {:.0}%（A {rounds_a} 轮 · B {rounds_b} 轮 · 重合 {overlap_rounds} 轮），可能是同一套选场条件或手动分号错峰下单",
+                jaccard.unwrap_or(0.0) * 100.0
+            ));
+        } else {
+            reasons.push("更可能是对同一市场信号各自独立判断，而非同一集群同步下单".into());
+        }
         ("signal_only", "同向共振但时差分散（弱集群证据）", "mid")
     } else {
         reasons.push(format!(
-            "共重合 {overlap_rounds} 轮（A {rounds_a} 轮 · B {rounds_b} 轮），其中同向 {same_side} 轮、反向 {opp_side} 轮、≤15s 同步 {sync15s} 轮"
+            "共重合 {overlap_rounds} 轮（A {rounds_a} 轮 · B {rounds_b} 轮），其中同向 {same_side} 轮、反向 {opp_side} 轮、首笔 ≤15s 同步 {sync15s} 轮、末笔 ≤15s 同步 {sync_last_15s} 轮"
         ));
+        if overlap_rounds >= 3 {
+            if let Some(j) = jaccard {
+                if j >= 0.65 {
+                    reasons.push(format!("双方参与场次重合度 {:.0}%", j * 100.0));
+                }
+            }
+        }
         if let Some(hc) = hour_cosine {
             reasons.push(format!("24H 作息相似度 {:.0}%", hc * 100.0));
         }
@@ -1214,7 +1408,10 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     put("sync5s", json!(sync5s));
     put("sync15s", json!(sync15s));
     put("sync30s", json!(sync30s));
+    put("syncLast5s", json!(sync_last_5s));
     put("syncLast15s", json!(sync_last_15s));
+    put("syncBoth5s", json!(sync_both_5s));
+    put("syncBoth15s", json!(sync_both_15s));
     put("aFirstCount", json!(a_first_count));
     put("bFirstCount", json!(b_first_count));
     put("tieTimeCount", json!(tie_time_count));
@@ -1222,6 +1419,8 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     put("medianGap", json!(median_gap));
     put("iqrGap", json!(iqr_gap));
     put("medianAbsGap", json!(median_abs_gap));
+    put("medianGapLast", json!(median_gap_last));
+    put("iqrGapLast", json!(iqr_gap_last));
     put("medianAbsGapLast", json!(median_abs_gap_last));
     put("adjacentExclusivePairs", json!(adjacent_exclusive_pairs));
     put("adjacentSwitches", json!(adjacent_switches));
@@ -1270,4 +1469,604 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         "rounds": rounds_out,
     }))
 }
+
+/// 单轮集群识别参数上限: 最多保留多少个候选时间组、每组最多回查多少个成员、最多返回多少组
+const ROUND_CLUSTER_CAND_GROUPS: usize = 24;
+const ROUND_CLUSTER_MAX_MEMBERS: usize = 16;
+const ROUND_CLUSTER_MAX_ADDRS: usize = 80;
+const ROUND_CLUSTER_LIMIT: usize = 15;
+
+#[derive(Clone)]
+struct RoundWallet {
+    address: String,
+    key: String,
+    side: usize,
+    pnl: i64,
+    buy: i64,
+    t_first: i64,
+    t_last: i64,
+    fills: i64,
+}
+
+#[derive(Clone, Copy)]
+struct HistRound {
+    side: Option<usize>,
+    t_first: i64,
+    t_last: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PairHist {
+    overlap_all: usize,
+    jaccard: f64,
+    overlap_dir: usize,
+    same_side: usize,
+    same_rate: f64,
+    both_sync: usize,
+    first_sync_rate: f64,
+    both_sync_rate: f64,
+}
+
+fn pair_hist_metrics(
+    a: &HashMap<i64, HistRound>,
+    b: &HashMap<i64, HistRound>,
+    max_gap: i64,
+) -> PairHist {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut overlap_all = 0usize;
+    let mut overlap_dir = 0usize;
+    let mut same_side = 0usize;
+    let mut first_sync = 0usize;
+    let mut both_sync = 0usize;
+    for (&start, &ra) in small {
+        let Some(&rb) = large.get(&start) else {
+            continue;
+        };
+        overlap_all += 1;
+        if let (Some(sa), Some(sb)) = (ra.side, rb.side) {
+            overlap_dir += 1;
+            if sa == sb {
+                same_side += 1;
+                let f_ok = (ra.t_first - rb.t_first).abs() <= max_gap;
+                let l_ok = (ra.t_last - rb.t_last).abs() <= max_gap;
+                if f_ok {
+                    first_sync += 1;
+                }
+                if f_ok && l_ok {
+                    both_sync += 1;
+                }
+            }
+        }
+    }
+    let union_all = (a.len() + b.len()).saturating_sub(overlap_all);
+    let jaccard = if union_all > 0 { overlap_all as f64 / union_all as f64 } else { 0.0 };
+    let same_rate = if overlap_dir > 0 { same_side as f64 / overlap_dir as f64 } else { 0.0 };
+    let first_sync_rate = if same_side > 0 { first_sync as f64 / same_side as f64 } else { 0.0 };
+    let both_sync_rate = if same_side > 0 { both_sync as f64 / same_side as f64 } else { 0.0 };
+    PairHist {
+        overlap_all,
+        jaccard,
+        overlap_dir,
+        same_side,
+        same_rate,
+        both_sync,
+        first_sync_rate,
+        both_sync_rate,
+    }
+}
+
+/// 单轮疑似同集群钱包自动识别:
+/// 1) 先在单轮 `start` 内找出同净方向、首笔时间与末笔时间双双贴近(`<= max_gap` 秒)的钱包组(直径有界, 防止链式漂移);
+/// 2) 再用最近 `days` 天本地已缓存历史场次做交叉验证, 识别出"首尾下单时间差不多 + 买的场次也高度一致"的同源集群。
+pub fn round_clusters(
+    engine: &Engine,
+    start: i64,
+    days: usize,
+    scope: &str,
+    max_gap: i64,
+) -> Out<Value> {
+    let scope = if scope == "all" { "all" } else { "win" };
+    let rows = engine.cache.raw_rounds_exact(&engine.series, &[start], true)?;
+    let Some(raw) = rows.into_iter().find(|r| r.start == start && r.state == State::Settled.as_str()) else {
+        return Ok(json!({
+            "available": false,
+            "start": start,
+            "scope": scope,
+            "days": days,
+            "maxGap": max_gap,
+            "reason": "这一轮还没有已结算缓存明细",
+            "clusters": [],
+        }));
+    };
+
+    let mut total_participants = 0usize;
+    let mut directional_count = 0usize;
+    let mut winning_directional = 0usize;
+    let mut wallets: Vec<RoundWallet> = Vec::new();
+    for (address, values) in decode_stats(raw.data.as_deref())? {
+        if values.len() <= f::T_LAST {
+            continue;
+        }
+        total_participants += 1;
+        let Some(side) = net_exposure_side(&values) else {
+            continue;
+        };
+        directional_count += 1;
+        let pnl = values[f::PNL];
+        if pnl > 0 {
+            winning_directional += 1;
+        }
+        if scope == "win" && pnl <= 0 {
+            continue;
+        }
+        wallets.push(RoundWallet {
+            key: address.to_ascii_lowercase(),
+            address,
+            side,
+            pnl,
+            buy: values[f::BUY_A] + values[f::BUY_B],
+            t_first: values[f::T_FIRST],
+            t_last: values[f::T_LAST],
+            fills: values[f::FILLS],
+        });
+    }
+
+    let analyzed = wallets.len();
+    let end_day = engine.day_of(start);
+    let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| shift_date(end_day, -back)).collect();
+    let date_strings: Vec<String> = dates.iter().map(ToString::to_string).collect();
+
+    if analyzed < 2 {
+        return Ok(json!({
+            "available": true,
+            "start": start,
+            "scope": scope,
+            "days": days,
+            "dates": date_strings,
+            "maxGap": max_gap,
+            "totalParticipants": total_participants,
+            "directionalCount": directional_count,
+            "winningDirectional": winning_directional,
+            "analyzed": analyzed,
+            "clusters": [],
+        }));
+    }
+
+    // Step 1: 按净方向分别用滑动窗口找"首笔差 <= max_gap 且 末笔差 <= max_gap"的有界直径时间组
+    struct RawGroup {
+        side: usize,
+        members: Vec<RoundWallet>,
+        total_members: usize,
+        sum_pnl: i64,
+    }
+    let mut raw_groups: Vec<RawGroup> = Vec::new();
+    for target_side in [0usize, 1usize] {
+        let mut side_w: Vec<RoundWallet> = wallets.iter().filter(|w| w.side == target_side).cloned().collect();
+        if side_w.len() < 2 {
+            continue;
+        }
+        side_w.sort_by_key(|w| (w.t_first, w.t_last, Reverse(w.pnl), Reverse(w.buy)));
+        let n = side_w.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if side_w[j].t_first - side_w[i].t_first > max_gap {
+                    break;
+                }
+                if (side_w[j].t_last - side_w[i].t_last).abs() <= max_gap {
+                    adj[i].push(j);
+                    adj[j].push(i);
+                }
+            }
+        }
+        let mut order: Vec<usize> = (0..n).filter(|&i| !adj[i].is_empty()).collect();
+        order.sort_by_key(|&i| (Reverse(adj[i].len()), Reverse(side_w[i].pnl), Reverse(side_w[i].buy)));
+        let mut used = vec![false; n];
+        for seed in order {
+            if used[seed] {
+                continue;
+            }
+            let mut cands: Vec<usize> = adj[seed].iter().copied().filter(|&u| !used[u]).collect();
+            if cands.is_empty() {
+                continue;
+            }
+            cands.sort_by_key(|&u| {
+                (
+                    (side_w[u].t_first - side_w[seed].t_first).abs() + (side_w[u].t_last - side_w[seed].t_last).abs(),
+                    Reverse(side_w[u].pnl),
+                    Reverse(side_w[u].buy),
+                )
+            });
+            let mut picked = vec![seed];
+            let (mut min_f, mut max_f) = (side_w[seed].t_first, side_w[seed].t_first);
+            let (mut min_l, mut max_l) = (side_w[seed].t_last, side_w[seed].t_last);
+            for u in cands {
+                let nf_min = min_f.min(side_w[u].t_first);
+                let nf_max = max_f.max(side_w[u].t_first);
+                let nl_min = min_l.min(side_w[u].t_last);
+                let nl_max = max_l.max(side_w[u].t_last);
+                if nf_max - nf_min <= max_gap && nl_max - nl_min <= max_gap {
+                    picked.push(u);
+                    min_f = nf_min;
+                    max_f = nf_max;
+                    min_l = nl_min;
+                    max_l = nl_max;
+                }
+            }
+            if picked.len() >= 2 {
+                for &u in &picked {
+                    used[u] = true;
+                }
+                let mut members: Vec<RoundWallet> = picked.into_iter().map(|u| side_w[u].clone()).collect();
+                members.sort_by_key(|w| (Reverse(w.pnl), Reverse(w.buy)));
+                let total_members = members.len();
+                let sum_pnl: i64 = members.iter().map(|w| w.pnl).sum();
+                members.truncate(ROUND_CLUSTER_MAX_MEMBERS);
+                raw_groups.push(RawGroup {
+                    side: target_side,
+                    members,
+                    total_members,
+                    sum_pnl,
+                });
+            }
+        }
+    }
+
+    if raw_groups.is_empty() {
+        return Ok(json!({
+            "available": true,
+            "start": start,
+            "scope": scope,
+            "days": days,
+            "dates": date_strings,
+            "maxGap": max_gap,
+            "totalParticipants": total_participants,
+            "directionalCount": directional_count,
+            "winningDirectional": winning_directional,
+            "analyzed": analyzed,
+            "clusters": [],
+        }));
+    }
+
+    raw_groups.sort_by_key(|g| (Reverse(g.members.len()), Reverse(g.sum_pnl)));
+    raw_groups.truncate(ROUND_CLUSTER_CAND_GROUPS);
+
+    // Step 2: 一次性批量读出候选成员在近 days 天里的全部已结算场次(走 address_cache 缓存, 0 外部 API)
+    let mut unique_addrs: Vec<String> = Vec::new();
+    let mut seen_addr: HashSet<String> = HashSet::new();
+    'collect: for g in &raw_groups {
+        for m in &g.members {
+            if seen_addr.insert(m.key.clone()) {
+                unique_addrs.push(m.key.clone());
+                if unique_addrs.len() >= ROUND_CLUSTER_MAX_ADDRS {
+                    break 'collect;
+                }
+            }
+        }
+    }
+
+    let mut history: HashMap<String, HashMap<i64, HistRound>> = HashMap::new();
+    for &day in &dates {
+        if engine.day_info(day)?.settled == 0 {
+            continue;
+        }
+        let found = engine.address_days(day, &unique_addrs)?;
+        for (addr, day_rows) in found {
+            let map = history.entry(addr).or_default();
+            for r in day_rows {
+                if r.len() <= f::T_LAST {
+                    continue;
+                }
+                map.insert(
+                    r[0],
+                    HistRound {
+                        side: net_exposure_side(&r[1..]),
+                        t_first: r[1 + f::T_FIRST],
+                        t_last: r[1 + f::T_LAST],
+                    },
+                );
+            }
+        }
+    }
+    // 兜底确保本轮记录一定在 history 里
+    for g in &raw_groups {
+        for m in &g.members {
+            history.entry(m.key.clone()).or_default().entry(start).or_insert(HistRound {
+                side: Some(m.side),
+                t_first: m.t_first,
+                t_last: m.t_last,
+            });
+        }
+    }
+
+    // Step 3: 若一个时间组内人数 >= 3 且混入了偶发路人, 按历史场次重合 + 同向把真正的历史集群拆分出来, 避免稀释场次重合率
+    let mut refined_groups: Vec<(usize, Vec<RoundWallet>, usize)> = Vec::new();
+    for g in raw_groups {
+        let k = g.members.len();
+        if k < 3 {
+            refined_groups.push((g.side, g.members, g.total_members));
+            continue;
+        }
+        let mut h_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
+        let mut any_hist_edge = false;
+        for i in 0..k {
+            let Some(ha) = history.get(&g.members[i].key) else {
+                continue;
+            };
+            for j in (i + 1)..k {
+                let Some(hb) = history.get(&g.members[j].key) else {
+                    continue;
+                };
+                let ph = pair_hist_metrics(ha, hb, max_gap);
+                if ph.overlap_all >= 2 && ph.same_rate >= 0.70 && (ph.jaccard >= 0.40 || ph.both_sync >= 2) {
+                    h_adj[i].push(j);
+                    h_adj[j].push(i);
+                    any_hist_edge = true;
+                }
+            }
+        }
+        if !any_hist_edge {
+            refined_groups.push((g.side, g.members, g.total_members));
+            continue;
+        }
+        let mut visited = vec![false; k];
+        let mut leftovers: Vec<RoundWallet> = Vec::new();
+        for i in 0..k {
+            if visited[i] {
+                continue;
+            }
+            if h_adj[i].is_empty() {
+                visited[i] = true;
+                leftovers.push(g.members[i].clone());
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut stack = vec![i];
+            visited[i] = true;
+            while let Some(u) = stack.pop() {
+                comp.push(g.members[u].clone());
+                for &v in &h_adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            if comp.len() >= 2 {
+                let len = comp.len();
+                refined_groups.push((g.side, comp, len));
+            } else {
+                leftovers.extend(comp);
+            }
+        }
+        if leftovers.len() >= 2 {
+            let len = leftovers.len();
+            refined_groups.push((g.side, leftovers, len));
+        }
+    }
+
+    // Step 4: 为每个集群计算精确的本轮首尾跨度、近期场次重合度(Jaccard)、历史同向/首尾同步率并定级
+    struct BuiltCluster {
+        strength_rank: u8,
+        jaccard_bps: usize,
+        both_bps: usize,
+        total_pnl: i64,
+        member_count: usize,
+        json: Value,
+    }
+    let empty_hist: HashMap<i64, HistRound> = HashMap::new();
+    let mut built: Vec<BuiltCluster> = Vec::new();
+
+    for (side, mut members, total_members) in refined_groups {
+        let k = members.len();
+        if k < 2 {
+            continue;
+        }
+        // 选出集群中心领头钱包: 历史重合与同步最强者优先, 其次按本轮盈利/买入额
+        let mut link_score: Vec<f64> = vec![0.0; k];
+        for i in 0..k {
+            let ha = history.get(&members[i].key).unwrap_or(&empty_hist);
+            for j in (i + 1)..k {
+                let hb = history.get(&members[j].key).unwrap_or(&empty_hist);
+                let ph = pair_hist_metrics(ha, hb, max_gap);
+                let s = (ph.overlap_all as f64) * (0.5 + ph.jaccard + ph.both_sync_rate);
+                link_score[i] += s;
+                link_score[j] += s;
+            }
+        }
+        let lead_idx = (0..k)
+            .max_by(|&i, &j| {
+                link_score[i]
+                    .total_cmp(&link_score[j])
+                    .then_with(|| members[i].pnl.cmp(&members[j].pnl))
+                    .then_with(|| members[i].buy.cmp(&members[j].buy))
+            })
+            .unwrap_or(0);
+        if lead_idx != 0 {
+            members.swap(0, lead_idx);
+        }
+        // 重新计算领头位于 0 时的成对指标并把其余成员按与领头紧密度排序
+        let lead_hist = history.get(&members[0].key).unwrap_or(&empty_hist).clone();
+        members[1..].sort_by(|a, b| {
+            let pa = pair_hist_metrics(&lead_hist, history.get(&a.key).unwrap_or(&empty_hist), max_gap);
+            let pb = pair_hist_metrics(&lead_hist, history.get(&b.key).unwrap_or(&empty_hist), max_gap);
+            pb.jaccard
+                .total_cmp(&pa.jaccard)
+                .then_with(|| pb.both_sync.cmp(&pa.both_sync))
+                .then_with(|| pb.overlap_all.cmp(&pa.overlap_all))
+                .then_with(|| b.pnl.cmp(&a.pnl))
+        });
+
+        let mut pair_cnt = 0usize;
+        let mut sum_jaccard = 0.0;
+        let mut max_jaccard = 0.0f64;
+        let mut sum_overlap = 0.0;
+        let mut max_overlap = 0usize;
+        let mut sum_same_rate = 0.0;
+        let mut dir_pairs = 0usize;
+        let mut sum_both_rate = 0.0;
+        let mut sum_first_rate = 0.0;
+        let mut sync_pairs = 0usize;
+        for (i, ma) in members.iter().enumerate() {
+            let ha = history.get(&ma.key).unwrap_or(&empty_hist);
+            for mb in &members[(i + 1)..] {
+                let hb = history.get(&mb.key).unwrap_or(&empty_hist);
+                let ph = pair_hist_metrics(ha, hb, max_gap);
+                pair_cnt += 1;
+                sum_jaccard += ph.jaccard;
+                if ph.jaccard > max_jaccard {
+                    max_jaccard = ph.jaccard;
+                }
+                sum_overlap += ph.overlap_all as f64;
+                if ph.overlap_all > max_overlap {
+                    max_overlap = ph.overlap_all;
+                }
+                if ph.overlap_dir > 0 {
+                    dir_pairs += 1;
+                    sum_same_rate += ph.same_rate;
+                }
+                if ph.same_side > 0 {
+                    sync_pairs += 1;
+                    sum_both_rate += ph.both_sync_rate;
+                    sum_first_rate += ph.first_sync_rate;
+                }
+            }
+        }
+        let avg_jaccard = if pair_cnt > 0 { sum_jaccard / pair_cnt as f64 } else { 0.0 };
+        let avg_overlap = if pair_cnt > 0 { sum_overlap / pair_cnt as f64 } else { 0.0 };
+        let avg_same_rate = if dir_pairs > 0 { sum_same_rate / dir_pairs as f64 } else { 0.0 };
+        let avg_both_sync_rate = if sync_pairs > 0 { sum_both_rate / sync_pairs as f64 } else { 0.0 };
+        let avg_first_sync_rate = if sync_pairs > 0 { sum_first_rate / sync_pairs as f64 } else { 0.0 };
+
+        // 全部成员共同参与过的轮次数(交集)
+        let mut common_rounds = 0usize;
+        for &r_start in lead_hist.keys() {
+            if members[1..].iter().all(|m| history.get(&m.key).is_some_and(|h| h.contains_key(&r_start))) {
+                common_rounds += 1;
+            }
+        }
+
+        let min_first = members.iter().map(|m| m.t_first).min().unwrap_or(0);
+        let max_first = members.iter().map(|m| m.t_first).max().unwrap_or(0);
+        let min_last = members.iter().map(|m| m.t_last).min().unwrap_or(0);
+        let max_last = members.iter().map(|m| m.t_last).max().unwrap_or(0);
+        let first_span = max_first - min_first;
+        let last_span = max_last - min_last;
+        let total_pnl: i64 = members.iter().map(|m| m.pnl).sum();
+        let total_buy: i64 = members.iter().map(|m| m.buy).sum();
+
+        // 强度定级: 严格要求多轮历史交叉验证, 单轮巧合绝不误报为高置信集群
+        let (strength, strength_label, strength_rank) = if max_overlap >= 3
+            && avg_same_rate >= 0.70
+            && (avg_jaccard >= 0.50 || avg_both_sync_rate >= 0.50 || avg_first_sync_rate >= 0.50)
+        {
+            ("high", "高度疑似集群", 3u8)
+        } else if max_overlap >= 2
+            && avg_same_rate >= 0.65
+            && (avg_jaccard >= 0.28 || avg_both_sync_rate >= 0.35 || avg_first_sync_rate >= 0.35)
+        {
+            ("mid", "中度疑似集群", 2u8)
+        } else {
+            ("round_only", "仅本轮首尾时间贴近", 1u8)
+        };
+
+        let lead = &members[0];
+        let members_json: Vec<Value> = members
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let mh = history.get(&m.key).unwrap_or(&empty_hist);
+                let hist_rounds = mh.len();
+                let (overlap_lead, jaccard_lead, same_lead, both_lead, first_gap, last_gap) = if idx == 0 {
+                    (hist_rounds, Some(1.0), Some(1.0), hist_rounds, 0i64, 0i64)
+                } else {
+                    let ph = pair_hist_metrics(&lead_hist, mh, max_gap);
+                    (
+                        ph.overlap_all,
+                        if ph.overlap_all >= 2 { Some(ph.jaccard) } else { None },
+                        if ph.overlap_dir > 0 { Some(ph.same_rate) } else { None },
+                        ph.both_sync,
+                        m.t_first - lead.t_first,
+                        m.t_last - lead.t_last,
+                    )
+                };
+                json!({
+                    "address": m.address,
+                    "isLead": idx == 0,
+                    "pnl": m.pnl,
+                    "buy": m.buy,
+                    "tFirst": m.t_first,
+                    "tLast": m.t_last,
+                    "fills": m.fills,
+                    "firstGapFromLead": first_gap,
+                    "lastGapFromLead": last_gap,
+                    "histRounds": hist_rounds,
+                    "overlapWithLead": overlap_lead,
+                    "jaccardWithLead": jaccard_lead,
+                    "sameRateWithLead": same_lead,
+                    "bothSyncWithLead": both_lead,
+                })
+            })
+            .collect();
+
+        built.push(BuiltCluster {
+            strength_rank,
+            jaccard_bps: if max_overlap >= 2 { (avg_jaccard * 1000.0).round() as usize } else { 0 },
+            both_bps: if max_overlap >= 2 { (avg_both_sync_rate * 1000.0).round() as usize } else { 0 },
+            total_pnl,
+            member_count: k,
+            json: json!({
+                "side": side,
+                "strength": strength,
+                "strengthLabel": strength_label,
+                "memberCount": k,
+                "totalMembers": total_members,
+                "totalPnl": total_pnl,
+                "totalBuy": total_buy,
+                "firstSpan": first_span,
+                "lastSpan": last_span,
+                "minFirst": min_first,
+                "maxFirst": max_first,
+                "minLast": min_last,
+                "maxLast": max_last,
+                "commonRounds": common_rounds,
+                "avgOverlap": avg_overlap,
+                "maxOverlap": max_overlap,
+                "avgJaccard": if max_overlap >= 2 { Some(avg_jaccard) } else { None },
+                "maxJaccard": if max_overlap >= 2 { Some(max_jaccard) } else { None },
+                "avgSameRate": if max_overlap >= 2 { Some(avg_same_rate) } else { None },
+                "avgFirstSyncRate": if max_overlap >= 2 { Some(avg_first_sync_rate) } else { None },
+                "avgBothSyncRate": if max_overlap >= 2 { Some(avg_both_sync_rate) } else { None },
+                "members": members_json,
+            }),
+        });
+    }
+
+    built.sort_by_key(|c| {
+        (
+            Reverse(c.strength_rank),
+            Reverse(c.jaccard_bps),
+            Reverse(c.both_bps),
+            Reverse(c.total_pnl),
+            Reverse(c.member_count),
+        )
+    });
+    built.truncate(ROUND_CLUSTER_LIMIT);
+
+    let clusters_out: Vec<Value> = built.into_iter().map(|c| c.json).collect();
+    Ok(json!({
+        "available": true,
+        "start": start,
+        "scope": scope,
+        "days": days,
+        "dates": date_strings,
+        "maxGap": max_gap,
+        "totalParticipants": total_participants,
+        "directionalCount": directional_count,
+        "winningDirectional": winning_directional,
+        "analyzed": analyzed,
+        "clusters": clusters_out,
+    }))
+}
+
 

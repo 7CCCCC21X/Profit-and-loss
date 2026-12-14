@@ -1023,7 +1023,7 @@
       if (!rows.length) {
         box.appendChild(ui.card('同步下单地址（疑似关联 / 同路）',
           range.label() + ' · ' + scanText,
-          h('p', { class: 'note card-body' }, '所选区间内未发现与它高频同向同步下单的关联地址（需至少重合 3 轮、同向率 ≥ 70% 且 15 秒内频繁同步）。')));
+          h('p', { class: 'note card-body' }, '所选区间内未发现与它高频同向同步下单的关联地址（需至少重合 3 轮、同向率 ≥ 70% 且首笔或末笔在 15 秒内频繁同步）。')));
         return;
       }
       PB.data.wantNames(rows.map(function (r) { return r.address; }));
@@ -1031,17 +1031,30 @@
         rows: rows,
         columns: [
           { key: 'address', title: '同路地址', align: 'left', cls: 'left', cell: function (r) { return ui.address(r.address); } },
-          { key: 'overlap', title: '重合轮数', tip: '两个地址在同一轮都有净方向敞口的轮数', cell: function (r) { return fmt.int(r.overlap) + ' 轮'; } },
+          { key: 'overlap', title: '重合场次', tip: '两个地址在同一轮都有净方向敞口的轮数；下方百分比为双方参与场次重合度 (Jaccard = 重合 / 并集)，越高说明两人几乎只打同一批场次', cell: function (r) {
+            var sub = r.jaccard != null
+              ? '重合度 ' + fmt.pct(r.jaccard, 0) + (r.peerRounds != null ? ' (对方 ' + fmt.int(r.peerRounds) + ' 轮)' : '')
+              : '';
+            return h('span', { class: 'nowrap', title: sub || ('占目标扫描轮次 ' + fmt.pct(r.overlapRate, 0)) },
+              fmt.int(r.overlap) + ' 轮',
+              r.jaccard != null ? [' ', h('small', { class: r.jaccard >= 0.65 ? 'gain' : 'muted' }, fmt.pct(r.jaccard, 0))] : null);
+          } },
           { key: 'sameRate', title: '同向率', tip: '重合轮次里净敞口方向完全一致的比例', cell: function (r) {
             return h('b', { class: 'num ' + (r.sameRate >= 0.85 ? 'gain' : '') }, fmt.pct(r.sameRate, 0));
           } },
-          { key: 'close15s', title: '15秒内同步', tip: '同向且首笔成交时间差 ≤ 15 秒的轮数(占比越高越可能是关联分仓或同源脚本)', cell: function (r) {
-            return h('span', { class: 'nowrap' }, fmt.int(r.close15s) + ' 轮 ', h('small', { class: 'muted' }, fmt.pct(r.closeRate, 0)));
+          { key: 'close15s', title: '首 / 末笔同步 (≤15s)', tip: '同向且首笔/末笔成交时间差 ≤ 15 秒的轮数；标出"双同步"代表建仓和收手时刻都贴近', cell: function (r) {
+            var both = r.closeBoth15s || 0;
+            var last = r.closeLast15s || 0;
+            return h('span', { class: 'nowrap', title: '首笔 ≤15s: ' + fmt.int(r.close15s) + ' 轮 (' + fmt.pct(r.closeRate, 0) + ') · 末笔 ≤15s: ' + fmt.int(last) + ' 轮 (' + fmt.pct(r.closeLastRate || 0, 0) + ') · 首尾双 ≤15s: ' + fmt.int(both) + ' 轮' },
+              '首 ' + fmt.int(r.close15s) + ' · 末 ' + fmt.int(last),
+              both >= 2 ? [' ', h('span', { class: 'chip pair-same-up' }, '双 ' + fmt.int(both))] : null);
           } },
-          { key: 'avgGap', title: '平均时差', tip: '对方首笔时间 − 目标地址首笔时间(秒): 负数代表对方更早入场, 正数代表对方晚于当前地址入场(疑似跟单)', cell: function (r) {
+          { key: 'avgGap', title: '平均时差 (首 / 末)', tip: '对方时间 − 目标地址时间(秒): 负数代表对方更早, 正数代表对方更晚(疑似跟单)', cell: function (r) {
             if (r.avgGap == null) return h('span', { class: 'muted' }, '–');
-            var text = (r.avgGap > 0 ? '+' : '') + fmt.num(r.avgGap, 1) + 's';
-            return h('span', { class: 'num ' + (Math.abs(r.avgGap) <= 5 ? 'gain' : '') }, text);
+            var fTxt = (r.avgGap > 0 ? '+' : '') + fmt.num(r.avgGap, 1) + 's';
+            var lTxt = r.avgGapLast != null ? (r.avgGapLast > 0 ? '+' : '') + fmt.num(r.avgGapLast, 1) + 's' : null;
+            return h('span', { class: 'nowrap num ' + (Math.abs(r.avgGap) <= 5 ? 'gain' : '') },
+              fTxt, lTxt ? h('small', { class: 'muted' }, ' / ' + lTxt) : null);
           } },
           { key: 'peerPnl', title: '对方重合盈亏', tip: '对方在重合轮次中的合计净盈亏', cell: function (r) { return ui.pnl(r.peerPnl); } },
           { key: 'act', title: '', align: 'right', cell: function (r) {
@@ -1053,9 +1066,9 @@
         onRow: function (r) { PB.go('/address/' + r.address); }
       });
       var card = ui.card('同步下单地址（疑似关联 / 同路）',
-        scanText + ' · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址',
+        scanText + ' · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址（按首尾双同步与场次重合度排序）',
         table,
-        h('p', { class: 'note card-body' }, '提示: 同向率高且 15 秒内频繁同步的地址，可能是同一团队的分仓多号、同源策略脚本或跟单地址。平均时差为负说明对方先动手，为正说明对方晚于当前地址进场。'));
+        h('p', { class: 'note card-body' }, '提示: 同时满足高场次重合度（几乎只打同一批场次）和首尾双同步（建仓与收手都在 15 秒内）的地址，极可能是同一集群分仓或同源脚本。平均时差为负说明对方先动手，为正说明对方晚于当前地址。'));
       card.classList.add('cohorts-card');
       card.dataset.cohortsKey = key;
       box.appendChild(card);
@@ -1269,7 +1282,9 @@
 
       // 2) 6 项核心法证 KPI
       var sync5Pct = s.overlapRounds ? s.sync5s / s.overlapRounds : null;
-      var sync15Pct = s.overlapRounds ? s.sync15s / s.overlapRounds : null;
+      var syncLast5 = s.syncLast5s || 0;
+      var syncLast15 = s.syncLast15s || 0;
+      var syncBoth15 = s.syncBoth15s || 0;
       var oppDominant = s.oppSide > s.sameSide && s.oppRate != null;
       var dirTitle = oppDominant ? '方向关系' : '方向一致率';
       var dirText = oppDominant ? '反向 ' + fmt.pct(s.oppRate, 0) : (s.sameRate != null ? '同向 ' + fmt.pct(s.sameRate, 0) : '–');
@@ -1277,7 +1292,7 @@
         ? '同向 ' + fmt.int(s.sameSide) + ' · 反向 ' + fmt.int(s.oppSide) + (s.hedgedOverlap ? ' · 对冲 ' + fmt.int(s.hedgedOverlap) : '')
         : (s.hedgedOverlap ? '重合均含对冲 (' + fmt.int(s.hedgedOverlap) + ' 轮)' : '无重合定向轮');
       var gapLead = s.overlapRounds
-        ? 'A先 ' + fmt.int(s.aFirstCount) + ' · 同秒 ' + fmt.int(s.tieTimeCount) + ' · B先 ' + fmt.int(s.bFirstCount)
+        ? 'A先 ' + fmt.int(s.aFirstCount) + ' · B先 ' + fmt.int(s.bFirstCount)
         : '无重合轮次';
       var sizeMain = s.medianSizeRatio != null ? fmt.num(s.medianSizeRatio, 2) + '×' : '–';
       var sizeSub = '挂单 A ' + (s.makerShareA != null ? fmt.pct(s.makerShareA, 0) : '–') + ' / B ' + (s.makerShareB != null ? fmt.pct(s.makerShareB, 0) : '–') +
@@ -1285,15 +1300,20 @@
       var schedMain = s.hourCosine != null ? fmt.pct(s.hourCosine, 0) : '–';
       var schedSub = '入场6段 ' + (s.phaseCosine != null ? fmt.pct(s.phaseCosine, 0) : '–') +
         (s.medianEntryA != null && s.medianEntryB != null ? ' · 中位 ' + fmt.sinceOpen(Math.round(s.medianEntryA)) + ' / ' + fmt.sinceOpen(Math.round(s.medianEntryB)) : '');
+      var overlapSub = 'A ' + fmt.int(s.roundsA) + ' · B ' + fmt.int(s.roundsB) +
+        (s.jaccard != null ? ' · 场次重合 ' + fmt.pct(s.jaccard, 0) : (s.overlapRateMin != null ? ' · 占小样本 ' + fmt.pct(s.overlapRateMin, 0) : ''));
+      var overlapTip = '共同参与 ' + fmt.int(s.overlapRounds) + ' 轮 / 并集 ' + fmt.int(s.unionRounds || 0) + ' 轮' +
+        (s.jaccard != null ? ' · 双方场次重合度(Jaccard) ' + fmt.pct(s.jaccard, 1) : '') +
+        (s.overlapRateMin != null ? ' · 占较小样本 ' + fmt.pct(s.overlapRateMin, 1) : '');
+      var syncSub = '首 ≤15s ' + fmt.int(s.sync15s) + ' · 末 ≤5s ' + fmt.int(syncLast5) + ' / ≤15s ' + fmt.int(syncLast15) + ' · 双≤15s ' + fmt.int(syncBoth15);
+      var gapSub = (s.medianGapLast != null ? '末中位 ' + pairFmtGap(s.medianGapLast) + ' · ' : '') +
+        (s.iqrGap != null ? 'IQR ' + fmt.num(s.iqrGap, 1) + 's · ' : '') + gapLead;
 
       resultHost.appendChild(h('div', { class: 'kpis pair-kpis' },
-        ui.kpi('轮次重合', fmt.int(s.overlapRounds) + ' 轮',
-          'A ' + fmt.int(s.roundsA) + ' · B ' + fmt.int(s.roundsB) + (s.overlapRateMin != null ? ' · 占小样本 ' + fmt.pct(s.overlapRateMin, 0) : '')),
+        ui.kpi('场次重合', fmt.int(s.overlapRounds) + ' 轮', overlapSub, { title: overlapTip, tone: s.jaccard != null && s.jaccard >= 0.65 && s.overlapRounds >= 3 ? 'gain' : '' }),
         ui.kpi(dirTitle, dirText, dirSub, { tone: s.sameRate != null && s.sameRate >= 0.7 ? 'gain' : s.oppRate != null && s.oppRate >= 0.7 ? 'loss' : '' }),
-        ui.kpi('首笔同步 (≤5s)', sync5Pct != null ? fmt.pct(sync5Pct, 0) : '–',
-          '≤5s ' + fmt.int(s.sync5s) + ' · ≤15s ' + fmt.int(s.sync15s) + (sync15Pct != null ? '(' + fmt.pct(sync15Pct, 0) + ')' : '') + ' · 同秒 ' + fmt.int(s.sync0s)),
-        ui.kpi('首笔时差 (B−A)', s.medianGap != null ? '中位 ' + pairFmtGap(s.medianGap) : '–',
-          (s.iqrGap != null ? 'IQR ' + fmt.num(s.iqrGap, 1) + 's · ' : '') + gapLead),
+        ui.kpi('首尾同步 (首≤5s)', sync5Pct != null ? fmt.pct(sync5Pct, 0) : '–', syncSub),
+        ui.kpi('首 / 末时差 (B−A)', s.medianGap != null ? '首中位 ' + pairFmtGap(s.medianGap) : '–', gapSub),
         ui.kpi('24H 作息相似度', schedMain, schedSub),
         ui.kpi('仓位倍数 (B/A)', sizeMain, sizeSub)));
 
@@ -1504,6 +1524,7 @@
       var cOverlap = allRounds.filter(function (r) { return r.a && r.b; }).length;
       var cSync5 = allRounds.filter(function (r) { return r.gapFirst != null && Math.abs(r.gapFirst) <= 5; }).length;
       var cSync15 = allRounds.filter(function (r) { return r.gapFirst != null && Math.abs(r.gapFirst) <= 15; }).length;
+      var cBoth15 = allRounds.filter(function (r) { return r.gapFirst != null && r.gapLast != null && Math.abs(r.gapFirst) <= 15 && Math.abs(r.gapLast) <= 15; }).length;
       var cOpp = allRounds.filter(function (r) { return r.kind === 'opp' || r.kind === 'hedged'; }).length;
 
       var tableHolder = h('div', { class: 'watch-table' }), bucketChipSlot = h('span'), shownRounds = [];
@@ -1542,6 +1563,14 @@
             var cls = ag === 0 ? 'pair-gap is-exact' : ag <= 5 ? 'pair-gap is-tight' : ag <= 15 ? 'pair-gap is-near' : 'num';
             var lastTip = r.gapLast != null ? '末笔差 (B−A): ' + pairFmtGap(r.gapLast) : '';
             return h('span', { class: cls + ' nowrap', title: lastTip }, pairFmtGap(r.gapFirst));
+          } },
+        { key: 'absGapLast', title: '末笔差 (B−A)', sort: true, tip: 'B 末笔秒 − A 末笔秒(看两个钱包是否连收手时间也高度同步)',
+          value: function (r) { return r.gapLast == null ? null : Math.abs(r.gapLast); },
+          cell: function (r) {
+            if (r.gapLast == null) return h('span', { class: 'muted' }, '–');
+            var ag = Math.abs(r.gapLast);
+            var cls = ag === 0 ? 'pair-gap is-exact' : ag <= 5 ? 'pair-gap is-tight' : ag <= 15 ? 'pair-gap is-near' : 'num';
+            return h('span', { class: cls + ' nowrap' }, pairFmtGap(r.gapLast));
           } },
         { key: 'timeline', title: '轮内时间轴', align: 'center', cls: 'center', tip: '上轨蓝=A，下轨橙=B，竖虚线=开盘 0:00，一眼看两者是否重叠', cell: function (r) {
           return pairTimelineBar(r, iv, range.offsetFor(r.start));
@@ -1584,6 +1613,7 @@
           if (pairState.filter === 'overlap') return !!(r.a && r.b);
           if (pairState.filter === 'sync5') return r.gapFirst != null && Math.abs(r.gapFirst) <= 5;
           if (pairState.filter === 'sync15') return r.gapFirst != null && Math.abs(r.gapFirst) <= 15;
+          if (pairState.filter === 'both15') return r.gapFirst != null && r.gapLast != null && Math.abs(r.gapFirst) <= 15 && Math.abs(r.gapLast) <= 15;
           if (pairState.filter === 'opp') return r.kind === 'opp' || r.kind === 'hedged';
           return true;
         });
@@ -1603,7 +1633,7 @@
           columns: cols, rows: slice, sort: { key: pairState.sort, dir: pairState.dir }, stickyHead: true,
           onSort: function (key) {
             if (pairState.sort === key) pairState.dir = pairState.dir === 'desc' ? 'asc' : 'desc';
-            else { pairState.sort = key; pairState.dir = key === 'absGap' ? 'asc' : 'desc'; }
+            else { pairState.sort = key; pairState.dir = (key === 'absGap' || key === 'absGapLast') ? 'asc' : 'desc'; }
             pairState.pager.page = 1;
             paintTable();
           },
@@ -1614,8 +1644,9 @@
 
       var filterSeg = ui.seg([
         { value: 'overlap', label: '重合轮次 (' + fmt.int(cOverlap) + ')' },
-        { value: 'sync5', label: '≤5s 同步 (' + fmt.int(cSync5) + ')' },
-        { value: 'sync15', label: '≤15s 同步 (' + fmt.int(cSync15) + ')' },
+        { value: 'sync5', label: '首≤5s (' + fmt.int(cSync5) + ')' },
+        { value: 'sync15', label: '首≤15s (' + fmt.int(cSync15) + ')' },
+        { value: 'both15', label: '首尾双≤15s (' + fmt.int(cBoth15) + ')' },
         { value: 'opp', label: '反向/对冲 (' + fmt.int(cOpp) + ')' },
         { value: 'all', label: '全部时间轴 (' + fmt.int(allRounds.length) + ')' }
       ], pairState.filter, function (val) {

@@ -1213,7 +1213,31 @@
     PB.csv(PB.partialName(file, !!partial), header, body, notes);
   }
 
-  function drawEntries(holder, entries, onRows) {
+  function fmtSignedSec(sec) {
+    if (sec == null || !isFinite(sec)) return '–';
+    if (sec === 0) return '0s';
+    return (sec > 0 ? '+' : '') + Math.round(sec) + 's';
+  }
+
+  function togglePicked(address) {
+    var list = roundState.picked || (roundState.picked = []);
+    var low = address.toLowerCase();
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) if (list[i].toLowerCase() === low) { idx = i; break; }
+    if (idx >= 0) list.splice(idx, 1);
+    else {
+      if (list.length >= 2) list.shift();
+      list.push(address);
+    }
+  }
+  function isPicked(address) {
+    var list = roundState.picked || [];
+    var low = address.toLowerCase();
+    for (var i = 0; i < list.length; i++) if (list[i].toLowerCase() === low) return true;
+    return false;
+  }
+
+  function drawEntries(holder, entries, onRows, onPickChange) {
     var state = roundState, columns = entryColumns();
     var rows = pickEntries(entries, columns);
     if (typeof onRows === 'function') onRows(rows);
@@ -1223,21 +1247,248 @@
     PB.data.wantNames(slice.map(function (item) { return item.address; }));
     PB.clear(holder);
     if (!rows.length) { holder.appendChild(ui.empty('没有符合条件的地址')); return; }
+    var headCols = [];
+    if (!PB.meta.snapshot) {
+      headCols.push({
+        key: 'pick', title: '比', align: 'center', cls: 'center rc-pick-cell',
+        tip: '勾选任意 2 个钱包，点上方「对比这 2 个钱包」查看首尾下单时间与重合场次',
+        cell: function (item) {
+          var checked = isPicked(item.address);
+          var box = h('input', {
+            type: 'checkbox', class: 'rc-check', checked: checked,
+            'aria-label': '勾选 ' + (PB.nameOf(item.address) || fmt.short(item.address)) + ' 用于双钱包对比'
+          });
+          box.addEventListener('click', function (e) { e.stopPropagation(); });
+          box.addEventListener('change', function (e) {
+            e.stopPropagation();
+            togglePicked(item.address);
+            if (typeof onPickChange === 'function') onPickChange();
+            drawEntries(holder, entries, onRows, onPickChange);
+          });
+          var wrap = h('label', { class: 'rc-check-wrap', title: checked ? '取消勾选' : '勾选以对比(最多选 2 个)' }, box);
+          wrap.addEventListener('click', function (e) { e.stopPropagation(); });
+          return wrap;
+        }
+      });
+    }
+    headCols.push(
+      { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
+      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (item) { return ui.address(item.address); } }
+    );
     holder.appendChild(ui.table({
-      columns: [
-        { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
-        { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (item) { return ui.address(item.address); } }
-      ].concat(columns),
+      columns: headCols.concat(columns),
       rows: slice, offset: from, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;
-        drawEntries(holder, entries, onRows);
+        drawEntries(holder, entries, onRows, onPickChange);
       },
       onRow: function (item) { PB.go('/address/' + item.address); },
-      rowClass: function (item) { return PB.watch.has(item.address) ? 'is-watch' : ''; }
+      rowClass: function (item) {
+        var cls = [];
+        if (PB.watch.has(item.address)) cls.push('is-watch');
+        if (isPicked(item.address)) cls.push('is-picked');
+        return cls.join(' ');
+      }
     }));
-    holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows); }));
+    holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows, onPickChange); }));
+  }
+
+  // 单轮疑似同集群钱包自动识别(仅在联网/本地服务模式下展示, 异步加载不阻塞主视图)
+  var clusterPrefs = { scope: 'win', days: 3, gap: 15 };
+  function roundClustersCard(start, offset) {
+    if (PB.meta.snapshot) return null;
+    var body = h('div', { class: 'rc-body' });
+    var seq = 0;
+
+    function buildControls() {
+      return h('div', { class: 'toolbar rc-toolbar' },
+        ui.seg([
+          { value: 'win', label: '本轮盈利钱包' },
+          { value: 'all', label: '全部定向钱包' }
+        ], clusterPrefs.scope, function (v) { clusterPrefs.scope = v; load(); }, '筛选识别范围'),
+        ui.seg([
+          { value: '1', label: '当天场次' },
+          { value: '3', label: '近 3 天场次' },
+          { value: '7', label: '近 7 天场次' }
+        ], String(clusterPrefs.days), function (v) { clusterPrefs.days = parseInt(v, 10) || 3; load(); }, '历史场次核验范围'),
+        ui.seg([
+          { value: '5', label: '±5s' },
+          { value: '15', label: '±15s' },
+          { value: '30', label: '±30s' }
+        ], String(clusterPrefs.gap), function (v) { clusterPrefs.gap = parseInt(v, 10) || 15; load(); }, '首笔与末笔时间容差'));
+    }
+
+    var ctrlHolder = h('div');
+    function syncControls() { PB.clear(ctrlHolder).appendChild(buildControls()); }
+
+    function paint(reply) {
+      PB.clear(body);
+      if (!reply || !reply.available) {
+        body.appendChild(h('p', { class: 'note' }, (reply && reply.reason) || '这一轮还没有已结算缓存明细，暂无法识别集群。'));
+        return;
+      }
+      var clusters = reply.clusters || [];
+      var days = reply.days || clusterPrefs.days;
+      var gap = reply.maxGap || clusterPrefs.gap;
+      var scope = reply.scope || clusterPrefs.scope;
+      var dates = reply.dates || [];
+      var dateSpan = dates.length > 1 ? dates[0] + ' 至 ' + dates[dates.length - 1] : (dates[0] || '');
+
+      if (!clusters.length) {
+        var extra = null;
+        if (scope === 'win' && (reply.winningDirectional || 0) < 2) {
+          var swBtn = h('button', { class: 'btn small', type: 'button' }, '切到「全部定向钱包」识别');
+          swBtn.addEventListener('click', function () { clusterPrefs.scope = 'all'; syncControls(); load(); });
+          extra = [' ', swBtn];
+        } else if (gap < 30) {
+          var wideBtn = h('button', { class: 'btn small', type: 'button' }, '放宽到 ±30s 重试');
+          wideBtn.addEventListener('click', function () { clusterPrefs.gap = 30; syncControls(); load(); });
+          extra = [' ', wideBtn];
+        }
+        body.appendChild(h('p', { class: 'note' },
+          '在当前条件（' + (scope === 'win' ? '本轮盈利' : '全部定向') + '共 ' + fmt.int(reply.analyzed || 0) + ' 个钱包 · 首笔与末笔均在 ±' + gap + ' 秒内）下，未发现同方向首尾同步的钱包组。',
+          extra));
+        return;
+      }
+
+      var allAddrs = [];
+      var highCnt = 0, midCnt = 0, onlyCnt = 0;
+      clusters.forEach(function (c) {
+        if (c.strength === 'high') highCnt++;
+        else if (c.strength === 'mid') midCnt++;
+        else onlyCnt++;
+        (c.members || []).forEach(function (m) { allAddrs.push(m.address); });
+      });
+      PB.data.wantNames(allAddrs);
+
+      body.appendChild(h('p', { class: 'note rc-summary' },
+        '共识别 ' + fmt.int(clusters.length) + ' 组（',
+        h('b', { class: highCnt ? 'gain' : '' }, '高度疑似 ' + fmt.int(highCnt)), ' · 中度 ' + fmt.int(midCnt) + ' · 仅本轮贴近 ' + fmt.int(onlyCnt),
+        '）· 已分析 ' + fmt.int(reply.analyzed || 0) + ' 个' + (scope === 'win' ? '本轮盈利' : '定向') + '钱包 · 历史场次核验：' + (dateSpan || ('近 ' + days + ' 天'))));
+
+      var clock = function (sec) { return fmt.clockSeconds(start + sec, offset); };
+      var endDay = dates.length ? dates[dates.length - 1] : null;
+      function pairJumpLink(a, b, cls, text, title) {
+        var path = '/versus?mode=pair&a=' + a + '&b=' + b;
+        var href = '#' + path + (endDay ? '&end=' + endDay : '') + (days > 1 ? '&days=' + days : '');
+        var node = h('a', { href: href, class: cls, title: title }, text);
+        node.addEventListener('click', function (event) {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.button) return;
+          event.preventDefault();
+          event.stopPropagation();
+          PB.go(path, endDay ? { end: endDay, days: days } : { days: days });
+        });
+        return node;
+      }
+      var list = h('div', { class: 'rc-list' });
+      clusters.forEach(function (c, idx) {
+        var toneCls = c.strength === 'high' ? 'is-high' : c.strength === 'mid' ? 'is-mid' : 'is-low';
+        var members = c.members || [];
+        var lead = members[0];
+        var second = members[1];
+        var pairBtn = (lead && second)
+          ? pairJumpLink(lead.address, second.address, 'btn small' + (c.strength === 'high' ? ' primary' : ''),
+            members.length === 2 ? '对比这两个钱包 →' : '对比前 2 个钱包 →',
+            '打开双钱包集群对比，逐轮核对它们在近 ' + days + ' 天的重合场次与每轮首尾秒差')
+          : null;
+
+        var metaItems = [
+          h('span', { class: 'rc-stat', title: '本轮组内全部成员首笔下单最早到最晚的跨度' },
+            '本轮首笔跨度 ', h('b', { class: 'num' }, fmt.int(c.firstSpan) + 's'),
+            h('small', { class: 'muted' }, ' (' + fmt.offset(c.minFirst) + '–' + fmt.offset(c.maxFirst) + ')')),
+          h('span', { class: 'rc-stat', title: '本轮组内全部成员末笔下单最早到最晚的跨度' },
+            '本轮末笔跨度 ', h('b', { class: 'num' }, fmt.int(c.lastSpan) + 's'),
+            h('small', { class: 'muted' }, ' (' + fmt.offset(c.minLast) + '–' + fmt.offset(c.maxLast) + ')'))
+        ];
+        if (c.maxOverlap >= 2 && c.avgJaccard != null) {
+          metaItems.push(
+            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天内成员两两之间参与场次的平均重合度 (Jaccard = 共同场次 / 并集场次)' },
+              '近' + days + '天场次重合 ', h('b', { class: 'num ' + (c.avgJaccard >= 0.65 ? 'gain' : '') }, fmt.pct(c.avgJaccard, 0))),
+            h('span', { class: 'rc-stat', title: '本组全部成员都共同参与过的轮次数(交集)' },
+              '共同场次 ', h('b', { class: 'num' }, fmt.int(c.commonRounds) + ' 轮')),
+            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天重合定向轮次中的平均同向率' },
+              '历史同向 ', h('b', { class: 'num' }, c.avgSameRate != null ? fmt.pct(c.avgSameRate, 0) : '–')),
+            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天同向轮次中，首笔与末笔同时在 ±' + gap + 's 内的比例' },
+              '历史首尾双同步 ', h('b', { class: 'num' }, c.avgBothSyncRate != null ? fmt.pct(c.avgBothSyncRate, 0) : '–'))
+          );
+        } else {
+          metaItems.push(h('span', { class: 'rc-stat muted' }, '近' + days + '天仅共同出现本轮(1 轮)，暂缺多轮场次验证'));
+        }
+
+        var tbl = ui.table({
+          rows: members,
+          columns: [
+            { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (m) {
+              return h('span', { class: 'rc-member-addr' },
+                m.isLead ? h('span', { class: 'chip rc-lead-tag' }, '领头') : null,
+                ui.address(m.address));
+            } },
+            { key: 'span', title: '本轮首笔→末笔', align: 'left', cls: 'left', cell: function (m) {
+              return h('span', { class: 'nowrap num', title: fmt.openSpan(m.tFirst, m.tLast, clock) + ' · ' + fmt.int(m.fills) + ' 笔' },
+                fmt.openSpan(m.tFirst, m.tLast));
+            } },
+            { key: 'gap', title: '距领头 (首 / 末)', cell: function (m) {
+              if (m.isLead) return h('span', { class: 'muted' }, '基准');
+              var tight = Math.abs(m.firstGapFromLead) <= 5 && Math.abs(m.lastGapFromLead) <= 5;
+              return h('span', { class: 'nowrap num ' + (tight ? 'gain' : '') },
+                fmtSignedSec(m.firstGapFromLead) + ' / ' + fmtSignedSec(m.lastGapFromLead));
+            } },
+            { key: 'buy', title: '本轮买入', cell: function (m) { return fmt.usd(m.buy); } },
+            { key: 'pnl', title: '本轮盈亏', cell: function (m) { return ui.pnl(m.pnl); } },
+            { key: 'hist', title: '近' + days + '天轮数', cell: function (m) { return fmt.int(m.histRounds) + ' 轮'; } },
+            { key: 'overlap', title: '与领头场次重合', tip: '与领头钱包近 ' + days + ' 天的重合轮数、场次重合度(Jaccard)以及首尾双同步轮数', cell: function (m) {
+              if (m.isLead) return h('span', { class: 'muted' }, '基准');
+              if (m.overlapWithLead < 2) return h('span', { class: 'muted nowrap' }, '仅本轮 (1 轮)');
+              return h('span', { class: 'nowrap num' },
+                fmt.int(m.overlapWithLead) + ' 轮',
+                m.jaccardWithLead != null ? [' ', h('b', { class: m.jaccardWithLead >= 0.65 ? 'gain' : '' }, fmt.pct(m.jaccardWithLead, 0))] : null,
+                m.bothSyncWithLead >= 2 ? h('small', { class: 'muted' }, ' · 双同步 ' + fmt.int(m.bothSyncWithLead)) : null);
+            } },
+            { key: 'act', title: '', align: 'right', cell: function (m) {
+              if (m.isLead || !lead) return null;
+              return pairJumpLink(lead.address, m.address, 'btn small', '比对领头',
+                '与领头钱包做近 ' + days + ' 天双钱包集群对比');
+            } }
+          ],
+          onRow: function (m) { PB.go('/address/' + m.address); }
+        });
+
+        list.appendChild(h('div', { class: 'rc-group ' + toneCls },
+          h('div', { class: 'rc-head' },
+            h('div', { class: 'rc-head-left' },
+              h('b', { class: 'rc-idx' }, '集群 #' + (idx + 1)),
+              h('span', { class: 'chip rc-badge ' + toneCls }, c.strengthLabel),
+              ui.side(c.side, c.side === 0 ? '净买 Up' : '净买 Down'),
+              h('span', { class: 'muted nowrap' }, fmt.int(c.memberCount) + ' 个钱包' + (c.totalMembers > c.memberCount ? ' (同刻共 ' + fmt.int(c.totalMembers) + ' 个)' : '')),
+              h('span', { class: 'nowrap' }, '合计盈亏 ', ui.pnl(c.totalPnl))),
+            pairBtn),
+          h('div', { class: 'rc-meta' }, metaItems),
+          h('div', { class: 'watch-table rc-table' }, tbl)));
+      });
+      body.appendChild(list);
+    }
+
+    function load() {
+      var my = ++seq;
+      PB.clear(body).appendChild(h('p', { class: 'note', role: 'status' },
+        '正在识别本轮' + (clusterPrefs.scope === 'win' ? '盈利' : '定向') + '集群并核验近 ' + clusterPrefs.days + ' 天场次重合度…'));
+      PB.source.roundClusters(start, clusterPrefs.days, clusterPrefs.scope, clusterPrefs.gap).then(function (reply) {
+        if (!body.isConnected || my !== seq) return;
+        paint(reply);
+      }, function (error) {
+        if (!body.isConnected || my !== seq) return;
+        var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+        again.addEventListener('click', function () { again.disabled = true; load(); });
+        PB.clear(body).appendChild(h('p', { class: 'note loss' }, '识别失败: ' + ((error && error.message) || '请求失败') + ' ', again));
+      });
+    }
+
+    syncControls();
+    load();
+    return ui.card('本轮疑似同集群钱包',
+      '自动揪出本轮同方向、首笔与末笔时间双双贴近的钱包，并交叉验证近期买场次重合度',
+      ctrlHolder, body);
   }
 
   PB.views.round = {
@@ -1258,7 +1509,8 @@
       }
       var day = data.day, interval = day ? day.interval : PB.meta.interval, offset = day ? day.utcOffset : (PB.meta.utcOffset || 0);
       var round = day ? day.roundIndex.get(start) : null;
-      if (roundState.start !== start) roundState = { start: start, sort: 'pnl', dir: 'desc', page: 1, size: roundState.size, quick: 'all', query: '' };
+      if (roundState.start !== start) roundState = { start: start, sort: 'pnl', dir: 'desc', page: 1, size: roundState.size, quick: 'all', query: '', picked: [] };
+      if (!Array.isArray(roundState.picked)) roundState.picked = [];
 
       var back = h('button', { class: 'btn', type: 'button' }, '这一天的轮次地图');
       back.addEventListener('click', function () { PB.go('/rounds', day ? { end: day.date } : null); });
@@ -1354,7 +1606,11 @@
           onRow: function (item) { PB.go('/address/' + item.address); }
         }) : ui.empty('观察列表里的地址这一轮都没有参与'))));
 
+      var clusterCard = roundClustersCard(start, offset);
+      if (clusterCard) box.appendChild(clusterCard);
+
       var holder = h('div'), shownRows = entries;
+      var pickBar = h('span', { class: 'rc-pick-bar' });
       var exportBtn = h('button', { class: 'btn', type: 'button', title: '导出这一轮当前筛选和排序后的地址明细(所有页)' }, '导出 CSV');
       exportBtn.addEventListener('click', function () {
         if (shownRows.length) exportRoundEntries(start, day, round, shownRows, entries.length, interval, offset, data.detail && data.detail.partial);
@@ -1364,18 +1620,47 @@
         exportBtn.disabled = !rows.length;
         exportBtn.textContent = rows.length < entries.length ? '导出筛选结果(' + fmt.int(rows.length) + ')' : '导出 CSV';
       }
+      function syncPickBar() {
+        PB.clear(pickBar);
+        if (PB.meta.snapshot) return;
+        var list = roundState.picked || [];
+        if (!list.length) {
+          pickBar.appendChild(h('span', { class: 'muted rc-pick-hint' }, '勾选 2 个可对比'));
+          return;
+        }
+        var clearBtn = h('button', { class: 'btn small', type: 'button' }, '清空');
+        clearBtn.addEventListener('click', function () {
+          roundState.picked = [];
+          syncPickBar();
+          drawEntries(holder, entries, syncExport, syncPickBar);
+        });
+        if (list.length === 1) {
+          pickBar.appendChild(h('span', { class: 'chip' }, '已选 1/2: ' + (PB.nameOf(list[0]) || fmt.short(list[0]))));
+          pickBar.appendChild(clearBtn);
+          return;
+        }
+        var cmpBtn = h('button', { class: 'btn small primary', type: 'button', title: '打开双钱包集群对比，查看这两个钱包的首尾下单时间与重合场次' },
+          '对比这 2 个钱包 →');
+        cmpBtn.addEventListener('click', function () {
+          var patch = day && day.date ? { end: day.date, days: clusterPrefs.days } : { days: clusterPrefs.days };
+          PB.go('/versus?mode=pair&a=' + list[0] + '&b=' + list[1], patch);
+        });
+        pickBar.appendChild(cmpBtn);
+        pickBar.appendChild(clearBtn);
+      }
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址' });
-      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries, syncExport); }, 180));
+      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries, syncExport, syncPickBar); }, 180));
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' },
           h('h2', { style: { 'font-size': '14px' } }, '这一轮的全部地址'), h('span', { class: 'muted' }, '共 ' + fmt.int(entries.length) + ' 个'),
           search,
           ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
             { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
-            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries, syncExport); }, '筛选地址'),
-          h('span', { class: 'spacer' }), exportBtn),
+            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries, syncExport, syncPickBar); }, '筛选地址'),
+          h('span', { class: 'spacer' }), pickBar, exportBtn),
         holder));
-      drawEntries(holder, entries, syncExport);
+      syncPickBar();
+      drawEntries(holder, entries, syncExport, syncPickBar);
     }
   };
 })();

@@ -1444,4 +1444,36 @@ html.flow-max .back-top { display: none; }
   .pair-hist-row { grid-template-columns: 62px minmax(0, 1fr) 32px; gap: 6px; }
 }
 
+/* ---------- 单轮疑似集群识别 & 勾选对比 ---------- */
+.rc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
+.rc-summary { margin: 0 0 10px; font-size: 12.5px; }
+.rc-list { display: flex; flex-direction: column; gap: 12px; }
+.rc-group { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; background: var(--surface); }
+.rc-group.is-high { border-left-color: var(--up); }
+.rc-group.is-mid { border-left-color: var(--accent); }
+.rc-group.is-low { border-left-color: var(--border-strong); }
+.rc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.rc-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.rc-idx { font-weight: 650; }
+.rc-badge { font-size: 11.5px; font-weight: 600; padding: 1px 8px; }
+.rc-badge.is-high { color: var(--up); background: color-mix(in srgb, var(--up) 14%, transparent); border-color: color-mix(in srgb, var(--up) 35%, transparent); }
+.rc-badge.is-mid { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
+.rc-badge.is-low { color: var(--text-2); }
+.rc-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 8px; padding: 6px 9px; border-radius: 7px; background: var(--surface-2); font-size: 12px; color: var(--text-2); }
+.rc-stat b { color: var(--text); font-weight: 600; }
+.rc-stat b.gain { color: var(--gain-text); }
+.rc-member-addr { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.rc-lead-tag { font-size: 11px; padding: 0 5px; color: var(--up); background: color-mix(in srgb, var(--up) 12%, transparent); border-color: color-mix(in srgb, var(--up) 30%, transparent); }
+.rc-table .tbl th, .rc-table .tbl td { padding-top: 6px; padding-bottom: 6px; font-size: 12.5px; }
 
+.rc-pick-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rc-pick-hint { font-size: 12px; white-space: nowrap; }
+.rc-pick-cell { width: 32px; padding-left: 6px !important; padding-right: 4px !important; }
+.rc-check-wrap { display: inline-flex; align-items: center; justify-content: center; padding: 4px; cursor: pointer; }
+.rc-check { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.tbl tbody tr.is-picked td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+@media (max-width: 560px) {
+  .rc-group { padding: 8px 10px; }
+  .rc-meta { gap: 4px 10px; font-size: 11.5px; }
+  .rc-pick-hint { display: none; }
+}
