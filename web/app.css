@@ -1477,3 +1477,11 @@ html.flow-max .back-top { display: none; }
   .rc-meta { gap: 4px 10px; font-size: 11.5px; }
   .rc-pick-hint { display: none; }
 }
+
+/* ---------- 批量导入备注名弹窗 ---------- */
+.remark-import-opts { display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.remark-import-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.remark-import-file { font-size: 12.5px; max-width: 100%; }
+.remark-import-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); cursor: pointer; user-select: none; }
+.remark-import-summary { margin: 0; font-size: 12.5px; line-height: 1.5; }
+

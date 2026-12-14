@@ -1310,6 +1310,114 @@
     return Array.from(words).slice(0, 40).join('');
   }
   data.tidyName = tidyName;
+  // 批量导入备注名解析器: 兼容 remarks.json、watchlist.json、对象映射、导出 CSV(含 # 注释和表头)、
+  // 以及每行 "地址 备注名" / "地址,备注名" / "备注名 地址" / "地址:备注名" 等常见写法。
+  // 重复地址后者覆盖前者, 不含备注名的裸地址记在 noName 里, 无法识别的行记在 bad 里。
+  function splitDelimLine(line, sep) {
+    var cols = [], cur = '', quoted = false;
+    for (var i = 0; i < line.length; i++) {
+      var ch = line[i];
+      if (quoted) {
+        if (ch === '"') {
+          if (line[i + 1] === '"') { cur += '"'; i++; }
+          else quoted = false;
+        } else cur += ch;
+      } else if (ch === '"' && !cur.trim()) {
+        quoted = true;
+      } else if (ch === sep) {
+        cols.push(cur);
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cols.push(cur);
+    return cols;
+  }
+  PB.parseRemarkImport = function (text) {
+    var byKey = Object.create(null), order = [], bad = 0, noName = 0, dup = 0;
+    text = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
+    if (!text) return { entries: [], bad: 0, noName: 0, dup: 0 };
+    function add(address, rawName) {
+      if (!PB.isAddress(address)) { bad++; return; }
+      var name = tidyName(rawName);
+      if (!name) { noName++; return; }
+      var key = address.toLowerCase();
+      if (byKey[key]) {
+        dup++;
+        byKey[key].name = name;
+        byKey[key].address = address;
+      } else {
+        byKey[key] = { address: address, key: key, name: name };
+        order.push(byKey[key]);
+      }
+    }
+    if (text[0] === '{' || text[0] === '[') {
+      try {
+        var parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          parsed.forEach(function (entry) {
+            if (!entry || typeof entry !== 'object') { bad++; return; }
+            add(entry.address, entry.remark || entry.label || entry.name || '');
+          });
+          return { entries: order, bad: bad, noName: noName, dup: dup };
+        }
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.names && typeof parsed.names === 'object' && !Array.isArray(parsed.names)) {
+            Object.keys(parsed.names).forEach(function (addr) { add(addr, parsed.names[addr]); });
+            return { entries: order, bad: bad, noName: noName, dup: dup };
+          }
+          if (Array.isArray(parsed.items)) {
+            parsed.items.forEach(function (entry) {
+              if (!entry || typeof entry !== 'object') { bad++; return; }
+              add(entry.address, entry.remark || entry.label || entry.name || '');
+            });
+            return { entries: order, bad: bad, noName: noName, dup: dup };
+          }
+          var keys = Object.keys(parsed);
+          if (keys.some(function (k) { return PB.isAddress(k); })) {
+            keys.forEach(function (addr) { add(addr, parsed[addr]); });
+            return { entries: order, bad: bad, noName: noName, dup: dup };
+          }
+        }
+      } catch (error) { /* 不是 JSON, 按行解析 */ }
+    }
+    var ADDR_RE = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
+    var HEADER_RE = /^"?(地址|钱包|序号|备注|address|wallet|addr|index|#)/i;
+    text.split(/\r?\n/).forEach(function (rawLine) {
+      var line = rawLine.trim();
+      if (!line || line[0] === '#') return;
+      var found = line.match(ADDR_RE);
+      if (!found) {
+        if (!HEADER_RE.test(line)) bad++;
+        return;
+      }
+      if (found.length > 1) { noName += found.length; return; }
+      var addr = found[0], rawName = '';
+      var delim = line.indexOf('\t') >= 0 ? '\t' : line.indexOf(',') >= 0 ? ',' : line.indexOf(';') >= 0 ? ';' : '';
+      if (delim) {
+        var cols = splitDelimLine(line, delim);
+        var idx = -1;
+        for (var c = 0; c < cols.length; c++) {
+          if (cols[c].indexOf(addr) >= 0) { idx = c; break; }
+        }
+        if (idx >= 0) {
+          var nextCell = idx + 1 < cols.length ? cols[idx + 1].trim() : '';
+          var prevCell = idx > 0 ? cols[idx - 1].trim() : '';
+          if (nextCell && !PB.isAddress(nextCell)) rawName = nextCell;
+          else if (prevCell && !/^\d+$/.test(prevCell) && !PB.isAddress(prevCell)) rawName = prevCell;
+        }
+      }
+      if (!rawName) {
+        var pos = line.indexOf(addr);
+        var after = line.slice(pos + 42).replace(/^[\s,;\t:=：\-—–|]+/, '').replace(/^["']|["']$/g, '').trim();
+        var before = line.slice(0, pos).replace(/[\s,;\t:=：\-—–|]+$/, '').replace(/^\d+[.)、\s]+/, '').replace(/^["']|["']$/g, '').trim();
+        rawName = after || before;
+      }
+      add(addr, rawName);
+    });
+    return { entries: order, bad: bad, noName: noName, dup: dup };
+  };
   // 把 {小写地址: 名字} 的改动套到 names 上: 空的名字 = 删掉
   function applyNames(names, changes) {
     Object.keys(changes || {}).forEach(function (key) {

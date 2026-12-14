@@ -333,7 +333,27 @@ fn analytics_frontend_calc_and_safety_checks() {
         const momSelf = PB.calc.watchMomentum(curWeak, null, curWeak, { dates: ['2026-12-01'], days: [1] });
         const zeroNegPct = PB.fmt.signedPct(-0.00001, 1);
         const zeroPosPct = PB.fmt.signedPct(0.00001, 1);
-        process.stdout.write(JSON.stringify({ edge, capRet, q, q24Daily: q24.dailyCapEff, momUp: momUp.state, momDown: momDown.state, momSelf: momSelf.state, zeroNegPct, zeroPosPct }));
+        const A1 = '0x1111111111111111111111111111111111111111';
+        const A2 = '0x2222222222222222222222222222222222222222';
+        const A3 = '0x3333333333333333333333333333333333333333';
+        const A4 = '0x4444444444444444444444444444444444444444';
+        const A5 = '0x5555555555555555555555555555555555555555';
+        const A6 = '0x6666666666666666666666666666666666666666';
+        const parsedText = PB.parseRemarkImport([
+          '# 筛选范围,全部已备注地址',
+          '地址,备注名,是否观察',
+          `${A1}, 操控钱包 1号`,
+          `聪明钱主号 ${A2}`,
+          `1. 尾盘狙击手: ${A3}`,
+          `"${A4}","大户, 做市商",否`,
+          `${A5}\t集群副号`,
+          `${A1} 操控钱包1号-覆盖`,
+          `${A6}`,
+          'not-an-address-line',
+        ].join('\n'));
+        const parsedJson = PB.parseRemarkImport(JSON.stringify({ names: { [A1]: 'JSON备注1', [A2]: '   ' } }));
+        const parsedWatch = PB.parseRemarkImport(JSON.stringify({ items: [{ address: A3, label: '观察导出名', note: '忽略' }] }));
+        process.stdout.write(JSON.stringify({ edge, capRet, q, q24Daily: q24.dailyCapEff, momUp: momUp.state, momDown: momDown.state, momSelf: momSelf.state, zeroNegPct, zeroPosPct, parsedText, parsedJson, parsedWatch }));
         "#,
     );
     let Some(out) = run_node(&script, &json!({})) else {
@@ -354,6 +374,21 @@ fn analytics_frontend_calc_and_safety_checks() {
     assert_eq!(out["momSelf"], json!("thin"));
     assert_eq!(out["zeroNegPct"], json!("0.0%"));
     assert_eq!(out["zeroPosPct"], json!("0.0%"));
+
+    // 批量备注解析器断言
+    let pt = &out["parsedText"];
+    assert_eq!(pt["entries"].as_array().unwrap().len(), 5, "{pt}");
+    assert_eq!(pt["entries"][0]["name"], json!("操控钱包1号-覆盖"));
+    assert_eq!(pt["entries"][1]["name"], json!("聪明钱主号"));
+    assert_eq!(pt["entries"][2]["name"], json!("尾盘狙击手"));
+    assert_eq!(pt["entries"][3]["name"], json!("大户, 做市商"));
+    assert_eq!(pt["entries"][4]["name"], json!("集群副号"));
+    assert_eq!(pt["dup"], json!(1));
+    assert_eq!(pt["noName"], json!(1));
+    assert_eq!(pt["bad"], json!(1));
+    assert_eq!(out["parsedJson"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(out["parsedJson"]["noName"], json!(1));
+    assert_eq!(out["parsedWatch"]["entries"][0]["name"], json!("观察导出名"));
 }
 
 #[test]

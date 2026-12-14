@@ -103,6 +103,183 @@
     PB.download('watchlist.json', JSON.stringify({ items: items }, null, 2) + '\n', 'application/json;charset=utf-8');
   }
 
+  // ---------- 批量导入 / 导出备注名(不加入观察列表) ----------
+  var REMARK_BATCH = 500;
+  var REMARK_LIMIT = 5000;
+  function exportRemarksJson() {
+    var names = {};
+    Object.keys(PB.remarks.shown || {}).sort().forEach(function (key) {
+      var val = PB.remarks.shown[key];
+      if (val) names[key] = val;
+    });
+    PB.download('remarks.json', JSON.stringify({ names: names }, null, 2) + '\n', 'application/json;charset=utf-8');
+  }
+  function openRemarkImport(onDone) {
+    var mode = 'skip';       // skip: 仅补新地址(跳过已有备注); overwrite: 覆盖更新已有备注名
+    var busy = false;
+    var plan = null;
+    var area = h('textarea', {
+      class: 'input', rows: 9, spellcheck: 'false',
+      'aria-label': '要批量导入备注的钱包列表',
+      placeholder: '0x1234…abcd, 操控钱包 1号\n聪明钱主号 0x5678…ef01\n0x9abc…def0\t尾盘狙击\n\n也支持直接粘贴 remarks.json、watchlist.json 或导出的备注 CSV'
+    });
+    var file = h('input', {
+      type: 'file', class: 'remark-import-file',
+      accept: '.txt,.csv,.json,text/plain,text/csv,application/json',
+      'aria-label': '选择本地 TXT、CSV 或 JSON 文件'
+    });
+    var modeSeg = ui.seg([
+      { value: 'skip', label: '仅补新地址（跳过已有）', title: '已经有备注名的地址保持原样，只给还没备注的地址写入' },
+      { value: 'overwrite', label: '覆盖已有备注名', title: '已有备注名的地址也按新列表更新' }
+    ], mode, function (next) { mode = next; refresh(); }, '已有备注冲突处理');
+    var watchBox = h('input', { type: 'checkbox', disabled: !!(PB.watch.pending || PB.watch.failed) });
+    var watchLabel = h('label', { class: 'remark-import-check', title: '默认不勾选，仅写入备注名(remarks.json)；勾选后同时把这些地址加入观察列表' },
+      watchBox, ' 同时加入观察列表');
+    var summary = h('p', { class: 'note remark-import-summary', role: 'status' });
+    var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+    var ok = h('button', { class: 'btn primary', type: 'button', disabled: true }, '导入备注');
+
+    function computePlan() {
+      var parsed = PB.parseRemarkImport(area.value);
+      var toAdd = [], toUpdate = [], skipped = [], same = [];
+      parsed.entries.forEach(function (entry) {
+        var cur = PB.remarkOf(entry.key);
+        if (!cur) toAdd.push(entry);
+        else if (cur === entry.name) same.push(entry);
+        else if (mode === 'overwrite') toUpdate.push(entry);
+        else skipped.push(entry);
+      });
+      var currentTotal = Object.keys(PB.remarks.shown || {}).length;
+      var overLimit = currentTotal + toAdd.length > REMARK_LIMIT;
+      return { parsed: parsed, toAdd: toAdd, toUpdate: toUpdate, skipped: skipped, same: same, currentTotal: currentTotal, overLimit: overLimit };
+    }
+    function refresh() {
+      plan = computePlan();
+      var p = plan.parsed, totalWrite = plan.toAdd.length + plan.toUpdate.length;
+      PB.clear(summary);
+      summary.classList.remove('loss');
+      if (!area.value.trim()) {
+        summary.textContent = '支持格式：每行「地址 备注名」「地址, 备注名」「备注名 地址」，或 remarks.json / watchlist.json / 备注 CSV。';
+        ok.disabled = true;
+        ok.textContent = '导入备注';
+        return;
+      }
+      if (!p.entries.length) {
+        summary.classList.add('loss');
+        var why = [];
+        if (p.noName) why.push(fmt.int(p.noName) + ' 个地址缺少备注名');
+        if (p.bad) why.push(fmt.int(p.bad) + ' 行格式无法识别');
+        summary.textContent = '没有识别到有效的「地址 + 备注名」' + (why.length ? '（' + why.join('，') + '）' : '') + '。';
+        ok.disabled = true;
+        ok.textContent = '导入备注';
+        return;
+      }
+      if (plan.overLimit) {
+        summary.classList.add('loss');
+        summary.textContent = '超出 ' + fmt.int(REMARK_LIMIT) + ' 个备注上限（当前已有 ' + fmt.int(plan.currentTotal) + ' 个 + 将新增 ' + fmt.int(plan.toAdd.length) + ' 个），请删减后再导入。';
+        ok.disabled = true;
+        ok.textContent = '导入备注';
+        return;
+      }
+      var parts = ['识别 ' + fmt.int(p.entries.length) + ' 个'];
+      parts.push('将新增 ' + fmt.int(plan.toAdd.length) + ' 个');
+      if (plan.toUpdate.length) parts.push('覆盖 ' + fmt.int(plan.toUpdate.length) + ' 个');
+      if (plan.skipped.length) parts.push('跳过已有 ' + fmt.int(plan.skipped.length) + ' 个');
+      if (plan.same.length) parts.push('已相同 ' + fmt.int(plan.same.length) + ' 个');
+      var extra = [];
+      if (p.noName) extra.push(fmt.int(p.noName) + ' 个裸地址无备注名已忽略');
+      if (p.dup) extra.push(fmt.int(p.dup) + ' 条重复地址取后者');
+      if (p.bad) extra.push(fmt.int(p.bad) + ' 行未识别');
+      summary.textContent = parts.join(' · ') + (extra.length ? '（' + extra.join('，') + '）' : '');
+      ok.disabled = busy || !totalWrite;
+      ok.textContent = totalWrite ? '导入 ' + fmt.int(totalWrite) + ' 个备注' : '无需更新';
+    }
+    area.addEventListener('input', PB.debounce(refresh, 120));
+    file.addEventListener('change', function () {
+      var chosen = file.files && file.files[0];
+      if (!chosen) return;
+      if (chosen.size > 5 * 1024 * 1024) {
+        PB.toast('文件太大（超过 5 MB），请拆分后再导入', 'bad', 0, true);
+        file.value = '';
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        area.value = String(reader.result || '');
+        refresh();
+      };
+      reader.onerror = function () { PB.toast('文件读取失败', 'bad', 0, true); };
+      reader.readAsText(chosen, 'utf-8');
+    });
+    cancel.addEventListener('click', function () { if (!busy) ui.closeModal(); });
+    ok.addEventListener('click', function () {
+      if (busy) return;
+      refresh();
+      if (!plan || plan.overLimit) return;
+      var todo = plan.toAdd.concat(plan.toUpdate);
+      if (!todo.length) return;
+      busy = true;
+      area.disabled = true;
+      file.disabled = true;
+      cancel.disabled = true;
+      ok.disabled = true;
+      var addCount = plan.toAdd.length, updateCount = plan.toUpdate.length, skipCount = plan.skipped.length;
+      var wantWatch = !!watchBox.checked && !PB.watch.pending && !PB.watch.failed;
+      var chunks = [];
+      for (var i = 0; i < todo.length; i += REMARK_BATCH) chunks.push(todo.slice(i, i + REMARK_BATCH));
+      var savedEntries = 0;
+      function runChunk(idx) {
+        if (idx >= chunks.length) return Promise.resolve(true);
+        if (chunks.length > 1) ok.textContent = '正在导入 ' + fmt.int(savedEntries) + ' / ' + fmt.int(todo.length) + '…';
+        else ok.textContent = '正在保存…';
+        var batch = {};
+        chunks[idx].forEach(function (entry) { batch[entry.key] = entry.name; });
+        return PB.remarks.change(batch).then(function (okFlag) {
+          if (okFlag === false) return false;
+          savedEntries += chunks[idx].length;
+          return runChunk(idx + 1);
+        });
+      }
+      runChunk(0).then(function (allOk) {
+        busy = false;
+        if (!allOk) {
+          if (dialog.isConnected) { area.disabled = false; file.disabled = false; cancel.disabled = false; refresh(); }
+          if (savedEntries > 0) PB.toast('已先保存前 ' + fmt.int(savedEntries) + ' 个备注，其余未存上，可点导入重试', 'bad', 8000);
+          return;
+        }
+        var watchAdded = 0;
+        var watchDone = Promise.resolve();
+        if (wantWatch) {
+          var mergeRes = PB.watch.merge(plan.parsed.entries.map(function (entry) { return { address: entry.address, label: '', note: '' }; }));
+          if (mergeRes) {
+            watchAdded = mergeRes.added;
+            watchDone = mergeRes.saved || Promise.resolve();
+          }
+        }
+        watchDone.then(function () {
+          if (dialog.isConnected) ui.closeModal();
+          var msg = [];
+          if (addCount) msg.push('新增 ' + fmt.int(addCount) + ' 个');
+          if (updateCount) msg.push('覆盖 ' + fmt.int(updateCount) + ' 个');
+          if (skipCount) msg.push('跳过已有 ' + fmt.int(skipCount) + ' 个');
+          if (watchAdded) msg.push('同时加入观察列表 ' + fmt.int(watchAdded) + ' 个');
+          PB.toast('备注名已导入：' + msg.join('，'));
+          if (typeof onDone === 'function') onDone();
+          PB.emit('remarks');
+        });
+      });
+    });
+    refresh();
+    var dialog = ui.modal('批量导入备注名', h('div', { class: 'stack', style: { gap: '10px' } },
+      h('p', { class: 'note', style: { margin: 0 } }, '仅批量保存备注名到 remarks.json（上限 5,000 个），默认不加入观察列表。'),
+      area,
+      h('div', { class: 'remark-import-opts' },
+        h('div', { class: 'remark-import-row' }, h('span', { class: 'muted' }, '从文件读取'), file),
+        h('div', { class: 'remark-import-row' }, h('span', { class: 'muted' }, '遇到已有备注'), modeSeg),
+        watchLabel),
+      summary), [cancel, ok]);
+  }
+
   // ---------- 这一轮的动向(实时) ----------
   function fillLive(cell, position) {
     PB.clear(cell);
@@ -464,8 +641,10 @@
     });
 
     if (!rows.length) {
+      var emptyImport = h('button', { class: 'btn primary', type: 'button' }, '批量导入备注…');
+      emptyImport.addEventListener('click', function () { openRemarkImport(); });
       root.appendChild(h('div', { class: 'card' }, ui.empty('还没有设置过备注的地址',
-        '在上面直接填地址和备注名即可保存（不需要加入观察列表）；也可以在地址页点「备注…」或在任意地址悬停卡片里点「起备注名…」。')));
+        '在上面直接填地址和备注名即可保存，也可以点下方按钮批量导入（默认不加入观察列表）。', emptyImport)));
       return;
     }
 
@@ -696,8 +875,8 @@
 
       var rightControls;
       if (state.tab === 'remarks') {
-        var rAddr = h('input', { class: 'input', placeholder: '粘贴地址 (0x…)', 'aria-label': '要起备注名的地址', spellcheck: 'false', style: { width: '320px', 'max-width': '100%' } });
-        var rName = h('input', { class: 'input', placeholder: '备注名(最多 40 字)', maxlength: 40, 'aria-label': '备注名', style: { width: '180px' } });
+        var rAddr = h('input', { class: 'input', placeholder: '粘贴地址 (0x…)', 'aria-label': '要起备注名的地址', spellcheck: 'false', style: { width: '260px', 'max-width': '100%' } });
+        var rName = h('input', { class: 'input', placeholder: '备注名(最多 40 字)', maxlength: 40, 'aria-label': '备注名', style: { width: '150px' } });
         var rSave = h('button', { class: 'btn primary', type: 'button' }, '保存备注名');
         function saveRemark() {
           var found = (rAddr.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || [])[0];
@@ -715,7 +894,12 @@
         }
         rSave.addEventListener('click', saveRemark);
         [rAddr, rName].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') saveRemark(); }); });
-        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, rAddr, rName, rSave);
+        var rImport = h('button', { class: 'btn', type: 'button', title: '批量粘贴或从 TXT / CSV / JSON 文件导入备注名（默认不加入观察列表）' }, '批量导入');
+        rImport.addEventListener('click', function () { openRemarkImport(); });
+        var remarkNameCount = Object.keys(PB.remarks.shown || {}).length;
+        var rExport = remarkNameCount ? h('button', { class: 'btn', type: 'button', title: '导出为 remarks.json，可再次批量导入或直接放到数据目录里备份恢复' }, '导出 JSON') : null;
+        if (rExport) rExport.addEventListener('click', exportRemarksJson);
+        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, rAddr, rName, rSave, rImport, rExport);
       } else {
         var input = h('input', { class: 'input', placeholder: '粘贴地址, 可以一次贴多个', 'aria-label': '要添加的地址', spellcheck: 'false', style: { width: '360px', 'max-width': '100%' } });
         var label = h('input', { class: 'input', placeholder: '备注名(可不填)', maxlength: 40, 'aria-label': '备注名', style: { width: '160px' } });
