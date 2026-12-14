@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::api::{RoundInfo, RoundResult};
 use crate::book::{apply_frame, Book, FrameError};
@@ -275,6 +275,33 @@ impl Store {
         Ok(store)
     }
 
+    /// 只读方式打开已存在的录制库(不建表、不切 WAL、不写文件), 适合 Web 查询并发读取。
+    pub fn open_readonly(path: &Path) -> Result<Store> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(path, flags)
+            .map_err(|err| StoreError(format!("打不开 {}: {err}", path.display())))?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        let _ = db.pragma_update(None, "query_only", "ON");
+        let store = Store { db, path: path.to_path_buf(), held: std::cell::Cell::new(false) };
+        if let Some(found) = store.meta("schema")?.and_then(|text| text.parse::<i64>().ok()) {
+            if found > SCHEMA_VERSION {
+                return Err(StoreError(format!(
+                    "{} 是更新版本的程序写的(格式 {found}), 这个版本读不了, 请升级这个程序",
+                    path.display()
+                )));
+            }
+        }
+        let has_fee = store
+            .db
+            .prepare("SELECT 1 FROM pragma_table_info('rounds') WHERE name = 'fee_known'")?
+            .exists([])?;
+        if !has_fee {
+            drop(store);
+            return Store::open(path);
+        }
+        Ok(store)
+    }
+
     /// 费率是不是接口给的: 后来加的一列。可以是空的, 旧版本照样读写这张表(它们都写明了列名), 所以不用改格式版本号。
     /// 录制和看板可能同时打开同一个文件: 另一个刚加上了, 这边加的时候报"已经有这一列", 再看一眼有了就行。
     fn add_fee_known(&self) -> Result<()> {
@@ -429,6 +456,17 @@ impl Store {
         let mut statement =
             self.db.prepare("SELECT recv_ms, upd_ms, data FROM frames WHERE market_id = ?1 ORDER BY recv_ms")?;
         let rows = statement.query_map([market_id], |row| {
+            Ok(FrameRow { recv_ms: row.get(0)?, upd_ms: row.get(1)?, data: row.get(2)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 某个市场在 `max_recv_ms`(含)之前的帧(未解码), 按主键 `(market_id, recv_ms)` 顺序截断读取。
+    pub fn frame_rows_until(&self, market_id: i64, max_recv_ms: i64) -> Result<Vec<FrameRow>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT recv_ms, upd_ms, data FROM frames WHERE market_id = ?1 AND recv_ms <= ?2 ORDER BY recv_ms")?;
+        let rows = statement.query_map(params![market_id, max_recv_ms], |row| {
             Ok(FrameRow { recv_ms: row.get(0)?, upd_ms: row.get(1)?, data: row.get(2)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

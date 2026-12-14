@@ -350,7 +350,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|v| v.is_finite() && (1.0..=100_000.0).contains(v))
                     .ok_or_else(|| Fail::bad("budget 应当在 1 ~ 100000 之间"))?,
             };
-            super::analytics::copy_check(market, address, end, count as usize, budget)?
+            let window = match (given(query, "from"), given(query, "to")) {
+                ("", "") => None,
+                (a, b) if !a.is_empty() && !b.is_empty() => {
+                    let from_ts = py::parse_int(a).filter(|v| *v > 0).ok_or_else(|| Fail::bad("from 参数无效"))?;
+                    let to_ts = py::parse_int(b).filter(|v| *v > from_ts && *v - from_ts <= 31 * 86400).ok_or_else(|| Fail::bad("to 参数无效"))?;
+                    Some((from_ts, to_ts))
+                }
+                _ => return Err(Fail::bad("from 和 to 需要同时提供")),
+            };
+            super::analytics::copy_check(market, address, end, count as usize, budget, window)?
         }
         "address" => {
             let day = parse_iso_day(given(query, "date"))?;

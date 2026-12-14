@@ -1,18 +1,19 @@
 //! 深度研究分析接口(纯本地 SQLite 计算, 不发外部网络请求):
-//! - `cohorts`: 同步下单关联地址识别(同一批轮次、同方向、入场时刻相近的地址)
+//! - `cohorts`: 同步下单关联地址识别(同一批轮次、净敞口同方向、入场时刻相近的地址)
 //! - `correlate`: 同周期跨市场同向联动统计(如 BTC 5m vs ETH/SOL/BNB 5m)
 //! - `copy_check`: 基于已录制订单簿(`predict_book.sqlite3`)的 +0s/+2s/+5s/+10s 真实延迟跟单测算
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
+use crate::analyze::{DEFAULT_MAX_LAG_MS, DEFAULT_MAX_STALE_MS};
 use crate::book::{apply_frame, is_key_frame, Book, Outcome};
 use crate::cache::decode_stats;
 use crate::clock::shift_date;
-use crate::rounds::{f, win_of, State};
+use crate::rounds::{exposure, f, State};
 use crate::store::Store;
 
 use super::app::{App, Market};
@@ -34,16 +35,15 @@ const COHORT_LIMIT: usize = 20;
 const COPY_MAX_ROUNDS: usize = 100;
 /// 测算的跟单延迟档位(秒)
 const COPY_DELAYS: [i64; 4] = [0, 2, 5, 10];
-/// 帧距离目标时刻超过这么多毫秒则认为当时无有效盘口(避免用过时旧盘口)
-const COPY_MAX_STALE_MS: i64 = 30_000;
-/// 若目标时刻前刚好没有帧, 允许向后宽容这么多毫秒取最近一帧(覆盖 1s 录制抖动)
-const COPY_AHEAD_SLACK_MS: i64 = 3_000;
+/// 开盘前录制采样默认每 5 秒一帧, 盘前成交额外放宽 6 秒
+const COPY_PREOPEN_EXTRA_MS: i64 = 6_000;
 
-fn net_buy_side(values: &[i64]) -> Option<usize> {
-    let (a, b) = (values[f::BUY_A], values[f::BUY_B]);
-    if a > b {
+/// 按真实净份额敞口判断这一轮的方向: `0 = Up, 1 = Down, None = 对冲持平`。
+fn net_exposure_side(values: &[i64]) -> Option<usize> {
+    let net = exposure(values);
+    if net > 0 {
         Some(0)
-    } else if b > a {
+    } else if net < 0 {
         Some(1)
     } else {
         None
@@ -56,6 +56,9 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
     let mut target_rounds: Vec<(i64, usize, i64)> = Vec::new();
     for &day in &dates {
+        if engine.day_info(day)?.settled == 0 {
+            continue;
+        }
         let mut found = engine.address_days(day, std::slice::from_ref(&target))?;
         if let Some(rows) = found.swap_remove(&target) {
             for row in rows {
@@ -64,7 +67,7 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                 }
                 let start = row[0];
                 let values = &row[1..];
-                if let Some(side) = net_buy_side(values) {
+                if let Some(side) = net_exposure_side(values) {
                     target_rounds.push((start, side, values[f::T_FIRST]));
                 }
             }
@@ -99,42 +102,40 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     let starts: Vec<i64> = target_rounds.iter().map(|&(s, _, _)| s).collect();
     let mut peers: HashMap<String, Acc> = HashMap::new();
 
-    for batch in starts.chunks(80) {
-        for row in engine.cache.raw_rounds(&engine.series, batch, true)? {
-            if row.state != State::Settled.as_str() {
+    for row in engine.cache.raw_rounds_exact(&engine.series, &starts, true)? {
+        if row.state != State::Settled.as_str() {
+            continue;
+        }
+        let Some(&(target_side, target_first)) = by_start.get(&row.start) else {
+            continue;
+        };
+        for (addr, values) in decode_stats(row.data.as_deref())? {
+            let key = addr.to_ascii_lowercase();
+            if key == target {
                 continue;
             }
-            let Some(&(target_side, target_first)) = by_start.get(&row.start) else {
+            let Some(side) = net_exposure_side(&values) else {
                 continue;
             };
-            for (addr, values) in decode_stats(row.data.as_deref())? {
-                let key = addr.to_ascii_lowercase();
-                if key == target {
-                    continue;
-                }
-                let Some(side) = net_buy_side(&values) else {
-                    continue;
-                };
-                let same = side == target_side;
-                let signed_gap = values[f::T_FIRST] - target_first;
-                let acc = peers.entry(key).or_insert_with(|| Acc {
-                    spelling: addr,
-                    overlap: 0,
-                    same_side: 0,
-                    close_15s: 0,
-                    peer_pnl: 0,
-                    peer_buy: 0,
-                    gap_sum: 0,
-                });
-                acc.overlap += 1;
-                acc.peer_pnl += values[f::PNL];
-                acc.peer_buy += values[f::BUY_A] + values[f::BUY_B];
-                if same {
-                    acc.same_side += 1;
-                    acc.gap_sum += signed_gap;
-                    if signed_gap.abs() <= COHORT_CLOSE_SECS {
-                        acc.close_15s += 1;
-                    }
+            let same = side == target_side;
+            let signed_gap = values[f::T_FIRST] - target_first;
+            let acc = peers.entry(key).or_insert_with(|| Acc {
+                spelling: addr,
+                overlap: 0,
+                same_side: 0,
+                close_15s: 0,
+                peer_pnl: 0,
+                peer_buy: 0,
+                gap_sum: 0,
+            });
+            acc.overlap += 1;
+            acc.peer_pnl += values[f::PNL];
+            acc.peer_buy += values[f::BUY_A] + values[f::BUY_B];
+            if same {
+                acc.same_side += 1;
+                acc.gap_sum += signed_gap;
+                if signed_gap.abs() <= COHORT_CLOSE_SECS {
+                    acc.close_15s += 1;
                 }
             }
         }
@@ -183,58 +184,37 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     }))
 }
 
-fn settled_wins(engine: &Engine, first: i64, last: i64) -> Out<BTreeMap<i64, i64>> {
-    let stamps = engine.cache.round_stamps(&engine.series, first, last)?;
-    let mut starts: Vec<i64> = stamps
-        .into_iter()
-        .filter_map(|(start, (_, state, _))| (state == State::Settled.as_str()).then_some(start))
-        .collect();
-    starts.sort_unstable();
-    let mut out = BTreeMap::new();
-    for batch in starts.chunks(200) {
-        for row in engine.cache.raw_rounds(&engine.series, batch, false)? {
-            if row.state != State::Settled.as_str() {
-                continue;
-            }
-            let meta = row.meta()?;
-            let win = if let Some(w) = win_of(&meta) {
-                Some(w)
-            } else if meta.get("win").and_then(Value::as_i64) == Some(2)
-                || row.result == "平局"
-                || row.result.eq_ignore_ascii_case("tie")
-            {
-                Some(2)
-            } else {
-                None
-            };
-            if let Some(win) = win {
-                out.insert(row.start, win);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// 同周期跨市场同向联动统计: 以 `base` 为基准, 计算所有相同轮次时长市场在同期已结算轮次的同向率。
 pub fn correlate(app: &App, base: &Market, end: Date, count: usize) -> Out<Value> {
     let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
-    let (Some(&first_day), Some(&last_day)) = (dates.first(), dates.last()) else {
-        return Ok(json!({ "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval }, "days": count, "dates": [], "markets": [] }));
-    };
-    let first_slots = base.engine.slots(first_day)?;
-    let last_slots = base.engine.slots(last_day)?;
-    let (Some(&first), Some(&last)) = (first_slots.first(), last_slots.last()) else {
-        return Ok(json!({ "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval }, "days": count, "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>(), "markets": [] }));
+    let date_strings: Vec<String> = dates.iter().map(Date::to_string).collect();
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    for &day in &dates {
+        let slots = base.engine.slots(day)?;
+        if let (Some(&s0), Some(&s1)) = (slots.first(), slots.last()) {
+            first = Some(first.map_or(s0, |cur| cur.min(s0)));
+            last = Some(last.map_or(s1, |cur| cur.max(s1)));
+        }
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(json!({
+            "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
+            "days": count,
+            "dates": date_strings,
+            "baseSettled": 0,
+            "markets": [],
+        }));
     };
 
-    let base_wins = settled_wins(&base.engine, first, last)?;
+    let base_wins = base.engine.cache.settled_wins_in(&base.engine.series, first, last)?;
     let base_settled = base_wins.len();
     let mut rows: Vec<Value> = Vec::new();
     for peer in &app.markets {
         if peer.engine.series == base.engine.series || peer.engine.interval != base.engine.interval {
             continue;
         }
-        let peer_wins = settled_wins(&peer.engine, first, last)?;
+        let peer_wins = peer.engine.cache.settled_wins_in(&peer.engine.series, first, last)?;
         let (mut overlap, mut same, mut both_up, mut both_down, mut base_up, mut base_down, mut both_tie, mut total_shared) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         for (&start, &bw) in &base_wins {
@@ -290,7 +270,7 @@ pub fn correlate(app: &App, base: &Market, end: Date, count: usize) -> Out<Value
     Ok(json!({
         "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
         "days": count,
-        "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>(),
+        "dates": date_strings,
         "baseSettled": base_settled,
         "markets": rows,
     }))
@@ -344,7 +324,14 @@ impl DelayBucket {
 }
 
 /// 结合已录制订单簿(`predict_book.sqlite3`), 模拟在目标地址首笔成交后 +0s/+2s/+5s/+10s 按当时卖盘市价跟单/反买。
-pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budget: f64) -> Out<Value> {
+pub fn copy_check(
+    market: &Market,
+    address: &str,
+    end: Date,
+    count: usize,
+    budget: f64,
+    window: Option<(i64, i64)>,
+) -> Out<Value> {
     let store_path = market.lab.store_path();
     if !store_path.exists() {
         return Ok(json!({
@@ -352,9 +339,25 @@ pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budge
             "reason": "还没有录制的订单簿数据(启动看板时开启 --record 或 PREDICT_RECORD=1 后可用)",
         }));
     }
-    let store = Store::open(&store_path).map_err(|err| Fail::internal(err.to_string()))?;
+    let _slot = market.lab.slot()?;
+    let store = Store::open_readonly(&store_path).map_err(|err| Fail::internal(err.to_string()))?;
     let target = address.to_ascii_lowercase();
-    let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
+    let dates: Vec<Date> = if let Some((w_first, w_end)) = window {
+        let mut list = Vec::new();
+        let d0 = market.engine.day_of(w_first);
+        let d1 = market.engine.day_of(w_end.saturating_sub(1).max(w_first));
+        let mut cursor = d0;
+        while cursor <= d1 {
+            list.push(cursor);
+            let Some(next) = shift_date(cursor, 1) else {
+                break;
+            };
+            cursor = next;
+        }
+        list
+    } else {
+        (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect()
+    };
 
     struct Entry {
         start: i64,
@@ -364,6 +367,9 @@ pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budge
     }
     let mut entries: Vec<Entry> = Vec::new();
     for &day in &dates {
+        if market.engine.day_info(day)?.settled == 0 {
+            continue;
+        }
         let mut found = market.engine.address_days(day, std::slice::from_ref(&target))?;
         if let Some(rows) = found.swap_remove(&target) {
             for row in rows {
@@ -371,8 +377,13 @@ pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budge
                     continue;
                 }
                 let start = row[0];
+                if let Some((w_first, w_end)) = window {
+                    if start < w_first || start >= w_end {
+                        continue;
+                    }
+                }
                 let values = &row[1..];
-                let Some(side) = net_buy_side(values) else {
+                let Some(side) = net_exposure_side(values) else {
                     continue;
                 };
                 let (buy, shares) = if side == 0 {
@@ -387,112 +398,144 @@ pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budge
             }
         }
     }
+    entries.sort_by_key(|e| e.start);
     let total_directional = entries.len();
-    if entries.len() > COPY_MAX_ROUNDS {
-        let skip = entries.len() - COPY_MAX_ROUNDS;
-        entries.drain(0..skip);
-    }
     if entries.is_empty() {
         return Ok(json!({
             "available": true,
             "budget": budget,
             "totalDirectional": 0,
+            "scannedRounds": 0,
             "recordedMatched": 0,
             "delays": [],
         }));
     }
 
+    // 先按全区间对齐已录制轮次(跳过无帧轮次), 再截断到最近 COPY_MAX_ROUNDS 轮回放, 避免丢失已录轮次或误报命中分母
     let first_start = entries.first().map(|e| e.start).unwrap_or(0);
     let last_start = entries.last().map(|e| e.start).unwrap_or(0);
-    let wins = settled_wins(&market.engine, first_start, last_start)?;
     let stored_list = store
         .rounds(&market.engine.series, first_start, last_start + 1)
         .map_err(|err| Fail::internal(err.to_string()))?;
-    let stored_map: HashMap<i64, _> = stored_list.into_iter().map(|r| (r.start, r)).collect();
+    let stored_map: HashMap<i64, _> = stored_list
+        .into_iter()
+        .filter(|r| r.frames != Some(0))
+        .map(|r| (r.start, r))
+        .collect();
+
+    let mut recorded_entries: Vec<Entry> = entries.into_iter().filter(|e| stored_map.contains_key(&e.start)).collect();
+    let total_recorded = recorded_entries.len();
+    if recorded_entries.len() > COPY_MAX_ROUNDS {
+        let skip = recorded_entries.len() - COPY_MAX_ROUNDS;
+        recorded_entries.drain(0..skip);
+    }
+    let scanned_rounds = recorded_entries.len();
+    let matched_starts: Vec<i64> = recorded_entries.iter().map(|e| e.start).collect();
+    let wins = market.engine.cache.settled_wins_for(&market.engine.series, &matched_starts)?;
 
     let mut follow_buckets: [DelayBucket; 4] = Default::default();
     let mut fade_buckets: [DelayBucket; 4] = Default::default();
     let mut matched = 0usize;
 
-    for entry in &entries {
+    for entry in &recorded_entries {
         let Some(&win) = wins.get(&entry.start) else {
             continue;
         };
         let Some(stored) = stored_map.get(&entry.start) else {
             continue;
         };
-        let frames = store.frame_rows(stored.market_id).map_err(|err| Fail::internal(err.to_string()))?;
+        let start_ms = stored.start * 1000;
+        let end_ms = stored.end * 1000;
+        let targets_ms: [i64; 4] = COPY_DELAYS.map(|d| (entry.start + entry.first + d) * 1000);
+        let max_target_ms = targets_ms.iter().copied().filter(|&t| t < end_ms).max();
+        let Some(max_target_ms) = max_target_ms else {
+            continue;
+        };
+        let max_stale = if max_target_ms < start_ms {
+            DEFAULT_MAX_STALE_MS + COPY_PREOPEN_EXTRA_MS
+        } else {
+            DEFAULT_MAX_STALE_MS
+        };
+        let cutoff_ms = (max_target_ms + max_stale).min(end_ms);
+        let frames = store
+            .frame_rows_until(stored.market_id, cutoff_ms)
+            .map_err(|err| Fail::internal(err.to_string()))?;
         if frames.is_empty() {
             continue;
         }
-        matched += 1;
+        // 与 Replay::with_max_lag 同口径: 以本轮最小 (recv_ms - upd_ms) 为基线剔除交易所冻住的旧盘口
+        let least_lag = frames
+            .iter()
+            .filter_map(|f| (f.upd_ms > 0).then_some(f.recv_ms - f.upd_ms))
+            .min();
+
         let outcome = if entry.side == 0 { Outcome::Up } else { Outcome::Down };
         let scale = stored.scale();
         let fee_bps = stored.fee_bps;
-        let end_ms = stored.end * 1000;
-        let targets_ms: [i64; 4] = COPY_DELAYS.map(|d| (entry.start + entry.first + d) * 1000);
         let mut evaluated = [false; 4];
+        let mut round_follow: [Option<(f64, f64, f64)>; 4] = [None; 4];
+        let mut round_fade: [Option<(f64, f64, f64)>; 4] = [None; 4];
 
         let mut book = Book::default();
         let mut anchored = false;
-        let mut last_ms: Option<i64> = None;
+        let mut broken = false;
 
         for frame in &frames {
             if !anchored && !is_key_frame(&frame.data) {
                 continue;
             }
-            // 在推进到下一帧之前, 先把已经跨过、且上一帧仍在有效窗口内的延迟档位评估掉
-            if let Some(prev_ms) = last_ms {
-                for (i, &t_ms) in targets_ms.iter().enumerate() {
-                    if !evaluated[i] && t_ms < end_ms && prev_ms <= t_ms && frame.recv_ms > t_ms {
-                        evaluated[i] = true;
-                        if t_ms - prev_ms <= COPY_MAX_STALE_MS {
-                            let f_fill = book.buy(outcome, scale, budget, None, fee_bps);
-                            if !f_fill.is_empty() {
-                                follow_buckets[i].record(f_fill.cost, f_fill.net_shares, f_fill.avg_price(), entry.avg_price, outcome, win);
-                            }
-                            let r_fill = book.buy(outcome.other(), scale, budget, None, fee_bps);
-                            if !r_fill.is_empty() {
-                                fade_buckets[i].record(r_fill.cost, r_fill.net_shares, r_fill.avg_price(), 1.0 - entry.avg_price, outcome.other(), win);
-                            }
+            anchored = true;
+            if apply_frame(&mut book, &frame.data).is_err() {
+                broken = true;
+                break;
+            }
+            let cur_ms = frame.recv_ms;
+            if cur_ms >= end_ms {
+                break;
+            }
+            // 开盘后来源时间滞后超过 DEFAULT_MAX_LAG_MS 的冻结帧不用于成交评估
+            if cur_ms >= start_ms {
+                if let (Some(least), true) = (least_lag, frame.upd_ms > 0) {
+                    if (cur_ms - frame.upd_ms) - least > DEFAULT_MAX_LAG_MS {
+                        continue;
+                    }
+                }
+            }
+            // 因果口径(对齐 Replay::first_from): 取目标时刻或之后的第一帧有效盘口, 不向前偷看成交前的旧盘口
+            for (i, &t_ms) in targets_ms.iter().enumerate() {
+                if !evaluated[i] && t_ms < end_ms && cur_ms >= t_ms {
+                    evaluated[i] = true;
+                    let allowed = if t_ms < start_ms {
+                        DEFAULT_MAX_STALE_MS + COPY_PREOPEN_EXTRA_MS
+                    } else {
+                        DEFAULT_MAX_STALE_MS
+                    };
+                    if cur_ms - t_ms <= allowed {
+                        let f_fill = book.buy(outcome, scale, budget, None, fee_bps);
+                        if !f_fill.is_empty() {
+                            round_follow[i] = Some((f_fill.cost, f_fill.net_shares, f_fill.avg_price()));
+                        }
+                        let r_fill = book.buy(outcome.other(), scale, budget, None, fee_bps);
+                        if !r_fill.is_empty() {
+                            round_fade[i] = Some((r_fill.cost, r_fill.net_shares, r_fill.avg_price()));
                         }
                     }
                 }
             }
-            anchored = true;
-            if apply_frame(&mut book, &frame.data).is_err() {
+            if evaluated.iter().all(|&e| e) {
                 break;
             }
-            let cur_ms = frame.recv_ms;
-            // 若某些延迟档位在首帧之前但落于宽容窗口内(例如开盘前 1 秒录制首帧刚到), 也立即评估
-            for (i, &t_ms) in targets_ms.iter().enumerate() {
-                if !evaluated[i] && t_ms < end_ms && last_ms.is_none() && cur_ms > t_ms && cur_ms - t_ms <= COPY_AHEAD_SLACK_MS {
-                    evaluated[i] = true;
-                    let f_fill = book.buy(outcome, scale, budget, None, fee_bps);
-                    if !f_fill.is_empty() {
-                        follow_buckets[i].record(f_fill.cost, f_fill.net_shares, f_fill.avg_price(), entry.avg_price, outcome, win);
-                    }
-                    let r_fill = book.buy(outcome.other(), scale, budget, None, fee_bps);
-                    if !r_fill.is_empty() {
-                        fade_buckets[i].record(r_fill.cost, r_fill.net_shares, r_fill.avg_price(), 1.0 - entry.avg_price, outcome.other(), win);
-                    }
-                }
-            }
-            last_ms = Some(cur_ms);
         }
-        // 收尾: 剩余未评估但最后一帧落在有效窗口内的档位
-        if let Some(prev_ms) = last_ms {
-            for (i, &t_ms) in targets_ms.iter().enumerate() {
-                if !evaluated[i] && t_ms < end_ms && prev_ms <= t_ms && t_ms - prev_ms <= COPY_MAX_STALE_MS {
-                    let f_fill = book.buy(outcome, scale, budget, None, fee_bps);
-                    if !f_fill.is_empty() {
-                        follow_buckets[i].record(f_fill.cost, f_fill.net_shares, f_fill.avg_price(), entry.avg_price, outcome, win);
-                    }
-                    let r_fill = book.buy(outcome.other(), scale, budget, None, fee_bps);
-                    if !r_fill.is_empty() {
-                        fade_buckets[i].record(r_fill.cost, r_fill.net_shares, r_fill.avg_price(), 1.0 - entry.avg_price, outcome.other(), win);
-                    }
-                }
+        if broken {
+            continue;
+        }
+        matched += 1;
+        for i in 0..4 {
+            if let Some((cost, net_shares, avg_price)) = round_follow[i] {
+                follow_buckets[i].record(cost, net_shares, avg_price, entry.avg_price, outcome, win);
+            }
+            if let Some((cost, net_shares, avg_price)) = round_fade[i] {
+                fade_buckets[i].record(cost, net_shares, avg_price, 1.0 - entry.avg_price, outcome.other(), win);
             }
         }
     }
@@ -513,6 +556,8 @@ pub fn copy_check(market: &Market, address: &str, end: Date, count: usize, budge
         "available": true,
         "budget": budget,
         "totalDirectional": total_directional,
+        "totalRecorded": total_recorded,
+        "scannedRounds": scanned_rounds,
         "recordedMatched": matched,
         "delays": delays,
     }))

@@ -241,7 +241,7 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .tg-settings .tg-meta { margin: 0 4px 2px; line-height: 1.4; }
 .tg-settings .tg-hint { margin: 2px 4px 4px; }
 .rangebar { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 12px; }
-.rangebar .group { display: flex; align-items: center; gap: 6px; }
+.rangebar .group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rangebar .spacer { flex: 1; }
 .view { transition: opacity 0.15s; min-height: 240px; }
 .view.is-loading { opacity: 0.55; pointer-events: none; }
@@ -1336,6 +1336,13 @@ html.flow-max .back-top { display: none; }
 
 .correlate-card .tbl td, .cohorts-card .tbl td { font-variant-numeric: tabular-nums; }
 
+@media (max-width: 760px) {
+  .flow-row { grid-template-columns: 84px minmax(0, 1fr); }
+  .flow-row .figure { grid-column: 1 / -1; text-align: left; white-space: normal; min-width: 0; }
+}
+@media (max-width: 1260px) and (min-width: 761px) {
+  .flow-row .figure { white-space: normal; min-width: 0; }
+}
 @media (max-width: 560px) {
   .book-dual { font-size: 12px; gap: 4px 8px; padding: 6px 8px; }
   .all-filters .toolbar { gap: 6px; }

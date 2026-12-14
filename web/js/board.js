@@ -137,14 +137,17 @@
       { key: 'stake', title: '每轮买入', tip: '买入额 ÷ 轮数', value: calc.stake, cell: function (r) { return fmt.usd(calc.stake(r)); } },
       { key: 'capReturn', title: '仓位回报', tip: '净盈亏 ÷ 每轮平均买入额: 衡量单轮平均本金撬动了多少倍净盈亏(可在"显示列"中开关)', value: calc.capReturn, cell: function (r) {
         var v = calc.capReturn(r);
-        return v == null ? h('span', { class: 'muted' }, '–') : h('span', { class: ui.tone(v) }, (v > 0 ? '+' : '') + fmt.num(v, 2) + '×');
+        if (v == null) return h('span', { class: 'muted' }, '–');
+        var text = fmt.num(Math.abs(v), 2);
+        var zero = Number(text.replace(/,/g, '')) === 0;
+        return h('span', { class: zero ? '' : ui.tone(v) }, (zero ? '' : v > 0 ? '+' : '-') + text + '×');
       } },
       { key: 'perRound', title: '每轮盈亏', tip: '净盈亏 ÷ 轮数', value: calc.perRound, cell: function (r) { var v = calc.perRound(r); return v == null ? '–' : ui.pnl(v); } },
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', tip: '买入金额里 Up 和 Down 各占多少; 按 Up 的占比排序', value: calc.upShare, cell: function (r) { return ui.leanBar(r[R.buy_a], r[R.buy_b]); } },
       { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
       { key: 'last', title: '最近活跃', tip: '所选日期内最后一次成交所在的轮次', value: function (r) { return r[R.last]; }, cell: function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
-        return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
+        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       } }
     ];
     if (range.multi) {
@@ -221,13 +224,16 @@
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '有方向的轮数', '方向押中的轮数', '盈亏比', '成交额', '买入额', '卖出额',
       '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI', '盘前买入'];
+    header.push('超额胜率', '仓位回报');
     var body = rows.map(function (row, index) {
-      return [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
+      var line = [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
         ratio(calc.dirRate(row)), row[R.dir_rounds], row[R.dir_wins], ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
         ratio(calc.avgBuy(row)), ratio(calc.margin(row)), ratio(calc.makerShare(row)), usd(row[R.fees]), usd(row[R.rebates]),
         usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : ''),
         usd(range.stakeOf(row).invested), ratio(range.roi(row)), usd(row[R.buy_pre])];
+      line.push(ratio(calc.edge(row)), ratio(calc.capReturn(row)));
+      return line;
     });
     var filters = activeFilters().map(function (item) { return item.text; });
     var info = PB.rangeNotes(range, [
@@ -236,7 +242,8 @@
       ['地址数', rows.length + ' 个' + (rows.length < range.rows.length ? '(全部 ' + range.rows.length + ' 个里符合条件的)' : '')],
       ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
     ]);
-    PB.csv(PB.partialName('predict-rank-' + PB.fileTag() + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial), header, body, info.notes);
+    var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+    PB.csv(PB.partialName('predict-rank-' + PB.fileTag() + spanTag + '.csv', info.partial), header, body, info.notes);
   }
 
   // ---------- 上半部分: 一行指标卡; 盈亏分布、谁在赚钱、平台每天的手续费收在"市场概况"里(可以收起) ----------
@@ -355,15 +362,16 @@
     for (var i = days.length - 1; i >= 0; i--) {
       if (days[i].date < first && days[i].settled > 0) { found = days[i].date; break; }
     }
-    var what = range.dates.length > 1 ? PB.dates.short(first) + ' ~ ' + PB.dates.short(last) + ' 这 ' + range.dates.length + ' 天' :
-      (last === PB.today() ? '今天(' + PB.dates.short(last) + ')' : PB.dates.short(last) + ' 这一天');
+    var what = range.rolling ? '近 ' + range.rolling + ' 小时' :
+      range.dates.length > 1 ? PB.dates.short(first) + ' ~ ' + PB.dates.short(last) + ' 这 ' + range.dates.length + ' 天' :
+        (last === PB.today() ? '今天(' + PB.dates.short(last) + ')' : PB.dates.short(last) + ' 这一天');
     var go = null;
     if (found) {
       go = h('button', { class: 'btn small primary', type: 'button', title: '换到 ' + found + (range.dates.length > 1 ? ', 照旧看 ' + range.dates.length + ' 天' : '') }, '查看最近有数据的日期(' + PB.dates.short(found) + ')');
       go.addEventListener('click', function () { PB.setSpan({ end: found }); });
     }
     return h('div', { class: 'banner empty-day', role: 'status' }, h('strong', null, what + '还没有数据'),
-      '没有已结算、有成交的轮次, 下面的数都是 0。' + (found ? '' : PB.meta.online && !PB.meta.snapshot ? '可以点右上方的"拉取数据"。' : ''), go);
+      '没有已结算、有成交的轮次, 下面的数都是 0。' + (found ? '' : range.rolling ? '可切回「当天」手动拉取数据。' : (PB.meta.online && !PB.meta.snapshot ? '可以点右上方的"拉取数据"。' : '')), go);
   }
 
   // ---------- 谁在赚钱: 按交易类型(做市商、散户……)或按成交方式(挂单占比)分组 ----------

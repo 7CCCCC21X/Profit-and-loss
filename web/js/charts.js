@@ -496,9 +496,12 @@
       function py(value) { return top + (1 - (value - domain[0]) / (domain[1] - domain[0])) * priceH; }
       var bottomY = top + priceH + laneGap + laneH;
 
-      // 只看的钟点、标出来的几段: 底色垫在最下面
+      // 只看的钟点、标出来的几段: 底色垫在最下面(滚动 24H 跨零点拆分的边界小时可能分成两段)
       if (options.shade) {
-        svg.appendChild(s('rect', { class: 'hour-band', x: at(options.shade.from), y: top, width: (options.shade.to - options.shade.from + 1) * slotW, height: bottomY - top }));
+        var shades = Array.isArray(options.shade) ? options.shade : [options.shade];
+        shades.forEach(function (seg) {
+          svg.appendChild(s('rect', { class: 'hour-band', x: at(seg.from), y: top, width: (seg.to - seg.from + 1) * slotW, height: bottomY - top }));
+        });
       }
       // faint: 段太碎时只垫淡淡的底色, 别的轮次也不淡下去(也不写角标, 见 rounds.js)
       var bands = options.bands || [], inBand = new Set(), faint = bands.some(function (band) { return band.faint; });

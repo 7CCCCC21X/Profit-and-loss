@@ -55,6 +55,12 @@ fn item_or(value: Option<&Value>, index: usize, fallback: [Value; 2]) -> Value {
 impl DayBoard {
     /// 把缓存里的一轮(Cache::raw_rounds 的一行)加进来。`zone`: 看板的时区(数有成交的钟点用)。
     pub fn absorb(&mut self, row: &RawRound, stamp: Stamp, zone: &Zone) -> Res<()> {
+        let hour = zone.hour_of(row.start.saturating_mul(1_000_000));
+        self.absorb_with_hour(row, stamp, hour)
+    }
+
+    /// 按调用方指定的小时桶编号吸纳一轮(滚动多日/跨夏令时窗口使用相对小时桶避免 0..23 碰撞)。
+    pub fn absorb_with_hour(&mut self, row: &RawRound, stamp: Stamp, hour: i64) -> Res<()> {
         let start = row.start;
         if self.stamps.contains_key(&start) {
             return Ok(());
@@ -71,7 +77,6 @@ impl DayBoard {
         let meta = row.meta()?;
         let win = win_of(&meta);
         let width = SUM_FIELDS.len();
-        let hour = zone.hour_of(start.saturating_mul(1_000_000));
         for (address, values) in decode_stats(row.data.as_deref())? {
             let key = address.to_lowercase();
             let total = match self.totals.entry(key) {
@@ -85,7 +90,11 @@ impl DayBoard {
             if start > total[width] {
                 total[width] = start;
             }
-            add_style(&mut total[width + 1..], &values, hour);
+            let prev_hours = total[width + 1 + st::ACTIVE_HOURS];
+            add_style(&mut total[width + 1..], &values, hour.min(23));
+            if hour > 23 {
+                total[width + 1 + st::ACTIVE_HOURS] = prev_hours | (1i64 << hour.clamp(0, 62));
+            }
         }
         let field = |name: &str| meta.get(name).cloned().unwrap_or(Value::Null);
         let number = |name: &str| meta.get(name).cloned().unwrap_or_else(|| json!(0));
@@ -891,8 +900,17 @@ pub struct Engine {
     people_cache: Mutex<IndexMap<Date, DayPeople>>,
     /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
     active_cache: ActiveCache,
-    /// 滚动近 N 小时汇总缓存: (hours, first, last, Payload)
-    recent_cache: Mutex<Option<(i64, i64, i64, Payload)>>,
+    /// 滚动窗口单飞锁与按小时桶分槽缓存
+    recent_lock: Mutex<()>,
+    recent_cache: Mutex<IndexMap<i64, RecentEntry>>,
+}
+
+struct RecentEntry {
+    first: i64,
+    last: i64,
+    today: Date,
+    utc_offset: i64,
+    payload: Payload,
 }
 
 impl Engine {
@@ -913,6 +931,7 @@ impl Engine {
             rounds_cache: Mutex::default(),
             people_cache: Mutex::default(),
             active_cache: Mutex::default(),
+            recent_lock: Mutex::default(),
             recent_cache: Mutex::default(),
         }
     }
@@ -1139,39 +1158,57 @@ impl Engine {
 
     /// 滚动近 `hours` 小时(默认 24H)的排行榜与轮次汇总, 输出结构与 `/api/day` 对齐。
     pub fn recent_payload(&self, hours: i64) -> Out<Payload> {
+        let _one_at_a_time = locked(&self.recent_lock);
         let cur = self.round_start(self.now());
         let span_secs = hours.saturating_mul(3600);
         let slots_count = (span_secs / self.interval.max(1)).max(1);
+        let effective_hours = ((slots_count.saturating_mul(self.interval)) / 3600).max(1);
         // 覆盖最近刚好完整的 slots_count 个已收盘轮次槽位(不含尚未收盘的当前轮次 cur)
         let last = cur - self.interval;
         let first = cur - slots_count * self.interval;
+        let today = self.today();
+        let utc_offset = self.utc_offset(today);
         let (settled, missing, newest, serial) = self.cache.span_stats(&self.series, first, last)?;
         let current = signature(settled, missing, newest, serial);
-        if let Some((h, f0, l0, payload)) = locked(&self.recent_cache).as_ref() {
-            if *h == hours && *f0 == first && *l0 == last && payload.0 == current {
-                return Ok(payload.clone());
+        if let Some(entry) = locked(&self.recent_cache).get(&hours) {
+            if entry.first == first
+                && entry.last == last
+                && entry.today == today
+                && entry.utc_offset == utc_offset
+                && entry.payload.0 == current
+            {
+                return Ok(entry.payload.clone());
             }
         }
-        let stamps = self.cache.round_stamps(&self.series, first, last)?;
-        let mut board = DayBoard::default();
-        let mut todo: Vec<i64> = stamps.keys().copied().collect();
-        todo.sort_unstable();
-        for batch in todo.chunks(100) {
-            for row in self.cache.raw_rounds(&self.series, batch, true)? {
-                if let Some(stamp) = stamps.get(&row.start) {
-                    board.absorb(&row, stamp.clone(), &self.zone)?;
+        let mut finished: Option<(DayBoard, String)> = None;
+        for _ in 0..5 {
+            let stamps = self.cache.round_stamps(&self.series, first, last)?;
+            let mut board = DayBoard::default();
+            let mut todo: Vec<i64> = stamps.keys().copied().collect();
+            todo.sort_unstable();
+            for batch in todo.chunks(100) {
+                for row in self.cache.raw_rounds(&self.series, batch, true)? {
+                    if let Some(stamp) = stamps.get(&row.start) {
+                        let bucket = ((row.start - first) / 3600).clamp(0, 62);
+                        board.absorb_with_hour(&row, stamp.clone(), bucket)?;
+                    }
                 }
             }
-        }
-        let today = self.today();
-        let first_day = self.day_of(first);
-        let mut dates: Vec<String> = Vec::new();
-        let mut cursor = first_day;
-        for _ in 0..4 {
-            dates.push(cursor.to_string());
-            if cursor >= today {
+            if self.cache.round_stamps(&self.series, first, last)? == board.stamps {
+                let sig = stamps_signature(&board.stamps);
+                finished = Some((board, sig));
                 break;
             }
+        }
+        let Some((board, sig)) = finished else {
+            return Err(Fail::internal("缓存正在被频繁改写, 请稍后再试"));
+        };
+        let first_day = self.day_of(first);
+        let last_day = self.day_of(last);
+        let mut dates: Vec<String> = Vec::new();
+        let mut cursor = first_day;
+        while cursor <= last_day {
+            dates.push(cursor.to_string());
             let Some(next) = shift_date(cursor, 1) else {
                 break;
             };
@@ -1180,10 +1217,10 @@ impl Engine {
         let head = json!({
             "date": today.to_string(),
             "dates": dates,
-            "hours": hours,
+            "hours": effective_hours,
             "rolling": true,
-            "signature": current,
-            "utcOffset": self.utc_offset(today),
+            "signature": sig,
+            "utcOffset": utc_offset,
             "interval": self.interval,
             "first": first,
             "end": last + self.interval,
@@ -1200,8 +1237,13 @@ impl Engine {
         text.push_str(",\"rows\":");
         board.write_rows(&mut text);
         text.push('}');
-        let payload = (current, Arc::new(gzip(text.as_bytes(), 5)));
-        *locked(&self.recent_cache) = Some((hours, first, last, payload.clone()));
+        let payload = (sig, Arc::new(gzip(text.as_bytes(), 5)));
+        let mut cache = locked(&self.recent_cache);
+        cache.shift_remove(&hours);
+        cache.insert(hours, RecentEntry { first, last, today, utc_offset, payload: payload.clone() });
+        while cache.len() > 8 {
+            cache.shift_remove_index(0);
+        }
         Ok(payload)
     }
 

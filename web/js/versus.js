@@ -988,18 +988,21 @@
   // 扫描本地已缓存轮次中, 与目标地址在同一轮押同一净方向、且首笔下单时间高度接近的地址(不依赖慢速对手方拉取)
   function cohortsSection(address, range) {
     var box = h('div');
-    if (!address || PB.meta.snapshot) return box;
+    if (!address || PB.meta.snapshot) return { node: box, refresh: function () {} };
     var key = address.toLowerCase() + '|' + range.key;
-    box.appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
-      h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
+    var seq = 0, lastReply = null;
     function load() {
+      var my = ++seq;
+      PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
+        h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
       PB.source.cohorts(address, range.end, range.dates.length).then(function (reply) {
-        if (!box.isConnected) return;
+        if (!box.isConnected || my !== seq) return;
+        lastReply = reply;
         paint(reply);
       }, function (error) {
-        if (!box.isConnected) return;
+        if (!box.isConnected || my !== seq) return;
         var again = h('button', { class: 'btn small', type: 'button' }, '重试');
-        again.addEventListener('click', load);
+        again.addEventListener('click', function () { again.disabled = true; load(); });
         PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label(),
           h('p', { class: 'note card-body loss' }, '扫描失败: ' + ((error && error.message) || '请求失败') + ' ', again)));
       });
@@ -1007,10 +1010,12 @@
     function paint(reply) {
       PB.clear(box);
       var rows = (reply && reply.rows) || [];
+      var scanned = (reply && reply.scannedRounds) || 0, totalDir = (reply && reply.targetRounds) || scanned;
+      var scanText = totalDir > scanned ? '扫描最近 ' + fmt.int(scanned) + ' / 共 ' + fmt.int(totalDir) + ' 轮定向交易' : '扫描 ' + fmt.int(scanned) + ' 轮定向交易';
       if (!rows.length) {
         box.appendChild(ui.card('同步下单地址（疑似关联 / 同路）',
-          range.label() + ' · 扫描最近 ' + fmt.int((reply && reply.scannedRounds) || 0) + ' 轮定向交易',
-          h('p', { class: 'note card-body' }, '所选区间内未发现与它高频同向同步下单的关联地址（需至少重合 3 轮且同向率 ≥ 70%）。')));
+          range.label() + ' · ' + scanText,
+          h('p', { class: 'note card-body' }, '所选区间内未发现与它高频同向同步下单的关联地址（需至少重合 3 轮、同向率 ≥ 70% 且 15 秒内频繁同步）。')));
         return;
       }
       PB.data.wantNames(rows.map(function (r) { return r.address; }));
@@ -1018,8 +1023,8 @@
         rows: rows,
         columns: [
           { key: 'address', title: '同路地址', align: 'left', cls: 'left', cell: function (r) { return ui.address(r.address); } },
-          { key: 'overlap', title: '重合轮数', tip: '两个地址在同一轮都有净方向买入的轮数', cell: function (r) { return fmt.int(r.overlap) + ' 轮'; } },
-          { key: 'sameRate', title: '同向率', tip: '重合轮次里净买入方向完全一致的比例', cell: function (r) {
+          { key: 'overlap', title: '重合轮数', tip: '两个地址在同一轮都有净方向敞口的轮数', cell: function (r) { return fmt.int(r.overlap) + ' 轮'; } },
+          { key: 'sameRate', title: '同向率', tip: '重合轮次里净敞口方向完全一致的比例', cell: function (r) {
             return h('b', { class: 'num ' + (r.sameRate >= 0.85 ? 'gain' : '') }, fmt.pct(r.sameRate, 0));
           } },
           { key: 'close15s', title: '15秒内同步', tip: '同向且首笔成交时间差 ≤ 15 秒的轮数(占比越高越可能是关联分仓或同源脚本)', cell: function (r) {
@@ -1038,7 +1043,7 @@
         onRow: function (r) { PB.go('/address/' + r.address); }
       });
       var card = ui.card('同步下单地址（疑似关联 / 同路）',
-        '扫描 ' + fmt.int(reply.scannedRounds || 0) + ' 轮定向交易 · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址',
+        scanText + ' · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址',
         table,
         h('p', { class: 'note card-body' }, '提示: 同向率高且 15 秒内频繁同步的地址，可能是同一团队的分仓多号、同源策略脚本或跟单地址。平均时差为负说明对方先动手，为正说明对方晚于当前地址进场。'));
       card.classList.add('cohorts-card');
@@ -1046,7 +1051,12 @@
       box.appendChild(card);
     }
     load();
-    return box;
+    return {
+      node: box,
+      refresh: function () {
+        if (box.isConnected && lastReply) ui.keepFocus(box, function () { paint(lastReply); });
+      }
+    };
   }
 
   var page = null;            // 现在页面上的: { box, refresh() } —— 名字、标记变了时只重画用到名字的那几块
@@ -1087,6 +1097,7 @@
       }
       var lookup = lookupCard(range, address);
       box.appendChild(lookup);
+      var cohorts = null;
       page = {
         box: box,
         refresh: function (what) {
@@ -1098,6 +1109,7 @@
               else frame.update(frame.merged);
             });
           }
+          if (cohorts) cohorts.refresh();
         }
       };
       if (!address) {
@@ -1116,7 +1128,8 @@
       var progress = h('div', { class: 'stack' }), result = h('div', { class: 'stack' });
       box.appendChild(progress);
       box.appendChild(result);
-      box.appendChild(cohortsSection(address, range));
+      cohorts = cohortsSection(address, range);
+      box.appendChild(cohorts.node);
       painter = function (part) {
         if (job !== current || !box.isConnected) return;
         paintProgress(progress, current, ctx);

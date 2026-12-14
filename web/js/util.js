@@ -156,7 +156,9 @@
     },
     signedPct: function (ratio, digits) {
       if (ratio == null || !isFinite(ratio)) return '–';
-      return (ratio > 0 ? '+' : '') + (ratio * 100).toFixed(digits == null ? 1 : digits) + '%';
+      var d = digits == null ? 1 : digits, val = ratio * 100, text = Math.abs(val).toFixed(d);
+      if (Number(text) === 0) return text + '%';
+      return (val > 0 ? '+' : '-') + text + '%';
     },
     price: function (value, digits) { return value == null || !isFinite(value) ? '–' : value.toFixed(digits == null ? 3 : digits); },
     ratio: function (value) { return value == null ? '–' : !isFinite(value) ? '∞' : value >= 100 ? '>100' : value.toFixed(2); },

@@ -1023,6 +1023,7 @@
 
   // ---------- 同周期跨市场同向联动 ----------
   // 和当前市场周期相同的其他市场(如 BTC 5m vs ETH 5m / SOL 5m): 统计同一时刻收盘方向是否一致
+  var correlateCache = { key: null, reply: null, at: 0 };
   function correlateSection() {
     var box = h('div'), key = rangeKey();
     if (PB.meta.snapshot || (PB.meta.markets || []).length < 2) return box;
@@ -1030,23 +1031,30 @@
       return m && m.series !== PB.meta.series && m.interval === PB.meta.interval;
     });
     if (!peers.length) return box;
-    box.appendChild(ui.card('同周期市场联动', rangeText(key) + ' · 与其他 ' + PB.spanText(PB.meta.interval) + ' 市场对比',
-      h('p', { class: 'note card-body', role: 'status' }, '正在计算同周期市场联动…')));
-    function load() {
+    var seq = 0;
+    function load(force) {
+      if (!force && correlateCache.key === key && correlateCache.reply && Date.now() - correlateCache.at < 15000) {
+        paint(correlateCache.reply);
+        return;
+      }
+      var my = ++seq;
+      PB.clear(box).appendChild(ui.card('同周期市场联动', rangeText(key) + ' · 与其他 ' + PB.spanText(PB.meta.interval) + ' 市场对比',
+        h('p', { class: 'note card-body', role: 'status' }, '正在计算同周期市场联动…')));
       PB.source.correlate(endDay(), state.days).then(function (reply) {
-        if (!box.isConnected || rangeKey() !== key) return;
+        if (!box.isConnected || rangeKey() !== key || my !== seq) return;
+        correlateCache = { key: key, reply: reply, at: Date.now() };
         paint(reply);
       }, function (error) {
-        if (!box.isConnected || rangeKey() !== key) return;
+        if (!box.isConnected || rangeKey() !== key || my !== seq) return;
         var again = h('button', { class: 'btn small', type: 'button' }, '重试');
-        again.addEventListener('click', load);
+        again.addEventListener('click', function () { again.disabled = true; load(true); });
         PB.clear(box).appendChild(ui.card('同周期市场联动', rangeText(key),
           h('p', { class: 'note card-body loss' }, '没算出来: ' + ((error && error.message) || '请求失败') + ' ', again)));
       });
     }
     function paint(reply) {
       var list = (reply && reply.markets) || [];
-      var active = list.filter(function (item) { return item.overlap > 0; });
+      var active = list.filter(function (item) { return item.overlap > 0 || item.bothTie > 0; });
       PB.clear(box);
       if (!active.length) {
         box.appendChild(ui.card('同周期市场联动', rangeText(key),
@@ -1077,7 +1085,7 @@
       card.classList.add('correlate-card');
       box.appendChild(card);
     }
-    load();
+    load(false);
     return box;
   }
 

@@ -63,7 +63,8 @@
   }
   function buildHash() {
     var text = '#/' + route.view + (route.arg ? '/' + route.arg : ''), query = [];
-    if (span.rolling) {
+    var viewObj = PB.views[route.view];
+    if (span.rolling && !PB.meta.snapshot && viewObj && viewObj.usesRolling) {
       query.push('span=' + span.rolling + 'h');
     } else {
       if (span.end) query.push('end=' + span.end);
@@ -163,7 +164,7 @@
   window.addEventListener('scroll', syncBackTop, { passive: true });
   function applySpan(patch) {
     if ('rolling' in patch) {
-      span.rolling = patch.rolling ? +patch.rolling : null;
+      span.rolling = !PB.meta.snapshot && patch.rolling ? +patch.rolling : null;
       if (span.rolling) { span.end = null; span.days = 1; }
     } else if ('end' in patch || 'days' in patch) {
       span.rolling = null;
@@ -184,7 +185,7 @@
     if (!started || window.location.hash === lastHash) return;
     var parsed = parseHash(window.location.hash);
     setRoute(parsed, true);
-    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days, rolling: parsed.rolling || null };
+    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days, rolling: PB.meta.snapshot ? null : (parsed.rolling || null) };
     lastHash = window.location.hash;
     tagEntry();
     // 后退、前进回到看过的记录: 滚回当时的位置(先记下来, 加载的时候页面变矮会把记着的数挤掉)
@@ -295,8 +296,13 @@
       }
     }
     var text = '#/' + view + (arg ? '/' + arg : ''), query = [];
-    if (end) query.push('end=' + end);
-    if (days !== 1) query.push('days=' + days);
+    var keepRoll = !PB.meta.snapshot && span.rolling && PB.views[view] && PB.views[view].usesRolling && !(route.view === 'round' && view === 'rounds');
+    if (keepRoll) {
+      query.push('span=' + span.rolling + 'h');
+    } else {
+      if (end) query.push('end=' + end);
+      if (days !== 1) query.push('days=' + days);
+    }
     if (keeps(view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));
     return window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + text + (query.length ? '?' + query.join('&') : '');
   }
@@ -412,7 +418,7 @@
     bar.appendChild(h('div', { class: 'group' },
       button('‹', '前一天', PB.meta.snapshot && end <= earliest, function () { PB.setSpan({ end: PB.dates.add(end, -1) }); }, 'icon'),
       picker,
-      button('›', '后一天', !rolling && end >= latest, function () { PB.setSpan({ end: PB.dates.add(end, 1) }); }, 'icon'),
+      button('›', '后一天', end >= latest, function () { PB.setSpan({ end: PB.dates.add(end, 1) }); }, 'icon'),
       PB.meta.snapshot ? null : button('今天', '回到今天', !rolling && end === today, function () { PB.setSpan({ end: null }); }),
       PB.meta.snapshot ? null : button('昨天', '看昨天', !rolling && end === PB.dates.add(today, -1), function () { PB.setSpan({ end: PB.dates.add(today, -1) }); }),
       single && canRoll ? button('近 24H', '滚动近 24 小时(不按零点截断, 刚过零点也能看完整轮次)', false, function () {
@@ -854,7 +860,11 @@
   // page: 从排行榜打开时那一页的日期范围 { end, days }(窗口里默认按它算); 从设置里打开的没有, 默认近 30 天
   PB.openAddressExport = function (page) {
     if (PB.meta.snapshot) { PB.toast('快照是离线文件, 导不出全部地址。请运行 predict web。'); return; }
-    PB.guide.exportAll({ page: page || null, onImport: importFlags, onGuide: function (list) { PB.openFlagGuide(list); } });
+    var opt = page ? Object.assign({}, page) : null;
+    if (opt && PB.currentRange && PB.currentRange.rolling && PB.currentRange.rollingDates && PB.currentRange.rollingDates.length > (opt.days || 1)) {
+      opt.days = PB.currentRange.rollingDates.length;
+    }
+    PB.guide.exportAll({ page: opt, onImport: importFlags, onGuide: function (list) { PB.openFlagGuide(list); } });
   };
   function importFlags() {
     var area = h('textarea', { class: 'input', rows: 8, placeholder: '0x1234…abcd,是\n0x5678…ef01,否', spellcheck: 'false' });
@@ -1446,6 +1456,7 @@
     span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days, rolling: parsed.rolling || null };
     tagEntry();
     if (PB.meta.snapshot) {     // 快照: 默认停在快照里最后一天
+      span.rolling = null;
       var days = (PB.status.days || []).map(function (info) { return info.date; });
       if (days.length && (!span.end || days.indexOf(span.end) < 0)) span.end = days[days.length - 1] < PB.today() ? days[days.length - 1] : null;
       if (span.days > days.length) span.days = 1;

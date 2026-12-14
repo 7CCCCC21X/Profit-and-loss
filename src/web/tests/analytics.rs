@@ -315,12 +315,17 @@ fn analytics_frontend_calc_and_safety_checks() {
           { date: '2026-12-02', buy: 100 * M, sell: 0, pnl: 40 * M },
         ];
         const q = PB.calc.qualityStats(row, rounds, { amount: 50 * M }, 1000 * M);
+        const q24 = PB.calc.qualityStats(row, rounds, { amount: 50 * M }, 1000 * M, { effectiveDays: 1 });
         const curStrong = ['0xaaa', 180 * M, 6, 5, 1, 6, 5, 600 * M, 0, 1200 * M, 0, 0, 0, 0, 0, 5 * M, 0, 0, 600 * M, 6, 2000, 0, 1, 1];
         const baseMed = ['0xaaa', 100 * M, 20, 10, 10, 20, 10, 2000 * M, 0, 4000 * M, 0, 0, 0, 0, 0, 15 * M, 0, 0, 2000 * M, 20, 2000, 0, 5, 3];
-        const momUp = PB.calc.watchMomentum(curStrong, null, baseMed, null);
+        const momUp = PB.calc.watchMomentum(curStrong, null, baseMed, { dates: ['a','b','c','d','e','f','g'], days: [1,2,3,4,5] });
         const curWeak = ['0xaaa', -90 * M, 6, 1, 5, 6, 1, 600 * M, 0, 1200 * M, 0, 0, 0, 0, 0, 5 * M, 0, 0, 600 * M, 6, 2000, 0, 1, 0];
-        const momDown = PB.calc.watchMomentum(curWeak, null, baseMed, null);
-        process.stdout.write(JSON.stringify({ edge, capRet, q, momUp: momUp.state, momDown: momDown.state }));
+        const momDown = PB.calc.watchMomentum(curWeak, null, baseMed, { dates: ['a','b','c','d','e','f','g'], days: [1,2,3,4,5] });
+        // 1 天快照自比(不能把亏损号误判为"稳健")
+        const momSelf = PB.calc.watchMomentum(curWeak, null, curWeak, { dates: ['2026-12-01'], days: [1] });
+        const zeroNegPct = PB.fmt.signedPct(-0.00001, 1);
+        const zeroPosPct = PB.fmt.signedPct(0.00001, 1);
+        process.stdout.write(JSON.stringify({ edge, capRet, q, q24Daily: q24.dailyCapEff, momUp: momUp.state, momDown: momDown.state, momSelf: momSelf.state, zeroNegPct, zeroPosPct }));
         "#,
     );
     let Some(out) = run_node(&script, &json!({})) else {
@@ -332,8 +337,94 @@ fn analytics_frontend_calc_and_safety_checks() {
     assert_eq!(out["q"]["estCapital"], json!(250_000_000));
     assert!((out["q"]["turnover"].as_f64().unwrap() - 4.0).abs() < 1e-9);
     assert!((out["q"]["calmar"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    // 滚动 24H 按 effectiveDays=1 折算, 不应因为跨午夜被除以 2
+    assert!((out["q24Daily"].as_f64().unwrap() - 1.2).abs() < 1e-9);
     // top3 wins = 100 + 90 + 80 = 270M, trimmedPnl = 300 - 270 = 30M
     assert_eq!(out["q"]["trimmedPnl"], json!(30_000_000));
     assert_eq!(out["momUp"], json!("up"));
     assert_eq!(out["momDown"], json!("down"));
+    assert_eq!(out["momSelf"], json!("thin"));
+    assert_eq!(out["zeroNegPct"], json!("0.0%"));
+    assert_eq!(out["zeroPosPct"], json!("0.0%"));
 }
+
+#[test]
+fn hedged_pair_is_excluded_from_directional_exposure_and_copycheck_respects_window_and_lag() {
+    let board = Kit::new("analytics-hedged-causal").open();
+    let st0 = MIDNIGHT + 300;
+    let st1 = MIDNIGHT + 600;
+    // st0: ALICE 等份额双边对冲 (100 Up @ 0.40 + 100 Down @ 0.58), 净敞口为 0, 不应被当成看跌定向交易
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st0,
+        vec![
+            fill_event(1, st0, 20, ALICE, BOB, "Up", "Up", 100, 40),
+            fill_event(2, st0, 21, ALICE, BOB, "Down", "Up", 100, 58),
+        ],
+    );
+    // st1: ALICE 真正净多 100 Up @ 0.50 (t=30s)
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st1,
+        vec![fill_event(3, st1, 30, ALICE, BOB, "Up", "Up", 100, 50)],
+    );
+
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+    for (mid, st) in [(8901, st0), (8902, st1)] {
+        store
+            .save_round(
+                SERIES,
+                &RoundInfo {
+                    slug: slug_of(st),
+                    start: st,
+                    end: st + 300,
+                    market_id: mid,
+                    title: "Causal Test".into(),
+                    precision: 2,
+                    fee_bps: Some(200),
+                    status: "RESOLVED".into(),
+                    trading_status: "CLOSED".into(),
+                    start_price: Some(98000.0),
+                    end_price: Some(98100.0),
+                    result: Some(RoundResult::Up),
+                },
+            )
+            .unwrap();
+    }
+    // st1 盘口: t=29s 便宜(0.45, 交易前不可偷看!), t=30s 正常(0.56), t=32s 交易所冻住(upd_ms 滞后 20s 应跳过), t=33s 正常(0.61)
+    let f29 = encode_frame(None, &book(&[(43, 100_000)], &[(45, 100_000)]));
+    let f30 = encode_frame(None, &book(&[(54, 100_000)], &[(56, 100_000)]));
+    let f32_frozen = encode_frame(None, &book(&[(40, 100_000)], &[(42, 100_000)]));
+    let f33 = encode_frame(None, &book(&[(59, 100_000)], &[(61, 100_000)]));
+    store.add_frame(8902, (st1 + 29) * 1000, (st1 + 29) * 1000 - 100, &f29).unwrap();
+    store.add_frame(8902, (st1 + 30) * 1000 + 200, (st1 + 30) * 1000 + 100, &f30).unwrap();
+    store.add_frame(8902, (st1 + 32) * 1000, (st1 + 12) * 1000, &f32_frozen).unwrap();
+    store.add_frame(8902, (st1 + 33) * 1000, (st1 + 33) * 1000 - 100, &f33).unwrap();
+    store.finish_round(SERIES, st0).unwrap();
+    store.finish_round(SERIES, st1).unwrap();
+    drop(store);
+
+    let reply = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
+    // 只有 st1 是净方向交易, st0 对冲轮必须被排除
+    assert_eq!(reply["totalDirectional"], json!(1), "{reply}");
+    assert_eq!(reply["recordedMatched"], json!(1), "{reply}");
+    let delays = reply["delays"].as_array().unwrap();
+    // +0s 必须取 t=30.2s 的 0.56, 不可偷看 t=29s 的 0.45
+    assert!((delays[0]["follow"]["avgPrice"].as_f64().unwrap() - 0.56).abs() < 0.005, "{delays:?}");
+    // +2s 必须跳过滞后 20s 的冻结帧(0.42), 取 t=33s 的 0.61
+    assert!((delays[1]["follow"]["avgPrice"].as_f64().unwrap() - 0.61).abs() < 0.005, "{delays:?}");
+
+    // 传入不包含 st1 的 from/to 窗口时, 应返回 0 轮
+    let empty_win = board.get_json(&format!(
+        "/api/copycheck?address={ALICE}&end={}&days=1&from={}&to={}",
+        day(),
+        MIDNIGHT,
+        st1
+    ));
+    assert_eq!(empty_win["totalDirectional"], json!(0), "{empty_win}");
+}
+

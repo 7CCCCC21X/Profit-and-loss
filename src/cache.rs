@@ -4,7 +4,7 @@
 //! 表结构和存法与原先的 Python 版完全相同, 所以以前攒下来的缓存文件可以原样接着用。
 //! 所有方法都加了锁, 多个线程可以共用同一个实例; 锁只在读写数据库的那一会儿拿着, 解压、解析都在锁外面做。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -162,6 +162,25 @@ fn db_error(err: rusqlite::Error) -> Error {
 
 fn data_error(what: &str, err: impl std::fmt::Display) -> Error {
     Error::usage(format!("缓存里的{what}读不出来: {err}"))
+}
+
+fn parse_win_cell(result: &str, win_val: &rusqlite::types::Value) -> Option<i64> {
+    let from_json = match win_val {
+        rusqlite::types::Value::Integer(n) if (0..=2).contains(n) => Some(*n),
+        rusqlite::types::Value::Real(x) if x.is_finite() => {
+            let n = *x as i64;
+            ((*x - n as f64).abs() < 1e-9 && (0..=2).contains(&n)).then_some(n)
+        }
+        _ => None,
+    };
+    if from_json.is_some() {
+        return from_json;
+    }
+    if result == "平局" || result.eq_ignore_ascii_case("tie") {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// 已缓存的一轮, 明细还没解开。
@@ -608,6 +627,117 @@ impl Cache {
                 }
             }
             Ok(found)
+        })
+    }
+
+    /// 按精确 `start IN (...)` 读出指定轮次, 避免稀疏时间戳的 `BETWEEN min AND max` 扫描大量无关 BLOB。
+    pub fn raw_rounds_exact(&self, series: &str, starts: &[i64], with_data: bool) -> Res<Vec<RawRound>> {
+        if starts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ordered = starts.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        let column = if with_data { "data" } else { "NULL" };
+        self.with_reader(|db| {
+            let mut found = Vec::with_capacity(ordered.len());
+            for chunk in ordered.chunks(200) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let mut query = db
+                    .prepare(&format!(
+                        "SELECT start, state, market_id, result, events, accounts, meta, {column} FROM rounds
+                         WHERE series = ? AND version = ? AND start IN ({marks}) ORDER BY start"
+                    ))
+                    .map_err(db_error)?;
+                let params = std::iter::once(rusqlite::types::Value::from(series.to_string()))
+                    .chain(std::iter::once(rusqlite::types::Value::from(CACHE_VERSION)))
+                    .chain(chunk.iter().map(|start| rusqlite::types::Value::from(*start)));
+                let rows = query
+                    .query_map(rusqlite::params_from_iter(params), |row| {
+                        Ok(RawRound {
+                            start: row.get(0)?,
+                            state: row.get(1)?,
+                            market_id: row.get(2)?,
+                            result: row.get(3)?,
+                            events: row.get(4)?,
+                            accounts: row.get(5)?,
+                            meta: row.get(6)?,
+                            data: row.get(7)?,
+                        })
+                    })
+                    .map_err(db_error)?;
+                for row in rows {
+                    found.push(row.map_err(db_error)?);
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    /// 轻量读取 `[first, last]` 内已结算轮次的胜负方向(`0=Up, 1=Down, 2=平局`), 直接在 SQLite 用 `json_extract` 取值。
+    pub fn settled_wins_in(&self, series: &str, first: i64, last: i64) -> Res<BTreeMap<i64, i64>> {
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, result, CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END
+                     FROM rounds
+                     WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ?
+                     ORDER BY start",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, State::Settled.as_str(), first, last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, rusqlite::types::Value>(2)?))
+                })
+                .map_err(db_error)?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (start, result, win_val) = row.map_err(db_error)?;
+                if let Some(w) = parse_win_cell(&result, &win_val) {
+                    out.insert(start, w);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// 按精确 `start IN (...)` 轻量读取指定已结算轮次的胜负方向(`0=Up, 1=Down, 2=平局`)。
+    pub fn settled_wins_for(&self, series: &str, starts: &[i64]) -> Res<BTreeMap<i64, i64>> {
+        if starts.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut ordered = starts.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        self.with_reader(|db| {
+            let mut out = BTreeMap::new();
+            for chunk in ordered.chunks(300) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let mut query = db
+                    .prepare(&format!(
+                        "SELECT start, result, CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END
+                         FROM rounds
+                         WHERE series = ? AND version = ? AND state = ? AND start IN ({marks})
+                         ORDER BY start"
+                    ))
+                    .map_err(db_error)?;
+                let params = std::iter::once(rusqlite::types::Value::from(series.to_string()))
+                    .chain(std::iter::once(rusqlite::types::Value::from(CACHE_VERSION)))
+                    .chain(std::iter::once(rusqlite::types::Value::from(State::Settled.as_str().to_string())))
+                    .chain(chunk.iter().map(|start| rusqlite::types::Value::from(*start)));
+                let rows = query
+                    .query_map(rusqlite::params_from_iter(params), |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, rusqlite::types::Value>(2)?))
+                    })
+                    .map_err(db_error)?;
+                for row in rows {
+                    let (start, result, win_val) = row.map_err(db_error)?;
+                    if let Some(w) = parse_win_cell(&result, &win_val) {
+                        out.insert(start, w);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 

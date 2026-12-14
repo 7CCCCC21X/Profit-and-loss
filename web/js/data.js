@@ -109,8 +109,10 @@
       // 同周期跨市场同向联动统计(如 BTC 5m vs ETH 5m)
       correlate: function (end, days) { return request('/api/correlate?end=' + end + '&days=' + days); },
       // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
-      copycheck: function (address, end, days, budget) {
-        return request('/api/copycheck?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : ''));
+      copycheck: function (address, end, days, budget, win) {
+        var qs = '?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : '');
+        if (win && win.first > 0 && win.end > win.first) qs += '&from=' + win.first + '&to=' + win.end;
+        return request('/api/copycheck' + qs);
       },
       // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
       lab: function (name, params) {
@@ -3522,64 +3524,77 @@
   //   估算所需本金 = 单轮最大下注额 + 最大回撤(至少覆盖单轮峰值仓位与连亏缓冲)
   //   日均资金效率 = (净盈亏 ÷ 估算本金) ÷ 活跃天数; 资金周转倍数 = 区间总投入 ÷ 估算本金
   //   收益回撤比(Calmar) = 净盈亏 ÷ 最大回撤; 盈利集中度 = 最赚 3 轮占总正盈利比例 + 去极值净盈亏
-  calc.qualityStats = function (row, rounds, drawdown, invested) {
-    var R = PB.R, pnl = row ? row[R.pnl] : 0;
-    var stakes = [], winPnls = [], daysSet = Object.create(null);
-    (rounds || []).forEach(function (item) {
+  calc.qualityStats = function (row, rounds, drawdown, invested, opts) {
+    var R = PB.R, list = rounds || [], partial = !!(opts && opts.partial);
+    var stakes = [], winPnls = [], daysSet = Object.create(null), roundPnlSum = 0, roundBuySum = 0;
+    list.forEach(function (item) {
       var st = Math.max(item.buy || 0, item.sell || 0);
       if (st > 0) stakes.push(st);
       if (item.pnl > 0) winPnls.push(item.pnl);
       if (item.date) daysSet[item.date] = true;
+      roundPnlSum += item.pnl || 0;
+      roundBuySum += item.buy || 0;
     });
+    // 明细有部分天读取失败时, 分子/分母统一用已加载轮次汇总, 避免和含失败天的榜单汇总错配
+    var pnl = partial ? roundPnlSum : (row ? row[R.pnl] : roundPnlSum);
+    var effInvested = partial ? roundBuySum : invested;
     stakes.sort(function (a, b) { return a - b; });
     winPnls.sort(function (a, b) { return b - a; });
     var maxStake = stakes.length ? stakes[stakes.length - 1] : 0;
     var p90Stake = stakes.length ? stakes[Math.min(stakes.length - 1, Math.floor(stakes.length * 0.9))] : 0;
     var ddAmount = drawdown && drawdown.amount > 0 ? drawdown.amount : 0;
     var estCapital = maxStake + ddAmount;
-    var daysActive = Math.max(1, Object.keys(daysSet).length || (row && row[R.daysActive]) || 1);
+    var daysActive = opts && opts.effectiveDays > 0
+      ? opts.effectiveDays
+      : Math.max(1, Object.keys(daysSet).length || (row && row[R.daysActive]) || 1);
     var totalCapEff = estCapital > 0 ? pnl / estCapital : null;
     var dailyCapEff = totalCapEff != null ? totalCapEff / daysActive : null;
-    var turnover = estCapital > 0 && invested > 0 ? invested / estCapital : null;
-    var calmar = ddAmount > 0 ? pnl / ddAmount : (pnl > 0 && (rounds || []).length >= 5 ? Infinity : null);
+    var turnover = estCapital > 0 && effInvested > 0 ? effInvested / estCapital : null;
+    var calmar = ddAmount > 0 ? pnl / ddAmount : (pnl > 0 && list.length >= 5 ? Infinity : null);
     var winTotal = winPnls.reduce(function (s, v) { return s + v; }, 0);
     var top3Sum = winPnls.slice(0, 3).reduce(function (s, v) { return s + v; }, 0);
     var top3Share = winTotal > 0 ? top3Sum / winTotal : null;
-    var trimmedPnl = (rounds || []).length >= 6 && winPnls.length >= 3 ? pnl - top3Sum : null;
+    var trimmedPnl = list.length >= 6 && winPnls.length >= 3 ? pnl - top3Sum : null;
     return {
-      maxStake: maxStake, p90Stake: p90Stake, estCapital: estCapital, daysActive: daysActive,
+      pnl: pnl, maxStake: maxStake, p90Stake: p90Stake, estCapital: estCapital, daysActive: daysActive,
       totalCapEff: totalCapEff, dailyCapEff: dailyCapEff, turnover: turnover, calmar: calmar,
       top3Share: top3Share, top3Sum: top3Sum, trimmedPnl: trimmedPnl, winRounds: winPnls.length,
-      roundsCount: (rounds || []).length, edge: calc.edge(row)
+      roundsCount: list.length, edge: calc.edge(row)
     };
   };
-  // 观察列表「近期状态对比」: 当前 vs 近 7 天基线(判断近期是升温、转弱还是稳健)
+  // 观察列表「近期状态对比」: 当前 vs 近 N 天基线(判断近期是升温、转弱还是稳健)
   calc.watchMomentum = function (curRow, curRange, baseRow, baseRange) {
     var R = PB.R;
     if (!curRow || !baseRow) return null;
     var curRounds = curRow[R.rounds] || 0, baseRounds = baseRow[R.rounds] || 0;
+    var spanDays = baseRange && baseRange.dates && baseRange.dates.length ? baseRange.dates.length : 7;
+    var loadedDays = baseRange && baseRange.days ? baseRange.days.length : spanDays;
+    var spanLabel = '近 ' + spanDays + ' 天', avgLabel = spanDays + ' 日均值';
+    var baseDays = Math.max(1, calc.daysActive(baseRow) || loadedDays || 1);
+    if (loadedDays < 2 || baseDays < 2 || baseRounds <= curRounds) {
+      return { state: 'thin', label: '样本少', title: '历史基线天数不足(需至少 2 天数据, 不能只和当天自己对比), 暂不判状态' };
+    }
     if (curRounds < 3 || baseRounds < 5) {
-      return { state: 'thin', label: '样本少', title: '当前 ' + curRounds + ' 轮 / 近 7 天 ' + baseRounds + ' 轮, 样本偏少暂不判状态' };
+      return { state: 'thin', label: '样本少', title: '当前 ' + curRounds + ' 轮 / ' + spanLabel + ' ' + baseRounds + ' 轮, 样本偏少暂不判状态' };
     }
     var curPnl = curRow[R.pnl], basePnl = baseRow[R.pnl];
-    var curRoi = curRange ? curRange.roi(curRow) : calc.roi(curRow);
-    var baseRoi = baseRange ? baseRange.roi(baseRow) : calc.roi(baseRow);
+    var curRoi = curRange && typeof curRange.roi === 'function' ? curRange.roi(curRow) : calc.roi(curRow);
+    var baseRoi = baseRange && typeof baseRange.roi === 'function' ? baseRange.roi(baseRow) : calc.roi(baseRow);
     var curWr = calc.winRate(curRow), baseWr = calc.winRate(baseRow);
-    var baseDays = Math.max(1, calc.daysActive(baseRow) || (baseRange && baseRange.days ? baseRange.days.length : 1));
     var baseAvgPnl = basePnl / baseDays;
     var roiDelta = curRoi != null && baseRoi != null ? curRoi - baseRoi : 0;
     var wrDelta = curWr != null && baseWr != null ? curWr - baseWr : 0;
     var detail = '当前: 胜率 ' + (curWr == null ? '–' : (curWr * 100).toFixed(0) + '%') +
-      (curRoi == null ? '' : ' / ROI ' + (curRoi >= 0 ? '+' : '') + (curRoi * 100).toFixed(1) + '%') +
-      '(' + curRounds + ' 轮) · 近 7 天: 胜率 ' + (baseWr == null ? '–' : (baseWr * 100).toFixed(0) + '%') +
-      (baseRoi == null ? '' : ' / ROI ' + (baseRoi >= 0 ? '+' : '') + (baseRoi * 100).toFixed(1) + '%') +
+      (curRoi == null ? '' : ' / ROI ' + PB.fmt.signedPct(curRoi, 1)) +
+      '(' + curRounds + ' 轮) · ' + spanLabel + ': 胜率 ' + (baseWr == null ? '–' : (baseWr * 100).toFixed(0) + '%') +
+      (baseRoi == null ? '' : ' / ROI ' + PB.fmt.signedPct(baseRoi, 1)) +
       '(' + baseRounds + ' 轮, 日均 ' + PB.fmt.signed(baseAvgPnl) + ')';
     if (curPnl > 0 && (roiDelta >= 0.03 || wrDelta >= 0.06 || (baseAvgPnl > 0 && curPnl >= baseAvgPnl * 1.5))) {
-      return { state: 'up', label: '升温', title: '近期表现优于 7 日均值 · ' + detail };
+      return { state: 'up', label: '升温', title: '近期表现优于 ' + avgLabel + ' · ' + detail };
     }
     if ((curPnl < 0 && basePnl > 0) || roiDelta <= -0.05 || wrDelta <= -0.08) {
-      return { state: 'down', label: '转弱', title: '近期表现弱于 7 日均值 · ' + detail };
+      return { state: 'down', label: '转弱', title: '近期表现弱于 ' + avgLabel + ' · ' + detail };
     }
-    return { state: 'flat', label: '稳健', title: '近期表现与 7 日均值接近 · ' + detail };
+    return { state: 'flat', label: '稳健', title: '近期表现与 ' + avgLabel + '接近 · ' + detail };
   };
 })();

@@ -278,7 +278,7 @@
         cell: function (entry) { return momentumCell(entry); } },
       metric('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
-        return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
+        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
       })
     ];
     // 手机上先看净盈亏、ROI 和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
@@ -530,23 +530,27 @@
           if (entry) cell.parentNode.replaceChild(momentumCell(entry), cell);
         });
       }
+      function applyMultiMomentum() {
+        if (!range.multi || !active.length) return;
+        var lastDay = range.days[range.days.length - 1];
+        rows.forEach(function (entry) {
+          var cur = lastDay ? lastDay.index.get(entry.key) : null;
+          entry.momentum = cur && entry.row ? calc.watchMomentum(cur, null, entry.row, range) : null;
+        });
+      }
       function fetchMomentum() {
-        if (!active.length) return;
-        if (range.multi) {
-          var lastDay = range.days[range.days.length - 1];
-          rows.forEach(function (entry) {
-            var cur = lastDay ? lastDay.index.get(entry.key) : null;
-            entry.momentum = cur && entry.row ? calc.watchMomentum(cur, null, entry.row, range) : null;
-          });
-          fillMomentum();
-          return;
-        }
+        if (!active.length || range.multi) return;
         PB.data.range(range.end, 7).then(function (base) {
           if (!box.isConnected) return;
           rows.forEach(function (entry) {
             entry.momentum = entry.row ? calc.watchMomentum(entry.row, range, base.row(entry.address), base) : null;
           });
-          fillMomentum();
+          if (state.sort === 'momentum' && !holder.contains(document.activeElement)) {
+            drawTable();
+            fetchRounds();
+          } else {
+            fillMomentum();
+          }
         }, function () {
           if (!box.isConnected) return;
           rows.forEach(function (entry) { entry.momentum = null; });
@@ -595,14 +599,19 @@
           ['地址数', shown.length + ' 个' + (state.query.trim() ? '(按"' + state.query.trim() + '"搜出来的)' : '') + '; 所选日期里没成交的那几列空着'],
           ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
         ]);
-        PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv', info.partial),
+        var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+        var header =
           ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比', '投入', 'ROI'],
-          shown.map(function (entry) {
+          rowsOut = shown.map(function (entry) {
             var r = entry.row;
+            var mom = entry.momentum ? entry.momentum.label : '';
             return [entry.address, PB.remarkOf(entry.item.address), entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
-              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r))] : ['', '', '', '', '', '', '', '', '', '']);
-          }), info.notes);
+              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r)), mom] : ['', '', '', '', '', '', '', '', '', '', '']);
+          });
+        header.push('近期状态');
+        PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + spanTag + '.csv', info.partial), header, rowsOut, info.notes);
       });
+      applyMultiMomentum();
       drawTable();
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' }, search,
