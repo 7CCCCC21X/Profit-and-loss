@@ -6,7 +6,7 @@
 //! - `copy_check`: 基于已录制订单簿(`predict_book.sqlite3`)的 +0s/+2s/+5s/+10s 真实延迟跟单测算
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
@@ -182,28 +182,28 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
         .collect();
 
     // 先粗排截取前 60 个候选, 再计算精确的双方场次重合度(Jaccard), 避免全量做市机器人霸榜
-    matched.sort_by_key(|acc| {
-        (
-            Reverse(acc.close_both_15s),
-            Reverse(acc.close_15s.max(acc.close_last_15s)),
-            Reverse(acc.same_side),
-            Reverse(acc.overlap),
-            Reverse(acc.peer_buy),
-        )
+    matched.sort_by(|a, b| {
+        b.close_both_15s
+            .cmp(&a.close_both_15s)
+            .then_with(|| b.close_15s.max(b.close_last_15s).cmp(&a.close_15s.max(a.close_last_15s)))
+            .then_with(|| b.same_side.cmp(&a.same_side))
+            .then_with(|| b.overlap.cmp(&a.overlap))
+            .then_with(|| b.peer_buy.cmp(&a.peer_buy))
+            .then_with(|| a.key.cmp(&b.key))
     });
     matched.truncate(COHORT_LIMIT * 3);
 
     if !matched.is_empty() {
         let cand_keys: HashSet<String> = matched.iter().map(|a| a.key.clone()).collect();
         if !truncated {
-            // 未截断时, 直接读内存缓存的 day_people 累加各候选地址在选定日期内的总参与轮数(零额外 BLOB 解压)
+            // 未截断时, 直接读内存缓存的 day_people 累加各候选地址在选定日期内的定向轮数(dir_rounds, 与 overlap 同口径, 零额外 BLOB 解压)
             let mut totals: HashMap<String, usize> = HashMap::new();
             for &day in &dates {
                 if let Some(people) = engine.day_people(day, true)? {
                     for person in people.rows.iter() {
                         let k = person.address.to_ascii_lowercase();
                         if k == target || cand_keys.contains(&k) {
-                            *totals.entry(k).or_insert(0) += person.rounds.max(0) as usize;
+                            *totals.entry(k).or_insert(0) += person.dir_rounds.max(0) as usize;
                         }
                     }
                 }
@@ -217,8 +217,18 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                 acc.jaccard = Some((acc.overlap as f64 / union as f64).min(1.0));
             }
         } else if let (Some(&(first_s, _, _, _)), Some(&(last_s, _, _, _))) = (target_rounds.first(), target_rounds.last()) {
-            // 截断至最近 120 轮时, 仅当跨度不超过 3 天才精确统计同时间窗内候选地址的定向轮数
-            let span_days: BTreeSet<Date> = target_rounds.iter().map(|&(s, _, _, _)| engine.day_of(s)).collect();
+            // 截断至最近 120 轮时, 按完整日历跨度 [day_of(first_s)..=day_of(last_s)] 统计, 仅当跨度不超过 3 天才扫描
+            let d0 = engine.day_of(first_s);
+            let d1 = engine.day_of(last_s);
+            let mut span_days: Vec<Date> = Vec::new();
+            let mut cursor = d0;
+            while cursor <= d1 && span_days.len() <= 4 {
+                span_days.push(cursor);
+                let Some(next) = shift_date(cursor, 1) else {
+                    break;
+                };
+                cursor = next;
+            }
             if span_days.len() <= 3 {
                 let cand_addrs: Vec<String> = matched.iter().map(|a| a.key.clone()).collect();
                 let mut counts: HashMap<String, usize> = HashMap::new();
@@ -228,7 +238,7 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                         let cnt = rows
                             .iter()
                             .filter(|r| {
-                                r.len() > f::T_LAST
+                                r.len() > 1 + f::T_LAST
                                     && r[0] >= first_s
                                     && r[0] <= last_s
                                     && net_exposure_side(&r[1..]).is_some()
@@ -249,19 +259,21 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     }
 
     // 综合首尾双同步、首/末同步和双方场次重合度(Jaccard)排序, 优先突出真正同场次同节奏的集群号
-    matched.sort_by_key(|acc| {
-        let j_bps = (acc.jaccard.unwrap_or(0.0) * 1000.0).round() as usize;
-        let sync_strength = acc.close_both_15s * 3 + acc.close_15s + acc.close_last_15s;
-        let weighted = sync_strength * (500 + j_bps);
-        (
-            Reverse(weighted),
-            Reverse(acc.close_both_15s),
-            Reverse(acc.close_15s),
-            Reverse(acc.close_last_15s),
-            Reverse(acc.same_side),
-            Reverse(acc.overlap),
-            Reverse(acc.peer_buy),
-        )
+    matched.sort_by(|a, b| {
+        let weight = |acc: &Acc| {
+            let j_bps = (acc.jaccard.unwrap_or(0.0) * 1000.0).round() as usize;
+            let sync_strength = acc.close_both_15s * 3 + acc.close_15s + acc.close_last_15s;
+            sync_strength * (500 + j_bps)
+        };
+        weight(b)
+            .cmp(&weight(a))
+            .then_with(|| b.close_both_15s.cmp(&a.close_both_15s))
+            .then_with(|| b.close_15s.cmp(&a.close_15s))
+            .then_with(|| b.close_last_15s.cmp(&a.close_last_15s))
+            .then_with(|| b.same_side.cmp(&a.same_side))
+            .then_with(|| b.overlap.cmp(&a.overlap))
+            .then_with(|| b.peer_buy.cmp(&a.peer_buy))
+            .then_with(|| a.key.cmp(&b.key))
     });
     matched.truncate(COHORT_LIMIT);
 
@@ -567,27 +579,32 @@ pub fn copy_check(
         let start_ms = stored.start * 1000;
         let end_ms = stored.end * 1000;
         let targets_ms: [i64; 4] = COPY_DELAYS.map(|d| (entry.start + entry.first + d) * 1000);
-        let max_target_ms = targets_ms.iter().copied().filter(|&t| t < end_ms).max();
-        let Some(max_target_ms) = max_target_ms else {
+        let cutoff_ms = targets_ms
+            .iter()
+            .copied()
+            .filter(|&t| t < end_ms)
+            .map(|t| {
+                let stale = if t < start_ms {
+                    DEFAULT_MAX_STALE_MS + COPY_PREOPEN_EXTRA_MS
+                } else {
+                    DEFAULT_MAX_STALE_MS
+                };
+                (t + stale).min(end_ms)
+            })
+            .max();
+        let Some(cutoff_ms) = cutoff_ms else {
             continue;
         };
-        let max_stale = if max_target_ms < start_ms {
-            DEFAULT_MAX_STALE_MS + COPY_PREOPEN_EXTRA_MS
-        } else {
-            DEFAULT_MAX_STALE_MS
-        };
-        let cutoff_ms = (max_target_ms + max_stale).min(end_ms);
         let frames = store
             .frame_rows_until(stored.market_id, cutoff_ms)
             .map_err(|err| Fail::internal(err.to_string()))?;
         if frames.is_empty() {
             continue;
         }
-        // 与 Replay::with_max_lag 同口径: 以本轮最小 (recv_ms - upd_ms) 为基线剔除交易所冻住的旧盘口
-        let least_lag = frames
-            .iter()
-            .filter_map(|f| (f.upd_ms > 0).then_some(f.recv_ms - f.upd_ms))
-            .min();
+        // 与 Replay::with_max_lag 同口径: 以全轮最小 (recv_ms - upd_ms) 为基线剔除交易所冻住的旧盘口
+        let least_lag = store
+            .min_lag(stored.market_id)
+            .map_err(|err| Fail::internal(err.to_string()))?;
 
         let outcome = if entry.side == 0 { Outcome::Up } else { Outcome::Down };
         let scale = stored.scale();
@@ -599,6 +616,7 @@ pub fn copy_check(
         let mut book = Book::default();
         let mut anchored = false;
         let mut broken = false;
+        let mut any_sampled = false;
 
         for frame in &frames {
             if !anchored && !is_key_frame(&frame.data) {
@@ -631,6 +649,7 @@ pub fn copy_check(
                         DEFAULT_MAX_STALE_MS
                     };
                     if cur_ms - t_ms <= allowed {
+                        any_sampled = true;
                         let f_fill = book.buy(outcome, scale, budget, None, fee_bps);
                         if !f_fill.is_empty() {
                             round_follow[i] = Some((f_fill.cost, f_fill.net_shares, f_fill.avg_price()));
@@ -646,7 +665,7 @@ pub fn copy_check(
                 break;
             }
         }
-        if broken {
+        if broken || !anchored || !any_sampled {
             continue;
         }
         matched += 1;
@@ -821,10 +840,27 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         return Err(Fail::bad("请选择两个不同的地址进行对比"));
     }
 
-    let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
+    let dates: Vec<Date> = if let Some((from_ts, to_ts)) = window {
+        let mut list = Vec::new();
+        let d0 = engine.day_of(from_ts);
+        let d1 = engine.day_of(to_ts.saturating_sub(1).max(from_ts));
+        let mut cursor = d0;
+        while cursor <= d1 {
+            list.push(cursor);
+            let Some(next) = shift_date(cursor, 1) else {
+                break;
+            };
+            cursor = next;
+        }
+        list
+    } else {
+        (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect()
+    };
     let query_addrs = [key_a.clone(), key_b.clone()];
     let mut map_a: BTreeMap<i64, WalletRound> = BTreeMap::new();
     let mut map_b: BTreeMap<i64, WalletRound> = BTreeMap::new();
+    let mut raw_a: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut raw_b: HashMap<i64, Vec<i64>> = HashMap::new();
 
     for &day in &dates {
         if engine.day_info(day)?.settled == 0 {
@@ -844,6 +880,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 }
                 if let Some(rec) = WalletRound::from_values(&row[1..]) {
                     map_a.insert(start, rec);
+                    raw_a.insert(start, row[1..].to_vec());
                 }
             }
         }
@@ -860,6 +897,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 }
                 if let Some(rec) = WalletRound::from_values(&row[1..]) {
                     map_b.insert(start, rec);
+                    raw_b.insert(start, row[1..].to_vec());
                 }
             }
         }
@@ -878,12 +916,29 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     let overlap_starts: Vec<i64> = timeline.iter().filter_map(|(&s, (a, b))| if a.is_some() && b.is_some() { Some(s) } else { None }).collect();
     let wins = engine.cache.settled_wins_for(&engine.series, &all_starts)?;
 
-    // 顺带窥探本地已有对手方缓存(零外部请求): 看看 A 与 B 是否在重合轮次里发生过直接对手成交
+    // 顺带窥探本地已有对手方缓存(零外部请求, 核验 ok 与 basis 避免计入过期旧缓存): 看看 A 与 B 是否在重合轮次里发生过直接对手成交
     let mut direct_by_round: HashMap<i64, (i64, i64)> = HashMap::new(); // start -> (fills, usd)
     let mut direct_cached_rounds = 0usize;
+    let mut checked_starts: HashSet<i64> = HashSet::new();
+    let basis_ok = |ok: bool, peers: &crate::rounds::Stats, basis: &Option<String>, record: Option<&Vec<i64>>| -> bool {
+        if !ok {
+            return false;
+        }
+        let Some(rec) = record else {
+            return false;
+        };
+        match basis {
+            Some(b) => *b == super::versus::record_basis(rec),
+            None => super::versus::legacy_matches(peers, rec),
+        }
+    };
     if !overlap_starts.is_empty() {
         let pairs_a = engine.cache.get_pairs(&engine.series, &key_a, &overlap_starts)?;
-        for (&start, (_, peers, _)) in &pairs_a {
+        for (&start, (ok, peers, basis)) in &pairs_a {
+            if !basis_ok(*ok, peers, basis, raw_a.get(&start)) {
+                continue;
+            }
+            checked_starts.insert(start);
             direct_cached_rounds += 1;
             if let Some(vals) = peers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key_b)).map(|(_, v)| v) {
                 if vals.len() > p::MAKER_USD {
@@ -891,10 +946,13 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 }
             }
         }
-        let missing: Vec<i64> = overlap_starts.iter().copied().filter(|s| !pairs_a.contains_key(s)).collect();
+        let missing: Vec<i64> = overlap_starts.iter().copied().filter(|s| !checked_starts.contains(s)).collect();
         if !missing.is_empty() {
             let pairs_b = engine.cache.get_pairs(&engine.series, &key_b, &missing)?;
-            for (&start, (_, peers, _)) in &pairs_b {
+            for (&start, (ok, peers, basis)) in &pairs_b {
+                if !basis_ok(*ok, peers, basis, raw_b.get(&start)) {
+                    continue;
+                }
                 direct_cached_rounds += 1;
                 if let Some(vals) = peers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key_a)).map(|(_, v)| v) {
                     if vals.len() > p::MAKER_USD {
@@ -984,7 +1042,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
     let mut prev_exclusive: Option<(i64, u8)> = None; // (start, 1 = only_a, 2 = only_b)
 
     for (&start, &(ra, rb)) in &timeline {
-        let hour = engine.zone.hour_of(start * 1_000_000).clamp(0, 23) as usize;
+        let hour = engine.zone.hour_of(start.saturating_mul(1_000_000)).clamp(0, 23) as usize;
         if let Some(a) = ra {
             hours_a[hour] += 1.0;
             for (i, &v) in a.phases.iter().enumerate() {
@@ -1731,17 +1789,25 @@ pub fn round_clusters(
     raw_groups.sort_by_key(|g| (Reverse(g.members.len()), Reverse(g.sum_pnl)));
     raw_groups.truncate(ROUND_CLUSTER_CAND_GROUPS);
 
-    // Step 2: 一次性批量读出候选成员在近 days 天里的全部已结算场次(走 address_cache 缓存, 0 外部 API)
+    // Step 2: 按整组粒度收集候选地址(不截断在某组中间, 防止同组内成员历史缺失被错误拆裂)
     let mut unique_addrs: Vec<String> = Vec::new();
     let mut seen_addr: HashSet<String> = HashSet::new();
-    'collect: for g in &raw_groups {
+    let mut group_loaded: Vec<bool> = Vec::with_capacity(raw_groups.len());
+    for g in &raw_groups {
+        let mut add_keys: Vec<String> = Vec::new();
         for m in &g.members {
-            if seen_addr.insert(m.key.clone()) {
-                unique_addrs.push(m.key.clone());
-                if unique_addrs.len() >= ROUND_CLUSTER_MAX_ADDRS {
-                    break 'collect;
-                }
+            if !seen_addr.contains(&m.key) && !add_keys.contains(&m.key) {
+                add_keys.push(m.key.clone());
             }
+        }
+        if unique_addrs.is_empty() || unique_addrs.len() + add_keys.len() <= ROUND_CLUSTER_MAX_ADDRS {
+            for key in add_keys {
+                seen_addr.insert(key.clone());
+                unique_addrs.push(key);
+            }
+            group_loaded.push(true);
+        } else {
+            group_loaded.push(false);
         }
     }
 
@@ -1754,7 +1820,7 @@ pub fn round_clusters(
         for (addr, day_rows) in found {
             let map = history.entry(addr).or_default();
             for r in day_rows {
-                if r.len() <= f::T_LAST {
+                if r.len() <= 1 + f::T_LAST {
                     continue;
                 }
                 map.insert(
@@ -1768,8 +1834,11 @@ pub fn round_clusters(
             }
         }
     }
-    // 兜底确保本轮记录一定在 history 里
-    for g in &raw_groups {
+    // 兜底确保已加载历史的成员至少包含本轮记录
+    for (g, &loaded) in raw_groups.iter().zip(&group_loaded) {
+        if !loaded {
+            continue;
+        }
         for m in &g.members {
             history.entry(m.key.clone()).or_default().entry(start).or_insert(HistRound {
                 side: Some(m.side),
@@ -1779,12 +1848,12 @@ pub fn round_clusters(
         }
     }
 
-    // Step 3: 若一个时间组内人数 >= 3 且混入了偶发路人, 按历史场次重合 + 同向把真正的历史集群拆分出来, 避免稀释场次重合率
-    let mut refined_groups: Vec<(usize, Vec<RoundWallet>, usize)> = Vec::new();
-    for g in raw_groups {
+    // Step 3: 若一个已加载历史的时间组内人数 >= 3 且混入了偶发路人, 按历史场次重合 + 同向把真正的历史集群拆分出来, 避免稀释场次重合率
+    let mut refined_groups: Vec<(usize, Vec<RoundWallet>, usize, bool)> = Vec::new();
+    for (g, loaded) in raw_groups.into_iter().zip(group_loaded) {
         let k = g.members.len();
-        if k < 3 {
-            refined_groups.push((g.side, g.members, g.total_members));
+        if !loaded || k < 3 {
+            refined_groups.push((g.side, g.members, g.total_members, loaded));
             continue;
         }
         let mut h_adj: Vec<Vec<usize>> = vec![Vec::new(); k];
@@ -1798,7 +1867,12 @@ pub fn round_clusters(
                     continue;
                 };
                 let ph = pair_hist_metrics(ha, hb, max_gap);
-                if ph.overlap_all >= 2 && ph.same_rate >= 0.70 && (ph.jaccard >= 0.40 || ph.both_sync >= 2) {
+                // 要求至少 2 轮定向重合 + 70% 同向 + 有效 Jaccard(防止全天做市机器人仅靠 both_sync >= 2 把无关钱包串联成团)
+                if ph.overlap_dir >= 2
+                    && ph.same_side >= 2
+                    && ph.same_rate >= 0.70
+                    && (ph.jaccard >= 0.40 || (ph.both_sync >= 2 && ph.jaccard >= 0.20))
+                {
                     h_adj[i].push(j);
                     h_adj[j].push(i);
                     any_hist_edge = true;
@@ -1806,7 +1880,7 @@ pub fn round_clusters(
             }
         }
         if !any_hist_edge {
-            refined_groups.push((g.side, g.members, g.total_members));
+            refined_groups.push((g.side, g.members, g.total_members, true));
             continue;
         }
         let mut visited = vec![false; k];
@@ -1833,15 +1907,16 @@ pub fn round_clusters(
                 }
             }
             if comp.len() >= 2 {
-                let len = comp.len();
-                refined_groups.push((g.side, comp, len));
+                // 若所有截断后的成员仍留在同一连通块, 保留截断前的总人数; 真正拆分后按子块实际人数计
+                let total = if comp.len() == k { g.total_members } else { comp.len() };
+                refined_groups.push((g.side, comp, total, true));
             } else {
                 leftovers.extend(comp);
             }
         }
         if leftovers.len() >= 2 {
             let len = leftovers.len();
-            refined_groups.push((g.side, leftovers, len));
+            refined_groups.push((g.side, leftovers, len, true));
         }
     }
 
@@ -1857,21 +1932,25 @@ pub fn round_clusters(
     let empty_hist: HashMap<i64, HistRound> = HashMap::new();
     let mut built: Vec<BuiltCluster> = Vec::new();
 
-    for (side, mut members, total_members) in refined_groups {
+    for (side, mut members, total_members, history_loaded) in refined_groups {
         let k = members.len();
         if k < 2 {
             continue;
         }
-        // 选出集群中心领头钱包: 历史重合与同步最强者优先, 其次按本轮盈利/买入额
+        // 选出集群中心领头钱包: 仅按多轮历史重合与同步打分, 其次按本轮盈利/买入额
         let mut link_score: Vec<f64> = vec![0.0; k];
-        for i in 0..k {
-            let ha = history.get(&members[i].key).unwrap_or(&empty_hist);
-            for j in (i + 1)..k {
-                let hb = history.get(&members[j].key).unwrap_or(&empty_hist);
-                let ph = pair_hist_metrics(ha, hb, max_gap);
-                let s = (ph.overlap_all as f64) * (0.5 + ph.jaccard + ph.both_sync_rate);
-                link_score[i] += s;
-                link_score[j] += s;
+        if history_loaded {
+            for i in 0..k {
+                let ha = history.get(&members[i].key).unwrap_or(&empty_hist);
+                for j in (i + 1)..k {
+                    let hb = history.get(&members[j].key).unwrap_or(&empty_hist);
+                    let ph = pair_hist_metrics(ha, hb, max_gap);
+                    if ph.overlap_dir >= 2 && ph.same_side >= 2 {
+                        let s = (ph.overlap_dir as f64) * (0.5 + ph.jaccard + ph.both_sync_rate);
+                        link_score[i] += s;
+                        link_score[j] += s;
+                    }
+                }
             }
         }
         let lead_idx = (0..k)
@@ -1880,69 +1959,95 @@ pub fn round_clusters(
                     .total_cmp(&link_score[j])
                     .then_with(|| members[i].pnl.cmp(&members[j].pnl))
                     .then_with(|| members[i].buy.cmp(&members[j].buy))
+                    .then_with(|| members[j].key.cmp(&members[i].key))
             })
             .unwrap_or(0);
         if lead_idx != 0 {
             members.swap(0, lead_idx);
         }
-        // 重新计算领头位于 0 时的成对指标并把其余成员按与领头紧密度排序
-        let lead_hist = history.get(&members[0].key).unwrap_or(&empty_hist).clone();
-        members[1..].sort_by(|a, b| {
-            let pa = pair_hist_metrics(&lead_hist, history.get(&a.key).unwrap_or(&empty_hist), max_gap);
-            let pb = pair_hist_metrics(&lead_hist, history.get(&b.key).unwrap_or(&empty_hist), max_gap);
-            pb.jaccard
-                .total_cmp(&pa.jaccard)
-                .then_with(|| pb.both_sync.cmp(&pa.both_sync))
-                .then_with(|| pb.overlap_all.cmp(&pa.overlap_all))
-                .then_with(|| b.pnl.cmp(&a.pnl))
-        });
+        let lead_hist = if history_loaded {
+            history.get(&members[0].key).unwrap_or(&empty_hist).clone()
+        } else {
+            HashMap::new()
+        };
+        if history_loaded {
+            members[1..].sort_by(|a, b| {
+                let pa = pair_hist_metrics(&lead_hist, history.get(&a.key).unwrap_or(&empty_hist), max_gap);
+                let pb = pair_hist_metrics(&lead_hist, history.get(&b.key).unwrap_or(&empty_hist), max_gap);
+                let ja = if pa.overlap_all >= 2 { pa.jaccard } else { -1.0 };
+                let jb = if pb.overlap_all >= 2 { pb.jaccard } else { -1.0 };
+                jb.total_cmp(&ja)
+                    .then_with(|| pb.both_sync.cmp(&pa.both_sync))
+                    .then_with(|| pb.overlap_all.cmp(&pa.overlap_all))
+                    .then_with(|| b.pnl.cmp(&a.pnl))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+        } else {
+            members[1..].sort_by(|a, b| b.pnl.cmp(&a.pnl).then_with(|| b.buy.cmp(&a.buy)).then_with(|| a.key.cmp(&b.key)));
+        }
 
+        // 仅对存在多轮历史重合的钱包对统计历史均值与定级(单轮陌生人 overlap == 1 天然同向且同步, 绝不能稀释或拉高历史定级)
         let mut pair_cnt = 0usize;
-        let mut sum_jaccard = 0.0;
-        let mut max_jaccard = 0.0f64;
         let mut sum_overlap = 0.0;
         let mut max_overlap = 0usize;
+        let mut max_dir_overlap = 0usize;
+        let mut max_same_side = 0usize;
+        let mut multi_jaccard_pairs = 0usize;
+        let mut sum_jaccard = 0.0;
+        let mut max_jaccard = 0.0f64;
+        let mut multi_dir_pairs = 0usize;
         let mut sum_same_rate = 0.0;
-        let mut dir_pairs = 0usize;
         let mut sum_both_rate = 0.0;
         let mut sum_first_rate = 0.0;
-        let mut sync_pairs = 0usize;
-        for (i, ma) in members.iter().enumerate() {
-            let ha = history.get(&ma.key).unwrap_or(&empty_hist);
-            for mb in &members[(i + 1)..] {
-                let hb = history.get(&mb.key).unwrap_or(&empty_hist);
-                let ph = pair_hist_metrics(ha, hb, max_gap);
-                pair_cnt += 1;
-                sum_jaccard += ph.jaccard;
-                if ph.jaccard > max_jaccard {
-                    max_jaccard = ph.jaccard;
-                }
-                sum_overlap += ph.overlap_all as f64;
-                if ph.overlap_all > max_overlap {
-                    max_overlap = ph.overlap_all;
-                }
-                if ph.overlap_dir > 0 {
-                    dir_pairs += 1;
-                    sum_same_rate += ph.same_rate;
-                }
-                if ph.same_side > 0 {
-                    sync_pairs += 1;
-                    sum_both_rate += ph.both_sync_rate;
-                    sum_first_rate += ph.first_sync_rate;
+        if history_loaded {
+            for (i, ma) in members.iter().enumerate() {
+                let ha = history.get(&ma.key).unwrap_or(&empty_hist);
+                for mb in &members[(i + 1)..] {
+                    let hb = history.get(&mb.key).unwrap_or(&empty_hist);
+                    let ph = pair_hist_metrics(ha, hb, max_gap);
+                    pair_cnt += 1;
+                    sum_overlap += ph.overlap_all as f64;
+                    if ph.overlap_all > max_overlap {
+                        max_overlap = ph.overlap_all;
+                    }
+                    if ph.overlap_all >= 2 {
+                        multi_jaccard_pairs += 1;
+                        sum_jaccard += ph.jaccard;
+                        if ph.jaccard > max_jaccard {
+                            max_jaccard = ph.jaccard;
+                        }
+                    }
+                    if ph.overlap_dir >= 2 {
+                        multi_dir_pairs += 1;
+                        if ph.overlap_dir > max_dir_overlap {
+                            max_dir_overlap = ph.overlap_dir;
+                        }
+                        if ph.same_side > max_same_side {
+                            max_same_side = ph.same_side;
+                        }
+                        sum_same_rate += ph.same_rate;
+                        // 仅当至少 2 轮同向(除本轮外还有历史同向)才计历史同步率, 避免 1 轮巧合直接算 100%
+                        if ph.same_side >= 2 {
+                            sum_both_rate += ph.both_sync_rate;
+                            sum_first_rate += ph.first_sync_rate;
+                        }
+                    }
                 }
             }
         }
-        let avg_jaccard = if pair_cnt > 0 { sum_jaccard / pair_cnt as f64 } else { 0.0 };
-        let avg_overlap = if pair_cnt > 0 { sum_overlap / pair_cnt as f64 } else { 0.0 };
-        let avg_same_rate = if dir_pairs > 0 { sum_same_rate / dir_pairs as f64 } else { 0.0 };
-        let avg_both_sync_rate = if sync_pairs > 0 { sum_both_rate / sync_pairs as f64 } else { 0.0 };
-        let avg_first_sync_rate = if sync_pairs > 0 { sum_first_rate / sync_pairs as f64 } else { 0.0 };
+        let avg_overlap = if pair_cnt > 0 { sum_overlap / pair_cnt as f64 } else { 1.0 };
+        let avg_jaccard = if multi_jaccard_pairs > 0 { sum_jaccard / multi_jaccard_pairs as f64 } else { 0.0 };
+        let avg_same_rate = if multi_dir_pairs > 0 { sum_same_rate / multi_dir_pairs as f64 } else { 0.0 };
+        let avg_both_sync_rate = if multi_dir_pairs > 0 { sum_both_rate / multi_dir_pairs as f64 } else { 0.0 };
+        let avg_first_sync_rate = if multi_dir_pairs > 0 { sum_first_rate / multi_dir_pairs as f64 } else { 0.0 };
 
         // 全部成员共同参与过的轮次数(交集)
-        let mut common_rounds = 0usize;
-        for &r_start in lead_hist.keys() {
-            if members[1..].iter().all(|m| history.get(&m.key).is_some_and(|h| h.contains_key(&r_start))) {
-                common_rounds += 1;
+        let mut common_rounds = if history_loaded { 0usize } else { 1usize };
+        if history_loaded {
+            for &r_start in lead_hist.keys() {
+                if members[1..].iter().all(|m| history.get(&m.key).is_some_and(|h| h.contains_key(&r_start))) {
+                    common_rounds += 1;
+                }
             }
         }
 
@@ -1955,13 +2060,17 @@ pub fn round_clusters(
         let total_pnl: i64 = members.iter().map(|m| m.pnl).sum();
         let total_buy: i64 = members.iter().map(|m| m.buy).sum();
 
-        // 强度定级: 严格要求多轮历史交叉验证, 单轮巧合绝不误报为高置信集群
-        let (strength, strength_label, strength_rank) = if max_overlap >= 3
+        // 强度定级: 严格要求多轮定向历史交叉验证(且至少多轮同向), 单轮巧合/历史反向/纯对冲轮绝不误报为高置信集群
+        let (strength, strength_label, strength_rank) = if history_loaded
+            && max_dir_overlap >= 3
+            && max_same_side >= 3
             && avg_same_rate >= 0.70
             && (avg_jaccard >= 0.50 || avg_both_sync_rate >= 0.50 || avg_first_sync_rate >= 0.50)
         {
             ("high", "高度疑似集群", 3u8)
-        } else if max_overlap >= 2
+        } else if history_loaded
+            && max_dir_overlap >= 2
+            && max_same_side >= 2
             && avg_same_rate >= 0.65
             && (avg_jaccard >= 0.28 || avg_both_sync_rate >= 0.35 || avg_first_sync_rate >= 0.35)
         {
@@ -1975,20 +2084,25 @@ pub fn round_clusters(
             .iter()
             .enumerate()
             .map(|(idx, m)| {
-                let mh = history.get(&m.key).unwrap_or(&empty_hist);
-                let hist_rounds = mh.len();
-                let (overlap_lead, jaccard_lead, same_lead, both_lead, first_gap, last_gap) = if idx == 0 {
-                    (hist_rounds, Some(1.0), Some(1.0), hist_rounds, 0i64, 0i64)
+                let (hist_rounds, overlap_lead, jaccard_lead, same_lead, both_lead, first_gap, last_gap) = if !history_loaded {
+                    (None, 1usize, None, None, 1usize, m.t_first - lead.t_first, m.t_last - lead.t_last)
                 } else {
-                    let ph = pair_hist_metrics(&lead_hist, mh, max_gap);
-                    (
-                        ph.overlap_all,
-                        if ph.overlap_all >= 2 { Some(ph.jaccard) } else { None },
-                        if ph.overlap_dir > 0 { Some(ph.same_rate) } else { None },
-                        ph.both_sync,
-                        m.t_first - lead.t_first,
-                        m.t_last - lead.t_last,
-                    )
+                    let mh = history.get(&m.key).unwrap_or(&empty_hist);
+                    let h_len = mh.len();
+                    if idx == 0 {
+                        (Some(h_len), h_len, Some(1.0), Some(1.0), h_len, 0i64, 0i64)
+                    } else {
+                        let ph = pair_hist_metrics(&lead_hist, mh, max_gap);
+                        (
+                            Some(h_len),
+                            ph.overlap_all,
+                            if ph.overlap_all >= 2 { Some(ph.jaccard) } else { None },
+                            if ph.overlap_dir >= 2 { Some(ph.same_rate) } else { None },
+                            ph.both_sync,
+                            m.t_first - lead.t_first,
+                            m.t_last - lead.t_last,
+                        )
+                    }
                 };
                 json!({
                     "address": m.address,
@@ -2011,14 +2125,15 @@ pub fn round_clusters(
 
         built.push(BuiltCluster {
             strength_rank,
-            jaccard_bps: if max_overlap >= 2 { (avg_jaccard * 1000.0).round() as usize } else { 0 },
-            both_bps: if max_overlap >= 2 { (avg_both_sync_rate * 1000.0).round() as usize } else { 0 },
+            jaccard_bps: if multi_jaccard_pairs > 0 { (avg_jaccard * 1000.0).round() as usize } else { 0 },
+            both_bps: if multi_dir_pairs > 0 { (avg_both_sync_rate * 1000.0).round() as usize } else { 0 },
             total_pnl,
             member_count: k,
             json: json!({
                 "side": side,
                 "strength": strength,
                 "strengthLabel": strength_label,
+                "historyLoaded": history_loaded,
                 "memberCount": k,
                 "totalMembers": total_members,
                 "totalPnl": total_pnl,
@@ -2032,11 +2147,11 @@ pub fn round_clusters(
                 "commonRounds": common_rounds,
                 "avgOverlap": avg_overlap,
                 "maxOverlap": max_overlap,
-                "avgJaccard": if max_overlap >= 2 { Some(avg_jaccard) } else { None },
-                "maxJaccard": if max_overlap >= 2 { Some(max_jaccard) } else { None },
-                "avgSameRate": if max_overlap >= 2 { Some(avg_same_rate) } else { None },
-                "avgFirstSyncRate": if max_overlap >= 2 { Some(avg_first_sync_rate) } else { None },
-                "avgBothSyncRate": if max_overlap >= 2 { Some(avg_both_sync_rate) } else { None },
+                "avgJaccard": if multi_jaccard_pairs > 0 { Some(avg_jaccard) } else { None },
+                "maxJaccard": if multi_jaccard_pairs > 0 { Some(max_jaccard) } else { None },
+                "avgSameRate": if multi_dir_pairs > 0 { Some(avg_same_rate) } else { None },
+                "avgFirstSyncRate": if multi_dir_pairs > 0 { Some(avg_first_sync_rate) } else { None },
+                "avgBothSyncRate": if multi_dir_pairs > 0 { Some(avg_both_sync_rate) } else { None },
                 "members": members_json,
             }),
         });

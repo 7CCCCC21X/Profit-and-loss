@@ -217,12 +217,38 @@
       if (!marketFilter.interval && !marketFilter.group) return one;
       var wantIv = marketFilter.interval ? +marketFilter.interval : 0;
       var wantGrp = marketFilter.group || '';
-      var kept = (one.markets || []).filter(function (m) {
-        if (wantIv && m.interval !== wantIv) return false;
-        if (wantGrp && marketGroupOf(m) !== wantGrp) return false;
-        return true;
+      var remap = Object.create(null), kept = [];
+      (one.markets || []).forEach(function (m, idx) {
+        if (wantIv && m.interval !== wantIv) return;
+        if (wantGrp && marketGroupOf(m) !== wantGrp) return;
+        remap[idx] = kept.length;
+        kept.push(m);
       });
-      return Object.assign({}, one, { markets: kept });
+      var at = {}, own = {};
+      (one.dailyFields || []).forEach(function (name, idx) { at[name] = idx; });
+      (one.marketFields || []).forEach(function (name, idx) { own[name] = idx; });
+      var SUM_KEYS = ['pnl', 'volume', 'rounds', 'wins', 'losses', 'fees', 'rebates', 'fills'];
+      var daily = (one.daily || []).map(function (line) {
+        var next = line.slice();
+        var sums = Object.create(null);
+        SUM_KEYS.forEach(function (k) { sums[k] = 0; });
+        var hasInv = own.invested != null && at.invested != null, invSum = 0, invSeen = false;
+        var mList = [];
+        (at.markets != null ? (line[at.markets] || []) : []).forEach(function (cells) {
+          var origIdx = cells[own.market];
+          if (remap[origIdx] === undefined) return;
+          var copy = cells.slice();
+          copy[own.market] = remap[origIdx];
+          mList.push(copy);
+          SUM_KEYS.forEach(function (k) { if (own[k] != null) sums[k] += cells[own[k]] || 0; });
+          if (hasInv && cells[own.invested] != null) { invSum += cells[own.invested]; invSeen = true; }
+        });
+        SUM_KEYS.forEach(function (k) { if (at[k] != null) next[at[k]] = sums[k]; });
+        if (hasInv) next[at.invested] = invSeen ? invSum : null;
+        if (at.markets != null) next[at.markets] = mList;
+        return next;
+      });
+      return Object.assign({}, one, { markets: kept, daily: daily });
     }
     function ask() {
       PB.source.overall(ctx.end, ctx.days, address).then(function (one) {

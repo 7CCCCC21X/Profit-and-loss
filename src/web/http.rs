@@ -18,7 +18,7 @@ use subtle::ConstantTimeEq as _;
 use crate::py;
 
 use super::app::App;
-use super::{gunzip, gzip, locked, Fail, Out, Turn, MAX_BODY};
+use super::{gunzip, gzip, locked, Fail, Out, Pool, Turn, MAX_BODY};
 
 pub const PAGE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self' https://graphql.predict.fun; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -1055,11 +1055,20 @@ pub struct Site {
     pub patience: Patience,
     /// 同时只生成一份离线快照(生成一份要把那几天的榜单逐天展开, 很占内存); 后来的排队等
     pub snapshots: Turn,
+    /// 重分析接口(/api/roundclusters、/api/cohorts、/api/pair)同时最多跑 4 个, 防止压满 CPU 与 SQLite 读池
+    pub analytics: Pool,
 }
 
 impl Site {
     pub fn new(app: Arc<App>, gate: Gate, verbose: bool) -> Site {
-        Site { app, gate, verbose, patience: Patience::default(), snapshots: Turn::new(SNAPSHOT_WAIT, SNAPSHOT_LINE) }
+        Site {
+            app,
+            gate,
+            verbose,
+            patience: Patience::default(),
+            snapshots: Turn::new(SNAPSHOT_WAIT, SNAPSHOT_LINE),
+            analytics: Pool::new(4, Duration::from_secs(10), 12),
+        }
     }
 }
 

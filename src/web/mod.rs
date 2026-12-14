@@ -79,8 +79,8 @@ pub const MAX_ADDRESSES: usize = 60;
 pub const MAX_WATCH: usize = 300;
 /// 最多给多少个地址起备注名
 pub const MAX_REMARKS: usize = 5000;
-/// 请求体上限
-pub const MAX_BODY: usize = 256 * 1024;
+/// 请求体上限(留足 300 条带长中文/表情备注的观察列表与 500 条批量备注)
+pub const MAX_BODY: usize = 512 * 1024;
 /// 实时成交里, 单笔金额达到多少 USDT 算大单
 pub const BIG_FILL: i64 = 500;
 /// "聪明钱"取最近盈利最多的多少个地址
@@ -554,6 +554,54 @@ impl Drop for TurnHeld<'_> {
     fn drop(&mut self) {
         locked(&self.0.state).0 = false;
         self.0.freed.notify_all();
+    }
+}
+
+/// 有上限的并发门(给重分析接口用: 同时最多 `limit` 个在跑, 超过的排队等 `wait`, 队列满了就请对方稍后再试)。
+pub struct Pool {
+    state: std::sync::Mutex<(usize, usize)>, // (正在跑的数量, 排队数量)
+    freed: std::sync::Condvar,
+    pub limit: usize,
+    pub wait: std::time::Duration,
+    pub line: usize,
+}
+
+pub struct PoolHeld<'a>(&'a Pool);
+
+impl Pool {
+    pub fn new(limit: usize, wait: std::time::Duration, line: usize) -> Pool {
+        Pool { state: std::sync::Mutex::new((0, 0)), freed: std::sync::Condvar::new(), limit: limit.max(1), wait, line }
+    }
+
+    pub fn enter(&self) -> Option<PoolHeld<'_>> {
+        let deadline = std::time::Instant::now() + self.wait;
+        let mut state = locked(&self.state);
+        if state.0 >= self.limit {
+            if state.1 >= self.line {
+                return None;
+            }
+            state.1 += 1;
+            while state.0 >= self.limit {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    state.1 -= 1;
+                    return None;
+                }
+                state = self.freed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+            }
+            state.1 -= 1;
+        }
+        state.0 += 1;
+        Some(PoolHeld(self))
+    }
+}
+
+impl Drop for PoolHeld<'_> {
+    fn drop(&mut self) {
+        let mut state = locked(&self.0.state);
+        state.0 = state.0.saturating_sub(1);
+        drop(state);
+        self.0.freed.notify_one();
     }
 }
 

@@ -364,7 +364,7 @@ fn remark_entries_unify_standalone_remarks_and_watchlist_notes() {
         ]),
         "应去重合并独立备注名与带观察备注的地址, 并排除无备注的观察项"
     );
-    assert!(embedded("js/watch.js").contains("drawRemarksTab(root, range, remarkEntries, ctx);"));
+    assert!(embedded("js/watch.js").contains("drawRemarksTab(mount, range, remarkEntries, ctx);"));
     assert!(embedded("js/board.js").contains("if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;"));
     assert!(embedded("js/all.js").contains("if (state.scope === 'remark' && !PB.hasRemark(row.address)) return false;"));
     assert!(embedded("js/app.js").contains("PB.go('/watch?tab=remarks');"));

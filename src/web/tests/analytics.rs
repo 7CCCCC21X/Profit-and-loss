@@ -351,9 +351,16 @@ fn analytics_frontend_calc_and_safety_checks() {
           `${A6}`,
           'not-an-address-line',
         ].join('\n'));
-        const parsedJson = PB.parseRemarkImport(JSON.stringify({ names: { [A1]: 'JSON备注1', [A2]: '   ' } }));
+        const parsedJson = PB.parseRemarkImport(JSON.stringify({ names: { [' ' + A1 + ' ']: 'JSON备注1', [A2]: '   ', [A3]: true, [A4]: { pnl: 1 }, [A5]: 123 } }));
         const parsedWatch = PB.parseRemarkImport(JSON.stringify({ items: [{ address: A3, label: '观察导出名', note: '忽略' }] }));
-        process.stdout.write(JSON.stringify({ edge, capRet, q, q24Daily: q24.dailyCapEff, momUp: momUp.state, momDown: momDown.state, momSelf: momSelf.state, zeroNegPct, zeroPosPct, parsedText, parsedJson, parsedWatch }));
+        const parsedEdges = PB.parseRemarkImport([
+          '地址,备注名,是否观察,观察备注,平台昵称',
+          `${A1},,是,只写了观察备注,alice`,
+          `${A2},真实备注,否,,bob`,
+          `1,${A3},,123.45`,
+          `${A4} 做市商, 主号`,
+        ].join('\n'));
+        process.stdout.write(JSON.stringify({ edge, capRet, q, q24Daily: q24.dailyCapEff, momUp: momUp.state, momDown: momDown.state, momSelf: momSelf.state, zeroNegPct, zeroPosPct, parsedText, parsedJson, parsedWatch, parsedEdges }));
         "#,
     );
     let Some(out) = run_node(&script, &json!({})) else {
@@ -386,9 +393,20 @@ fn analytics_frontend_calc_and_safety_checks() {
     assert_eq!(pt["dup"], json!(1));
     assert_eq!(pt["noName"], json!(1));
     assert_eq!(pt["bad"], json!(1));
-    assert_eq!(out["parsedJson"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(out["parsedJson"]["entries"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["parsedJson"]["entries"][0]["name"], json!("JSON备注1"));
     assert_eq!(out["parsedJson"]["noName"], json!(1));
+    assert_eq!(out["parsedJson"]["bad"], json!(3), "非字符串 JSON 值(bool/object/number)必须拒绝, 不能强转成 'true'/'[object Object]'");
     assert_eq!(out["parsedWatch"]["entries"][0]["name"], json!("观察导出名"));
+
+    // 导出备注 CSV / 榜单 CSV 空备注列与空格+逗号备注回归
+    let pe = &out["parsedEdges"];
+    assert_eq!(pe["entries"].as_array().unwrap().len(), 2, "空备注 CSV 行不得错抓后续列当作备注: {pe}");
+    assert_eq!(pe["entries"][0]["address"], json!("0x2222222222222222222222222222222222222222"));
+    assert_eq!(pe["entries"][0]["name"], json!("真实备注"));
+    assert_eq!(pe["entries"][1]["address"], json!("0x4444444444444444444444444444444444444444"));
+    assert_eq!(pe["entries"][1]["name"], json!("做市商, 主号"));
+    assert_eq!(pe["noName"], json!(2), "两条空备注 CSV 行必须计入 noName");
 }
 
 #[test]
@@ -698,6 +716,334 @@ fn round_clusters_api_groups_winning_wallets_by_first_last_time_and_historical_s
     board.ask("GET", &format!("/api/roundclusters?start={target_start}&scope=bogus")).expect(400);
     board.ask("GET", &format!("/api/roundclusters?start={target_start}&gap=0")).expect(400);
 }
+
+#[test]
+fn pair_compare_rolling_window_crosses_midnight_and_rejects_extreme_timestamps_and_stale_pairs_cache() {
+    let board = Kit::new("analytics-pair-rolling-stale").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let yday_st = MIDNIGHT - 3600;
+    let today_st = MIDNIGHT + 3600;
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        yday_st,
+        vec![
+            fill_event(101, yday_st, 20, ALICE, maker, "Up", "Up", 150, 50),
+            fill_event(102, yday_st, 22, BOB, maker, "Up", "Up", 120, 50),
+        ],
+    );
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        today_st,
+        vec![
+            fill_event(103, today_st, 25, ALICE, maker, "Down", "Down", 150, 50),
+            fill_event(104, today_st, 27, BOB, maker, "Down", "Down", 120, 50),
+        ],
+    );
+
+    // 写入一条陈旧且 basis 不匹配的 pairs 缓存(假称 ALICE 与 BOB 直接互成交 $500), 应被校验丢弃
+    let mut stale_pairs = crate::rounds::Stats::new();
+    let mut bob_row = vec![0i64; crate::rounds::f::T_LAST + 1];
+    bob_row[crate::rounds::f::BUY_A] = 500_000_000;
+    bob_row[crate::rounds::f::FILLS] = 9;
+    stale_pairs.insert(BOB.to_string(), bob_row);
+    board
+        .bench
+        .cache
+        .save_pairs(SERIES, ALICE, today_st, &stale_pairs, true, 9, (today_st + 400) as f64, "stale-basis-mismatch")
+        .unwrap();
+
+    // 滚动窗口横跨午夜(昨天 yday_st ~ 今天 today_st), 即使 days=1 也必须同时覆盖昨天与今天两轮
+    let from = MIDNIGHT - 7200;
+    let to = MIDNIGHT + 7200;
+    let res = board.get_json(&format!(
+        "/api/pair?a={ALICE}&b={BOB}&end={}&days=1&from={from}&to={to}",
+        day()
+    ));
+    let starts: Vec<i64> = res["rounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["start"].as_i64().unwrap())
+        .collect();
+    assert!(starts.contains(&yday_st), "滚动窗口必须包含跨午夜前一天的轮次: {res}");
+    assert!(starts.contains(&today_st), "滚动窗口必须包含今天的轮次: {res}");
+    assert_eq!(res["summary"]["directPairs"]["usd"], json!(0), "basis 失配的陈旧 pairs 缓存不得计入直接互成交: {res}");
+    assert_eq!(res["summary"]["directPairs"]["cachedRounds"], json!(0), "basis 失配的陈旧 pairs 缓存不得计入 cachedRounds: {res}");
+
+    // 极端超大/超晚时间戳必须统一返回 400, 绝不能 panic 或 500
+    board.ask("GET", &format!("/api/pair?a={ALICE}&b={BOB}&end={}&days=1&from=99999999999999&to=99999999999999", day())).expect(400);
+    board.ask("GET", &format!("/api/copycheck?address={ALICE}&end={}&days=1&from=99999999999999&to=99999999999999", day())).expect(400);
+    board.ask("GET", "/api/roundclusters?start=99999999999999&days=1").expect(400);
+    board.ask("GET", &format!("/api/versus?address={ALICE}&start=99999999999999")).expect(400);
+}
+
+#[test]
+fn round_clusters_anti_false_positive_and_whole_group_cap() {
+    // 1) 反误报: 历史反向 + 单轮路人 + 历史纯对冲, 绝不得评为 high/mid 或被单轮路人劫持 maxJaccard=1.0
+    let board = Kit::new("analytics-rc-anti-fp").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let opp1 = "0x1111111111111111111111111111111111111111";
+    let opp2 = "0x2222222222222222222222222222222222222222";
+    let stranger = "0x3333333333333333333333333333333333333333";
+    let hed1 = "0x4444444444444444444444444444444444444444";
+    let hed2 = "0x5555555555555555555555555555555555555555";
+
+    let target = MIDNIGHT + 6 * 300;
+    for i in 1..=5i64 {
+        let st = MIDNIGHT + i * 300;
+        let evs = vec![
+            // opp1 与 opp2 历史 5 轮完全反方向(同时间窗)
+            fill_event((i * 20 + 1) as usize, st, 20, opp1, maker, "Up", "Up", 100, 50),
+            fill_event((i * 20 + 2) as usize, st, 22, opp2, maker, "Down", "Up", 100, 50),
+            // hed1 与 hed2 历史 5 轮等额双边对冲(零净方向)
+            fill_event((i * 20 + 3) as usize, st, 80, hed1, maker, "Up", "Up", 100, 48),
+            fill_event((i * 20 + 4) as usize, st, 81, hed1, maker, "Down", "Up", 100, 48),
+            fill_event((i * 20 + 5) as usize, st, 82, hed2, maker, "Up", "Up", 100, 48),
+            fill_event((i * 20 + 6) as usize, st, 83, hed2, maker, "Down", "Up", 100, 48),
+        ];
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+    // 目标轮: opp1/opp2/stranger 同买 Up 盈利; hed1/hed2 同买 Up 盈利
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        target,
+        vec![
+            fill_event(901, target, 20, opp1, maker, "Up", "Up", 100, 50),
+            fill_event(902, target, 22, opp2, maker, "Up", "Up", 100, 50),
+            fill_event(903, target, 21, stranger, maker, "Up", "Up", 100, 50),
+            fill_event(904, target, 80, hed1, maker, "Up", "Up", 100, 50),
+            fill_event(905, target, 82, hed2, maker, "Up", "Up", 100, 50),
+        ],
+    );
+
+    let res = board.get_json(&format!("/api/roundclusters?start={target}&days=3&scope=win&gap=15"));
+    let clusters = res["clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 2, "应保留 opp 组与 hed 组且均不误升等级: {res}");
+    for c in clusters {
+        assert_eq!(c["strength"], json!("round_only"), "历史反向/纯对冲/单轮路人绝不能升级为 high/mid: {c}");
+        let members = c["members"].as_array().unwrap();
+        if members.iter().any(|m| m["address"] == json!(stranger)) {
+            // opp1/opp2 历史 6 轮定向重合但 5 轮反向 -> avgSameRate = 1/6, stranger 历史仅 1 轮必须为 null
+            assert!(c["avgSameRate"].as_f64().unwrap() < 0.25, "历史反向组同向率必须低: {c}");
+            let st_m = members.iter().find(|m| m["address"] == json!(stranger)).unwrap();
+            assert!(st_m["jaccardWithLead"].is_null() && st_m["sameRateWithLead"].is_null(), "单轮路人不得输出虚高重合指标: {st_m}");
+        } else {
+            // hed1/hed2 历史 5 轮纯对冲 + 仅本轮 1 轮定向 -> 定向重合 < 2, avgSameRate 必须为 null
+            assert!(c["avgSameRate"].is_null(), "历史纯对冲仅本轮定向不得输出高同向率: {c}");
+        }
+    }
+
+    // 2) 超过 80 个候选钱包时整组加载历史, 超出上限的整组标注 historyLoaded=false 且 histRounds=null, 不得从组中间截断
+    //    构造 15 组 × 6 人 = 90 个盈利钱包(15 组均在 top-15 返回上限内): 前 13 组(78 人)整组加载历史, 后 2 组(12 人)整组标 historyLoaded=false
+    let cap_board = Kit::new("analytics-rc-cap").open();
+    let prev = MIDNIGHT + 10 * 300;
+    let curr = MIDNIGHT + 11 * 300;
+    let mut prev_evs = Vec::new();
+    let mut curr_evs = Vec::new();
+    let mut tx = 1usize;
+    for g in 0..15usize {
+        let base_t = 5 + (g as i64) * 18; // 15 组间隔 18s (> gap=2s), 每组 6 人跨度 1s(<= gap=2s) = 90 个盈利钱包
+        for m in 0..6usize {
+            let addr = format!("0x{:040x}", g * 10 + m + 1);
+            prev_evs.push(fill_event(tx, prev, base_t + (m % 2) as i64, &addr, maker, "Up", "Up", 100, 50));
+            tx += 1;
+            curr_evs.push(fill_event(tx, curr, base_t + (m % 2) as i64, &addr, maker, "Up", "Up", 100, 50));
+            tx += 1;
+        }
+    }
+    settle_custom(&cap_board.bench.cache, SERIES, 300, prev, prev_evs);
+    settle_custom(&cap_board.bench.cache, SERIES, 300, curr, curr_evs);
+
+    let cap_res = cap_board.get_json(&format!("/api/roundclusters?start={curr}&days=3&scope=win&gap=2"));
+    let cap_clusters = cap_res["clusters"].as_array().unwrap();
+    let loaded: Vec<&Value> = cap_clusters.iter().filter(|c| c["historyLoaded"] == json!(true)).collect();
+    let unloaded: Vec<&Value> = cap_clusters.iter().filter(|c| c["historyLoaded"] == json!(false)).collect();
+    assert_eq!(loaded.len(), 13, "前 13 组(78 人 ≤ 80)应整组加载历史: {cap_res}");
+    assert_eq!(unloaded.len(), 2, "后 2 组(第 14 组会让累计人数达 84 > 80)应整组标记 historyLoaded=false: {cap_res}");
+    for c in &loaded {
+        assert_eq!(c["memberCount"], json!(6), "已加载组不应被从中间截断: {c}");
+        for m in c["members"].as_array().unwrap() {
+            assert!(m["histRounds"].as_i64().is_some(), "已加载组所有成员都应有 histRounds: {m}");
+        }
+    }
+    for c in &unloaded {
+        assert_eq!(c["memberCount"], json!(6), "未加载组也应保持完整人数: {c}");
+        assert_eq!(c["strength"], json!("round_only"), "未加载历史组必须保持 round_only: {c}");
+        assert_eq!(c["commonRounds"], json!(1), "{c}");
+        assert!(c["avgJaccard"].is_null() && c["avgSameRate"].is_null() && c["avgBothSyncRate"].is_null(), "{c}");
+        for m in c["members"].as_array().unwrap() {
+            assert!(m["histRounds"].is_null(), "未加载历史组成员 histRounds 必须为 null 而不是 0: {m}");
+        }
+    }
+}
+
+#[test]
+fn cohorts_directional_jaccard_excludes_hedged_rounds_and_copycheck_preopen_and_min_lag() {
+    let board = Kit::new("analytics-cohorts-copycheck-fixes").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let twin = "0x3333333333333333333333333333333333333333";
+
+    // 1) cohorts: ALICE 与 twin 同打 4 轮定向(Up) + 3 轮双边对冲(零净方向)
+    //    精准口径下 Jaccard 应以定向轮数 4 为分母 = 1.0, 不得被对冲轮拉低成 4/10
+    for i in 1..=4i64 {
+        let st = MIDNIGHT + i * 300;
+        let offset = if i == 1 { -7 } else { 20 }; // 第 1 轮顺便测试开盘前 -7s 成交的 copycheck!
+        settle_custom(
+            &board.bench.cache,
+            SERIES,
+            300,
+            st,
+            vec![
+                fill_event((i * 10 + 1) as usize, st, offset, ALICE, maker, "Up", "Up", 100, 50),
+                fill_event((i * 10 + 2) as usize, st, offset + 2, twin, maker, "Up", "Up", 100, 50),
+            ],
+        );
+    }
+    for i in 5..=7i64 {
+        let st = MIDNIGHT + i * 300;
+        settle_custom(
+            &board.bench.cache,
+            SERIES,
+            300,
+            st,
+            vec![
+                fill_event((i * 10 + 1) as usize, st, 20, ALICE, maker, "Up", "Up", 100, 48),
+                fill_event((i * 10 + 2) as usize, st, 21, ALICE, maker, "Down", "Up", 100, 48),
+                fill_event((i * 10 + 3) as usize, st, 22, twin, maker, "Up", "Up", 100, 48),
+                fill_event((i * 10 + 4) as usize, st, 23, twin, maker, "Down", "Up", 100, 48),
+            ],
+        );
+    }
+
+    let coh = board.get_json(&format!("/api/cohorts?address={ALICE}&end={}&days=1", day()));
+    let rows = coh["rows"].as_array().unwrap();
+    let found = rows.iter().find(|p| p["address"] == json!(twin)).expect("twin 应出现在 cohorts 中");
+    assert_eq!(found["sameSide"], json!(4), "{found}");
+    assert!((found["jaccard"].as_f64().unwrap() - 1.0).abs() < 1e-6, "对冲轮不得拉低定向 Jaccard: {found}");
+
+    // 2) copycheck:
+    //    - st1(MIDNIGHT+300) 开盘前 -7s 成交, 录制盘口在 -7s/-5s/-2s/+3s 均有有效帧 -> 4 个延迟档全部能采样, 不得在 0s 开盘处截断
+    //    - st2(MIDNIGHT+600) t=+20s 成交, 但盘口只在 t=+5s 有帧(早于成交, 无法锚定) -> 不得计入 recordedMatched!
+    //    - st3(MIDNIGHT+900) t=+20s 成交, 截断窗口内(t=+20s..+35s)全都是滞后 20s 的冻结帧, 仅截断窗口外(t=+90s)有正常帧(lag=100ms):
+    //      全轮 min_lag=100ms 必须识别出前缀冻结帧全部跳过, 不得误采样也不得计入 recordedMatched!
+    let st1 = MIDNIGHT + 300;
+    let st2 = MIDNIGHT + 600;
+    let st3 = MIDNIGHT + 900;
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+    for (mid, st) in [(9101, st1), (9102, st2), (9103, st3)] {
+        store
+            .save_round(
+                SERIES,
+                &RoundInfo {
+                    slug: slug_of(st),
+                    start: st,
+                    end: st + 300,
+                    market_id: mid,
+                    title: "Pre-open & Min-Lag Test".into(),
+                    precision: 2,
+                    fee_bps: Some(200),
+                    status: "RESOLVED".into(),
+                    trading_status: "CLOSED".into(),
+                    start_price: Some(98000.0),
+                    end_price: Some(98100.0),
+                    result: Some(RoundResult::Up),
+                },
+            )
+            .unwrap();
+    }
+    let f_m7 = encode_frame(None, &book(&[(50, 100_000)], &[(52, 100_000)]));
+    let f_m5 = encode_frame(None, &book(&[(52, 100_000)], &[(54, 100_000)]));
+    let f_m2 = encode_frame(None, &book(&[(55, 100_000)], &[(57, 100_000)]));
+    let f_p3 = encode_frame(None, &book(&[(58, 100_000)], &[(60, 100_000)]));
+    let f_frozen = encode_frame(None, &book(&[(30, 100_000)], &[(32, 100_000)]));
+    store.add_frame(9101, (st1 - 7) * 1000 + 100, (st1 - 7) * 1000, &f_m7).unwrap();
+    store.add_frame(9101, (st1 - 5) * 1000 + 100, (st1 - 5) * 1000, &f_m5).unwrap();
+    store.add_frame(9101, (st1 - 2) * 1000 + 100, (st1 - 2) * 1000, &f_m2).unwrap();
+    store.add_frame(9101, (st1 + 3) * 1000 + 100, (st1 + 3) * 1000, &f_p3).unwrap();
+    // st2 仅在 t=+5s 有一帧(远早于 ALICE 在 t=+20s 的成交)
+    store.add_frame(9102, (st2 + 5) * 1000, (st2 + 5) * 1000 - 100, &f_m7).unwrap();
+    // st3 截断窗口内全是滞后 20s 冻结帧, 仅 t=+90s(截断窗外)有 lag=100ms 的正常帧
+    store.add_frame(9103, (st3 + 20) * 1000, (st3) * 1000, &f_frozen).unwrap();
+    store.add_frame(9103, (st3 + 22) * 1000, (st3 + 2) * 1000, &f_frozen).unwrap();
+    store.add_frame(9103, (st3 + 25) * 1000, (st3 + 5) * 1000, &f_frozen).unwrap();
+    store.add_frame(9103, (st3 + 30) * 1000, (st3 + 10) * 1000, &f_frozen).unwrap();
+    store.add_frame(9103, (st3 + 90) * 1000, (st3 + 90) * 1000 - 100, &f_p3).unwrap();
+    store.finish_round(SERIES, st1).unwrap();
+    store.finish_round(SERIES, st2).unwrap();
+    store.finish_round(SERIES, st3).unwrap();
+    drop(store);
+
+    let cc = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
+    assert_eq!(cc["totalDirectional"], json!(4), "{cc}");
+    assert_eq!(cc["recordedMatched"], json!(1), "st2(未锚定)与 st3(前缀全冻结)均不得计入 recordedMatched: {cc}");
+    let delays = cc["delays"].as_array().unwrap();
+    assert_eq!(delays[0]["follow"]["filled"], json!(1), "+0s 开盘前 -7s 不得被开盘时间截断: {delays:?}");
+    assert!((delays[0]["follow"]["avgPrice"].as_f64().unwrap() - 0.52).abs() < 0.005);
+    assert_eq!(delays[1]["follow"]["filled"], json!(1), "+2s 仅采样 st1 的 0.54, 不得误采样 st3 的 0.32 冻结帧: {delays:?}");
+    assert!((delays[1]["follow"]["avgPrice"].as_f64().unwrap() - 0.54).abs() < 0.005);
+    assert_eq!(delays[2]["follow"]["filled"], json!(1));
+    assert!((delays[2]["follow"]["avgPrice"].as_f64().unwrap() - 0.57).abs() < 0.005);
+    assert_eq!(delays[3]["follow"]["filled"], json!(1));
+    assert!((delays[3]["follow"]["avgPrice"].as_f64().unwrap() - 0.60).abs() < 0.005);
+}
+
+#[test]
+fn settled_wins_handles_legacy_nan_meta_and_watchlist_accepts_full_300_utf8_payload() {
+    let board = Kit::new("analytics-nan-meta-watch-limit").open();
+    let st = MIDNIGHT + 900;
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st,
+        vec![fill_event(501, st, 20, ALICE, BOB, "Up", "Up", 100, 50)],
+    );
+
+    // 1) 把 rounds.meta 改成旧版 Python 写出的非法 JSON(含 NaN), 确认 settled_wins_in / settled_wins_for 都能回退解析出 win=0
+    let db = rusqlite::Connection::open(board.bench.dir.0.join("cache.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE rounds SET meta = ? WHERE series = ? AND start = ?",
+        rusqlite::params![r#"{"win":0,"startPrice":NaN,"endPrice":98100.0}"#, SERIES, st],
+    )
+    .unwrap();
+    drop(db);
+
+    let in_range = board.bench.cache.settled_wins_in(SERIES, st, st).unwrap();
+    let by_starts = board.bench.cache.settled_wins_for(SERIES, &[st]).unwrap();
+    assert_eq!(in_range.get(&st), Some(&0), "settled_wins_in 必须兼容旧缓存 NaN meta: {in_range:?}");
+    assert_eq!(by_starts.get(&st), Some(&0), "settled_wins_for 必须兼容旧缓存 NaN meta: {by_starts:?}");
+
+    // 2) 300 条满额 4 字节 UTF-8 备注的观察列表(> 256 KB, < 512 KB)必须能正常保存, 不得触发 400 请求体超限
+    let note_200 = "🔍".repeat(200);
+    let label_40 = "🔥".repeat(40);
+    let items: Vec<Value> = (0..300usize)
+        .map(|i| {
+            json!({
+                "address": format!("0x{:040x}", i + 1),
+                "label": label_40,
+                "note": note_200,
+                "addedAt": 1_700_000_000_000i64 + i as i64,
+            })
+        })
+        .collect();
+    let payload = json!({ "version": 0, "items": items });
+    let raw = serde_json::to_string(&payload).unwrap();
+    assert!(raw.len() > 256 * 1024 && raw.len() < 512 * 1024, "测试载荷大小应在 256KB..512KB 之间, 实际={}", raw.len());
+
+    let reply = board
+        .ask("POST", "/api/watchlist")
+        .header("Content-Type", "application/json")
+        .body(raw.as_bytes())
+        .expect(200);
+    assert_eq!(reply["items"].as_array().unwrap().len(), 300, "{reply}");
+}
+
 
 
 

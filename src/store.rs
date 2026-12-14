@@ -472,6 +472,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 某个市场全轮最小 `(recv_ms - upd_ms)` 滞后基线(用于与 `Replay::with_max_lag` 同口径识别冻结盘口)。
+    pub fn min_lag(&self, market_id: i64) -> Result<Option<i64>> {
+        let lag: Option<i64> = self.db.query_row(
+            "SELECT MIN(recv_ms - upd_ms) FROM frames WHERE market_id = ?1 AND upd_ms > 0",
+            [market_id],
+            |row| row.get(0),
+        )?;
+        Ok(lag)
+    }
+
     /// 某个市场的所有帧, 解成一份份完整的订单簿。开头接不上关键帧的增量帧会被跳过。
     pub fn snapshots(&self, market_id: i64) -> Result<Vec<Snapshot>> {
         let rows = self.frame_rows(market_id)?;

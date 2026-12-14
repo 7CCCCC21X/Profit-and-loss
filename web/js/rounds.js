@@ -1245,61 +1245,70 @@
     if (state.page > pages) state.page = pages;
     var from = (state.page - 1) * state.size, slice = rows.slice(from, from + state.size);
     PB.data.wantNames(slice.map(function (item) { return item.address; }));
-    PB.clear(holder);
-    if (!rows.length) { holder.appendChild(ui.empty('没有符合条件的地址')); return; }
-    var headCols = [];
-    if (!PB.meta.snapshot) {
-      headCols.push({
-        key: 'pick', title: '比', align: 'center', cls: 'center rc-pick-cell',
-        tip: '勾选任意 2 个钱包，点上方「对比这 2 个钱包」查看首尾下单时间与重合场次',
-        cell: function (item) {
-          var checked = isPicked(item.address);
-          var box = h('input', {
-            type: 'checkbox', class: 'rc-check', checked: checked,
-            'aria-label': '勾选 ' + (PB.nameOf(item.address) || fmt.short(item.address)) + ' 用于双钱包对比'
-          });
-          box.addEventListener('click', function (e) { e.stopPropagation(); });
-          box.addEventListener('change', function (e) {
-            e.stopPropagation();
-            togglePicked(item.address);
-            if (typeof onPickChange === 'function') onPickChange();
-            drawEntries(holder, entries, onRows, onPickChange);
-          });
-          var wrap = h('label', { class: 'rc-check-wrap', title: checked ? '取消勾选' : '勾选以对比(最多选 2 个)' }, box);
-          wrap.addEventListener('click', function (e) { e.stopPropagation(); });
-          return wrap;
-        }
-      });
-    }
-    headCols.push(
-      { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
-      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (item) { return ui.address(item.address); } }
-    );
-    holder.appendChild(ui.table({
-      columns: headCols.concat(columns),
-      rows: slice, offset: from, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
-      onSort: function (key) {
-        if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
-        state.page = 1;
-        drawEntries(holder, entries, onRows, onPickChange);
-      },
-      onRow: function (item) { PB.go('/address/' + item.address); },
-      rowClass: function (item) {
-        var cls = [];
-        if (PB.watch.has(item.address)) cls.push('is-watch');
-        if (isPicked(item.address)) cls.push('is-picked');
-        return cls.join(' ');
+    var prevWrap = holder.querySelector('.table-wrap');
+    var prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
+    ui.keepFocus(holder, function () {
+      PB.clear(holder);
+      if (!rows.length) { holder.appendChild(ui.empty('没有符合条件的地址')); return; }
+      var headCols = [];
+      if (!PB.meta.snapshot) {
+        headCols.push({
+          key: 'pick', title: '比', align: 'center', cls: 'center rc-pick-cell',
+          tip: '勾选任意 2 个钱包，点上方「对比这 2 个钱包」查看首尾下单时间与重合场次',
+          cell: function (item) {
+            var checked = isPicked(item.address);
+            var box = h('input', {
+              type: 'checkbox', class: 'rc-check', checked: checked,
+              'data-keep': 'pick-' + item.address.toLowerCase(),
+              'aria-label': '勾选 ' + (PB.nameOf(item.address) || fmt.short(item.address)) + ' 用于双钱包对比'
+            });
+            box.addEventListener('click', function (e) { e.stopPropagation(); });
+            box.addEventListener('change', function (e) {
+              e.stopPropagation();
+              togglePicked(item.address);
+              if (typeof onPickChange === 'function') onPickChange();
+              drawEntries(holder, entries, onRows, onPickChange);
+            });
+            var wrap = h('label', { class: 'rc-check-wrap', title: checked ? '取消勾选' : '勾选以对比(最多选 2 个)' }, box);
+            wrap.addEventListener('click', function (e) { e.stopPropagation(); });
+            return wrap;
+          }
+        });
       }
-    }));
-    holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows, onPickChange); }));
+      headCols.push(
+        { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (item, index) { return String(index + 1); } },
+        { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (item) { return ui.address(item.address); } }
+      );
+      holder.appendChild(ui.table({
+        columns: headCols.concat(columns),
+        rows: slice, offset: from, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
+        onSort: function (key) {
+          if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
+          state.page = 1;
+          drawEntries(holder, entries, onRows, onPickChange);
+        },
+        onRow: function (item) { PB.go('/address/' + item.address); },
+        rowClass: function (item) {
+          var cls = [];
+          if (PB.watch.has(item.address)) cls.push('is-watch');
+          if (isPicked(item.address)) cls.push('is-picked');
+          return cls.join(' ');
+        }
+      }));
+      holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows, onPickChange); }));
+      var nextWrap = holder.querySelector('.table-wrap');
+      if (nextWrap && prevScrollLeft > 0) nextWrap.scrollLeft = prevScrollLeft;
+    });
   }
 
-  // 单轮疑似同集群钱包自动识别(仅在联网/本地服务模式下展示, 异步加载不阻塞主视图)
+  // 单轮疑似同集群钱包自动识别(仅在联网/本地服务模式下展示, 异步加载不阻塞主视图; 按参数缓存, 防止昵称/API 标记到达时重复请求)
   var clusterPrefs = { scope: 'win', days: 3, gap: 15 };
+  var clusterCache = new Map();
+  var CLUSTER_CACHE_MAX = 16;
   function roundClustersCard(start, offset) {
     if (PB.meta.snapshot) return null;
     var body = h('div', { class: 'rc-body' });
-    var seq = 0;
+    var seq = 0, lastReply = null;
 
     function buildControls() {
       return h('div', { class: 'toolbar rc-toolbar' },
@@ -1323,6 +1332,7 @@
     function syncControls() { PB.clear(ctrlHolder).appendChild(buildControls()); }
 
     function paint(reply) {
+      lastReply = reply;
       PB.clear(body);
       if (!reply || !reply.available) {
         body.appendChild(h('p', { class: 'note' }, (reply && reply.reason) || '这一轮还没有已结算缓存明细，暂无法识别集群。'));
@@ -1401,7 +1411,9 @@
             '本轮末笔跨度 ', h('b', { class: 'num' }, fmt.int(c.lastSpan) + 's'),
             h('small', { class: 'muted' }, ' (' + fmt.offset(c.minLast) + '–' + fmt.offset(c.maxLast) + ')'))
         ];
-        if (c.maxOverlap >= 2 && c.avgJaccard != null) {
+        if (c.historyLoaded === false) {
+          metaItems.push(h('span', { class: 'rc-stat muted' }, '本轮候选钱包较多，该组暂未加载历史场次，可点右侧直接双钱包对比核验'));
+        } else if (c.maxOverlap >= 2 && c.avgJaccard != null) {
           metaItems.push(
             h('span', { class: 'rc-stat', title: '近 ' + days + ' 天内成员两两之间参与场次的平均重合度 (Jaccard = 共同场次 / 并集场次)' },
               '近' + days + '天场次重合 ', h('b', { class: 'num ' + (c.avgJaccard >= 0.65 ? 'gain' : '') }, fmt.pct(c.avgJaccard, 0))),
@@ -1436,9 +1448,10 @@
             } },
             { key: 'buy', title: '本轮买入', cell: function (m) { return fmt.usd(m.buy); } },
             { key: 'pnl', title: '本轮盈亏', cell: function (m) { return ui.pnl(m.pnl); } },
-            { key: 'hist', title: '近' + days + '天轮数', cell: function (m) { return fmt.int(m.histRounds) + ' 轮'; } },
+            { key: 'hist', title: '近' + days + '天轮数', cell: function (m) { return m.histRounds != null ? fmt.int(m.histRounds) + ' 轮' : h('span', { class: 'muted' }, '–'); } },
             { key: 'overlap', title: '与领头场次重合', tip: '与领头钱包近 ' + days + ' 天的重合轮数、场次重合度(Jaccard)以及首尾双同步轮数', cell: function (m) {
               if (m.isLead) return h('span', { class: 'muted' }, '基准');
+              if (c.historyLoaded === false) return h('span', { class: 'muted nowrap' }, '未加载');
               if (m.overlapWithLead < 2) return h('span', { class: 'muted nowrap' }, '仅本轮 (1 轮)');
               return h('span', { class: 'nowrap num' },
                 fmt.int(m.overlapWithLead) + ' 轮',
@@ -1469,30 +1482,53 @@
       body.appendChild(list);
     }
 
-    function load() {
+    function load(force) {
       var my = ++seq;
+      var cKey = start + '|' + clusterPrefs.days + '|' + clusterPrefs.scope + '|' + clusterPrefs.gap;
+      if (!force && clusterCache.has(cKey)) {
+        paint(clusterCache.get(cKey));
+        return;
+      }
       PB.clear(body).appendChild(h('p', { class: 'note', role: 'status' },
         '正在识别本轮' + (clusterPrefs.scope === 'win' ? '盈利' : '定向') + '集群并核验近 ' + clusterPrefs.days + ' 天场次重合度…'));
       PB.source.roundClusters(start, clusterPrefs.days, clusterPrefs.scope, clusterPrefs.gap).then(function (reply) {
+        if (reply && reply.available) {
+          clusterCache.delete(cKey);
+          clusterCache.set(cKey, reply);
+          if (clusterCache.size > CLUSTER_CACHE_MAX) clusterCache.delete(clusterCache.keys().next().value);
+        }
         if (!body.isConnected || my !== seq) return;
         paint(reply);
       }, function (error) {
         if (!body.isConnected || my !== seq) return;
         var again = h('button', { class: 'btn small', type: 'button' }, '重试');
-        again.addEventListener('click', function () { again.disabled = true; load(); });
+        again.addEventListener('click', function () { again.disabled = true; load(true); });
         PB.clear(body).appendChild(h('p', { class: 'note loss' }, '识别失败: ' + ((error && error.message) || '请求失败') + ' ', again));
       });
     }
 
     syncControls();
-    load();
-    return ui.card('本轮疑似同集群钱包',
+    load(false);
+    var node = ui.card('本轮疑似同集群钱包',
       '自动揪出本轮同方向、首笔与末笔时间双双贴近的钱包，并交叉验证近期买场次重合度',
       ctrlHolder, body);
+    return {
+      node: node,
+      refresh: function () {
+        if (body.isConnected && lastReply) ui.keepFocus(body, function () { paint(lastReply); });
+      }
+    };
   }
 
+  var roundSlot = null;
   PB.views.round = {
     title: '单轮复盘',
+    // 查到昵称、备注名改了、查到 API 标记时只局部重画观察表、集群表和全部地址表(复用集群缓存, 不整页重画也不重发 /api/roundclusters)
+    repaint: function () {
+      if (!roundSlot || !roundSlot.node.isConnected) return false;
+      roundSlot.refresh();
+      return true;
+    },
     load: function (ctx) {
       var start = parseInt(ctx.arg, 10);
       if (!(start > 0)) return Promise.resolve({ start: null });
@@ -1503,6 +1539,7 @@
     },
     draw: function (root, data, ctx) {
       var D = PB.D, start = data.start;
+      roundSlot = null;
       if (!start) {
         root.appendChild(h('div', { class: 'card' }, ui.empty('没有这一轮', '', PB.link('/rounds', { class: 'btn' }, '回轮次地图'))));
         return;
@@ -1582,7 +1619,24 @@
         group.buy += item.buy;
         if (item.pnl > 0) group.winners++;
       });
-      var watched = entries.filter(function (item) { return PB.watch.has(item.address); });
+      var watchedHost = h('div');
+      function paintWatched() {
+        var watched = entries.filter(function (item) { return PB.watch.has(item.address); });
+        ui.keepFocus(watchedHost, function () {
+          PB.clear(watchedHost).appendChild(ui.card('观察列表里的地址', watched.length ? '这一轮有 ' + watched.length + ' 个在场' : '', watched.length ? ui.table({
+            columns: [
+              { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
+              { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
+              { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
+              { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
+              { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
+            ],
+            rows: watched.sort(function (a, b) { return b.pnl - a.pnl; }),
+            onRow: function (item) { PB.go('/address/' + item.address); }
+          }) : ui.empty('观察列表里的地址这一轮都没有参与')));
+        });
+      }
+      paintWatched();
       box.appendChild(h('div', { class: 'cols-2' },
         ui.card('谁赚谁亏', '按这一轮的净方向分组' + (data.detail.partial ? '(快照里只有部分地址)' : ''), ui.table({
           columns: [
@@ -1594,20 +1648,10 @@
           ],
           rows: groups
         })),
-        ui.card('观察列表里的地址', watched.length ? '这一轮有 ' + watched.length + ' 个在场' : '', watched.length ? ui.table({
-          columns: [
-            { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
-            { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
-            { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
-            { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
-            { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
-          ],
-          rows: watched.sort(function (a, b) { return b.pnl - a.pnl; }),
-          onRow: function (item) { PB.go('/address/' + item.address); }
-        }) : ui.empty('观察列表里的地址这一轮都没有参与'))));
+        watchedHost));
 
-      var clusterCard = roundClustersCard(start, offset);
-      if (clusterCard) box.appendChild(clusterCard);
+      var clusterCtrl = roundClustersCard(start, offset);
+      if (clusterCtrl) box.appendChild(clusterCtrl.node);
 
       var holder = h('div'), shownRows = entries;
       var pickBar = h('span', { class: 'rc-pick-bar' });
@@ -1661,6 +1705,15 @@
         holder));
       syncPickBar();
       drawEntries(holder, entries, syncExport, syncPickBar);
+      roundSlot = {
+        node: box,
+        refresh: function () {
+          paintWatched();
+          if (clusterCtrl) clusterCtrl.refresh();
+          syncPickBar();
+          drawEntries(holder, entries, syncExport, syncPickBar);
+        }
+      };
     }
   };
 })();

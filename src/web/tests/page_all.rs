@@ -226,3 +226,61 @@ fn page_glue_for_volume_ranking_is_in_place() {
     }
     assert!(embedded("js/address.js").contains("(reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '')"));
 }
+
+/// 回归验证:
+/// 1) all.js 按周期/标的筛选时, 单地址逐日明细(daily)同步过滤市场并重映射索引, 绝不出现 "?" 错位标签;
+/// 2) app.js 支持目标路由内嵌 end/days/rolling 跨度参数(如 "看这一天的全部对手方")且切换市场保留双钱包对比参数;
+/// 3) ui.js 弹窗关闭拦截器(导入中禁关)、watch.js 连接态挂载节点与冷却重试、versus.js 滚动 24H 支持、rounds.js 局部 repaint。
+#[test]
+fn frontend_bugfix_regressions_are_in_place() {
+    let all = embedded("js/all.js");
+    for line in [
+        "var remap = Object.create(null), kept = [];",
+        "copy[own.market] = remap[origIdx];",
+        "return Object.assign({}, one, { markets: kept, daily: daily });",
+    ] {
+        assert!(all.contains(line), "all.js 缺少逐日明细市场筛选重映射逻辑: {line}");
+    }
+    let app = embedded("js/app.js");
+    for line in [
+        "if (key === 'end') { if (PB.dates.valid(value)) { parsed.end = value; parsed.hasEnd = true; } return; }",
+        "if (parsed.hasRolling) spanPatch = { rolling: parsed.rolling };",
+        "else if (view === 'versus' && route.params && route.params.mode === 'pair') {",
+    ] {
+        assert!(app.contains(line), "app.js 缺少路由跨度/双钱包参数保留逻辑: {line}");
+    }
+    let ui = embedded("js/ui.js");
+    assert!(ui.contains("ui.closeModal = function (force)"));
+    assert!(ui.contains("if (!force && modalGuard && modalGuard() === false) return;"));
+
+    let watch = embedded("js/watch.js");
+    for line in [
+        "var mount = h('div', { class: 'watch-root' });",
+        "activeView = { node: mount, ctx: ctx };",
+        "var MOMENTUM_RETRY_MS = 15000;",
+        "if (base) mom.map.set(entry.key, val);",
+        "var watched = PB.watch.get(cleared.address);",
+    ] {
+        assert!(watch.contains(line), "watch.js 缺少修复逻辑: {line}");
+    }
+
+    let versus = embedded("js/versus.js");
+    for line in [
+        "usesRolling: true,",
+        "load: function (ctx) { return PB.data.spanRange(ctx); },",
+        "}, '筛选对比轮次', true);",
+        "range.multi || range.rolling ? fmt.dateTime(r.start, off) : fmt.clock(r.start, off)",
+    ] {
+        assert!(versus.contains(line), "versus.js 缺少滚动区间或重击筛选修复: {line}");
+    }
+
+    let rounds = embedded("js/rounds.js");
+    for line in [
+        "var clusterCache = new Map();",
+        "repaint: function () {",
+        "if (clusterCtrl) clusterCtrl.refresh();",
+    ] {
+        assert!(rounds.contains(line), "rounds.js 缺少缓存与局部重绘修复: {line}");
+    }
+}
+

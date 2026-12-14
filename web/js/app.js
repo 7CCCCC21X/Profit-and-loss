@@ -44,12 +44,12 @@
     var mark = text.indexOf('?');
     if (mark >= 0) { query = text.slice(mark + 1); text = text.slice(0, mark); }
     var parts = text.split('/').filter(Boolean);
-    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1, rolling: null, params: {}, query: !!query };
+    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1, rolling: null, hasEnd: false, hasDays: false, hasRolling: false, params: {}, query: !!query };
     query.split('&').forEach(function (pair) {
       var bits = pair.split('='), key = bits[0], value = bits.slice(1).join('=');
-      if (key === 'end') { if (PB.dates.valid(value)) parsed.end = value; return; }
-      if (key === 'days') { if (SPANS.indexOf(+value) >= 0) parsed.days = +value; return; }
-      if (key === 'span') { if (value === '24h') parsed.rolling = 24; return; }
+      if (key === 'end') { if (PB.dates.valid(value)) { parsed.end = value; parsed.hasEnd = true; } return; }
+      if (key === 'days') { if (SPANS.indexOf(+value) >= 0) { parsed.days = +value; parsed.hasDays = true; } return; }
+      if (key === 'span') { if (value === '24h') { parsed.rolling = 24; parsed.hasRolling = true; } return; }
       // 别的是各个页面自己的(比如排行榜的榜单和筛选): 原样交给页面, 认不认、怎么认由页面定
       try { value = decodeURIComponent(value.replace(/\+/g, ' ')); } catch (error) { return; }
       if (/^[a-z]{1,12}$/.test(key) && value && value.length <= 80) parsed.params[key] = value;
@@ -109,11 +109,19 @@
     if ((parsed.view === 'address' || parsed.view === 'versus' || parsed.view === 'all') && PB.isAddress(parsed.arg)) recordRecent(parsed.arg);
   }
   // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }。
-  // path 里带了参数(比如 /strategy/123?at=5)就用它的, 没带就接着用这个页面上次的
+  // path 里带了参数(比如 /strategy/123?at=5 或 /versus/0x...?end=2026-01-02&days=1)就用它的, 没带就接着用这个页面上次的
   PB.go = function (path, patch) {
     var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view, arg: route.arg };
     setRoute(parsed, parsed.query);
-    if (patch) applySpan(patch);
+    var spanPatch = null;
+    if (parsed.hasRolling) spanPatch = { rolling: parsed.rolling };
+    else if (parsed.hasEnd || parsed.hasDays) {
+      spanPatch = {};
+      if (parsed.hasEnd) spanPatch.end = parsed.end;
+      if (parsed.hasDays) spanPatch.days = parsed.days;
+    }
+    if (patch) spanPatch = spanPatch ? Object.assign(spanPatch, patch) : patch;
+    if (spanPatch) applySpan(spanPatch);
     syncHash();
     if (entryKey && entryKey !== from.key) came[entryKey] = from;
     render({ top: true });
@@ -305,6 +313,12 @@
       if (days !== 1) query.push('days=' + days);
     }
     if (keeps(view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));
+    else if (view === 'versus' && route.params && route.params.mode === 'pair') {
+      var pairKeep = { mode: 'pair' };
+      if (PB.isAddress(route.params.a)) pairKeep.a = route.params.a;
+      if (PB.isAddress(route.params.b)) pairKeep.b = route.params.b;
+      query = query.concat(paramsQuery(pairKeep));
+    }
     return window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + text + (query.length ? '?' + query.join('&') : '');
   }
 

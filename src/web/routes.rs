@@ -229,6 +229,27 @@ fn too_late(site: &Site, day: Date) -> bool {
     shift_date(site.app.engine.today(), 1).is_none_or(|limit| day > limit)
 }
 
+/// 允许查询的 Unix 秒上限(2100-01-01): 防止超大时间戳在 jiff::Timestamp::MAX 处静默回落到 1970 或触发 9999-12-31 越界 500。
+const MAX_UNIX_TS: i64 = 4_102_444_800;
+
+fn parse_window(site: &Site, engine: &super::engine::Engine, query: &Params) -> Out<Option<(i64, i64)>> {
+    match (given(query, "from"), given(query, "to")) {
+        ("", "") => Ok(None),
+        (x, y) if !x.is_empty() && !y.is_empty() => {
+            let from_ts = py::parse_int(x).filter(|v| (1..=MAX_UNIX_TS).contains(v)).ok_or_else(|| Fail::bad("from 参数无效"))?;
+            let to_ts = py::parse_int(y)
+                .filter(|v| *v > from_ts && *v <= MAX_UNIX_TS && *v - from_ts <= 31 * 86400)
+                .ok_or_else(|| Fail::bad("to 参数无效"))?;
+            let last_day = engine.day_of(to_ts.saturating_sub(1).max(from_ts));
+            if too_late(site, last_day) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            Ok(Some((from_ts, to_ts)))
+        }
+        _ => Err(Fail::bad("from 和 to 需要同时提供")),
+    }
+}
+
 const WRONG_START: &str = "start 应当是这一轮开始的 Unix 秒";
 const WRONG_ADDRESS: &str = "地址应当是 0x 开头、后面 40 位十六进制字符";
 
@@ -302,6 +323,9 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
             };
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
             super::analytics::cohorts(&market.engine, address, end, count as usize)?
         }
         // 指定双钱包(A vs B)集群与成交时间比对(纯本地 SQLite)
@@ -325,21 +349,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
             };
-            let window = match (given(query, "from"), given(query, "to")) {
-                ("", "") => None,
-                (x, y) if !x.is_empty() && !y.is_empty() => {
-                    let from_ts = py::parse_int(x).filter(|v| *v > 0).ok_or_else(|| Fail::bad("from 参数无效"))?;
-                    let to_ts = py::parse_int(y).filter(|v| *v > from_ts && *v - from_ts <= 31 * 86400).ok_or_else(|| Fail::bad("to 参数无效"))?;
-                    Some((from_ts, to_ts))
-                }
-                _ => return Err(Fail::bad("from 和 to 需要同时提供")),
+            let window = parse_window(site, &market.engine, query)?;
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
             };
             super::analytics::pair_compare(&market.engine, a, b, end, count as usize, window)?
         }
         // 单轮疑似同集群钱包自动识别(本轮首尾时间贴近 + 近期参与场次重合度交叉验证, 纯本地 SQLite)
         "roundclusters" => {
             let start = py::parse_int(given(query, "start"))
-                .filter(|s| (0..1i64 << 40).contains(s))
+                .filter(|s| (0..=MAX_UNIX_TS).contains(s))
                 .ok_or_else(|| Fail::bad(WRONG_START))?;
             let days = match given(query, "days") {
                 "" => 3,
@@ -358,7 +377,14 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|g| (1..=60).contains(g))
                     .ok_or_else(|| Fail::bad("gap 应当是 1 ~ 60 秒"))?,
             };
-            super::analytics::round_clusters(&market()?.engine, start, days as usize, scope, max_gap)?
+            let market = market()?;
+            if too_late(site, market.engine.day_of(start)) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
+            super::analytics::round_clusters(&market.engine, start, days as usize, scope, max_gap)?
         }
         // 同周期跨市场同向联动统计
         "correlate" => {
@@ -406,15 +432,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|v| v.is_finite() && (1.0..=100_000.0).contains(v))
                     .ok_or_else(|| Fail::bad("budget 应当在 1 ~ 100000 之间"))?,
             };
-            let window = match (given(query, "from"), given(query, "to")) {
-                ("", "") => None,
-                (a, b) if !a.is_empty() && !b.is_empty() => {
-                    let from_ts = py::parse_int(a).filter(|v| *v > 0).ok_or_else(|| Fail::bad("from 参数无效"))?;
-                    let to_ts = py::parse_int(b).filter(|v| *v > from_ts && *v - from_ts <= 31 * 86400).ok_or_else(|| Fail::bad("to 参数无效"))?;
-                    Some((from_ts, to_ts))
-                }
-                _ => return Err(Fail::bad("from 和 to 需要同时提供")),
-            };
+            let window = parse_window(site, &market.engine, query)?;
             super::analytics::copy_check(market, address, end, count as usize, budget, window)?
         }
         "address" => {
@@ -553,7 +571,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             }
             // 只看某一轮(地址页逐轮明细里点的): 给 start 就行, 日期从它算
             if let Some(text) = query.get("start") {
-                let start = py::parse_int(text).filter(|start| (0..1i64 << 40).contains(start)).ok_or_else(|| Fail::bad(WRONG_START))?;
+                let start = py::parse_int(text).filter(|start| (0..=MAX_UNIX_TS).contains(start)).ok_or_else(|| Fail::bad(WRONG_START))?;
                 if peer.is_some() {
                     return Err(Fail::bad("只看某一轮时不能再给 peer"));
                 }

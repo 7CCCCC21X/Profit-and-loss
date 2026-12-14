@@ -164,7 +164,7 @@ fn data_error(what: &str, err: impl std::fmt::Display) -> Error {
     Error::usage(format!("缓存里的{what}读不出来: {err}"))
 }
 
-fn parse_win_cell(result: &str, win_val: &rusqlite::types::Value) -> Option<i64> {
+fn parse_win_cell(result: &str, win_val: &rusqlite::types::Value, raw_meta: Option<&str>) -> Option<i64> {
     let from_json = match win_val {
         rusqlite::types::Value::Integer(n) if (0..=2).contains(n) => Some(*n),
         rusqlite::types::Value::Real(x) if x.is_finite() => {
@@ -175,6 +175,13 @@ fn parse_win_cell(result: &str, win_val: &rusqlite::types::Value) -> Option<i64>
     };
     if from_json.is_some() {
         return from_json;
+    }
+    if let Some(text) = raw_meta {
+        if let Ok(meta) = parse_meta(text) {
+            if let Some(n) = meta.get("win").and_then(|v| v.as_i64()).filter(|n| (0..=2).contains(n)) {
+                return Some(n);
+            }
+        }
     }
     if result == "平局" || result.eq_ignore_ascii_case("tie") {
         Some(2)
@@ -679,7 +686,9 @@ impl Cache {
         self.with_reader(|db| {
             let mut query = db
                 .prepare_cached(
-                    "SELECT start, result, CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END
+                    "SELECT start, result,
+                            CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
+                            CASE WHEN json_valid(meta) THEN NULL ELSE meta END
                      FROM rounds
                      WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ?
                      ORDER BY start",
@@ -687,13 +696,18 @@ impl Cache {
                 .map_err(db_error)?;
             let rows = query
                 .query_map(params![series, CACHE_VERSION, State::Settled.as_str(), first, last], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, rusqlite::types::Value>(2)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, rusqlite::types::Value>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
                 })
                 .map_err(db_error)?;
             let mut out = BTreeMap::new();
             for row in rows {
-                let (start, result, win_val) = row.map_err(db_error)?;
-                if let Some(w) = parse_win_cell(&result, &win_val) {
+                let (start, result, win_val, raw_meta) = row.map_err(db_error)?;
+                if let Some(w) = parse_win_cell(&result, &win_val, raw_meta.as_deref()) {
                     out.insert(start, w);
                 }
             }
@@ -715,7 +729,9 @@ impl Cache {
                 let marks = vec!["?"; chunk.len()].join(",");
                 let mut query = db
                     .prepare(&format!(
-                        "SELECT start, result, CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END
+                        "SELECT start, result,
+                                CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
+                                CASE WHEN json_valid(meta) THEN NULL ELSE meta END
                          FROM rounds
                          WHERE series = ? AND version = ? AND state = ? AND start IN ({marks})
                          ORDER BY start"
@@ -727,12 +743,17 @@ impl Cache {
                     .chain(chunk.iter().map(|start| rusqlite::types::Value::from(*start)));
                 let rows = query
                     .query_map(rusqlite::params_from_iter(params), |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, rusqlite::types::Value>(2)?))
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, rusqlite::types::Value>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
                     })
                     .map_err(db_error)?;
                 for row in rows {
-                    let (start, result, win_val) = row.map_err(db_error)?;
-                    if let Some(w) = parse_win_cell(&result, &win_val) {
+                    let (start, result, win_val, raw_meta) = row.map_err(db_error)?;
+                    if let Some(w) = parse_win_cell(&result, &win_val, raw_meta.as_deref()) {
                         out.insert(start, w);
                     }
                 }

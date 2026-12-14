@@ -167,7 +167,7 @@
     return { rows: rows, index: index, total: total, errors: errors, sums: sums, hourly: hourly, hourlyDays: hourlyDays };
   }
   function startJob(address, range) {
-    var dates = range.dates.slice(), previous = job;
+    var dates = (range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates : range.dates).slice(), previous = job;
     var same = previous && previous.address.toLowerCase() === address.toLowerCase() && previous.dates.join() === dates.join();
     if (previous) previous.dead = true;
     var current = job = {
@@ -967,7 +967,7 @@
         columns: [
           { key: 'start', title: '轮次', align: 'left', cls: 'left num', cell: function (m) {
             var offset = range.offsetFor(m.start);
-            return PB.link('/round/' + m.start, { class: 'link', title: '打开这一轮' }, (range.multi ? fmt.monthDay(m.start, offset) + ' ' : '') + fmt.clock(m.start, offset));
+            return PB.link('/round/' + m.start, { class: 'link', title: '打开这一轮' }, (range.multi || range.rolling ? fmt.monthDay(m.start, offset) + ' ' : '') + fmt.clock(m.start, offset));
           } },
           { key: 'win', title: '结果', align: 'left', cls: 'left', cell: function (m) {
             var day = range.dayFor(m.start), round = day && day.roundIndex.get(m.start);
@@ -1003,7 +1003,8 @@
       var my = ++seq;
       PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
         h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
-      PB.source.cohorts(address, range.end, range.dates.length).then(function (reply) {
+      var spanDays = range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates.length : range.dates.length;
+      PB.source.cohorts(address, range.end, spanDays).then(function (reply) {
         if (!box.isConnected || my !== seq) return;
         lastReply = reply;
         paint(reply);
@@ -1531,7 +1532,7 @@
       var cols = [
         { key: 'start', title: '轮次', align: 'left', cls: 'left', sort: true, sticky: true, value: function (r) { return r.start; }, cell: function (r) {
           var off = range.offsetFor(r.start);
-          return h('span', { class: 'nowrap num' }, (range.multi ? fmt.dateTime(r.start, off) : fmt.clock(r.start, off)));
+          return h('span', { class: 'nowrap num' }, (range.multi || range.rolling ? fmt.dateTime(r.start, off) : fmt.clock(r.start, off)));
         } },
         { key: 'win', title: '结果', align: 'center', cls: 'center', cell: function (r) { return pairWinText(r.win); } },
         { key: 'kind', title: '关系', align: 'left', cls: 'left', cell: function (r) {
@@ -1656,7 +1657,7 @@
         if (s.overlapRounds) paintHistogram();
         paintBucketChip();
         paintTable();
-      }, '筛选对比轮次');
+      }, '筛选对比轮次', true);
 
       var csvBtn = h('button', { class: 'btn', type: 'button', title: '把当前筛选出的逐轮时间对照表导出成 CSV' }, '导出对照 CSV');
       csvBtn.addEventListener('click', function () {
@@ -1670,7 +1671,7 @@
           ['集群研判', (v.label || '') + (v.reasons && v.reasons.length ? ' · ' + v.reasons.join('; ') : '')],
           ['当前筛选', filterDesc + ' (' + shownRounds.length + ' 轮)']
         ]);
-        var tag = range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+        var tag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
         var shortTag = function (addr) { return addr.slice(0, 6) + '_' + addr.slice(-4); };
         PB.csv(PB.partialName('predict-pair-' + PB.fileTag() + shortTag(aAddr) + '-' + shortTag(bAddr) + '-' + tag + '.csv', info.partial),
           ['轮次时间', '结果', '关系', 'A方向', 'A首笔秒', 'A末笔秒', 'A买入', 'A盈亏', 'B方向', 'B首笔秒', 'B末笔秒', 'B买入', 'B盈亏', '首笔时差(B-A秒)', '末笔时差(B-A秒)', '仓位倍数(B/A)'],
@@ -1740,7 +1741,8 @@
   PB.views.versus = {
     title: '对手方',
     usesRange: true,
-    load: function (ctx) { return PB.data.range(ctx.end, ctx.days); },
+    usesRolling: true,
+    load: function (ctx) { return PB.data.spanRange(ctx); },
     // 查到了昵称、备注名改了、查到了"API"标记: 页头的地址、快捷地址和结果区重画, 输入框、筛选、焦点都不动
     repaint: function (what) {
       if (!page || !page.box.isConnected) return false;

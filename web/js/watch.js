@@ -11,11 +11,15 @@
     remarkScope: 'all', remarkQuery: '', remarkSort: 'pnl', remarkDir: 'desc', remarkPager: { page: 1, size: 100 },
     clearedRemark: null
   };
-  var activeView = null, writtenTab = null;
+  var activeView = null, writtenTab = null, importRefresh = null;
   PB.on('remarks', function () {
-    if (!activeView || !activeView.root.isConnected || state.tab !== 'remarks') return;
-    if (activeView.root.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
-    activeView.ctx.redraw();
+    if (importRefresh) importRefresh();
+    if (!activeView || !activeView.node || !activeView.node.isConnected) return;
+    if (activeView.node.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+    if (state.tab === 'remarks') { activeView.ctx.redraw(); return; }
+    // 在观察列表页签时也同步更新"全部备注 (N)"角标数字, 不打断页面状态
+    var badge = activeView.node.querySelector('.watch-head-row .seg button[data-value="remarks"]');
+    if (badge && PB.remarkEntries) badge.textContent = '全部备注' + (PB.remarks.pending ? '' : ' (' + fmt.int(PB.remarkEntries().length) + ')');
   });
   // 逐轮记录一批取几个地址(同时取两批)
   var ROUND_BATCH = 40;
@@ -114,10 +118,12 @@
     });
     PB.download('remarks.json', JSON.stringify({ names: names }, null, 2) + '\n', 'application/json;charset=utf-8');
   }
+  var WATCH_LIMIT = 300;
   function openRemarkImport(onDone) {
     var mode = 'skip';       // skip: 仅补新地址(跳过已有备注); overwrite: 覆盖更新已有备注名
     var busy = false;
     var plan = null;
+    var dialog = null;
     var area = h('textarea', {
       class: 'input', rows: 9, spellcheck: 'false',
       'aria-label': '要批量导入备注的钱包列表',
@@ -131,7 +137,7 @@
     var modeSeg = ui.seg([
       { value: 'skip', label: '仅补新地址（跳过已有）', title: '已经有备注名的地址保持原样，只给还没备注的地址写入' },
       { value: 'overwrite', label: '覆盖已有备注名', title: '已有备注名的地址也按新列表更新' }
-    ], mode, function (next) { mode = next; refresh(); }, '已有备注冲突处理');
+    ], mode, function (next) { if (busy) return; mode = next; refresh(); }, '已有备注冲突处理');
     var watchBox = h('input', { type: 'checkbox', disabled: !!(PB.watch.pending || PB.watch.failed) });
     var watchLabel = h('label', { class: 'remark-import-check', title: '默认不勾选，仅写入备注名(remarks.json)；勾选后同时把这些地址加入观察列表' },
       watchBox, ' 同时加入观察列表');
@@ -139,6 +145,13 @@
     var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
     var ok = h('button', { class: 'btn primary', type: 'button', disabled: true }, '导入备注');
 
+    function setControlsDisabled(off) {
+      area.disabled = off;
+      file.disabled = off;
+      cancel.disabled = off;
+      watchBox.disabled = off || !!(PB.watch.pending || PB.watch.failed);
+      Array.prototype.forEach.call(modeSeg.querySelectorAll('button'), function (b) { b.disabled = off; });
+    }
     function computePlan() {
       var parsed = PB.parseRemarkImport(area.value);
       var toAdd = [], toUpdate = [], skipped = [], same = [];
@@ -149,15 +162,36 @@
         else if (mode === 'overwrite') toUpdate.push(entry);
         else skipped.push(entry);
       });
+      var wantWatch = !!watchBox.checked && !PB.watch.pending && !PB.watch.failed;
+      var toWatch = wantWatch ? parsed.entries.filter(function (entry) { return !PB.watch.has(entry.key); }) : [];
       var currentTotal = Object.keys(PB.remarks.shown || {}).length;
       var overLimit = currentTotal + toAdd.length > REMARK_LIMIT;
-      return { parsed: parsed, toAdd: toAdd, toUpdate: toUpdate, skipped: skipped, same: same, currentTotal: currentTotal, overLimit: overLimit };
+      var watchOver = wantWatch && (PB.watch.items.length + toWatch.length > WATCH_LIMIT);
+      return {
+        parsed: parsed, toAdd: toAdd, toUpdate: toUpdate, skipped: skipped, same: same,
+        wantWatch: wantWatch, toWatch: toWatch,
+        currentTotal: currentTotal, overLimit: overLimit, watchOver: watchOver
+      };
     }
     function refresh() {
+      if (busy) return;
       plan = computePlan();
-      var p = plan.parsed, totalWrite = plan.toAdd.length + plan.toUpdate.length;
+      var p = plan.parsed, totalWrite = plan.toAdd.length + plan.toUpdate.length, watchAdd = plan.toWatch.length;
       PB.clear(summary);
       summary.classList.remove('loss');
+      if (PB.remarks.pending) {
+        summary.textContent = '正在读取现有备注名，读取完成后即可核对重复项并导入…';
+        ok.disabled = true;
+        ok.textContent = '等待读取…';
+        return;
+      }
+      if (PB.remarks.failed && mode === 'skip') {
+        summary.classList.add('loss');
+        summary.textContent = '现有备注名未能读取，无法核对服务端已有备注。请先在页面上方点「重新读取」，或改选「覆盖已有备注名」。';
+        ok.disabled = true;
+        ok.textContent = '导入备注';
+        return;
+      }
       if (!area.value.trim()) {
         summary.textContent = '支持格式：每行「地址 备注名」「地址, 备注名」「备注名 地址」，或 remarks.json / watchlist.json / 备注 CSV。';
         ok.disabled = true;
@@ -181,20 +215,36 @@
         ok.textContent = '导入备注';
         return;
       }
+      if (plan.watchOver) {
+        summary.classList.add('loss');
+        summary.textContent = '勾选「同时加入观察列表」后将超出 ' + fmt.int(WATCH_LIMIT) + ' 个观察上限（当前已有 ' + fmt.int(PB.watch.items.length) + ' 个 + 将新加 ' + fmt.int(watchAdd) + ' 个），请取消勾选或删减后再导入。';
+        ok.disabled = true;
+        ok.textContent = '导入备注';
+        return;
+      }
       var parts = ['识别 ' + fmt.int(p.entries.length) + ' 个'];
       parts.push('将新增 ' + fmt.int(plan.toAdd.length) + ' 个');
       if (plan.toUpdate.length) parts.push('覆盖 ' + fmt.int(plan.toUpdate.length) + ' 个');
       if (plan.skipped.length) parts.push('跳过已有 ' + fmt.int(plan.skipped.length) + ' 个');
       if (plan.same.length) parts.push('已相同 ' + fmt.int(plan.same.length) + ' 个');
+      if (plan.wantWatch) parts.push(watchAdd ? '另加入观察 ' + fmt.int(watchAdd) + ' 个' : '均已在观察列表');
       var extra = [];
       if (p.noName) extra.push(fmt.int(p.noName) + ' 个裸地址无备注名已忽略');
       if (p.dup) extra.push(fmt.int(p.dup) + ' 条重复地址取后者');
       if (p.bad) extra.push(fmt.int(p.bad) + ' 行未识别');
       summary.textContent = parts.join(' · ') + (extra.length ? '（' + extra.join('，') + '）' : '');
-      ok.disabled = busy || !totalWrite;
-      ok.textContent = totalWrite ? '导入 ' + fmt.int(totalWrite) + ' 个备注' : '无需更新';
+      var canRun = totalWrite > 0 || (plan.wantWatch && watchAdd > 0);
+      ok.disabled = busy || !canRun;
+      if (totalWrite > 0) ok.textContent = '导入 ' + fmt.int(totalWrite) + ' 个备注';
+      else if (plan.wantWatch && watchAdd > 0) ok.textContent = '加入观察列表 (' + fmt.int(watchAdd) + ')';
+      else ok.textContent = '无需更新';
     }
     area.addEventListener('input', PB.debounce(refresh, 120));
+    watchBox.addEventListener('change', refresh);
+    importRefresh = function () {
+      if (!dialog || !dialog.isConnected) { importRefresh = null; return; }
+      if (!busy) refresh();
+    };
     file.addEventListener('change', function () {
       var chosen = file.files && file.files[0];
       if (!chosen) return;
@@ -215,16 +265,15 @@
     ok.addEventListener('click', function () {
       if (busy) return;
       refresh();
-      if (!plan || plan.overLimit) return;
+      if (!plan || plan.overLimit || plan.watchOver) return;
       var todo = plan.toAdd.concat(plan.toUpdate);
-      if (!todo.length) return;
+      var wantWatch = plan.wantWatch && plan.toWatch.length > 0;
+      if (!todo.length && !wantWatch) return;
       busy = true;
-      area.disabled = true;
-      file.disabled = true;
-      cancel.disabled = true;
+      setControlsDisabled(true);
       ok.disabled = true;
       var addCount = plan.toAdd.length, updateCount = plan.toUpdate.length, skipCount = plan.skipped.length;
-      var wantWatch = !!watchBox.checked && !PB.watch.pending && !PB.watch.failed;
+      var watchTargets = wantWatch ? plan.toWatch.slice() : [];
       var chunks = [];
       for (var i = 0; i < todo.length; i += REMARK_BATCH) chunks.push(todo.slice(i, i + REMARK_BATCH));
       var savedEntries = 0;
@@ -241,43 +290,51 @@
         });
       }
       runChunk(0).then(function (allOk) {
-        busy = false;
         if (!allOk) {
-          if (dialog.isConnected) { area.disabled = false; file.disabled = false; cancel.disabled = false; refresh(); }
+          busy = false;
+          if (dialog && dialog.isConnected) { setControlsDisabled(false); refresh(); }
           if (savedEntries > 0) PB.toast('已先保存前 ' + fmt.int(savedEntries) + ' 个备注，其余未存上，可点导入重试', 'bad', 8000);
           return;
         }
         var watchAdded = 0;
-        var watchDone = Promise.resolve();
-        if (wantWatch) {
-          var mergeRes = PB.watch.merge(plan.parsed.entries.map(function (entry) { return { address: entry.address, label: '', note: '' }; }));
+        var watchDone = Promise.resolve(true);
+        if (watchTargets.length) {
+          ok.textContent = '正在加入观察列表…';
+          var mergeRes = PB.watch.merge(watchTargets.map(function (entry) { return { address: entry.address, label: '', note: '' }; }));
           if (mergeRes) {
             watchAdded = mergeRes.added;
-            watchDone = mergeRes.saved || Promise.resolve();
+            watchDone = mergeRes.saved || Promise.resolve(true);
+          } else {
+            watchDone = Promise.resolve(false);
           }
         }
-        watchDone.then(function () {
-          if (dialog.isConnected) ui.closeModal();
+        watchDone.then(function (watchOk) {
+          busy = false;
+          if (dialog && dialog.isConnected) ui.closeModal(true);
           var msg = [];
           if (addCount) msg.push('新增 ' + fmt.int(addCount) + ' 个');
           if (updateCount) msg.push('覆盖 ' + fmt.int(updateCount) + ' 个');
           if (skipCount) msg.push('跳过已有 ' + fmt.int(skipCount) + ' 个');
-          if (watchAdded) msg.push('同时加入观察列表 ' + fmt.int(watchAdded) + ' 个');
-          PB.toast('备注名已导入：' + msg.join('，'));
+          if (watchAdded && watchOk !== false) msg.push('同时加入观察列表 ' + fmt.int(watchAdded) + ' 个');
+          if (watchTargets.length && watchOk === false) {
+            if (msg.length) PB.toast('备注名已导入（' + msg.join('，') + '），但加入观察列表失败，请稍后重试', 'bad', 7000);
+          } else if (msg.length) {
+            PB.toast((addCount || updateCount ? '备注名已导入：' : '已完成：') + msg.join('，'));
+          }
           if (typeof onDone === 'function') onDone();
           PB.emit('remarks');
         });
       });
     });
     refresh();
-    var dialog = ui.modal('批量导入备注名', h('div', { class: 'stack', style: { gap: '10px' } },
+    dialog = ui.modal('批量导入备注名', h('div', { class: 'stack', style: { gap: '10px' } },
       h('p', { class: 'note', style: { margin: 0 } }, '仅批量保存备注名到 remarks.json（上限 5,000 个），默认不加入观察列表。'),
       area,
       h('div', { class: 'remark-import-opts' },
         h('div', { class: 'remark-import-row' }, h('span', { class: 'muted' }, '从文件读取'), file),
         h('div', { class: 'remark-import-row' }, h('span', { class: 'muted' }, '遇到已有备注'), modeSeg),
         watchLabel),
-      summary), [cancel, ok]);
+      summary), [cancel, ok], false, function () { return !busy; });
   }
 
   // ---------- 这一轮的动向(实时) ----------
@@ -354,10 +411,15 @@
     if (roundJobs.key !== range.key) roundJobs = { key: range.key, map: new Map(), values: new Map(), errors: new Map(), failed: new Set() };
     return roundJobs;
   }
-  // 近期状态(当天 vs 近 7 天基线)按 range.key 记住算好的结果、基线 Range 和在途请求, 切页签回来 0ms 复用, 不重复拉/合并 7 天榜单
-  var momentumCache = { key: null, base: null, failed: false, map: new Map(), inflight: null };
+  // 近期状态(当天 vs 近 7 天基线)按 range.key + 近 7 天数据签名记住算好的结果、基线 Range 和在途请求, 切页签回来 0ms 复用, 有新数据或失败冷却过后自动刷新
+  var MOMENTUM_RETRY_MS = 15000;
+  var momentumCache = { key: null, base: null, failedAt: 0, map: new Map(), inflight: null };
   function momentumCacheFor(range) {
-    if (momentumCache.key !== range.key) momentumCache = { key: range.key, base: null, failed: false, map: new Map(), inflight: null };
+    var key = range.key + '|' + PB.dates.list(range.end, 7).map(function (date) {
+      var info = PB.dayInfo(date);
+      return info ? info.signature : '';
+    }).join(',');
+    if (momentumCache.key !== key) momentumCache = { key: key, base: null, failedAt: 0, map: new Map(), inflight: null };
     return momentumCache;
   }
   // 这几个地址的逐轮记录: 一个地址一个 Promise; 还没有的一起发一次请求
@@ -402,7 +464,7 @@
         else if (mom.base) {
           cachedMom = calc.watchMomentum(row, range, mom.base.row(item.address), mom.base);
           mom.map.set(key, cachedMom);
-        } else if (mom.failed) {
+        } else if (mom.failedAt && Date.now() - mom.failedAt < MOMENTUM_RETRY_MS) {
           cachedMom = null;
         }
       }
@@ -584,13 +646,16 @@
     var cleared = state.clearedRemark;
     if (!cleared || Date.now() - cleared.at > 60000) return null;
     if (cleared.kind === 'remark' && PB.remarkOf(cleared.address)) return null;
-    if (cleared.kind === 'note' && PB.watch.get(cleared.address) && (PB.watch.get(cleared.address).note || '').trim()) return null;
+    if (cleared.kind === 'note') {
+      var watched = PB.watch.get(cleared.address);
+      if (!watched || (watched.note || '').trim()) return null;
+    }
     var undo = h('button', { class: 'link', type: 'button' }, '撤销');
     undo.addEventListener('click', function () {
       state.clearedRemark = null;
       if (cleared.kind === 'remark') {
         PB.rename(cleared.address, cleared.remark).then(function (saved) { if (saved) PB.toast('备注名已恢复'); });
-      } else {
+      } else if (PB.watch.get(cleared.address)) {
         PB.watch.update(cleared.address, { note: cleared.note }).then(function (saved) { if (saved) PB.toast('观察备注已恢复'); });
       }
     });
@@ -849,7 +914,9 @@
     draw: function (root, data, ctx) {
       var range = data.range, R = PB.R;
       PB.currentRange = range;
-      activeView = { root: root, ctx: ctx };
+      var mount = h('div', { class: 'watch-root' });
+      root.appendChild(mount);
+      activeView = { node: mount, ctx: ctx };
 
       var paramTab = (ctx && ctx.params && ctx.params.tab) === 'remarks' ? 'remarks' : '';
       if (paramTab !== writtenTab) {
@@ -883,6 +950,8 @@
           if (!found) { PB.toast('没有找到有效地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad', 0, true); return; }
           var text = PB.data.tidyName(rName.value);
           if (!text) { PB.toast('先填一个备注名', 'bad', 0, true); rName.focus(); return; }
+          rAddr.blur();
+          rName.blur();
           PB.rename(found, text).then(function (saved) {
             if (saved) {
               PB.toast('备注名已保存');
@@ -926,7 +995,7 @@
         : (PB.watch.pending ? '正在读取…' : fmt.int(PB.watch.items.length) + ' 个地址') + ' · ' +
           (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来';
 
-      root.appendChild(h('div', { class: 'page-head' },
+      mount.appendChild(h('div', { class: 'page-head' },
         h('div', null,
           h('div', { class: 'watch-head-row' }, h('h1', null, state.tab === 'remarks' ? '全部备注' : '观察列表'), tabSeg),
           h('div', { class: 'sub' }, subText),
@@ -934,16 +1003,16 @@
         rightControls));
 
       if (state.tab === 'remarks') {
-        drawRemarksTab(root, range, remarkEntries, ctx);
+        drawRemarksTab(mount, range, remarkEntries, ctx);
         return;
       }
 
       var undo = drawUndo();
-      if (undo) root.appendChild(undo);
+      if (undo) mount.appendChild(undo);
 
       // 还在读(页面先画出来了): 读到了会发 'watch', 这一页跟着重画
       if (PB.watch.pending) {
-        root.appendChild(h('div', { class: 'card' }, ui.empty('正在读取观察列表…', '读到了就显示; 读到以前先不能添加或移除地址。')));
+        mount.appendChild(h('div', { class: 'card' }, ui.empty('正在读取观察列表…', '读到了就显示; 读到以前先不能添加或移除地址。')));
         return;
       }
       // 打开页面时观察列表没读出来: 不能当它是空的(这时候加地址一存, 看板上存着的列表就被冲掉了), 给一个重新读取
@@ -958,7 +1027,7 @@
             if (again.isConnected) { again.disabled = false; again.textContent = '重新读取'; }
           });
         });
-        root.appendChild(h('div', { class: 'card' }, ui.empty('观察列表没读出来', PB.watch.failed +
+        mount.appendChild(h('div', { class: 'card' }, ui.empty('观察列表没读出来', PB.watch.failed +
           '。看板上存着的列表没有动过; 读出来之前先不能添加或移除地址, 免得把它冲掉。', again)));
         return;
       }
@@ -978,7 +1047,7 @@
           viewRemarks.addEventListener('click', function () { switchTab('remarks'); });
           actions.push(viewRemarks);
         }
-        root.appendChild(h('div', { class: 'card' }, ui.empty('还没有观察的地址',
+        mount.appendChild(h('div', { class: 'card' }, ui.empty('还没有观察的地址',
           '在上面粘贴地址, 或者到排行榜里点地址前面的 ☆。加进来以后可以对比它们的盈亏曲线、给它们写备注, 实时监控里也会单独盯着它们。',
           actions.length ? h('div', { class: 'addr-row', style: { 'justify-content': 'center', 'flex-wrap': 'wrap' } }, actions) : null)));
         return;
@@ -990,7 +1059,7 @@
       var winners = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).length;
       var best = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).sort(function (a, b) { return b.row[R.pnl] - a.row[R.pnl]; })[0];
       var box = h('div', { class: 'stack' });
-      root.appendChild(box);
+      mount.appendChild(box);
       box.appendChild(h('div', { class: 'kpis' },
         ui.kpi('合计净盈亏', fmt.compact(total, true), range.label(), { tone: ui.tone(total), title: fmt.signed(total) + ' USDT' }),
         ui.kpi('有成交的地址', fmt.int(active.length) + ' / ' + fmt.int(rows.length), '盈利 ' + winners + ' · 亏损 ' + active.filter(function (entry) { return entry.row[R.pnl] < 0; }).length),
@@ -1085,14 +1154,16 @@
       function fetchMomentum() {
         if (!active.length || range.multi) return;
         var mom = momentumCacheFor(range);
-        if (mom.base || mom.failed) return;
+        if (mom.base) return;
+        if (mom.failedAt && Date.now() - mom.failedAt < MOMENTUM_RETRY_MS) return;
         if (!mom.inflight) {
+          mom.failedAt = 0;
           mom.inflight = PB.data.range(range.end, 7).then(function (base) {
             mom.base = base;
             mom.inflight = null;
             return base;
           }, function () {
-            mom.failed = true;
+            mom.failedAt = Date.now();
             mom.inflight = null;
             return null;
           });
@@ -1103,7 +1174,7 @@
             if (!entry.row) return;
             var val = base ? calc.watchMomentum(entry.row, range, base.row(entry.address), base) : null;
             entry.momentum = val;
-            mom.map.set(entry.key, val);
+            if (base) mom.map.set(entry.key, val);
           });
           if (state.sort === 'momentum' && !holder.contains(document.activeElement)) {
             drawTable();

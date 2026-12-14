@@ -826,23 +826,27 @@
       return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length > 0;
     });
   }
-  ui.closeModal = function () {
+  var modalGuard = null;
+  ui.closeModal = function (force) {
     if (!openModal) return;
+    if (!force && modalGuard && modalGuard() === false) return;
     openModal.remove();
     openModal = null;
+    modalGuard = null;
     setInert(false);
     var back = returnFocus;
     returnFocus = null;
     if (back && back.isConnected && typeof back.focus === 'function') back.focus();
     PB.emit('overlay');       // 浮层关了: 开着它时没重画的(实时监控)可以画了
   };
-  ui.modal = function (title, body, actions, wide) {
+  ui.modal = function (title, body, actions, wide, canClose) {
     // 一个弹窗换成另一个时, 关掉以后焦点还是回到最初打开弹窗的地方
     var opener = openModal ? returnFocus : document.activeElement;
-    ui.closeModal();
+    ui.closeModal(true);
     var box = h('div', { class: 'modal' + (wide ? ' wide' : '') + (wide === 'table' ? ' wide-table' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
       h('h2', null, title), body, h('div', { class: 'actions' }, actions));
     openModal = h('div', { class: 'modal-back' }, box);
+    modalGuard = typeof canClose === 'function' ? canClose : null;
     openModal.addEventListener('click', function (event) { if (event.target === openModal) ui.closeModal(); });
     // Tab 在弹窗里转圈: 从最后一个往后跳回第一个, 从第一个往前跳到最后一个(Esc 关弹窗见上面的 keydown)
     box.addEventListener('keydown', function (event) {

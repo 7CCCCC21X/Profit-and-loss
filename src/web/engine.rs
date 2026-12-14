@@ -250,7 +250,7 @@ impl<'de> Deserialize<'de> for SlimRow {
 }
 
 /// 汇总页(全部市场合起来)要的几格, 下标是排行榜一行里的(第 0 格是地址, 所以 SUM_FIELDS 里的要再加 1)。
-const PEOPLE_CELLS: [usize; 15] = [
+const PEOPLE_CELLS: [usize; 16] = [
     1 + s::PNL,
     1 + s::ROUNDS,
     1 + s::WINS,
@@ -266,6 +266,7 @@ const PEOPLE_CELLS: [usize; 15] = [
     1 + s::SELL_SHARES_A,
     1 + s::BUY_SHARES_B,
     1 + s::SELL_SHARES_B,
+    1 + s::DIR_ROUNDS,
 ];
 
 /// 排行榜的一行里只取地址和 PEOPLE_CELLS 那几格, 别的格子跳过不读。
@@ -342,6 +343,8 @@ pub struct PersonDay {
     /// 投入(算 ROI 用, 和页面上 calc.invested 一样算): 买入花掉的钱; 这一天卖出的份额比买入的多时(先把 1 USDT 铸造成一对再卖出去,
     /// 多是做市地址), 多卖的那部分按 1 USDT 一份的铸造本金也算进来
     pub invested: i64,
+    /// 有净方向敞口(非对冲持平)的轮数(供 cohorts 精确计算定向场次重合度)
+    pub dir_rounds: i64,
 }
 
 /// 一个市场一天里每个地址一行(见 [`Engine::day_people`]), 连同这一天的概况和算的时候的数据签名。
@@ -1310,9 +1313,22 @@ impl Engine {
             .into_iter()
             .filter_map(|row| {
                 let address = row.address?;
-                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b] = row.cells;
+                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds] =
+                    row.cells;
                 let minted = (sold_a - bought_a).max(sold_b - bought_b).max(0);
-                Some(PersonDay { address, pnl, rounds, wins, losses, fees, rebates, fills, volume: buy_a + sell_a + buy_b + sell_b, invested: buy_a + buy_b + minted })
+                Some(PersonDay {
+                    address,
+                    pnl,
+                    rounds,
+                    wins,
+                    losses,
+                    fees,
+                    rebates,
+                    fills,
+                    volume: buy_a + sell_a + buy_b + sell_b,
+                    invested: buy_a + buy_b + minted,
+                    dir_rounds,
+                })
             })
             .collect();
         let found = DayPeople { info, rows: Arc::new(rows), market: MarketVolume::of(&parsed_rounds) };
@@ -1547,7 +1563,7 @@ impl Engine {
             let theirs = cache.shift_remove(&slot);
             cache.insert(slot, fuller(theirs, entry, &stamps));
         }
-        while cache.len() > 240 {
+        while cache.len() > 2048 {
             cache.shift_remove_index(0);
         }
         drop(cache);

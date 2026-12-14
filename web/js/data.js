@@ -1338,8 +1338,13 @@
     var byKey = Object.create(null), order = [], bad = 0, noName = 0, dup = 0;
     text = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
     if (!text) return { entries: [], bad: 0, noName: 0, dup: 0 };
-    function add(address, rawName) {
+    function add(address, rawName, strictString) {
+      address = typeof address === 'string' ? address.trim().replace(/^'/, '') : '';
       if (!PB.isAddress(address)) { bad++; return; }
+      if (strictString) {
+        if (rawName == null || rawName === '') { noName++; return; }
+        if (typeof rawName !== 'string') { bad++; return; }
+      }
       var name = tidyName(rawName);
       if (!name) { noName++; return; }
       var key = address.toLowerCase();
@@ -1352,69 +1357,102 @@
         order.push(byKey[key]);
       }
     }
+    function pickObjName(entry) {
+      if (typeof entry.remark === 'string' && tidyName(entry.remark)) return entry.remark;
+      if (typeof entry.label === 'string' && tidyName(entry.label)) return entry.label;
+      if (typeof entry.name === 'string' && tidyName(entry.name)) return entry.name;
+      if (entry.remark != null && typeof entry.remark !== 'string') return entry.remark;
+      if (entry.label != null && typeof entry.label !== 'string') return entry.label;
+      if (entry.name != null && typeof entry.name !== 'string') return entry.name;
+      return '';
+    }
     if (text[0] === '{' || text[0] === '[') {
       try {
         var parsed = JSON.parse(text);
         if (Array.isArray(parsed)) {
           parsed.forEach(function (entry) {
             if (!entry || typeof entry !== 'object') { bad++; return; }
-            add(entry.address, entry.remark || entry.label || entry.name || '');
+            add(entry.address, pickObjName(entry), true);
           });
           return { entries: order, bad: bad, noName: noName, dup: dup };
         }
         if (parsed && typeof parsed === 'object') {
           if (parsed.names && typeof parsed.names === 'object' && !Array.isArray(parsed.names)) {
-            Object.keys(parsed.names).forEach(function (addr) { add(addr, parsed.names[addr]); });
+            Object.keys(parsed.names).forEach(function (addr) { add(addr, parsed.names[addr], true); });
             return { entries: order, bad: bad, noName: noName, dup: dup };
           }
           if (Array.isArray(parsed.items)) {
             parsed.items.forEach(function (entry) {
               if (!entry || typeof entry !== 'object') { bad++; return; }
-              add(entry.address, entry.remark || entry.label || entry.name || '');
+              add(entry.address, pickObjName(entry), true);
             });
             return { entries: order, bad: bad, noName: noName, dup: dup };
           }
           var keys = Object.keys(parsed);
           if (keys.some(function (k) { return PB.isAddress(k); })) {
-            keys.forEach(function (addr) { add(addr, parsed[addr]); });
+            keys.forEach(function (addr) { add(addr, parsed[addr], true); });
             return { entries: order, bad: bad, noName: noName, dup: dup };
           }
         }
       } catch (error) { /* 不是 JSON, 按行解析 */ }
     }
     var ADDR_RE = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
-    var HEADER_RE = /^"?(地址|钱包|序号|备注|address|wallet|addr|index|#)/i;
+    var HEADER_RE = /^"?(地址|钱包|序号|排名|备注|名称|address|wallet|addr|index|rank|#)/i;
+    var headerAddrAt = -1, headerNameAt = -1, headerDelim = '';
+    function cleanCell(raw) {
+      return String(raw == null ? '' : raw).trim().replace(/^'/, '');
+    }
     text.split(/\r?\n/).forEach(function (rawLine) {
       var line = rawLine.trim();
       if (!line || line[0] === '#') return;
       var found = line.match(ADDR_RE);
       if (!found) {
+        var hDelim = line.indexOf('\t') >= 0 ? '\t' : line.indexOf(',') >= 0 ? ',' : line.indexOf(';') >= 0 ? ';' : '';
+        if (hDelim && headerAddrAt < 0) {
+          var hCols = splitDelimLine(line, hDelim);
+          var aIdx = -1, nIdx = -1;
+          for (var hi = 0; hi < hCols.length; hi++) {
+            var lbl = hCols[hi].replace(/\s+/g, '').toLowerCase();
+            if (aIdx < 0 && (lbl === '地址' || lbl === '钱包' || lbl === 'address' || lbl === 'wallet' || lbl === 'addr')) aIdx = hi;
+            if (nIdx < 0 && (lbl === '备注名' || lbl === '备注' || lbl === '名称' || lbl === 'remark' || lbl === 'label' || lbl === 'name')) nIdx = hi;
+          }
+          if (aIdx >= 0 && nIdx >= 0) { headerAddrAt = aIdx; headerNameAt = nIdx; headerDelim = hDelim; return; }
+        }
         if (!HEADER_RE.test(line)) bad++;
         return;
       }
       if (found.length > 1) { noName += found.length; return; }
-      var addr = found[0], rawName = '';
-      var delim = line.indexOf('\t') >= 0 ? '\t' : line.indexOf(',') >= 0 ? ',' : line.indexOf(';') >= 0 ? ';' : '';
+      var addr = found[0], rawName = '', matchedDelim = false;
+      var delim = headerDelim && line.indexOf(headerDelim) >= 0
+        ? headerDelim
+        : (line.indexOf('\t') >= 0 ? '\t' : line.indexOf(',') >= 0 ? ',' : line.indexOf(';') >= 0 ? ';' : '');
       if (delim) {
         var cols = splitDelimLine(line, delim);
         var idx = -1;
         for (var c = 0; c < cols.length; c++) {
-          if (cols[c].indexOf(addr) >= 0) { idx = c; break; }
+          var cellAddr = cleanCell(cols[c]);
+          if (PB.isAddress(cellAddr) && cellAddr.toLowerCase() === addr.toLowerCase()) { idx = c; break; }
         }
         if (idx >= 0) {
-          var nextCell = idx + 1 < cols.length ? cols[idx + 1].trim() : '';
-          var prevCell = idx > 0 ? cols[idx - 1].trim() : '';
-          if (nextCell && !PB.isAddress(nextCell)) rawName = nextCell;
-          else if (prevCell && !/^\d+$/.test(prevCell) && !PB.isAddress(prevCell)) rawName = prevCell;
+          matchedDelim = true;
+          if (headerAddrAt === idx && headerNameAt >= 0 && headerNameAt < cols.length && headerNameAt !== idx) {
+            var namedCell = cols[headerNameAt].trim();
+            if (namedCell && !PB.isAddress(cleanCell(namedCell))) rawName = namedCell;
+          } else {
+            var nextCell = idx + 1 < cols.length ? cols[idx + 1].trim() : '';
+            var prevCell = idx > 0 ? cols[idx - 1].trim() : '';
+            if (nextCell && !PB.isAddress(cleanCell(nextCell))) rawName = nextCell;
+            else if (idx + 1 >= cols.length && prevCell && !/^\d+$/.test(prevCell) && !PB.isAddress(cleanCell(prevCell))) rawName = prevCell;
+          }
         }
       }
-      if (!rawName) {
+      if (!matchedDelim) {
         var pos = line.indexOf(addr);
         var after = line.slice(pos + 42).replace(/^[\s,;\t:=：\-—–|]+/, '').replace(/^["']|["']$/g, '').trim();
         var before = line.slice(0, pos).replace(/[\s,;\t:=：\-—–|]+$/, '').replace(/^\d+[.)、\s]+/, '').replace(/^["']|["']$/g, '').trim();
         rawName = after || before;
       }
-      add(addr, rawName);
+      add(addr, rawName, false);
     });
     return { entries: order, bad: bad, noName: noName, dup: dup };
   };
