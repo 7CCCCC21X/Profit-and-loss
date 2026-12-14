@@ -389,6 +389,7 @@
       else if (!validRemarks(reply)) PB.remarks.fail('看板回答的备注名格式不对');
       else PB.remarks.load(reply.names);
       if (Object.keys(PB.remarks.shown).length) PB.emit('names');      // 一个备注名都没有就不用重画
+      PB.emit('remarks');
     });
     return Promise.all([flags, names, watch, remarks]);
   };
@@ -1226,6 +1227,51 @@
   PB.nameText = function (address) {
     return (PB.remarkOf(address) + '\n' + (PB.names.get(address.toLowerCase()) || '')).toLowerCase();
   };
+  // 有没有设置过备注(备注名, 或者观察列表里的观察备注)
+  PB.hasRemark = function (address) {
+    if (PB.remarkOf(address)) return true;
+    var item = PB.watch.get(address);
+    return !!(item && (item.note || '').trim());
+  };
+  // 全部设置过备注的地址(去重): 备注名(remarks.json) ∪ 观察列表里带备注或旧标签的地址
+  PB.remarkEntries = function () {
+    var map = Object.create(null), out = [];
+    function ensure(address) {
+      var key = String(address || '').toLowerCase();
+      if (!PB.isAddress(key)) return null;
+      if (!map[key]) {
+        map[key] = { key: key, address: address, remark: '', note: '', watched: false, item: null };
+        out.push(map[key]);
+      }
+      return map[key];
+    }
+    PB.remarks.each(function (name, key) {
+      var entry = ensure(key);
+      if (entry) entry.remark = name;
+    });
+    PB.watch.items.forEach(function (item) {
+      var remark = PB.remarkOf(item.address), note = (item.note || '').trim();
+      if (!remark && !note) return;
+      var entry = ensure(item.address);
+      if (!entry) return;
+      entry.address = item.address;
+      entry.remark = remark;
+      entry.note = item.note || '';
+      entry.watched = true;
+      entry.item = item;
+    });
+    out.forEach(function (entry) {
+      if (entry.watched) return;
+      var item = PB.watch.get(entry.key);
+      if (item) {
+        entry.address = item.address;
+        entry.watched = true;
+        entry.item = item;
+        entry.note = item.note || '';
+      }
+    });
+    return out;
+  };
   // 改一个地址的名字(各处改名字都走这里): 改的是备注名, 不会因此加入观察列表。
   // 留空 = 不要名字了: 观察列表里旧版本留下的标签也一起清掉, 免得它又显示出来。
   // 返回保存的 Promise: 都存上了是 true; 有没存上的是 false(没存上的那边会说原因); 本来就是这样、不用改是 null
@@ -1272,9 +1318,11 @@
     shown: {},          // 显示用的: confirmed 依次套上还没存上的改动
     ops: [],            // 还没存上的改动: [{ changes: {小写地址: 名字}, done }]
     saving: false,
+    pending: true,
     failed: null,       // 启动时没读出来的原因。存的是改动不是整份, 照样能改; 存上一次就换成看板上的整份
     generation: 0,      // 看板确认过的那一份换过几次(存上一次加一): 启动时在后台读的那份, 读的时候存上过的就不用了
     load: function (names) {
+      this.pending = false;
       this.failed = null;
       this.confirmed = applyNames({}, names);
       this.generation++;
@@ -1292,6 +1340,7 @@
         if (!self.failed || self.saving || self.ops.length) return;
         self.load(saved.names);
         PB.emit('names');
+        PB.emit('remarks');
       });
     },
     show: function () {

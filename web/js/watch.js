@@ -5,7 +5,18 @@
   PB.views = PB.views || {};
 
   var SLOTS = ['accent', 'down', 's3', 's4'];        // 对比曲线的颜色, 一个地址占一个, 选定后不变
-  var state = { sort: 'pnl', dir: 'desc', compare: [], touched: false, query: '', pager: { page: 1, size: 100 } };
+  var state = {
+    tab: 'watch',
+    sort: 'pnl', dir: 'desc', compare: [], touched: false, query: '', pager: { page: 1, size: 100 },
+    remarkScope: 'all', remarkQuery: '', remarkSort: 'pnl', remarkDir: 'desc', remarkPager: { page: 1, size: 100 },
+    clearedRemark: null
+  };
+  var activeView = null, writtenTab = null;
+  PB.on('remarks', function () {
+    if (!activeView || !activeView.root.isConnected || state.tab !== 'remarks') return;
+    if (activeView.root.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
+    activeView.ctx.redraw();
+  });
   // 逐轮记录一批取几个地址(同时取两批)
   var ROUND_BATCH = 40;
 
@@ -358,11 +369,257 @@
     return severalMarkets() ? h('p', { class: 'note shared-note' }, '观察名单和备注各市场共用, 以下盈亏只计 ' + PB.marketLabel() + '。') : null;
   }
 
+  function drawRemarkUndo() {
+    var cleared = state.clearedRemark;
+    if (!cleared || Date.now() - cleared.at > 60000) return null;
+    if (cleared.kind === 'remark' && PB.remarkOf(cleared.address)) return null;
+    if (cleared.kind === 'note' && PB.watch.get(cleared.address) && (PB.watch.get(cleared.address).note || '').trim()) return null;
+    var undo = h('button', { class: 'link', type: 'button' }, '撤销');
+    undo.addEventListener('click', function () {
+      state.clearedRemark = null;
+      if (cleared.kind === 'remark') {
+        PB.rename(cleared.address, cleared.remark).then(function (saved) { if (saved) PB.toast('备注名已恢复'); });
+      } else {
+        PB.watch.update(cleared.address, { note: cleared.note }).then(function (saved) { if (saved) PB.toast('观察备注已恢复'); });
+      }
+    });
+    var who = cleared.remark || fmt.short(cleared.address);
+    return h('div', { class: 'banner' },
+      '已清除 ' + who + ' 的' + (cleared.kind === 'remark' ? '备注名' : '观察备注') + '。', undo);
+  }
+
+  function drawRemarksTab(root, range, entries, ctx) {
+    var R = PB.R;
+    var undo = drawRemarkUndo();
+    if (undo) root.appendChild(undo);
+
+    if (PB.remarks.pending && !entries.length) {
+      root.appendChild(h('div', { class: 'card' }, ui.empty('正在读取备注名…', '读到了就显示全部已备注的地址。')));
+      return;
+    }
+    if (PB.remarks.failed) {
+      var retryBtn = h('button', { class: 'btn small', type: 'button' }, '重新读取');
+      retryBtn.addEventListener('click', function () {
+        retryBtn.disabled = true;
+        retryBtn.textContent = '正在读…';
+        PB.remarks.reload().catch(function (error) {
+          PB.toast('备注名还是没读出来: ' + ((error && error.message) || String(error)), 'bad');
+          if (retryBtn.isConnected) { retryBtn.disabled = false; retryBtn.textContent = '重新读取'; }
+        });
+      });
+      root.appendChild(h('div', { class: 'banner' },
+        h('strong', { class: 'loss' }, '备注名没读出来'),
+        PB.remarks.failed + '（下面只显示已读到的观察备注或本页新改的备注名）', retryBtn));
+    }
+
+    var rows = entries.map(function (entry) {
+      var row = range.row(entry.address);
+      var address = row ? row[0] : entry.address;
+      var standing = row ? range.standing(address) : null;
+      return {
+        key: entry.key,
+        address: address,
+        remark: entry.remark,
+        note: entry.note,
+        watched: entry.watched,
+        item: entry.item,
+        row: row,
+        standing: standing,
+        rank: standing ? standing.rank : null
+      };
+    });
+
+    if (!rows.length) {
+      root.appendChild(h('div', { class: 'card' }, ui.empty('还没有设置过备注的地址',
+        '在上面直接填地址和备注名即可保存（不需要加入观察列表）；也可以在地址页点「备注…」或在任意地址悬停卡片里点「起备注名…」。')));
+      return;
+    }
+
+    var unwatchedCount = rows.filter(function (entry) { return !entry.watched; }).length;
+    var watchedCount = rows.length - unwatchedCount;
+    var active = rows.filter(function (entry) { return entry.row; });
+    var totalPnl = PB.sum(active, function (entry) { return entry.row[R.pnl]; });
+    var winners = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).length;
+    var losers = active.filter(function (entry) { return entry.row[R.pnl] < 0; }).length;
+    var best = active.filter(function (entry) { return entry.row[R.pnl] > 0; }).sort(function (a, b) { return b.row[R.pnl] - a.row[R.pnl]; })[0];
+
+    var box = h('div', { class: 'stack' });
+    root.appendChild(box);
+    box.appendChild(h('div', { class: 'kpis' },
+      ui.kpi('已备注地址', fmt.int(rows.length), '未观察 ' + fmt.int(unwatchedCount) + ' · 已在观察列表 ' + fmt.int(watchedCount)),
+      ui.kpi('所选区间有成交', fmt.int(active.length) + ' / ' + fmt.int(rows.length), '盈利 ' + winners + ' · 亏损 ' + losers),
+      ui.kpi('合计净盈亏', fmt.compact(totalPnl, true), range.label(), { tone: ui.tone(totalPnl), title: fmt.signed(totalPnl) + ' USDT' }),
+      ui.kpi('赚得最多', best ? fmt.compact(best.row[R.pnl], true) : '–', best ? (PB.nameOf(best.address) || fmt.short(best.address)) : '', { tone: best ? ui.tone(best.row[R.pnl]) : '' })));
+
+    function metricCol(key, title, tip, value, format) {
+      return {
+        key: key, title: title, tip: tip, sort: true,
+        value: function (entry) { return entry.row ? value(entry.row) : null; },
+        cell: function (entry) { return entry.row ? format(entry.row) : h('span', { class: 'muted' }, '–'); }
+      };
+    }
+
+    var cols = [
+      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) {
+        var nick = PB.names.get(entry.key) || '';
+        return ui.address(entry.address, { name: nick && nick !== entry.remark ? nick : '' });
+      } },
+      { key: 'remark', title: '备注名', align: 'left', cls: 'left', sort: true,
+        tip: '单独存在 remarks.json 中，显示在全站地址旁；不加入观察列表也能保存',
+        value: function (entry) { return entry.remark || ''; },
+        cell: function (entry) {
+          var input = h('input', { class: 'inline-edit', value: entry.remark, placeholder: '起个名字', maxlength: 40, 'aria-label': '备注名' });
+          input.addEventListener('change', function () {
+            var next = PB.data.tidyName(input.value);
+            if (!next && entry.remark) state.clearedRemark = { address: entry.address, remark: entry.remark, note: '', kind: 'remark', at: Date.now() };
+            PB.rename(entry.address, input.value).then(function (saved) {
+              if (saved) PB.toast(next ? '备注名已保存' : '备注名已清除');
+            });
+          });
+          input.addEventListener('keydown', function (event) { if (event.key === 'Enter') input.blur(); });
+          return input;
+        } },
+      { key: 'watchNote', title: '观察状态 / 观察备注', align: 'left', cls: 'left wide',
+        tip: '已在观察列表的地址可直接编辑观察备注；未加入观察列表的可点右侧按钮一键加入',
+        cell: function (entry) {
+          if (entry.watched && entry.item) {
+            var input = h('input', { class: 'inline-edit', value: entry.item.note || '', placeholder: '写点观察…', maxlength: 200, 'aria-label': '观察备注' });
+            input.addEventListener('change', function () { PB.watch.update(entry.item.address, { note: input.value.trim() }); });
+            input.addEventListener('keydown', function (event) { if (event.key === 'Enter') input.blur(); });
+            return input;
+          }
+          var join = h('button', { class: 'btn small', type: 'button', title: '加入观察列表，方便追踪实时持仓与对比曲线' }, '+ 加观察');
+          join.addEventListener('click', function () {
+            join.disabled = true;
+            PB.watch.add(entry.address).then(function (saved) {
+              if (saved) PB.toast('已加入观察列表');
+              else if (join.isConnected) join.disabled = false;
+            });
+          });
+          return h('span', { class: 'remark-state' }, h('span', { class: 'muted' }, '未观察'), join);
+        } },
+      metricCol('pnl', '净盈亏', '所选日期内的净盈亏', function (r) { return r[R.pnl]; }, function (r) { return ui.pnl(r[R.pnl]); }),
+      metricCol('roi', 'ROI', '净盈亏 ÷ 投入(买入花掉的钱)', function (r) { return range.roi(r); }, function (r) { return ui.roi(r[R.pnl], range.stakeOf(r)); }),
+      metricCol('rounds', '轮数', '参与并已结算的轮数', function (r) { return r[R.rounds]; }, function (r) { return fmt.int(r[R.rounds]); }),
+      metricCol('winRate', '胜率', '盈利的轮数 ÷ 参与的轮数', calc.winRate, function (r) { return fmt.pct(calc.winRate(r)); }),
+      metricCol('volume', '成交额', '买入额 + 卖出额', calc.volume, function (r) { return fmt.usd(calc.volume(r)); }),
+      metricCol('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
+        var start = r[R.last], offset = range.offsetFor(start);
+        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
+      }),
+      { key: 'actions', title: '操作', align: 'center', cls: 'center', cell: function (entry) {
+        if (entry.remark) {
+          var clearName = h('button', { class: 'btn small', type: 'button', title: '清除这个地址的备注名（不影响观察列表）' }, '清备注名');
+          clearName.addEventListener('click', function () {
+            state.clearedRemark = { address: entry.address, remark: entry.remark, note: '', kind: 'remark', at: Date.now() };
+            PB.rename(entry.address, '').then(function (saved) { if (saved) PB.toast('备注名已清除'); });
+          });
+          return clearName;
+        }
+        if (entry.watched && (entry.note || '').trim()) {
+          var clearNote = h('button', { class: 'btn small', type: 'button', title: '清空这个地址的观察备注（仍保留在观察列表）' }, '清备注');
+          clearNote.addEventListener('click', function () {
+            state.clearedRemark = { address: entry.address, remark: '', note: entry.note, kind: 'note', at: Date.now() };
+            PB.watch.update(entry.address, { note: '' }).then(function (saved) { if (saved) PB.toast('观察备注已清空'); });
+          });
+          return clearNote;
+        }
+        return h('span', { class: 'muted' }, '–');
+      } }
+    ];
+    if (PB.narrow()) cols.splice(3, 0, cols.splice(2, 1)[0]);
+
+    var holder = h('div', { class: 'watch-table' }), shown = [];
+    function pageRows() { return shown.slice((state.remarkPager.page - 1) * state.remarkPager.size, state.remarkPager.page * state.remarkPager.size); }
+    function drawTable() {
+      var col = cols.filter(function (item) { return item.key === state.remarkSort; })[0];
+      if (!col || !col.value) { state.remarkSort = 'pnl'; col = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
+      var sign = state.remarkDir === 'asc' ? 1 : -1;
+      var q = state.remarkQuery.trim().toLowerCase();
+      shown = rows.filter(function (entry) {
+        if (state.remarkScope === 'unwatched' && entry.watched) return false;
+        if (state.remarkScope === 'watched' && !entry.watched) return false;
+        if (state.remarkScope === 'active' && !entry.row) return false;
+        if (!q) return true;
+        return entry.key.indexOf(q) >= 0 ||
+          (entry.remark || '').toLowerCase().indexOf(q) >= 0 ||
+          (entry.note || '').toLowerCase().indexOf(q) >= 0 ||
+          (PB.names.get(entry.key) || '').toLowerCase().indexOf(q) >= 0;
+      });
+      shown.sort(function (a, b) {
+        var x = col.value(a), y = col.value(b);
+        if (state.remarkSort === 'remark') {
+          var ax = x || '', by = y || '';
+          if (!ax && by) return 1;
+          if (ax && !by) return -1;
+          var cmp = ax.localeCompare(by, 'zh-Hans-CN');
+          return cmp ? cmp * sign : a.key.localeCompare(b.key);
+        }
+        if (x == null) return y == null ? (a.remark || a.key).localeCompare(b.remark || b.key, 'zh-Hans-CN') : 1;
+        if (y == null) return -1;
+        return x === y ? (a.remark || a.key).localeCompare(b.remark || b.key, 'zh-Hans-CN') : (x < y ? -sign : sign);
+      });
+      var pages = Math.max(1, Math.ceil(shown.length / state.remarkPager.size));
+      if (state.remarkPager.page > pages) state.remarkPager.page = pages;
+      var currentPage = pageRows();
+      PB.data.wantNames(currentPage.map(function (entry) { return entry.address; }));
+      PB.clear(holder).appendChild(shown.length ? ui.table({
+        columns: cols, rows: currentPage, sort: { key: state.remarkSort, dir: state.remarkDir }, stickyHead: true,
+        onSort: function (key) {
+          if (state.remarkSort === key) state.remarkDir = state.remarkDir === 'desc' ? 'asc' : 'desc';
+          else { state.remarkSort = key; state.remarkDir = key === 'remark' ? 'asc' : 'desc'; }
+          state.remarkPager.page = 1;
+          drawTable();
+        },
+        onRow: function (entry) { PB.go('/address/' + entry.address); }
+      }) : ui.empty('没有符合条件的已备注地址', q || state.remarkScope !== 'all' ? '换个搜索词，或切回「全部」查看所有已备注地址。' : ''));
+      if (shown.length > state.remarkPager.size) holder.appendChild(ui.pager(shown.length, state.remarkPager, drawTable));
+    }
+
+    var scopeSeg = ui.seg([
+      { value: 'all', label: '全部 (' + fmt.int(rows.length) + ')' },
+      { value: 'unwatched', label: '仅备注/未观察 (' + fmt.int(unwatchedCount) + ')' },
+      { value: 'watched', label: '已观察 (' + fmt.int(watchedCount) + ')' },
+      { value: 'active', label: '区间有成交 (' + fmt.int(active.length) + ')' }
+    ], state.remarkScope, function (value) {
+      state.remarkScope = value;
+      state.remarkPager.page = 1;
+      drawTable();
+    }, '筛选已备注地址');
+    var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、备注名、观察备注、昵称', value: state.remarkQuery, 'aria-label': '在全部已备注地址里搜索' });
+    search.addEventListener('input', PB.debounce(function () { state.remarkQuery = search.value; state.remarkPager.page = 1; drawTable(); }, 180));
+    var csvBtn = h('button', { class: 'btn', type: 'button', title: '把当前筛选出的全部已备注地址导出成 CSV' }, '导出 CSV');
+    csvBtn.addEventListener('click', function () {
+      var usd = function (value) { return (value / PB.MICRO).toFixed(6); }, ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
+      var scopeText = state.remarkScope === 'unwatched' ? '仅备注(未观察)' : state.remarkScope === 'watched' ? '已在观察列表' : state.remarkScope === 'active' ? '所选区间有成交' : '全部已备注地址';
+      var info = PB.rangeNotes(range, [
+        ['筛选范围', scopeText + (state.remarkQuery.trim() ? ' · 搜索 "' + state.remarkQuery.trim() + '"' : '')],
+        ['地址数', shown.length + ' 个'],
+        ['注意', '这份表带着你的备注名和观察备注(私人的), 发给别人之前先看一眼']
+      ]);
+      var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+      PB.csv(PB.partialName('predict-remarks-' + PB.fileTag() + spanTag + '.csv', info.partial),
+        ['地址', '备注名', '是否观察', '观察备注', '平台昵称', '净盈亏', 'ROI', '轮数', '胜率', '成交额'],
+        shown.map(function (entry) {
+          var r = entry.row, nick = PB.names.get(entry.key) || '';
+          return [entry.address, entry.remark, entry.watched ? '是' : '否', entry.note || '', nick].concat(r
+            ? [usd(r[R.pnl]), ratio(range.roi(r)), r[R.rounds], ratio(calc.winRate(r)), usd(calc.volume(r))]
+            : ['', '', '', '', '']);
+        }), info.notes);
+    });
+
+    drawTable();
+    box.appendChild(h('section', { class: 'card flush' },
+      h('div', { class: 'toolbar' }, scopeSeg, search, h('span', { class: 'spacer' }), csvBtn),
+      holder));
+  }
+
   PB.views.watch = {
     title: '观察列表',
     usesRange: true,
     usesRolling: true,
     wantsLive: true,
+    keepsParams: true,
     load: function (ctx) {
       return PB.data.spanRange(ctx).then(function (range) {
         var addresses = PB.watch.addresses();
@@ -379,30 +636,88 @@
     draw: function (root, data, ctx) {
       var range = data.range, R = PB.R;
       PB.currentRange = range;
+      activeView = { root: root, ctx: ctx };
 
-      var input = h('input', { class: 'input', placeholder: '粘贴地址, 可以一次贴多个', 'aria-label': '要添加的地址', spellcheck: 'false', style: { width: '360px', 'max-width': '100%' } });
-      var label = h('input', { class: 'input', placeholder: '备注名(可不填)', maxlength: 40, 'aria-label': '备注名', style: { width: '160px' } });
-      var add = h('button', { class: 'btn primary', type: 'button' }, '添加');
-      function submit() {
-        var found = (input.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || []).map(function (address, position) {
-          return { address: address, label: position === 0 ? label.value.trim() : '', note: '' };
-        });
-        if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad', 0, true); return; }
-        addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : done.named ? '备注名改好了' : '这些地址已经在列表里了'; });
+      var paramTab = (ctx && ctx.params && ctx.params.tab) === 'remarks' ? 'remarks' : '';
+      if (paramTab !== writtenTab) {
+        state.tab = paramTab === 'remarks' ? 'remarks' : 'watch';
+        writtenTab = paramTab;
       }
-      add.addEventListener('click', submit);
-      [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
-      var importButton = h('button', { class: 'btn', type: 'button' }, '批量导入');
-      importButton.addEventListener('click', openImport);
-      var exportButton = h('button', { class: 'btn', type: 'button', title: '导出成 JSON, 可以再导入, 也可以直接放到启动看板的目录里当 watchlist.json' }, '导出');
-      exportButton.addEventListener('click', exportList);
+      function switchTab(next) {
+        if (state.tab === next) return;
+        state.tab = next;
+        writtenTab = next === 'remarks' ? 'remarks' : '';
+        PB.setParams(next === 'remarks' ? { tab: 'remarks' } : {});
+        ctx.redraw();
+      }
+
+      var remarkEntries = PB.remarkEntries ? PB.remarkEntries() : [];
+      var remarkOnlyCount = remarkEntries.filter(function (entry) { return !entry.watched; }).length;
+      var tabSeg = ui.seg([
+        { value: 'watch', label: '观察列表' + (PB.watch.pending ? '' : ' (' + fmt.int(PB.watch.items.length) + ')') },
+        { value: 'remarks', label: '全部备注' + (PB.remarks.pending ? '' : ' (' + fmt.int(remarkEntries.length) + ')'), title: '查看全部设置过备注名或观察备注的地址（含未加入观察列表的）' }
+      ], state.tab, switchTab, '切换查看观察列表或全部备注');
+
+      var rightControls;
+      if (state.tab === 'remarks') {
+        var rAddr = h('input', { class: 'input', placeholder: '粘贴地址 (0x…)', 'aria-label': '要起备注名的地址', spellcheck: 'false', style: { width: '320px', 'max-width': '100%' } });
+        var rName = h('input', { class: 'input', placeholder: '备注名(最多 40 字)', maxlength: 40, 'aria-label': '备注名', style: { width: '180px' } });
+        var rSave = h('button', { class: 'btn primary', type: 'button' }, '保存备注名');
+        function saveRemark() {
+          var found = (rAddr.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || [])[0];
+          if (!found) { PB.toast('没有找到有效地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad', 0, true); return; }
+          var text = PB.data.tidyName(rName.value);
+          if (!text) { PB.toast('先填一个备注名', 'bad', 0, true); rName.focus(); return; }
+          PB.rename(found, text).then(function (saved) {
+            if (saved) {
+              PB.toast('备注名已保存');
+              if (rAddr.isConnected) { rAddr.value = ''; rName.value = ''; }
+            } else if (saved === null) {
+              PB.toast('这个地址已经是这个备注名了', '', 0, true);
+            }
+          });
+        }
+        rSave.addEventListener('click', saveRemark);
+        [rAddr, rName].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') saveRemark(); }); });
+        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, rAddr, rName, rSave);
+      } else {
+        var input = h('input', { class: 'input', placeholder: '粘贴地址, 可以一次贴多个', 'aria-label': '要添加的地址', spellcheck: 'false', style: { width: '360px', 'max-width': '100%' } });
+        var label = h('input', { class: 'input', placeholder: '备注名(可不填)', maxlength: 40, 'aria-label': '备注名', style: { width: '160px' } });
+        var add = h('button', { class: 'btn primary', type: 'button' }, '添加');
+        function submit() {
+          var found = (input.value.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || []).map(function (address, position) {
+            return { address: address, label: position === 0 ? label.value.trim() : '', note: '' };
+          });
+          if (!found.length) { PB.toast('没有找到地址: 地址是 0x 开头、后面 40 位十六进制字符', 'bad', 0, true); return; }
+          addMany(found, function (done) { return done.added ? '已添加 ' + done.added + ' 个地址' : done.named ? '备注名改好了' : '这些地址已经在列表里了'; });
+        }
+        add.addEventListener('click', submit);
+        [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
+        var importButton = h('button', { class: 'btn', type: 'button' }, '批量导入');
+        importButton.addEventListener('click', openImport);
+        var exportButton = h('button', { class: 'btn', type: 'button', title: '导出成 JSON, 可以再导入, 也可以直接放到启动看板的目录里当 watchlist.json' }, '导出');
+        exportButton.addEventListener('click', exportList);
+        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, importButton, PB.watch.items.length ? exportButton : null);
+      }
+
+      var subText = state.tab === 'remarks'
+        ? (PB.remarks.pending ? '正在读取…' : fmt.int(remarkEntries.length) + ' 个已备注地址' + (remarkOnlyCount ? '（其中 ' + fmt.int(remarkOnlyCount) + ' 个未加入观察列表）' : '')) + ' · ' +
+          (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '备注名保存在 remarks.json，观察备注保存在 watchlist.json')
+        : (PB.watch.pending ? '正在读取…' : fmt.int(PB.watch.items.length) + ' 个地址') + ' · ' +
+          (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来';
 
       root.appendChild(h('div', { class: 'page-head' },
-        h('div', null, h('h1', null, '观察列表'),
-          h('div', { class: 'sub' }, (PB.watch.pending ? '正在读取…' : fmt.int(PB.watch.items.length) + ' 个地址') + ' · ' +
-            (PB.meta.snapshot ? '改动只保存在这个浏览器里' : '保存在本机的 watchlist.json 里') + ' · 在任何地方点地址前面的 ☆ 都可以加进来'),
+        h('div', null,
+          h('div', { class: 'watch-head-row' }, h('h1', null, state.tab === 'remarks' ? '全部备注' : '观察列表'), tabSeg),
+          h('div', { class: 'sub' }, subText),
           sharedNote()),
-        h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, importButton, PB.watch.items.length ? exportButton : null)));
+        rightControls));
+
+      if (state.tab === 'remarks') {
+        drawRemarksTab(root, range, remarkEntries, ctx);
+        return;
+      }
+
       var undo = drawUndo();
       if (undo) root.appendChild(undo);
 
@@ -429,14 +744,23 @@
       }
 
       if (!PB.watch.items.length) {
-        var quick = h('button', { class: 'btn', type: 'button' }, '把盈利榜前 10 名加进来');
-        quick.addEventListener('click', function () {
-          addMany(range.rows.slice(0, 10).map(function (row) { return { address: row[0], label: '', note: '' }; }),
-            function (done) { return '已添加 ' + done.added + ' 个地址'; });
-        });
+        var actions = [];
+        if (range.rows.length) {
+          var quick = h('button', { class: 'btn', type: 'button' }, '把盈利榜前 10 名加进来');
+          quick.addEventListener('click', function () {
+            addMany(range.rows.slice(0, 10).map(function (row) { return { address: row[0], label: '', note: '' }; }),
+              function (done) { return '已添加 ' + done.added + ' 个地址'; });
+          });
+          actions.push(quick);
+        }
+        if (remarkEntries.length) {
+          var viewRemarks = h('button', { class: 'btn primary', type: 'button' }, '查看已备注的 ' + fmt.int(remarkEntries.length) + ' 个地址 →');
+          viewRemarks.addEventListener('click', function () { switchTab('remarks'); });
+          actions.push(viewRemarks);
+        }
         root.appendChild(h('div', { class: 'card' }, ui.empty('还没有观察的地址',
           '在上面粘贴地址, 或者到排行榜里点地址前面的 ☆。加进来以后可以对比它们的盈亏曲线、给它们写备注, 实时监控里也会单独盯着它们。',
-          range.rows.length ? quick : null)));
+          actions.length ? h('div', { class: 'addr-row', style: { 'justify-content': 'center', 'flex-wrap': 'wrap' } }, actions) : null)));
         return;
       }
 

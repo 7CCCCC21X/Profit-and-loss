@@ -46,8 +46,9 @@
   }
   var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minDir: 0, minVolume: 0 };
   var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];
+  var QUICK_ALL = ['all', 'watch', 'remark', 'win', 'lose'];
   var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000], DIRS = [0, 10, 30, 50, 100];
-  var QUICK_NAMES = { watch: '只看观察列表', win: '只看盈利的', lose: '只看亏损的' };
+  var QUICK_NAMES = { watch: '只看观察列表', remark: '只看已备注', win: '只看盈利的', lose: '只看亏损的' };
   var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
   function bandOf(key) { for (var i = 0; i < calc.BUCKETS.length; i++) if (calc.BUCKETS[i].key === key) return i; return -1; }
@@ -82,7 +83,7 @@
     if (params.rounds != null && ROUNDS.indexOf(+params.rounds) >= 0) state.minRounds = +params.rounds;
     if (params.dirs != null && DIRS.indexOf(+params.dirs) >= 0) state.minDir = +params.dirs;
     if (params.vol != null && VOLUMES.indexOf(+params.vol) >= 0) state.minVolume = +params.vol;
-    if (QUICKS.indexOf(params.show) >= 0) state.quick = params.show;
+    if (QUICK_ALL.indexOf(params.show) >= 0) state.quick = params.show;
     if (calc.STYLE_KINDS.indexOf(params.kind) >= 0) state.kind = params.kind;
     if (ROLES.indexOf(params.role) >= 0) state.role = params.role;
     state.band = bandOf(params.pnl);
@@ -172,12 +173,14 @@
   function listRows(range, cols) {
     var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind, state.band, state.api,
       state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');
+    if (state.quick === 'remark') key += '~r:' + namesSeen + '/' + watchSeen;
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;
     if (state.quick !== 'all' || query || state.minRounds || state.minDir || minVolume || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
+        if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;
         if (state.quick === 'win' && !(row[R.pnl] > 0)) return false;
         if (state.quick === 'lose' && !(row[R.pnl] < 0)) return false;
         if (state.minRounds && row[R.rounds] < state.minRounds) return false;
@@ -860,7 +863,7 @@
           var preset = presetOf(key);
           change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minDir: preset.minDir || 0, minVolume: preset.minVolume });
         }, '榜单'),
-        quick: ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
+        quick: ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
           state.quick, function (value) { change({ quick: value }); }, '快速筛选'),
         rounds: ui.select(ROUNDS.map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
           state.minRounds, function (value) { change({ minRounds: +value, preset: '' }); }, '最少轮数'),

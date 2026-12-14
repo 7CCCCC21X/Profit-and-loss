@@ -327,3 +327,46 @@ fn page_glue_for_names_and_the_address_card_is_in_place() {
         assert!(!text.contains("innerHTML") && !text.contains("insertAdjacentHTML") && !text.contains("outerHTML"), "{file}");
     }
 }
+
+/// 全部已备注地址列表: 合并 remarks.json 的独立备注名与观察列表里的观察备注(去重、保留原大小写、过滤纯空白观察备注与无备注观察项),
+/// 并检查排行榜、全部市场、顶栏搜索与观察列表"全部备注"标签页的接线。
+#[test]
+fn remark_entries_unify_standalone_remarks_and_watchlist_notes() {
+    let body = r#"
+        const { a: A, b: B, c: C, d: D, mixed: MIXED } = input;
+        const pendingBefore = PB.remarks.pending;
+        PB.remarks.load({ [A]: '独立大户', [B]: '重点观察' });
+        PB.watch.load([
+          { address: B.toUpperCase().replace('0X', '0x'), label: '', note: '高频尾盘扫单', addedAt: 1 },
+          { address: C, label: '', note: '只写了观察备注', addedAt: 2 },
+          { address: D, label: '', note: '   ', addedAt: 3 }
+        ], 'rev-1');
+        PB.names.set(D, '仅平台昵称');
+        const entries = PB.remarkEntries();
+        output({
+          pending: [pendingBefore, PB.remarks.pending],
+          has: [PB.hasRemark(MIXED), PB.hasRemark(B), PB.hasRemark(C), PB.hasRemark(D)],
+          entries: entries.map((e) => [e.key, e.address, e.remark, e.note, e.watched])
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({ "a": A, "b": B, "c": C, "d": D, "mixed": MIXED_A })) else {
+        return;
+    };
+    assert_eq!(found["pending"], json!([true, false]));
+    assert_eq!(found["has"], json!([true, true, true, false]), "独立备注名、观察备注都算已备注; 纯空白备注和平台昵称不算");
+    let upper_b = format!("0x{}", B[2..].to_uppercase());
+    assert_eq!(
+        found["entries"],
+        json!([
+            [A, A, "独立大户", "", false],
+            [B, upper_b, "重点观察", "高频尾盘扫单", true],
+            [C, C, "", "只写了观察备注", true],
+        ]),
+        "应去重合并独立备注名与带观察备注的地址, 并排除无备注的观察项"
+    );
+    assert!(embedded("js/watch.js").contains("drawRemarksTab(root, range, remarkEntries, ctx);"));
+    assert!(embedded("js/board.js").contains("if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;"));
+    assert!(embedded("js/all.js").contains("if (state.scope === 'remark' && !PB.hasRemark(row.address)) return false;"));
+    assert!(embedded("js/app.js").contains("PB.go('/watch?tab=remarks');"));
+}
+

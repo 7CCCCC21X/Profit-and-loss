@@ -406,7 +406,7 @@
   function boardCard(rows, reply, ctx) {
     var markets = reply.markets || [];
     var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、备注名、昵称', value: state.query, 'aria-label': '在榜单里搜地址、备注名、昵称' });
-    var scope = ui.seg([{ value: 'all', label: '全部地址' }, { value: 'multi', label: '玩了 2 个市场以上' }, { value: 'watch', label: '观察列表' }], state.scope, function (value) {
+    var scope = ui.seg([{ value: 'all', label: '全部地址' }, { value: 'multi', label: '玩了 2 个市场以上' }, { value: 'watch', label: '观察列表' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }], state.scope, function (value) {
       state.scope = value; state.pager.page = 1; paint();
     }, '只看哪一类地址');
     var options = [{ value: '', label: '所有市场' }].concat(markets.map(function (item, index) {
@@ -455,6 +455,7 @@
       if (marketFilter.group) filters.push('大类: ' + groupLabel(marketFilter.group));
       if (state.scope === 'multi') filters.push('只看玩了 2 个市场以上');
       else if (state.scope === 'watch') filters.push('只看观察列表');
+      else if (state.scope === 'remark') filters.push('只看已备注');
       if (state.market !== '') {
         var pickedMarket = markets[+state.market];
         if (pickedMarket) filters.push('市场: ' + pickedMarket.label);
@@ -489,6 +490,7 @@
       return rows.filter(function (row) {
         if (state.scope === 'multi' && row.markets.length < 2) return false;
         if (state.scope === 'watch' && !PB.watch.has(row.address)) return false;
+        if (state.scope === 'remark' && !PB.hasRemark(row.address)) return false;
         if (market != null && !row.markets.some(function (item) { return item.index === market; })) return false;
         if (!text) return true;
         // 备注名和平台昵称都参与搜索, 不因起了备注名就搜不到原昵称

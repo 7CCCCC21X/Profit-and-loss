@@ -542,10 +542,12 @@
         picks.push({ address: address, why: why });
       }
       if (!text) {
-        // 空框聚焦时列出最近查看的地址与观察列表, 高频反复看同一批地址不用每次重输
+        // 空框聚焦时列出最近查看的地址、观察列表与已备注地址, 高频反复看同一批地址不用每次重输
         var recent = recentAddresses();
         recent.forEach(function (address) { push(address, '最近查看'); });
         PB.watch.items.forEach(function (item) { push(item.address, '观察列表'); });
+        var remarked = PB.remarkEntries ? PB.remarkEntries() : [];
+        remarked.forEach(function (entry) { push(entry.address, entry.remark ? '备注名' : '观察备注'); });
         if (!picks.length) return;
         if (PB.data && PB.data.wantNames) PB.data.wantNames(picks.map(function (item) { return item.address; }));
         var clearBtn = recent.length ? h('button', { type: 'button', class: 'search-clear', tabindex: -1 }, '清空记录') : null;
@@ -553,14 +555,21 @@
           clearBtn.addEventListener('mousedown', function (event) { event.preventDefault(); });
           clearBtn.addEventListener('click', function () { clearRecent(); suggest(); });
         }
+        var allRemarksBtn = remarked.length ? h('button', { type: 'button', class: 'search-clear search-remarks', tabindex: -1, title: '查看全部设置过备注名或观察备注的地址' }, '全部备注 (' + fmt.int(remarked.length) + ') →') : null;
+        if (allRemarksBtn) {
+          allRemarksBtn.addEventListener('mousedown', function (event) { event.preventDefault(); });
+          allRemarksBtn.addEventListener('click', function () { close(); nodes.search.blur(); PB.go('/watch?tab=remarks'); });
+        }
+        var label = recent.length ? '最近查看 / 观察与备注' : PB.watch.items.length ? '观察列表 / 备注' : '已备注地址';
+        var actions = h('span', { class: 'search-actions' }, allRemarksBtn, clearBtn);
         var head = h('div', { class: 'search-head', role: 'presentation' },
-          h('span', null, recent.length ? '最近查看 / 观察列表' : '观察列表'), clearBtn);
+          h('span', null, label), actions);
         renderPicks('快速打开地址', head);
         return;
       }
       if (PB.isAddress(text)) push(text, '打开这个地址');
       PB.watch.items.forEach(function (item) {
-        if (item.address.toLowerCase().indexOf(lower) >= 0 || PB.remarkOf(item.address).toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
+        if (item.address.toLowerCase().indexOf(lower) >= 0 || PB.remarkOf(item.address).toLowerCase().indexOf(lower) >= 0 || (item.note || '').toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
       });
       // 这一页看着的那几天(策略、实时监控这些不看日期的页面上没有: 别拿上一个页面留下的)
       var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;
