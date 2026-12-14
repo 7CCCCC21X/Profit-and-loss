@@ -116,9 +116,27 @@
     var rows = [row('全场主动成交', '吃单的人在推哪一边: 主动买 Up 或主动卖 Down 算看涨, 反过来算看跌', upPush, downPush,
       upPush + downPush ? [h('b', { class: 'num' }, '看涨 ' + fmt.pct(upPush / (upPush + downPush), 0)), ' · ' + fmt.compact(upPush) + ' / ' + fmt.compact(downPush)] : '还没有成交')];
     [['smart', '聪明钱买入', '昨天和今天合计盈利最多的 ' + (data.smart || []).length + ' 个地址'], ['watch', '观察列表买入', '你关注的地址']].forEach(function (group) {
-      var amounts = flow[group[0]] || [0, 0, 0, 0], inRound = (round.positions || []).filter(function (position) { return position.group === group[0]; }).length;
+      var amounts = flow[group[0]] || [0, 0, 0, 0];
+      var members = (round.positions || []).filter(function (position) { return position.group === group[0]; });
+      var inRound = members.length, upCnt = 0, downCnt = 0;
+      members.forEach(function (p) {
+        var net = p.sharesA - p.sharesB;
+        if (net >= PB.MICRO) upCnt++;
+        else if (net <= -PB.MICRO) downCnt++;
+      });
+      var consensus = null;
+      if (upCnt + downCnt >= 2) {
+        if (downCnt === 0 || upCnt >= downCnt * 2) {
+          consensus = h('span', { class: 'chip flow-consensus up', title: '在场净持仓地址多数偏向 Up(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '多头一致');
+        } else if (upCnt === 0 || downCnt >= upCnt * 2) {
+          consensus = h('span', { class: 'chip flow-consensus down', title: '在场净持仓地址多数偏向 Down(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '空头一致');
+        } else {
+          consensus = h('span', { class: 'chip flow-consensus split', title: '在场净持仓地址方向分歧(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '多空分歧');
+        }
+      }
+      var countPart = inRound + ' 个在场' + (upCnt + downCnt > 0 ? '(' + upCnt + ' 涨/' + downCnt + ' 跌)' : '');
       rows.push(row(group[1], group[2], amounts[0], amounts[1], inRound
-        ? [h('b', { class: 'num' }, 'Up ' + fmt.compact(amounts[0]) + ' · Down ' + fmt.compact(amounts[1])), ' · ' + inRound + ' 个在场' + (amounts[2] + amounts[3] ? ' · 卖出 ' + fmt.compact(amounts[2] + amounts[3]) : '')]
+        ? [consensus, consensus ? ' ' : null, h('b', { class: 'num' }, 'Up ' + fmt.compact(amounts[0]) + ' · Down ' + fmt.compact(amounts[1])), ' · ' + countPart + (amounts[2] + amounts[3] ? ' · 卖出 ' + fmt.compact(amounts[2] + amounts[3]) : '')]
         : '这一轮还没出手'));
     });
     box.appendChild(h('div', { class: 'flow-rows' }, rows));
@@ -566,6 +584,30 @@
       bookStat('卖一', ask == null ? '–' : ask.toFixed(digits), ask == null ? '' : fmt.num(asks[0][1], 0) + ' 份', '想卖 ' + sideName + ' 的挂单里要价最低的'),
       bookStat('价差', spread == null ? '–' : spread.toFixed(digits), spread == null || !mid ? '' : fmt.pct(spread / mid, 1), '卖一 − 买一; 百分比是相对中间价'),
       bookStat('中间价', mid == null ? '–' : mid.toFixed(3), '', '(买一 + 卖一) ÷ 2')));
+
+    // 双边盘口合价: Up 卖一 + Down 卖一 = 1 + 价差(双边同时吃单的成本, > 1.06 流动性偏薄, < 1.00 盘口倒挂)
+    var upSide = PB.calc.bookSides(raw, 0), downSide = PB.calc.bookSides(raw, 1);
+    var upAsk = upSide.asks.length ? upSide.asks[0][0] : null, downAsk = downSide.asks.length ? downSide.asks[0][0] : null;
+    var upBid = upSide.bids.length ? upSide.bids[0][0] : null, downBid = downSide.bids.length ? downSide.bids[0][0] : null;
+    var askSum = upAsk != null && downAsk != null ? upAsk + downAsk : null;
+    var bidSum = upBid != null && downBid != null ? upBid + downBid : null;
+    if (askSum != null || bidSum != null) {
+      var dualBadge = null;
+      if (askSum != null) {
+        if (askSum < 1 - 1e-6) {
+          dualBadge = h('span', { class: 'chip ok', title: 'Up 卖一 + Down 卖一 小于 1.00, 存在盘口倒挂' }, '倒挂 +' + fmt.pct(1 - askSum, 1));
+        } else if (askSum >= 1.06 - 1e-6) {
+          dualBadge = h('span', { class: 'chip bad', title: '双边卖一合价偏高(价差 ≥ 0.06), 此时市价吃单摩擦较大' }, '流动性偏薄');
+        } else {
+          dualBadge = h('span', { class: 'chip', title: '双边卖一合价正常(1.00 ~ 1.06)' }, '价差正常');
+        }
+      }
+      box.appendChild(h('div', { class: 'book-dual', title: '在二元共享盘口中, Up 卖一 + Down 卖一 = 1 + 买卖价差, 反映双边吃单摩擦与做市流动性' },
+        h('span', { class: 'dual-item' }, '双边吃单合价 ', h('b', { class: 'num' }, askSum == null ? '–' : askSum.toFixed(digits)),
+          askSum == null ? null : h('small', { class: 'muted' }, ' (' + upAsk.toFixed(digits) + '+' + downAsk.toFixed(digits) + ')')),
+        dualBadge,
+        bidSum == null ? null : h('span', { class: 'dual-item muted' }, '挂单合价 ', h('b', { class: 'num' }, bidSum.toFixed(digits)))));
+    }
 
     // 盘口附近两边的挂单量
     var center = mid != null ? mid : (bid != null ? bid : ask);

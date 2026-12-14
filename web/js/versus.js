@@ -984,6 +984,71 @@
     ask(dates);
   }
 
+  // ---------- 同步下单地址(疑似关联 / 同路) ----------
+  // 扫描本地已缓存轮次中, 与目标地址在同一轮押同一净方向、且首笔下单时间高度接近的地址(不依赖慢速对手方拉取)
+  function cohortsSection(address, range) {
+    var box = h('div');
+    if (!address || PB.meta.snapshot) return box;
+    var key = address.toLowerCase() + '|' + range.key;
+    box.appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
+      h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
+    function load() {
+      PB.source.cohorts(address, range.end, range.dates.length).then(function (reply) {
+        if (!box.isConnected) return;
+        paint(reply);
+      }, function (error) {
+        if (!box.isConnected) return;
+        var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+        again.addEventListener('click', load);
+        PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label(),
+          h('p', { class: 'note card-body loss' }, '扫描失败: ' + ((error && error.message) || '请求失败') + ' ', again)));
+      });
+    }
+    function paint(reply) {
+      PB.clear(box);
+      var rows = (reply && reply.rows) || [];
+      if (!rows.length) {
+        box.appendChild(ui.card('同步下单地址（疑似关联 / 同路）',
+          range.label() + ' · 扫描最近 ' + fmt.int((reply && reply.scannedRounds) || 0) + ' 轮定向交易',
+          h('p', { class: 'note card-body' }, '所选区间内未发现与它高频同向同步下单的关联地址（需至少重合 3 轮且同向率 ≥ 70%）。')));
+        return;
+      }
+      PB.data.wantNames(rows.map(function (r) { return r.address; }));
+      var table = ui.table({
+        rows: rows,
+        columns: [
+          { key: 'address', title: '同路地址', align: 'left', cls: 'left', cell: function (r) { return ui.address(r.address); } },
+          { key: 'overlap', title: '重合轮数', tip: '两个地址在同一轮都有净方向买入的轮数', cell: function (r) { return fmt.int(r.overlap) + ' 轮'; } },
+          { key: 'sameRate', title: '同向率', tip: '重合轮次里净买入方向完全一致的比例', cell: function (r) {
+            return h('b', { class: 'num ' + (r.sameRate >= 0.85 ? 'gain' : '') }, fmt.pct(r.sameRate, 0));
+          } },
+          { key: 'close15s', title: '15秒内同步', tip: '同向且首笔成交时间差 ≤ 15 秒的轮数(占比越高越可能是关联分仓或同源脚本)', cell: function (r) {
+            return h('span', { class: 'nowrap' }, fmt.int(r.close15s) + ' 轮 ', h('small', { class: 'muted' }, fmt.pct(r.closeRate, 0)));
+          } },
+          { key: 'avgGap', title: '平均时差', tip: '对方首笔时间 − 目标地址首笔时间(秒): 负数代表对方更早入场, 正数代表对方晚于当前地址入场(疑似跟单)', cell: function (r) {
+            if (r.avgGap == null) return h('span', { class: 'muted' }, '–');
+            var text = (r.avgGap > 0 ? '+' : '') + fmt.num(r.avgGap, 1) + 's';
+            return h('span', { class: 'num ' + (Math.abs(r.avgGap) <= 5 ? 'gain' : '') }, text);
+          } },
+          { key: 'peerPnl', title: '对方重合盈亏', tip: '对方在重合轮次中的合计净盈亏', cell: function (r) { return ui.pnl(r.peerPnl); } },
+          { key: 'act', title: '', align: 'right', cell: function (r) {
+            return PB.link('/versus/' + r.address, { class: 'btn small', title: '切换到看这个地址的对手方' }, '查对手');
+          } }
+        ],
+        onRow: function (r) { PB.go('/address/' + r.address); }
+      });
+      var card = ui.card('同步下单地址（疑似关联 / 同路）',
+        '扫描 ' + fmt.int(reply.scannedRounds || 0) + ' 轮定向交易 · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址',
+        table,
+        h('p', { class: 'note card-body' }, '提示: 同向率高且 15 秒内频繁同步的地址，可能是同一团队的分仓多号、同源策略脚本或跟单地址。平均时差为负说明对方先动手，为正说明对方晚于当前地址进场。'));
+      card.classList.add('cohorts-card');
+      card.dataset.cohortsKey = key;
+      box.appendChild(card);
+    }
+    load();
+    return box;
+  }
+
   var page = null;            // 现在页面上的: { box, refresh() } —— 名字、标记变了时只重画用到名字的那几块
   PB.views.versus = {
     title: '对手方',
@@ -1051,6 +1116,7 @@
       var progress = h('div', { class: 'stack' }), result = h('div', { class: 'stack' });
       box.appendChild(progress);
       box.appendChild(result);
+      box.appendChild(cohortsSection(address, range));
       painter = function (part) {
         if (job !== current || !box.isConnected) return;
         paintProgress(progress, current, ctx);

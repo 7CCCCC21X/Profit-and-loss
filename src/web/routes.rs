@@ -271,6 +271,87 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let (_, payload) = market()?.engine.day_payload(day)?;
             return Ok(Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() });
         }
+        // 滚动近 N 小时(默认 24H)排行榜与轮次汇总, 与 /api/day 同结构
+        "recent" => {
+            let hours = match given(query, "hours") {
+                "" => 24,
+                text => py::parse_int(text)
+                    .filter(|h| (1..=48).contains(h))
+                    .ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时"))?,
+            };
+            let (_, payload) = market()?.engine.recent_payload(hours)?;
+            return Ok(Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() });
+        }
+        // 同步下单关联地址识别(纯本地 SQLite)
+        "cohorts" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            let market = market()?;
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = match given(query, "days") {
+                "" => 1,
+                text => py::parse_int(text)
+                    .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
+            };
+            super::analytics::cohorts(&market.engine, address, end, count as usize)?
+        }
+        // 同周期跨市场同向联动统计
+        "correlate" => {
+            let market = market()?;
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = match given(query, "days") {
+                "" => 7,
+                text => py::parse_int(text)
+                    .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
+            };
+            super::analytics::correlate(app, market, end, count as usize)?
+        }
+        // 结合已录盘口的延迟跟单真实滑点与收益测算(+0s/+2s/+5s/+10s)
+        "copycheck" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            let market = market()?;
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let count = match given(query, "days") {
+                "" => 7,
+                text => py::parse_int(text)
+                    .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
+            };
+            let budget = match given(query, "budget") {
+                "" => 100.0,
+                text => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (1.0..=100_000.0).contains(v))
+                    .ok_or_else(|| Fail::bad("budget 应当在 1 ~ 100000 之间"))?,
+            };
+            super::analytics::copy_check(market, address, end, count as usize, budget)?
+        }
         "address" => {
             let day = parse_iso_day(given(query, "date"))?;
             let listed = Value::Array(given(query, "address").split(',').map(Value::from).collect());

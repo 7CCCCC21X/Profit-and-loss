@@ -9,6 +9,7 @@
   // 以前存过"显示哪些列"的浏览器也照这样挪一次(saved.roi 记着挪过了), 想看的在"显示列"里勾回来
   var hiddenColumns = saved.hidden || ['margin', 'fees', 'rebates', 'stake', 'perRound', 'last'];
   if (saved.hidden && !saved.roi && hiddenColumns.indexOf('margin') < 0) hiddenColumns = hiddenColumns.concat(['margin']);
+  if (!PB.store.get('board-cols-v2', false) && hiddenColumns.indexOf('capReturn') < 0) hiddenColumns = hiddenColumns.concat(['capReturn']);
   var state = {
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
     quick: 'all', query: '', minRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
@@ -23,6 +24,7 @@
   var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')
     ? { key: saved.whoSort.key, dir: saved.whoSort.dir } : null;
   function persist() {
+    PB.store.set('board-cols-v2', true);
     PB.store.set('board', { size: state.size, hidden: state.hidden, roi: true, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });
   }
 
@@ -112,6 +114,10 @@
         var rate = calc.dirRate(r);
         return rate == null ? '–' : h('span', null, fmt.pct(rate), h('small', { class: 'muted dir-count' }, ' ' + fmt.int(r[R.dir_wins]) + '/' + fmt.int(r[R.dir_rounds])));
       } },
+      { key: 'edge', title: '超额胜率', tip: '方向胜率 − 均买价(未扣手续费): 正数表示实际猜对的频率高于买入价隐含的市场胜率, 用来区分真实选向优势与低赔率高价追涨', value: calc.edge, cell: function (r) {
+        var v = calc.edge(r);
+        return v == null ? h('span', { class: 'muted' }, '–') : h('span', { class: ui.tone(v) }, fmt.signedPct(v, 1));
+      } },
       { key: 'pf', title: '盈亏比', tip: '盈利轮次的总盈利 ÷ 亏损轮次的总亏损, 大于 1 才是赚的', value: calc.profitFactor, cell: function (r) { return fmt.ratio(calc.profitFactor(r)); } },
       { key: 'volume', title: '成交额', tip: '买入额 + 卖出额', value: calc.volume, cell: function (r) { return fmt.usd(calc.volume(r)); } },
       { key: 'buy', title: '买入额', tip: '买入花掉的 USDT', value: calc.buy, cell: function (r) { return fmt.usd(calc.buy(r)); } },
@@ -129,6 +135,10 @@
       { key: 'fees', title: '手续费', tip: '付出的手续费', value: function (r) { return r[R.fees]; }, cell: function (r) { return fmt.usd(r[R.fees]); } },
       { key: 'rebates', title: '返佣', tip: '挂单拿到的返佣', value: function (r) { return r[R.rebates]; }, cell: function (r) { return fmt.usd(r[R.rebates]); } },
       { key: 'stake', title: '每轮买入', tip: '买入额 ÷ 轮数', value: calc.stake, cell: function (r) { return fmt.usd(calc.stake(r)); } },
+      { key: 'capReturn', title: '仓位回报', tip: '净盈亏 ÷ 每轮平均买入额: 衡量单轮平均本金撬动了多少倍净盈亏(可在"显示列"中开关)', value: calc.capReturn, cell: function (r) {
+        var v = calc.capReturn(r);
+        return v == null ? h('span', { class: 'muted' }, '–') : h('span', { class: ui.tone(v) }, (v > 0 ? '+' : '') + fmt.num(v, 2) + '×');
+      } },
       { key: 'perRound', title: '每轮盈亏', tip: '净盈亏 ÷ 轮数', value: calc.perRound, cell: function (r) { var v = calc.perRound(r); return v == null ? '–' : ui.pnl(v); } },
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', tip: '买入金额里 Up 和 Down 各占多少; 按 Up 的占比排序', value: calc.upShare, cell: function (r) { return ui.leanBar(r[R.buy_a], r[R.buy_b]); } },
       { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
@@ -778,8 +788,9 @@
   PB.views.board = {
     title: '排行榜',
     usesRange: true,
+    usesRolling: true,
     keepsParams: true,
-    load: function (ctx) { return PB.data.range(ctx.end, ctx.days); },
+    load: function (ctx) { return PB.data.spanRange(ctx); },
     // 查到了昵称、备注名改了、查到了"API"标记: 只有榜单上的名字会变, 只重画榜单
     repaint: function () {
       if (!live()) return false;
@@ -884,6 +895,8 @@
         ['ROI', '净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入就是买入花掉的钱(不管后来卖没卖); 极少数卖出的份额比买入还多的地址(先把 1 USDT 铸造成一对 Up + Down 再卖出去, 多是做市商, 数字后面带 *), 铸造的本金也算进投入, 不然会虚高。一笔买入都没有的写"–"。"ROI 榜"只排至少 10 轮、成交额 1000 以上的, 免得只碰对一两次的排在前面。"显示列"里还有"利润率"(净盈亏 ÷ 成交额), 默认收着。'],
         ['胜率', '盈利的轮数 ÷ 参与的轮数。'],
         ['方向胜率', '只看净方向(买得多的那一边)有没有押对, 和仓位大小无关。平局和两边一样多的轮次不计。'],
+        ['超额胜率', '方向胜率 − 均买价(未扣手续费)。正数说明实际猜对的比例高于市场买入价隐含的概率, 用来识别真正的选向优势而非高价追涨。'],
+        ['仓位回报', '净盈亏 ÷ 每轮平均买入额(默认收在"显示列"中)。衡量同样单轮本金规模下撬动了多少倍净盈亏。'],
         ['盈亏比', '盈利轮次的总盈利 ÷ 亏损轮次的总亏损。大于 1 说明整体是赚的。'],
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],
         ['挂单占比', '以挂单(maker, 挂着等别人来吃)方式成交的金额占比, 剩下的就是主动吃单(主动买、主动卖)。100% 是一笔主动吃单都没有。高的通常是做市地址, 它们还会拆分/合并份额, 所以卖出额可能远大于买入额。'],

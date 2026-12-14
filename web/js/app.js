@@ -16,7 +16,7 @@
   var SPANS = [1, 3, 7, 14, 30];
 
   var route = { view: 'board', arg: '', params: {} };
-  var span = { end: null, days: 1 };        // end 为 null 表示"今天", 跨过零点会自动跟着走
+  var span = { end: null, days: 1, rolling: null };        // end 为 null 表示"今天", rolling 为 24 表示"滚动近 24 小时"
   var settings = PB.settings = PB.store.get('settings', { theme: 'auto', pnl: 'green', alerts: false });
   var nodes = {};
   var renderToken = 0;
@@ -44,11 +44,12 @@
     var mark = text.indexOf('?');
     if (mark >= 0) { query = text.slice(mark + 1); text = text.slice(0, mark); }
     var parts = text.split('/').filter(Boolean);
-    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1, params: {}, query: !!query };
+    var parsed = { view: PB.views[parts[0]] ? parts[0] : 'board', arg: parts[1] || '', end: null, days: 1, rolling: null, params: {}, query: !!query };
     query.split('&').forEach(function (pair) {
       var bits = pair.split('='), key = bits[0], value = bits.slice(1).join('=');
       if (key === 'end') { if (PB.dates.valid(value)) parsed.end = value; return; }
       if (key === 'days') { if (SPANS.indexOf(+value) >= 0) parsed.days = +value; return; }
+      if (key === 'span') { if (value === '24h') parsed.rolling = 24; return; }
       // 别的是各个页面自己的(比如排行榜的榜单和筛选): 原样交给页面, 认不认、怎么认由页面定
       try { value = decodeURIComponent(value.replace(/\+/g, ' ')); } catch (error) { return; }
       if (/^[a-z]{1,12}$/.test(key) && value && value.length <= 80) parsed.params[key] = value;
@@ -62,8 +63,12 @@
   }
   function buildHash() {
     var text = '#/' + route.view + (route.arg ? '/' + route.arg : ''), query = [];
-    if (span.end) query.push('end=' + span.end);
-    if (span.days !== 1) query.push('days=' + span.days);
+    if (span.rolling) {
+      query.push('span=' + span.rolling + 'h');
+    } else {
+      if (span.end) query.push('end=' + span.end);
+      if (span.days !== 1) query.push('days=' + span.days);
+    }
     query = query.concat(paramsQuery(route.params));
     return text + (query.length ? '?' + query.join('&') : '');
   }
@@ -157,6 +162,12 @@
   }
   window.addEventListener('scroll', syncBackTop, { passive: true });
   function applySpan(patch) {
+    if ('rolling' in patch) {
+      span.rolling = patch.rolling ? +patch.rolling : null;
+      if (span.rolling) { span.end = null; span.days = 1; }
+    } else if ('end' in patch || 'days' in patch) {
+      span.rolling = null;
+    }
     if ('end' in patch) span.end = patch.end && patch.end < PB.today() ? patch.end : null;
     if ('days' in patch) span.days = patch.days;
   }
@@ -167,13 +178,13 @@
     if (entryKey && entryKey !== from.key) came[entryKey] = from;
     render({});
   };
-  PB.span = function () { return { end: endDate(), days: span.days }; };
+  PB.span = function () { return { end: endDate(), days: span.days, rolling: span.rolling }; };
   PB.params = function () { return route.params || {}; };
   window.addEventListener('hashchange', function () {
     if (!started || window.location.hash === lastHash) return;
     var parsed = parseHash(window.location.hash);
     setRoute(parsed, true);
-    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
+    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days, rolling: parsed.rolling || null };
     lastHash = window.location.hash;
     tagEntry();
     // 后退、前进回到看过的记录: 滚回当时的位置(先记下来, 加载的时候页面变矮会把记着的数挤掉)
@@ -395,23 +406,45 @@
     var picker = h('input', { class: 'input num', type: 'date', value: end, max: latest, min: PB.meta.snapshot ? earliest : null, 'aria-label': '选择日期' });
     picker.addEventListener('change', function () { if (PB.dates.valid(picker.value) && picker.value <= latest) PB.setSpan({ end: picker.value }); });
     var single = view.singleDay;
+    var canRoll = !PB.meta.snapshot && !!view.usesRolling;
+    var rolling = canRoll ? span.rolling : null;
     var options = SPANS.filter(function (count) { return !PB.meta.snapshot || count <= Math.max(1, known.length); });
     bar.appendChild(h('div', { class: 'group' },
       button('‹', '前一天', PB.meta.snapshot && end <= earliest, function () { PB.setSpan({ end: PB.dates.add(end, -1) }); }, 'icon'),
       picker,
-      button('›', '后一天', end >= latest, function () { PB.setSpan({ end: PB.dates.add(end, 1) }); }, 'icon'),
-      PB.meta.snapshot ? null : button('今天', '回到今天', end === today, function () { PB.setSpan({ end: null }); }),
-      PB.meta.snapshot ? null : button('昨天', '看昨天', end === PB.dates.add(today, -1), function () { PB.setSpan({ end: PB.dates.add(today, -1) }); })));
+      button('›', '后一天', !rolling && end >= latest, function () { PB.setSpan({ end: PB.dates.add(end, 1) }); }, 'icon'),
+      PB.meta.snapshot ? null : button('今天', '回到今天', !rolling && end === today, function () { PB.setSpan({ end: null }); }),
+      PB.meta.snapshot ? null : button('昨天', '看昨天', !rolling && end === PB.dates.add(today, -1), function () { PB.setSpan({ end: PB.dates.add(today, -1) }); }),
+      single && canRoll ? button('近 24H', '滚动近 24 小时(不按零点截断, 刚过零点也能看完整轮次)', false, function () {
+        PB.setSpan({ rolling: rolling ? null : 24 });
+      }, rolling ? 'primary' : '') : null));
     if (!single && options.length > 1) {
-      bar.appendChild(ui.seg(options.map(function (count) {
+      var segOpts = options.map(function (count) {
         return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天', title: count === 1 ? '只看这一天' : '以所选日期为最后一天, 往前共 ' + count + ' 天合计' };
-      }), span.days, function (count) { PB.setSpan({ days: +count }); }, '统计几天'));
+      });
+      if (canRoll) {
+        segOpts.unshift({ value: '24h', label: '近 24H', title: '滚动近 24 小时(跨零点不截断, 刚过零点也能看完整 24 小时数据)' });
+      }
+      bar.appendChild(ui.seg(segOpts, rolling ? '24h' : span.days, function (val) {
+        if (val === '24h') PB.setSpan({ rolling: 24 });
+        else PB.setSpan({ days: +val });
+      }, '统计几天'));
     }
     bar.appendChild(h('span', { class: 'spacer' }));
     // 全部市场的汇总: 下面"已结算几轮""拉取数据"说的是正在看的那一个市场, 放在这里会看错(各市场的进度在页面里)
     if (view && view.allMarkets) return;
 
     // 数据状态
+    if (rolling) {
+      var rRange = PB.currentRange && PB.currentRange.rolling === rolling ? PB.currentRange : null;
+      var rSettled = rRange ? rRange.settled : 0, rTotal = rRange ? rRange.total : 0;
+      var winHint = rRange && rRange.rollingWindow
+        ? fmt.dateTime(rRange.rollingWindow.first, PB.meta.utcOffset || 0) + ' ~ ' + fmt.dateTime(rRange.rollingWindow.end, PB.meta.utcOffset || 0)
+        : '精确截止到当前最近已结算轮次的过去 24 小时';
+      bar.appendChild(h('span', { class: 'chip ok', title: '滚动窗口: ' + winHint },
+        h('span', { class: 'dot' }), '滚动近 ' + rolling + 'H' + (rRange ? ' · 已结算 ' + fmt.int(rSettled) + (rTotal ? ' / ' + fmt.int(rTotal) : '') + ' 轮' : '')));
+      return;
+    }
     var dates = PB.dates.list(end, single ? 1 : span.days), active = [], settled = 0, total = 0;
     dates.forEach(function (date) {
       var info = PB.dayInfo(date), job = activeJob(date);
@@ -897,8 +930,9 @@
   // ---------- 渲染 ----------
   function context() {
     var view = PB.views[route.view];
+    var rolling = view && view.usesRolling && !PB.meta.snapshot ? span.rolling : null;
     return {
-      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days, params: route.params || {},
+      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days, rolling: rolling, params: route.params || {},
       redraw: function () { redraw(); }, reload: function () { render({}); }
     };
   }
@@ -1015,7 +1049,9 @@
     // 过了零点: 看的是"今天"的话, 日期已经换成新的一天, 页面也跟着换(不然日期栏写着新的一天, 下面还是昨天的数)
     if (current && current.route === route.view + '/' + route.arg && current.ctx.end !== endDate()) { softRefresh(); return; }
     if (!changed.length) return;
-    var dates = PB.dates.list(endDate(), view.singleDay ? 1 : span.days);
+    var dates = span.rolling && view.usesRolling && !PB.meta.snapshot
+      ? [PB.dates.add(PB.today(), -1), PB.today()]
+      : PB.dates.list(endDate(), view.singleDay ? 1 : span.days);
     if (changed.some(function (date) { return dates.indexOf(date) >= 0; })) softRefresh();
   });
   // 名字变了(查到了昵称、改了备注名): 原样重画; 正在输入时等焦点离开输入框再画
@@ -1407,7 +1443,7 @@
     buildShell();
     var parsed = parseHash(window.location.hash);
     setRoute(parsed, true);
-    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days };
+    span = { end: parsed.end && parsed.end < PB.today() ? parsed.end : null, days: parsed.days, rolling: parsed.rolling || null };
     tagEntry();
     if (PB.meta.snapshot) {     // 快照: 默认停在快照里最后一天
       var days = (PB.status.days || []).map(function (info) { return info.date; });

@@ -100,6 +100,18 @@
       account: function (address) { return request('/api/account?address=' + address); },
       // 一个地址的真实活跃天数(Predict 全平台近 days 天 + 当前市场本地已缓存全部天数), 不受顶部所选日期限制
       activity: function (address, days) { return request('/api/activity?address=' + address + '&days=' + (days || 30)); },
+      // 滚动近 N 小时(不按自然日截断): 刚过零点也能看过去 24 小时的完整排行和轮次
+      recent: function (hours) { return request('/api/recent?hours=' + (hours || 24)); },
+      // 同向同步下单地址(疑似关联/同路地址): 和目标地址在同一轮、同方向、15 秒内同步进场
+      cohorts: function (address, end, days) {
+        return request('/api/cohorts?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days);
+      },
+      // 同周期跨市场同向联动统计(如 BTC 5m vs ETH 5m)
+      correlate: function (end, days) { return request('/api/correlate?end=' + end + '&days=' + days); },
+      // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
+      copycheck: function (address, end, days, budget) {
+        return request('/api/copycheck?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : ''));
+      },
       // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
       lab: function (name, params) {
         var query = Object.keys(params || {}).filter(function (key) { return params[key] != null && params[key] !== ''; })
@@ -229,6 +241,10 @@
       versus: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
       overall: function () { return Promise.reject(new Error('快照是离线文件, 只带着一个市场, 没有全部市场的汇总。请运行 predict web 查看。')); },
       versusRound: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方数据。请运行 predict web 查看。')); },
+      recent: function () { return Promise.reject(new Error('快照是离线文件, 不支持滚动 24 小时。请运行 predict web 查看。')); },
+      cohorts: function () { return Promise.reject(new Error('快照是离线文件, 没有同步下单数据。请运行 predict web 查看。')); },
+      correlate: function () { return Promise.reject(new Error('快照是离线文件, 只带着一个市场。请运行 predict web 查看。')); },
+      copycheck: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       lab: function () { return Promise.reject(new Error('快照是离线文件, 里面没有订单簿录制数据。请运行 predict web 查看。')); },
       flags: function () { return ok({ state: 'off', reason: '', known: Object.keys(blob.flags || {}).length, api: [], all: blob.flags || {} }); },
       account: function (address) { return ok({ address: address.toLowerCase(), state: 'snapshot' }); },
@@ -444,7 +460,7 @@
     for (i = 0; i < raw.rounds.length; i++) roundIndex.set(raw.rounds[i][0], raw.rounds[i]);
     raw.index = index;
     raw.roundIndex = roundIndex;
-    raw.end = raw.first + raw.slots * raw.interval;
+    if (!(raw.end > raw.first)) raw.end = raw.first + raw.slots * raw.interval;
     return raw;
   }
   data.day = function (date) {
@@ -588,6 +604,7 @@
   // ROI: 净盈亏 ÷ 投入(没有投入的是 null)
   Range.prototype.roi = function (row) { return PB.calc.roiOf(row[PB.R.pnl], this.stakeOf(row).invested); };
   Range.prototype.label = function () {
+    if (this.rolling) return '近 ' + this.rolling + ' 小时';
     return this.multi ? this.dates[0] + ' ~ ' + this.dates[this.dates.length - 1] + '(' + this.dates.length + ' 天)' : this.dates[0];
   };
 
@@ -605,6 +622,23 @@
       rangeCache.length = Math.min(rangeCache.length, 3);
       return range;
     });
+  };
+
+  // 滚动近 N 小时(默认 24 小时): 直接从 /api/recent 取回精确截止到当前已结算轮次的合并榜单和轮次列表
+  data.recent = function (hours) {
+    var hCount = hours || 24;
+    return PB.source.recent(hCount).then(function (raw) {
+      var day = indexDay(raw);
+      var range = new Range(day.date, [day.date], [day]);
+      range.rolling = day.hours || hCount;
+      range.rollingDates = day.dates && day.dates.length ? day.dates : [day.date];
+      range.rollingWindow = { first: day.first, end: day.end };
+      range.key = 'recent|' + range.rolling + '|' + day.signature;
+      return range;
+    });
+  };
+  data.spanRange = function (ctx) {
+    return ctx && ctx.rolling ? data.recent(ctx.rolling) : data.range(ctx.end, ctx.days);
   };
 
   // ---------- 每天全体地址的合计(平台每天净收的手续费) ----------
@@ -721,6 +755,28 @@
   // 哪一天没读出来, 只是那一天缺着(写在 failed 里, 页面说一声、给重试), 别的日子照常 —— 不让一天的失败把整页冲掉
   data.addressRange = function (address, range) {
     var key = address.toLowerCase();
+    if (range.rolling && range.rollingDates && range.rollingWindow) {
+      var win = range.rollingWindow;
+      return mapLimit(range.rollingDates, 3, function (date) {
+        return data.day(date).then(function (day) {
+          return data.addressDays([address], day).then(function (found) { return { day: day, rows: found.get(key) }; });
+        }).catch(function (error) {
+          return { date: date, failed: (error && error.message) || String(error) };
+        });
+      }).then(function (perDay) {
+        var rounds = [], available = true, failed = [];
+        perDay.forEach(function (entry) {
+          if (entry.failed) { failed.push({ date: entry.date, error: entry.failed }); return; }
+          if (entry.rows === null) { available = false; return; }
+          for (var i = 0; i < entry.rows.length; i++) {
+            var joined = PB.calc.join(entry.rows[i], entry.day);
+            if (joined.start >= win.first && joined.start < win.end) rounds.push(joined);
+          }
+        });
+        rounds.sort(function (a, b) { return a.start - b.start; });
+        return { available: available, rounds: rounds, failed: failed };
+      });
+    }
     return mapLimit(range.days, 3, function (day) {
       return data.addressDays([address], day).then(function (found) { return found.get(key); }, function (error) {
         return { failed: (error && error.message) || String(error) };
@@ -3444,5 +3500,86 @@
         taker: line[at.taker_usd] || 0, maker: line[at.maker_usd] || 0, rounds: 1, ifUp: up == null ? null : up, ifDown: down == null ? null : down,
         edge: win === 0 ? up : win === 1 ? down : win === 2 ? (up + down) / 2 : null, first: when(line[at.t_first]), last: when(line[at.t_last]) };
     });
+  };
+
+  // ---------- 进阶交易质量与资金效率指标 ----------
+  // 超额胜率(Edge): 方向胜率 − 均买价。正数说明实际猜对的频率高于买入价隐含的市场概率(未扣手续费)
+  calc.edge = function (row) {
+    var R = PB.R;
+    if (!row || !(row[R.dir_rounds] >= 1)) return null;
+    var rate = calc.dirRate(row), avg = calc.avgBuy(row);
+    if (rate == null || avg == null) return null;
+    return rate - avg;
+  };
+  // 仓位回报倍数: 净盈亏 ÷ 每轮平均买入额。衡量同样单轮本金规模下的产出效率
+  calc.capReturn = function (row) {
+    var R = PB.R;
+    if (!row) return null;
+    var per = calc.stake(row);
+    return per > 0 ? row[R.pnl] / per : null;
+  };
+  // 地址画像「资金效率与盈利质量」:
+  //   估算所需本金 = 单轮最大下注额 + 最大回撤(至少覆盖单轮峰值仓位与连亏缓冲)
+  //   日均资金效率 = (净盈亏 ÷ 估算本金) ÷ 活跃天数; 资金周转倍数 = 区间总投入 ÷ 估算本金
+  //   收益回撤比(Calmar) = 净盈亏 ÷ 最大回撤; 盈利集中度 = 最赚 3 轮占总正盈利比例 + 去极值净盈亏
+  calc.qualityStats = function (row, rounds, drawdown, invested) {
+    var R = PB.R, pnl = row ? row[R.pnl] : 0;
+    var stakes = [], winPnls = [], daysSet = Object.create(null);
+    (rounds || []).forEach(function (item) {
+      var st = Math.max(item.buy || 0, item.sell || 0);
+      if (st > 0) stakes.push(st);
+      if (item.pnl > 0) winPnls.push(item.pnl);
+      if (item.date) daysSet[item.date] = true;
+    });
+    stakes.sort(function (a, b) { return a - b; });
+    winPnls.sort(function (a, b) { return b - a; });
+    var maxStake = stakes.length ? stakes[stakes.length - 1] : 0;
+    var p90Stake = stakes.length ? stakes[Math.min(stakes.length - 1, Math.floor(stakes.length * 0.9))] : 0;
+    var ddAmount = drawdown && drawdown.amount > 0 ? drawdown.amount : 0;
+    var estCapital = maxStake + ddAmount;
+    var daysActive = Math.max(1, Object.keys(daysSet).length || (row && row[R.daysActive]) || 1);
+    var totalCapEff = estCapital > 0 ? pnl / estCapital : null;
+    var dailyCapEff = totalCapEff != null ? totalCapEff / daysActive : null;
+    var turnover = estCapital > 0 && invested > 0 ? invested / estCapital : null;
+    var calmar = ddAmount > 0 ? pnl / ddAmount : (pnl > 0 && (rounds || []).length >= 5 ? Infinity : null);
+    var winTotal = winPnls.reduce(function (s, v) { return s + v; }, 0);
+    var top3Sum = winPnls.slice(0, 3).reduce(function (s, v) { return s + v; }, 0);
+    var top3Share = winTotal > 0 ? top3Sum / winTotal : null;
+    var trimmedPnl = (rounds || []).length >= 6 && winPnls.length >= 3 ? pnl - top3Sum : null;
+    return {
+      maxStake: maxStake, p90Stake: p90Stake, estCapital: estCapital, daysActive: daysActive,
+      totalCapEff: totalCapEff, dailyCapEff: dailyCapEff, turnover: turnover, calmar: calmar,
+      top3Share: top3Share, top3Sum: top3Sum, trimmedPnl: trimmedPnl, winRounds: winPnls.length,
+      roundsCount: (rounds || []).length, edge: calc.edge(row)
+    };
+  };
+  // 观察列表「近期状态对比」: 当前 vs 近 7 天基线(判断近期是升温、转弱还是稳健)
+  calc.watchMomentum = function (curRow, curRange, baseRow, baseRange) {
+    var R = PB.R;
+    if (!curRow || !baseRow) return null;
+    var curRounds = curRow[R.rounds] || 0, baseRounds = baseRow[R.rounds] || 0;
+    if (curRounds < 3 || baseRounds < 5) {
+      return { state: 'thin', label: '样本少', title: '当前 ' + curRounds + ' 轮 / 近 7 天 ' + baseRounds + ' 轮, 样本偏少暂不判状态' };
+    }
+    var curPnl = curRow[R.pnl], basePnl = baseRow[R.pnl];
+    var curRoi = curRange ? curRange.roi(curRow) : calc.roi(curRow);
+    var baseRoi = baseRange ? baseRange.roi(baseRow) : calc.roi(baseRow);
+    var curWr = calc.winRate(curRow), baseWr = calc.winRate(baseRow);
+    var baseDays = Math.max(1, calc.daysActive(baseRow) || (baseRange && baseRange.days ? baseRange.days.length : 1));
+    var baseAvgPnl = basePnl / baseDays;
+    var roiDelta = curRoi != null && baseRoi != null ? curRoi - baseRoi : 0;
+    var wrDelta = curWr != null && baseWr != null ? curWr - baseWr : 0;
+    var detail = '当前: 胜率 ' + (curWr == null ? '–' : (curWr * 100).toFixed(0) + '%') +
+      (curRoi == null ? '' : ' / ROI ' + (curRoi >= 0 ? '+' : '') + (curRoi * 100).toFixed(1) + '%') +
+      '(' + curRounds + ' 轮) · 近 7 天: 胜率 ' + (baseWr == null ? '–' : (baseWr * 100).toFixed(0) + '%') +
+      (baseRoi == null ? '' : ' / ROI ' + (baseRoi >= 0 ? '+' : '') + (baseRoi * 100).toFixed(1) + '%') +
+      '(' + baseRounds + ' 轮, 日均 ' + PB.fmt.signed(baseAvgPnl) + ')';
+    if (curPnl > 0 && (roiDelta >= 0.03 || wrDelta >= 0.06 || (baseAvgPnl > 0 && curPnl >= baseAvgPnl * 1.5))) {
+      return { state: 'up', label: '升温', title: '近期表现优于 7 日均值 · ' + detail };
+    }
+    if ((curPnl < 0 && basePnl > 0) || roiDelta <= -0.05 || wrDelta <= -0.08) {
+      return { state: 'down', label: '转弱', title: '近期表现弱于 7 日均值 · ' + detail };
+    }
+    return { state: 'flat', label: '稳健', title: '近期表现与 7 日均值接近 · ' + detail };
   };
 })();

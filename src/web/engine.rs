@@ -891,6 +891,8 @@ pub struct Engine {
     people_cache: Mutex<IndexMap<Date, DayPeople>>,
     /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
     active_cache: ActiveCache,
+    /// 滚动近 N 小时汇总缓存: (hours, first, last, Payload)
+    recent_cache: Mutex<Option<(i64, i64, i64, Payload)>>,
 }
 
 impl Engine {
@@ -911,6 +913,7 @@ impl Engine {
             rounds_cache: Mutex::default(),
             people_cache: Mutex::default(),
             active_cache: Mutex::default(),
+            recent_cache: Mutex::default(),
         }
     }
 
@@ -1132,6 +1135,74 @@ impl Engine {
         board.write_rows(&mut text);
         text.push('}');
         gzip(text.as_bytes(), 5)
+    }
+
+    /// 滚动近 `hours` 小时(默认 24H)的排行榜与轮次汇总, 输出结构与 `/api/day` 对齐。
+    pub fn recent_payload(&self, hours: i64) -> Out<Payload> {
+        let cur = self.round_start(self.now());
+        let span_secs = hours.saturating_mul(3600);
+        let slots_count = (span_secs / self.interval.max(1)).max(1);
+        // 覆盖最近刚好完整的 slots_count 个已收盘轮次槽位(不含尚未收盘的当前轮次 cur)
+        let last = cur - self.interval;
+        let first = cur - slots_count * self.interval;
+        let (settled, missing, newest, serial) = self.cache.span_stats(&self.series, first, last)?;
+        let current = signature(settled, missing, newest, serial);
+        if let Some((h, f0, l0, payload)) = locked(&self.recent_cache).as_ref() {
+            if *h == hours && *f0 == first && *l0 == last && payload.0 == current {
+                return Ok(payload.clone());
+            }
+        }
+        let stamps = self.cache.round_stamps(&self.series, first, last)?;
+        let mut board = DayBoard::default();
+        let mut todo: Vec<i64> = stamps.keys().copied().collect();
+        todo.sort_unstable();
+        for batch in todo.chunks(100) {
+            for row in self.cache.raw_rounds(&self.series, batch, true)? {
+                if let Some(stamp) = stamps.get(&row.start) {
+                    board.absorb(&row, stamp.clone(), &self.zone)?;
+                }
+            }
+        }
+        let today = self.today();
+        let first_day = self.day_of(first);
+        let mut dates: Vec<String> = Vec::new();
+        let mut cursor = first_day;
+        for _ in 0..4 {
+            dates.push(cursor.to_string());
+            if cursor >= today {
+                break;
+            }
+            let Some(next) = shift_date(cursor, 1) else {
+                break;
+            };
+            cursor = next;
+        }
+        let head = json!({
+            "date": today.to_string(),
+            "dates": dates,
+            "hours": hours,
+            "rolling": true,
+            "signature": current,
+            "utcOffset": self.utc_offset(today),
+            "interval": self.interval,
+            "first": first,
+            "end": last + self.interval,
+            "slots": slots_count,
+            "settled": board.rounds.len(),
+            "missing": board.missing.iter().collect::<Vec<_>>(),
+            "complete": board.stamps.len() as i64 >= slots_count,
+            "roundFields": ROUND_FIELDS,
+            "rounds": board.rounds.values().collect::<Vec<_>>(),
+            "fields": row_fields(),
+        });
+        let mut text = dumps(&head, Json::COMPACT);
+        text.pop();
+        text.push_str(",\"rows\":");
+        board.write_rows(&mut text);
+        text.push('}');
+        let payload = (current, Arc::new(gzip(text.as_bytes(), 5)));
+        *locked(&self.recent_cache) = Some((hours, first, last, payload.clone()));
+        Ok(payload)
     }
 
     /// 某一天全体地址的合计(见 [`DayTotals`])。一轮都还没结算的日子直接是 0, 不去汇总。

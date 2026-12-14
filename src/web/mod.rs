@@ -15,6 +15,7 @@ use crate::py;
 use crate::rounds::{FIELDS, PAIR_FIELDS, SUM_FIELDS};
 
 pub mod account;
+pub mod analytics;
 pub mod app;
 pub mod assets;
 pub mod engine;

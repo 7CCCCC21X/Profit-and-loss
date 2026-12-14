@@ -2,6 +2,7 @@
 
 mod account;
 mod addresses;
+mod analytics;
 mod board_style;
 mod book;
 mod cli;

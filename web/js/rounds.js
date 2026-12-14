@@ -149,14 +149,14 @@
       (stats.tie ? (stats.maxTieRun >= 2 ? '平 ' + fmt.pct(count ? stats.tie / count : null, 1) + ' · 连平 ' + stats.maxTieRun
         : '平局占 ' + fmt.pct(count ? stats.tie / count : null, 1)) : '平局 0 轮');
     return h('div', { class: 'kpis' },
-      ui.kpi('已结算', fmt.int(count) + ' / ' + fmt.int(day.slots), day.complete ? '这一天收齐了' : '还在进行或没拉完'),
+      ui.kpi('已结算', fmt.int(count) + ' / ' + fmt.int(day.slots), day.complete ? (day.rolling ? '近 ' + (day.hours || 24) + ' 小时收齐了' : '这一天收齐了') : '还在进行或没拉完'),
       ui.kpi('Up : Down · 平局', outcomeValue, tieNote, {
         cls: stats.tie ? 'kpi-tie' : null,
         title: 'Up 赢 ' + fmt.int(stats.up) + ' 轮 · Down 赢 ' + fmt.int(stats.down) + ' 轮 · 平局 ' + fmt.int(stats.tie) + ' 轮' +
           (stats.tie ? '(点击"平 ' + fmt.int(stats.tie) + '"筛选查看全部平局轮次)' : '')
       }),
       streakKpi(runs, onRun),
-      ui.kpi(PB.marketSymbol() + ' 这一天', move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
+      ui.kpi(PB.marketSymbol() + (day.rolling ? ' 近 ' + (day.hours || 24) + 'H' : ' 这一天'), move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
         { tone: move == null ? '' : ui.tone(move), title: '第一轮的开盘价到最后一轮的收盘价' }),
       ui.kpi('成交额合计', fmt.compact(stats.volume), stats.pre.preRounds ? '盘前 ' + fmt.compact(stats.pre.pre) + ' · 占 ' + fmt.pct(stats.pre.preShare, 1)
         : '平均每轮 ' + fmt.compact(count ? stats.volume / count : null), { title: volumeTitle(stats, count) }),
@@ -210,8 +210,15 @@
         hasTie ? h('i', { class: 'bg-neutral' }) : null,
         hasTie ? h('span', { class: row.tie ? 'tie-num' : 'muted' }, String(row.tie)) : null) : h('span', { class: 'sum' }));
     }
-    for (var index = 0; index < day.slots; index++) {
-      var start = day.first + index * interval, round = day.roundIndex.get(start);
+    var gridFirst = day.first, gridSlots = day.slots;
+    if (day.rolling && interval > 0 && 3600 % interval === 0) {
+      var mod = ((day.first + day.utcOffset) % 3600 + 3600) % 3600;
+      gridFirst = day.first - mod;
+      gridSlots = Math.ceil((day.end - gridFirst) / interval);
+      if (gridSlots % perHour !== 0) gridSlots += perHour - (gridSlots % perHour);
+    }
+    for (var index = 0; index < gridSlots; index++) {
+      var start = gridFirst + index * interval, round = day.roundIndex.get(start);
       if (index % perHour === 0) {
         endRow();
         row = { up: 0, down: 0, tie: 0, from: start };
@@ -220,7 +227,9 @@
         map.appendChild(label);
       }
       var cell;
-      if (round) {
+      if (day.rolling && (start < day.first || start >= day.end)) {
+        cell = h('span', { class: 'cell wait gone', title: '不在滚动近 24 小时窗口内' });
+      } else if (round) {
         var win = round[D.win], own = mine ? mine.get(start) : null, run = runs.of.get(start) || null;
         if (win === 0) row.up++; else if (win === 1) row.down++; else row.tie++;
         var said = runText(run, start, interval);
@@ -245,8 +254,8 @@
     // 键盘: 整张地图只占一个 Tab 位(一天两三百个格子不用一个个 Tab 过去), 方向键在格子间走:
     // 左右是前一轮、后一轮, 上下是前一小时、后一小时, Home / End 到这一天的第一轮、最后一轮; 回车选中
     var slots = [];
-    for (var at = 0; at < day.slots; at++) {
-      var slot = cells.get(day.first + at * interval);
+    for (var at = 0; at < gridSlots; at++) {
+      var slot = cells.get(gridFirst + at * interval);
       slots.push(slot && slot.tagName === 'BUTTON' ? slot : null);
     }
     var buttons = slots.filter(Boolean);
@@ -846,12 +855,19 @@
   PB.views.rounds = {
     title: '轮次复盘',
     usesRange: true,
+    usesRolling: true,
     singleDay: true,
     load: function (ctx) {
-      return PB.data.range(ctx.end, 1).then(function (range) {
+      var ask = ctx.rolling ? PB.data.recent(ctx.rolling) : PB.data.range(ctx.end, 1);
+      return ask.then(function (range) {
         var day = range.days[0] || null, overlay = PB.isAddress(ctx.arg) ? ctx.arg : null;
         if (!day || !overlay) return { range: range, day: day, overlay: null };
         PB.data.wantNames([overlay]);
+        if (range.rolling) {
+          return PB.data.addressRange(overlay, range).then(function (detail) {
+            return { range: range, day: day, overlay: overlay, joined: detail.available ? detail.rounds : null };
+          });
+        }
         return PB.data.addressDays([overlay], day).then(function (found) {
           return { range: range, day: day, overlay: overlay, records: found.get(overlay.toLowerCase()) };
         });
@@ -866,14 +882,18 @@
       }
       // 标记的地址: 开始时间 -> 这一轮的记录
       var mine = null, mineTotal = 0;
-      if (data.overlay && data.records) {
+      if (data.overlay && data.joined) {
+        mine = new Map();
+        data.joined.forEach(function (item) { mine.set(item.start, item); mineTotal += item.pnl; });
+      } else if (data.overlay && data.records) {
         mine = new Map();
         data.records.forEach(function (record) { var item = calc.join(record, day); mine.set(item.start, item); mineTotal += item.pnl; });
       }
       // 换了日子: 下面的轮次表看全部; 是点热力图的一格换过来的, 只看那个小时
-      if (mapState.date !== day.date) {
+      var scopeTag = range.rolling ? 'rolling-' + range.rolling : day.date;
+      if (mapState.date !== scopeTag) {
         var want = mapState.wantHour;
-        mapState.date = day.date; mapState.selected = null; mapState.page = 1;
+        mapState.date = scopeTag; mapState.selected = null; mapState.page = 1;
         mapState.hour = want && want.date === day.date ? want.hour : null;
         mapState.result = 'all';
         mapState.wantHour = null;
@@ -891,9 +911,13 @@
         ? h('button', { class: 'btn', type: 'button', title: '查看各市场近 2/7/30 天的平局汇总与明细' }, '平局记录')
         : null;
       if (tieLogBtn) tieLogBtn.addEventListener('click', function () { PB.openTieLog(); });
+      var pageTitle = range.rolling ? '近 ' + range.rolling + ' 小时的轮次' : day.date + ' 的轮次';
+      var pageSub = range.rolling && range.rollingWindow
+        ? '滚动窗口 ' + fmt.dateTime(range.rollingWindow.first, day.utcOffset) + ' ~ ' + fmt.dateTime(range.rollingWindow.end, day.utcOffset) + ' · 每轮 ' + PB.spanText(day.interval) + ' · ' + PB.meta.timezone
+        : '一天 ' + fmt.int(day.slots) + ' 轮, 每轮 ' + PB.spanText(day.interval) + ' · ' + PB.meta.timezone;
       root.appendChild(h('div', { class: 'page-head' },
-        h('div', null, h('h1', null, day.date + ' 的轮次'),
-          h('div', { class: 'sub' }, '一天 ' + fmt.int(day.slots) + ' 轮, 每轮 ' + PB.spanText(day.interval) + ' · ' + PB.meta.timezone)),
+        h('div', null, h('h1', null, pageTitle),
+          h('div', { class: 'sub' }, pageSub)),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, picker,
           tieLogBtn,
           data.overlay ? PB.link('/address/' + data.overlay, { class: 'btn' }, '看这个地址的详情') : null)));

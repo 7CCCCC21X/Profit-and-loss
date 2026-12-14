@@ -337,14 +337,19 @@
   PB.rangeNotes = function (range, extra) {
     var dates = range.dates || [], failed = range.failed || [], days = range.days || [];
     var empty = days.filter(function (day) { return !day.settled; }).map(function (day) { return day.date; });
+    var spanText = range.rolling && range.rollingWindow
+      ? '滚动近 ' + range.rolling + ' 小时(' + PB.fmt.dateTime(range.rollingWindow.first, PB.meta.utcOffset || 0) + ' ~ ' + PB.fmt.dateTime(range.rollingWindow.end, PB.meta.utcOffset || 0) + ')'
+      : dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '') + '(' + dates.length + ' 天)';
     var notes = [
-      ['统计范围', dates[0] + (dates.length > 1 ? ' ~ ' + dates[dates.length - 1] : '') + '(' + dates.length + ' 天)'],
+      ['统计范围', spanText],
       ['市场', PB.marketLabel()],
       ['时区', PB.meta.timezone + '(每一天按这个时区划分)'],
       // 知道有数据的是几天(全部地址的导出: 看板只告诉页面几天有数据)就照实写: 没有数据的日子不算"计入"
-      ['实际计入', range.counted != null
-        ? '请求 ' + dates.length + ' 天: 有数据 ' + range.counted + ' 天、没有数据 ' + Math.max(0, dates.length - failed.length - range.counted) + ' 天、读不出来 ' + failed.length + ' 天'
-        : (dates.length - failed.length) + ' / ' + dates.length + ' 天']
+      ['实际计入', range.rolling
+        ? '滚动近 ' + range.rolling + ' 小时(覆盖 ' + (range.rollingDates || dates).join('、') + ')'
+        : range.counted != null
+          ? '请求 ' + dates.length + ' 天: 有数据 ' + range.counted + ' 天、没有数据 ' + Math.max(0, dates.length - failed.length - range.counted) + ' 天、读不出来 ' + failed.length + ' 天'
+          : (dates.length - failed.length) + ' / ' + dates.length + ' 天']
     ];
     if (failed.length) notes.push(['没读出来的日子(不在这份数里)', failed.map(function (item) { return item.date + '(' + item.error + ')'; }).join('; ')]);
     if (empty.length) notes.push(['还没有数据的日子', empty.join('、')]);

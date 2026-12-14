@@ -120,6 +120,30 @@
   // ---------- 逐轮记录 ----------
   // 汇总(上面的指标、表格)直接用排行榜里的行先画出来; 逐轮记录(当天的迷你曲线、对比曲线)随后再取, 取到了只补那几处
   function roundsOf(range, addresses) {
+    if (range.rolling && range.rollingDates && range.rollingWindow) {
+      var win = range.rollingWindow;
+      return Promise.all(range.rollingDates.map(function (date) {
+        return PB.data.day(date).then(function (day) {
+          return PB.data.addressDays(addresses, day).then(function (found) { return { day: day, found: found }; });
+        });
+      })).then(function (perDay) {
+        var details = new Map();
+        addresses.forEach(function (address) {
+          var key = address.toLowerCase(), rounds = [], available = true;
+          perDay.forEach(function (part) {
+            var records = part.found.get(key);
+            if (records === null) { available = false; return; }
+            (records || []).forEach(function (record) {
+              var joined = calc.join(record, part.day);
+              if (joined.start >= win.first && joined.start < win.end) rounds.push(joined);
+            });
+          });
+          rounds.sort(function (a, b) { return a.start - b.start; });
+          details.set(key, available ? rounds : null);
+        });
+        return details;
+      });
+    }
     return Promise.all(range.days.map(function (day) { return PB.data.addressDays(addresses, day); })).then(function (perDay) {
       var details = new Map();
       addresses.forEach(function (address) {
@@ -167,8 +191,17 @@
     return PB.watch.items.map(function (item) {
       var row = range.row(item.address), key = item.address.toLowerCase();
       var standing = row ? range.standing(item.address) : null;
-      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: undefined, error: null };
+      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: undefined, error: null, momentum: undefined };
     });
+  }
+  // 表格里"近期状态"一格(当天 vs 近 7 天基线): 后台读到 7 天基线后只换这一格, 不打断备注输入
+  function momentumCell(entry) {
+    var cell = h('span', { 'data-mom': entry.key });
+    if (!entry.row) cell.appendChild(h('span', { class: 'muted' }, '–'));
+    else if (entry.momentum === undefined) cell.appendChild(h('span', { class: 'muted', title: '正在对比近 7 天基线…' }, '…'));
+    else if (!entry.momentum) cell.appendChild(h('span', { class: 'muted' }, '–'));
+    else cell.appendChild(h('span', { class: 'chip watch-mom ' + entry.momentum.state, title: entry.momentum.title }, entry.momentum.label));
+    return cell;
   }
   // 表格里"累计盈亏 / 每日盈亏"那一格。当天的要等逐轮记录, 取到以后 fillTrends 照这个再画一遍
   function trendCell(range, entry) {
@@ -236,6 +269,13 @@
       { key: 'trend', title: range.multi ? '每日盈亏' : '累计盈亏', align: 'center', cls: 'center', tip: range.multi ? '所选日期里每天的盈亏' : '当天每一轮结算后的累计盈亏', cell: function (entry) {
         return trendCell(range, entry);
       } },
+      { key: 'momentum', title: '近期状态', align: 'center', cls: 'center', sort: true,
+        tip: range.multi ? '最后一天与整个所选区间对比(升温 / 稳健 / 转弱)' : '当前表现与近 7 天基线对比(升温 / 稳健 / 转弱), 鼠标悬停看具体胜率与 ROI 差异',
+        value: function (entry) {
+          if (!entry.momentum) return null;
+          return entry.momentum.state === 'up' ? 3 : entry.momentum.state === 'flat' ? 2 : entry.momentum.state === 'down' ? 1 : 0;
+        },
+        cell: function (entry) { return momentumCell(entry); } },
       metric('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
         var start = r[R.last], offset = range.offsetFor(start);
         return range.multi ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
@@ -321,9 +361,10 @@
   PB.views.watch = {
     title: '观察列表',
     usesRange: true,
+    usesRolling: true,
     wantsLive: true,
     load: function (ctx) {
-      return PB.data.range(ctx.end, ctx.days).then(function (range) {
+      return PB.data.spanRange(ctx).then(function (range) {
         var addresses = PB.watch.addresses();
         PB.data.wantNames(addresses);
         state.compare = state.compare.filter(function (entry) { return PB.watch.has(entry.key); });
@@ -480,10 +521,42 @@
           if (entry) cell.parentNode.replaceChild(trendCell(range, entry), cell);
         });
       }
+      // 近期状态(当前 vs 近 7 天基线): 后台非阻塞加载, 到位后只替换 [data-mom] 单元格不打断输入
+      function fillMomentum() {
+        var byKey = new Map();
+        rows.forEach(function (entry) { byKey.set(entry.key, entry); });
+        Array.prototype.forEach.call(holder.querySelectorAll('[data-mom]'), function (cell) {
+          var entry = byKey.get(cell.getAttribute('data-mom'));
+          if (entry) cell.parentNode.replaceChild(momentumCell(entry), cell);
+        });
+      }
+      function fetchMomentum() {
+        if (!active.length) return;
+        if (range.multi) {
+          var lastDay = range.days[range.days.length - 1];
+          rows.forEach(function (entry) {
+            var cur = lastDay ? lastDay.index.get(entry.key) : null;
+            entry.momentum = cur && entry.row ? calc.watchMomentum(cur, null, entry.row, range) : null;
+          });
+          fillMomentum();
+          return;
+        }
+        PB.data.range(range.end, 7).then(function (base) {
+          if (!box.isConnected) return;
+          rows.forEach(function (entry) {
+            entry.momentum = entry.row ? calc.watchMomentum(entry.row, range, base.row(entry.address), base) : null;
+          });
+          fillMomentum();
+        }, function () {
+          if (!box.isConnected) return;
+          rows.forEach(function (entry) { entry.momentum = null; });
+          fillMomentum();
+        });
+      }
       // 表格这一页上的(按现在的排序、搜索)
       function pageRows() { return shown.slice((state.pager.page - 1) * state.pager.size, state.pager.page * state.pager.size); }
 
-      var cols = columns(range, fetchRounds), holder = h('div'), shown = [];
+      var cols = columns(range, fetchRounds), holder = h('div', { class: 'watch-table' }), shown = [];
       function drawTable() {
         var column = cols.filter(function (item) { return item.key === state.sort; })[0];
         if (!column || !column.value) { state.sort = 'pnl'; column = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
@@ -537,6 +610,7 @@
           trendNote, h('span', { class: 'spacer' }), csv),
         holder));
       fetchRounds();
+      fetchMomentum();
     }
   };
 })();

@@ -8,6 +8,7 @@
   // minVolume: 榜单只排成交额至少这么多(USDT)的地址; autoVolume: 这个门槛是按 ROI 排时自动加的(换回别的排法就撤掉)
   var state = { sort: { key: 'pnl', dir: 'desc' }, pager: { page: 1, size: 50 }, query: '', scope: 'all', market: '', quiet: false,
     marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false, minVolume: 0, autoVolume: false };
+  var marketFilter = { interval: '', group: '' };
   var MARKETS_SHOWN = 8;
   var VOLUME_STEPS = [0, 100, 1000, 10000, 100000];
   // 按 ROI 排的时候, 成交额至少这么多才排(和每个市场的"ROI 榜"一个门槛): 不然只买了几块钱、碰对一次的排在最前面
@@ -16,7 +17,108 @@
   function roiCell(item, digits) { return ui.roi(item.pnl, { invested: item.invested }, digits); }
   var POLL_MS = 1000, POLL_TRIES = 90;        // 看板还在整理的市场: 每秒再要一次, 最多一分半
   var SPAN_SHORT = { 300: '5m', 900: '15m', 3600: '1h', 86400: '日' };
+  var INTERVAL_OPTS = [
+    { value: '', label: '全部周期' }, { value: '300', label: '5m' }, { value: '900', label: '15m' },
+    { value: '3600', label: '1h' }, { value: '86400', label: '日盘' }
+  ];
+  var GROUP_OPTS = [
+    { value: '', label: '全部大类' }, { value: 'crypto', label: '加密' }, { value: 'commodity', label: '黄金 · 原油' },
+    { value: 'asia', label: '亚洲个股' }, { value: 'us', label: '美股 · ETF' }, { value: 'other', label: '其他' }
+  ];
   var CHIPS_SHOWN = 3;                        // 榜单里每行列出盈亏最多(绝对值)的几个市场, 多的写"等 N 个"
+
+  function marketGroupOf(item) {
+    if (item && item.group) return item.group;
+    var meta = (PB.meta && PB.meta.markets) || [];
+    for (var i = 0; i < meta.length; i++) {
+      if (meta[i].series === item.series) return meta[i].group || 'other';
+    }
+    return 'other';
+  }
+  function intervalLabel(val) {
+    var hit = INTERVAL_OPTS.filter(function (o) { return o.value === val; })[0];
+    return hit ? hit.label : val;
+  }
+  function groupLabel(val) {
+    var hit = GROUP_OPTS.filter(function (o) { return o.value === val; })[0];
+    return hit ? hit.label : val;
+  }
+  // 按周期/资产大类在内存里重算市场列表和每个地址的跨市场汇总(零额外接口请求)
+  function applyMarketScope(rawReply, rawRows) {
+    var allMarkets = rawReply.markets || [];
+    if (!marketFilter.interval && !marketFilter.group) return { reply: rawReply, rows: rawRows, active: false };
+    var wantIv = marketFilter.interval ? +marketFilter.interval : 0;
+    var wantGrp = marketFilter.group || '';
+    var remap = Object.create(null), keptMarkets = [];
+    allMarkets.forEach(function (item, idx) {
+      if (wantIv && item.interval !== wantIv) return;
+      if (wantGrp && marketGroupOf(item) !== wantGrp) return;
+      remap[idx] = keptMarkets.length;
+      keptMarkets.push(item);
+    });
+    var nextRows = [];
+    rawRows.forEach(function (row) {
+      var list = [];
+      var pnl = 0, volume = 0, rounds = 0, wins = 0, losses = 0, fees = 0, rebates = 0, fills = 0, invested = 0;
+      (row.markets || []).forEach(function (m) {
+        if (remap[m.index] === undefined) return;
+        list.push(Object.assign({}, m, { index: remap[m.index] }));
+        pnl += m.pnl || 0;
+        volume += m.volume || 0;
+        rounds += m.rounds || 0;
+        wins += m.wins || 0;
+        losses += m.losses || 0;
+        fees += m.fees || 0;
+        rebates += m.rebates || 0;
+        fills += m.fills || 0;
+        invested += m.invested || 0;
+      });
+      if (!list.length) return;
+      list.sort(function (a, b) { return Math.abs(b.pnl) - Math.abs(a.pnl) || b.volume - a.volume; });
+      nextRows.push({
+        address: row.address, pnl: pnl, volume: volume, rounds: rounds, wins: wins, losses: losses,
+        fees: fees, rebates: rebates, fills: fills, invested: invested, markets: list
+      });
+    });
+    nextRows.sort(function (a, b) { return b.pnl - a.pnl || b.volume - a.volume || (a.address < b.address ? -1 : 1); });
+    return { reply: Object.assign({}, rawReply, { markets: keptMarkets }), rows: nextRows, active: true };
+  }
+  function scopeFilterBar(rawReply, ctx) {
+    var allMarkets = rawReply.markets || [];
+    var hasIv = Object.create(null), hasGrp = Object.create(null);
+    allMarkets.forEach(function (m) {
+      if (m.interval) hasIv[String(m.interval)] = true;
+      hasGrp[marketGroupOf(m)] = true;
+    });
+    var ivOpts = INTERVAL_OPTS.filter(function (o) { return !o.value || hasIv[o.value]; });
+    var grpOpts = GROUP_OPTS.filter(function (o) { return !o.value || hasGrp[o.value]; });
+    if (marketFilter.interval && !hasIv[marketFilter.interval]) marketFilter.interval = '';
+    if (marketFilter.group && !hasGrp[marketFilter.group]) marketFilter.group = '';
+    if (ivOpts.length <= 2 && grpOpts.length <= 2) return null;
+    var parts = [];
+    if (ivOpts.length > 2) {
+      parts.push(h('div', { class: 'all-filter-group' },
+        h('span', { class: 'muted' }, '周期'),
+        ui.seg(ivOpts, marketFilter.interval, function (val) {
+          marketFilter.interval = val; state.market = ''; state.pager.page = 1; ctx.redraw();
+        }, '按市场周期筛选')));
+    }
+    if (grpOpts.length > 2) {
+      parts.push(h('div', { class: 'all-filter-group' },
+        h('span', { class: 'muted' }, '大类'),
+        ui.seg(grpOpts, marketFilter.group, function (val) {
+          marketFilter.group = val; state.market = ''; state.pager.page = 1; ctx.redraw();
+        }, '按资产大类筛选')));
+    }
+    if (marketFilter.interval || marketFilter.group) {
+      var reset = h('button', { class: 'btn small ghost', type: 'button' }, '重置范围');
+      reset.addEventListener('click', function () {
+        marketFilter.interval = ''; marketFilter.group = ''; state.market = ''; state.pager.page = 1; ctx.redraw();
+      });
+      parts.push(reset);
+    }
+    return h('div', { class: 'card all-filters' }, h('div', { class: 'toolbar' }, parts));
+  }
 
   // 市场的短名字: "BTC 5m"、"黄金 15m"、"BTC 日"(榜单里一行要写好几个)
   function shortName(item) {
@@ -321,6 +423,8 @@
       var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
       var dates = reply.dates || [];
       var filters = [];
+      if (marketFilter.interval) filters.push('周期: ' + intervalLabel(marketFilter.interval));
+      if (marketFilter.group) filters.push('大类: ' + groupLabel(marketFilter.group));
       if (state.scope === 'multi') filters.push('只看玩了 2 个市场以上');
       else if (state.scope === 'watch') filters.push('只看观察列表');
       if (state.market !== '') {
@@ -477,15 +581,22 @@
       return PB.source.overall(ctx.end, ctx.days).then(function (reply) { return { reply: reply, tries: 0 }; });
     },
     draw: function (root, data, ctx) {
-      var reply = data.reply, rows = data.rows || (data.rows = calc.overallRows(reply));
+      var rawReply = data.reply, rawRows = data.rows || (data.rows = calc.overallRows(rawReply));
+      var filterBar = scopeFilterBar(rawReply, ctx);
+      var scoped = applyMarketScope(rawReply, rawRows), reply = scoped.reply, rows = scoped.rows;
       var address = PB.isAddress(ctx.arg) ? ctx.arg : null;
-      var waiting = (reply.markets || []).filter(function (item) { return item.pending > 0; }).length;
+      var waiting = (rawReply.markets || []).filter(function (item) { return item.pending > 0; }).length;
+      var scopeNote = scoped.active
+        ? '已筛选: ' + [marketFilter.interval ? intervalLabel(marketFilter.interval) : '', marketFilter.group ? groupLabel(marketFilter.group) : ''].filter(Boolean).join(' · ') +
+          '(' + (reply.markets || []).length + ' / ' + (rawReply.markets || []).length + ' 个市场) · '
+        : '看板管的 ' + (rawReply.markets || []).length + ' 个市场合起来: ';
       root.appendChild(h('div', { class: 'page-head' }, h('div', null, h('h1', null, '全部市场'),
-        h('div', { class: 'sub' }, '看板管的 ' + (reply.markets || []).length + ' 个市场合起来: ' + rangeText(reply) + ' 每个地址赚了多少、玩过哪几个市场'))));
+        h('div', { class: 'sub' }, scopeNote + rangeText(rawReply) + ' 每个地址赚了多少、玩过哪几个市场'))));
       var stack = h('div', { class: 'stack' });
       root.appendChild(stack);
       stack.appendChild(h('div', { class: 'card' }, finder(ctx, address),
         waiting ? h('p', { class: 'note', role: 'status' }, '还有 ' + waiting + ' 个市场的数据看板正在整理, 好了自动补上…') : null));
+      if (filterBar) stack.appendChild(filterBar);
       if (address) {
         var place = 0, person = null;
         rows.some(function (row, index) {

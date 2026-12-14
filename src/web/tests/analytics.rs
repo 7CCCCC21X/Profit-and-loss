@@ -1,0 +1,339 @@
+//! 进阶分析接口与前端指标计算测试:
+//! 1) /api/recent (滚动近 24H 跨午夜合并与参数校验)
+//! 2) /api/cohorts (同步下单关联地址识别与时间差计算)
+//! 3) /api/correlate (同周期跨市场同向联动统计, 自动跳过不同周期市场)
+//! 4) /api/copycheck (基于已录制订单簿的 +0s/+2s/+5s/+10s 延迟跟单实测与未录制回退)
+//! 5) Node 计算测试 (PB.calc.edge / capReturn / qualityStats / watchMomentum) 与零 innerHTML 检查。
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::api::{RoundInfo, RoundResult};
+use crate::book::encode_frame;
+use crate::cli::Common;
+use crate::rounds::fetch_round;
+use crate::store::tests::book;
+use crate::store::Store;
+use crate::web::app::MarketParts;
+use crate::web::engine::Engine;
+use crate::web::lab::Lab;
+
+use super::page::{embedded, run_node, script_file};
+use super::site::*;
+
+const ETH: &str = "eth-updown-5m";
+const XAU: &str = "xau-updown-15m";
+const ALICE: &str = "0x1111111111111111111111111111111111111111";
+const BOB: &str = "0x2222222222222222222222222222222222222222";
+
+fn settle_custom(
+    cache: &crate::cache::Cache,
+    series: &str,
+    interval: i64,
+    start: i64,
+    events: Vec<Value>,
+) {
+    let api = FakeApi::new().round(start, events);
+    let mut result = fetch_round(&api, SERIES, start, &rate(), None, interval).unwrap();
+    result.series = series.into();
+    cache.save_round(&result, (start + interval + 10) as f64).unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_event(
+    tx: usize,
+    start: i64,
+    offset_sec: i64,
+    taker: &str,
+    maker: &str,
+    outcome: &str,
+    winner: &str,
+    shares_eth: u64,
+    price_cents: u64,
+) -> Value {
+    let price_wei = (price_cents as u128) * 10_000_000_000_000_000u128;
+    let shares_wei = (shares_eth as u128) * 1_000_000_000_000_000_000u128;
+    let fee_wei = shares_wei / 100;
+    let (up_st, down_st) = match winner {
+        "Up" => ("WON", "LOST"),
+        "Down" => ("LOST", "WON"),
+        _ => ("WON", "WON"),
+    };
+    let idx = if outcome == "Up" { 1 } else { 2 };
+    let iso = jiff::Timestamp::from_second(start + offset_sec).unwrap().to_string();
+    json!({
+        "transactionHash": format!("0x{tx:064x}"),
+        "executedAt": iso,
+        "priceExecuted": price_wei.to_string(),
+        "amountFilled": shares_wei.to_string(),
+        "market": {
+            "id": 7000 + (start % 10000),
+            "title": "Test Round",
+            "categorySlug": slug_of(start),
+            "seriesSlug": SERIES,
+            "status": "RESOLVED",
+            "decimalPrecision": 2,
+            "feeRateBps": 200,
+            "startPrice": 98000.0,
+            "endPrice": if winner == "Up" { 98100.0 } else if winner == "Down" { 97900.0 } else { 98000.0 },
+            "outcomes": [
+                { "name": "Up", "indexSet": 1, "status": up_st },
+                { "name": "Down", "indexSet": 2, "status": down_st },
+            ],
+        },
+        "taker": {
+            "signer": taker, "quoteType": "BID", "amount": shares_wei.to_string(), "price": price_wei.to_string(),
+            "fee": { "type": "SHARES", "amount": fee_wei.to_string() },
+            "outcome": { "name": outcome, "indexSet": idx },
+        },
+        "makers": [{
+            "signer": maker, "quoteType": "ASK", "amount": shares_wei.to_string(), "price": price_wei.to_string(),
+            "fee": { "type": "COLLATERAL", "amount": "0" },
+            "outcome": { "name": outcome, "indexSet": idx },
+        }],
+    })
+}
+
+fn multi_board(name: &str) -> Board {
+    let mut kit = Kit::new(name);
+    let common_for = |series: &str| Common {
+        series: Some(series.into()),
+        cache_dir: Some(kit.bench.dir.0.clone().into_os_string()),
+        tz: shanghai().label,
+        api_key: None,
+        testnet: false,
+        base_url: None,
+        help: None,
+    };
+    kit.parts.more.push(MarketParts {
+        engine: Arc::new(Engine::new(kit.bench.cache.clone(), ETH, shanghai(), 300, 0, kit.bench.clock.clock())),
+        lab: Arc::new(Lab::new(common_for(ETH), false, kit.lines.log())),
+        rebate_rate: rate(),
+    });
+    kit.parts.more.push(MarketParts {
+        engine: Arc::new(Engine::new(kit.bench.cache.clone(), XAU, shanghai(), 900, 0, kit.bench.clock.clock())),
+        lab: Arc::new(Lab::new(common_for(XAU), false, kit.lines.log())),
+        rebate_rate: rate(),
+    });
+    kit.open()
+}
+
+#[test]
+fn recent_api_merges_trailing_24h_across_midnight_and_rejects_bad_hours() {
+    let board = Kit::new("analytics-recent").open();
+    let now = MIDNIGHT + 12 * 3600;
+    // 1) 一轮超过 24 小时(25 小时前): 不应计入近 24H
+    let too_old = now - 25 * 3600;
+    // 2) 一轮在昨天(18 小时前): 应计入近 24H
+    let yday_in = now - 18 * 3600;
+    // 3) 一轮在今天(1 小时前): 应计入近 24H
+    let today_in = now - 3600;
+
+    settle_custom(&board.bench.cache, SERIES, 300, too_old, vec![fill_event(1, too_old, 20, ALICE, BOB, "Up", "Up", 100, 50)]);
+    settle_custom(&board.bench.cache, SERIES, 300, yday_in, vec![fill_event(2, yday_in, 20, ALICE, BOB, "Up", "Up", 100, 50)]);
+    settle_custom(&board.bench.cache, SERIES, 300, today_in, vec![fill_event(3, today_in, 20, ALICE, BOB, "Up", "Up", 100, 50)]);
+
+    let data = board.get_json("/api/recent?hours=24");
+    assert_eq!(data["rolling"], json!(true));
+    assert_eq!(data["hours"], json!(24));
+    // Kit::new 默认预置了 MIDNIGHT 和 MIDNIGHT + 300 两轮, 加上 yday_in 与 today_in 共 4 轮; too_old(25h前) 必须被排除
+    assert_eq!(data["settled"], json!(4));
+    let starts: Vec<i64> = data["rounds"].as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert_eq!(starts, vec![yday_in, MIDNIGHT, MIDNIGHT + 300, today_in]);
+    assert!(!starts.contains(&too_old));
+
+    // 边界参数校验
+    board.ask("GET", "/api/recent?hours=0").expect(400);
+    board.ask("GET", "/api/recent?hours=999").expect(400);
+}
+
+#[test]
+fn cohorts_api_finds_synchronized_same_side_peers_and_timing_gap() {
+    let board = Kit::new("analytics-cohorts").open();
+    let follower = "0x3333333333333333333333333333333333333333";
+    let leader = "0x5555555555555555555555555555555555555555";
+    let random = "0x4444444444444444444444444444444444444444";
+    let slow_same = "0x6666666666666666666666666666666666666666";
+    // 5 轮中 follower 全部晚 4 秒同向进场, leader 全部早 3 秒同向进场, random 反方向且晚 90 秒, slow_same 同方向但晚 45 秒(非同步)
+    for i in 0..5 {
+        let st = MIDNIGHT + (i as i64) * 300;
+        let side = if i % 2 == 0 { "Up" } else { "Down" };
+        let opp = if side == "Up" { "Down" } else { "Up" };
+        settle_custom(
+            &board.bench.cache,
+            SERIES,
+            300,
+            st,
+            vec![
+                fill_event(10 + i * 5, st, 20, ALICE, BOB, side, side, 200, 50),
+                fill_event(11 + i * 5, st, 24, follower, BOB, side, side, 180, 52),
+                fill_event(12 + i * 5, st, 17, leader, BOB, side, side, 170, 49),
+                fill_event(13 + i * 5, st, 110, random, BOB, opp, side, 120, 48),
+                fill_event(14 + i * 5, st, 65, slow_same, BOB, side, side, 150, 51),
+            ],
+        );
+    }
+
+    let data = board.get_json(&format!("/api/cohorts?address={ALICE}&end={}&days=1", day()));
+    assert_eq!(data["scannedRounds"], json!(5));
+    let rows = data["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "只有 follower 和 leader 应满足同向且 15 秒内同步, 晚 45 秒的 slow_same 应被排除: {rows:?}");
+    let by_addr: std::collections::HashMap<String, &Value> = rows
+        .iter()
+        .map(|r| (r["address"].as_str().unwrap().to_lowercase(), r))
+        .collect();
+    let f_row = by_addr[follower];
+    assert_eq!(f_row["overlap"], json!(5));
+    assert_eq!(f_row["sameSide"], json!(5));
+    assert_eq!(f_row["close15s"], json!(5));
+    assert!((f_row["closeRate"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert!((f_row["avgGap"].as_f64().unwrap() - 4.0).abs() < 1e-6);
+    let l_row = by_addr[leader];
+    assert!((l_row["avgGap"].as_f64().unwrap() + 3.0).abs() < 1e-6);
+
+    board.ask("GET", &format!("/api/cohorts?address=not-an-address&end={}&days=1", day())).expect(400);
+}
+
+#[test]
+fn correlate_api_measures_same_interval_sync_and_skips_other_intervals() {
+    let board = multi_board("analytics-correlate");
+    // 4 轮对齐: 第 0,1 轮 BTC/ETH 同时 Up; 第 2 轮 BTC Up / ETH Down; 第 3 轮同时平局
+    let cases = [
+        (0, "Up", "Up"),
+        (1, "Up", "Up"),
+        (2, "Up", "Down"),
+        (3, "Tie", "Tie"),
+    ];
+    for (i, bw, ew) in cases {
+        let st = MIDNIGHT + i * 300;
+        settle_custom(&board.bench.cache, SERIES, 300, st, vec![fill_event(100 + i as usize, st, 20, ALICE, BOB, "Up", bw, 100, 50)]);
+        settle_custom(&board.bench.cache, ETH, 300, st, vec![fill_event(200 + i as usize, st, 20, ALICE, BOB, "Up", ew, 100, 50)]);
+    }
+    // 15m 黄金市场同日有数据, 但周期不同不应出现在 BTC 5m 联动表里
+    settle_custom(&board.bench.cache, XAU, 900, MIDNIGHT, vec![fill_event(300, MIDNIGHT, 20, ALICE, BOB, "Up", "Up", 100, 50)]);
+
+    let data = board.get_json(&format!("/api/correlate?end={}&days=1", day()));
+    let markets = data["markets"].as_array().unwrap();
+    assert_eq!(markets.len(), 1, "只应对比同为 5m 周期的 ETH: {markets:?}");
+    let eth = &markets[0];
+    assert_eq!(eth["series"], json!(ETH));
+    assert_eq!(eth["overlap"], json!(3)); // 排除同时平局那轮
+    assert_eq!(eth["same"], json!(2));
+    assert_eq!(eth["bothTie"], json!(1));
+    assert!((eth["sameRate"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-6);
+}
+
+#[test]
+fn copycheck_api_replays_recorded_book_delays_and_handles_missing_store() {
+    let board = Kit::new("analytics-copycheck").open();
+    let st0 = MIDNIGHT + 300;
+    settle_custom(&board.bench.cache, SERIES, 300, st0, vec![fill_event(1, st0, 30, ALICE, BOB, "Up", "Up", 200, 50)]);
+
+    // 1) 尚未创建订单簿数据库时, 返回 available: false 而不是报错
+    let missing = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
+    assert_eq!(missing["available"], json!(false));
+
+    // 2) 写入真实录制的订单簿: 在 t=30s (卖一 0.52) -> t=32s (0.55) -> t=35s (0.60) -> t=40s (0.70) 逐步涨价
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+    let info = RoundInfo {
+        slug: slug_of(st0),
+        start: st0,
+        end: st0 + 300,
+        market_id: 8801,
+        title: "Copycheck Test".into(),
+        precision: 2,
+        fee_bps: Some(200),
+        status: "RESOLVED".into(),
+        trading_status: "CLOSED".into(),
+        start_price: Some(98000.0),
+        end_price: Some(98100.0),
+        result: Some(RoundResult::Up),
+    };
+    store.save_round(SERIES, &info).unwrap();
+    for sec in 25..=50 {
+        let ask: u16 = if sec < 32 { 52 } else if sec < 35 { 55 } else if sec < 40 { 60 } else { 70 };
+        let bid = ask - 2;
+        let data = encode_frame(None, &book(&[(bid, 100_000)], &[(ask, 100_000)]));
+        store.add_frame(8801, (st0 + sec) * 1000, (st0 + sec) * 1000, &data).unwrap();
+    }
+    store.finish_round(SERIES, st0).unwrap();
+    drop(store);
+
+    let reply = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
+    assert_eq!(reply["available"], json!(true));
+    assert_eq!(reply["recordedMatched"], json!(1));
+    let delays = reply["delays"].as_array().unwrap();
+    assert_eq!(delays.len(), 4);
+    let prices: Vec<f64> = delays.iter().map(|d| d["follow"]["avgPrice"].as_f64().unwrap()).collect();
+    // 随延迟增大, 真实成交均价应严格递增 (0.52 < 0.55 < 0.60 < 0.70), ROI 严格递减
+    assert!((prices[0] - 0.52).abs() < 0.005, "{prices:?}");
+    assert!((prices[1] - 0.55).abs() < 0.005, "{prices:?}");
+    assert!((prices[2] - 0.60).abs() < 0.005, "{prices:?}");
+    assert!((prices[3] - 0.70).abs() < 0.005, "{prices:?}");
+    let rois: Vec<f64> = delays.iter().map(|d| d["follow"]["roi"].as_f64().unwrap()).collect();
+    assert!(rois[0] > rois[1] && rois[1] > rois[2] && rois[2] > rois[3], "延迟越长 ROI 应越低: {rois:?}");
+}
+
+#[test]
+fn analytics_frontend_calc_and_safety_checks() {
+    for file in [
+        "js/data.js", "js/app.js", "js/all.js", "js/live.js",
+        "js/board.js", "js/watch.js", "js/address.js", "js/rounds.js",
+        "js/strategy.js", "js/versus.js",
+    ] {
+        let src = embedded(file);
+        assert!(!src.contains("innerHTML"), "{file} 不应使用 innerHTML");
+        assert!(!src.contains("outerHTML"), "{file} 不应使用 outerHTML");
+        assert!(!src.contains("insertAdjacentHTML"), "{file} 不应使用 insertAdjacentHTML");
+    }
+
+    let mut script = String::from(
+        "global.window = global; global.addEventListener = () => {}; global.document = { addEventListener: () => {} };",
+    );
+    for name in ["util.js", "data.js"] {
+        script.push_str(&format!("require({});", script_file(name)));
+    }
+    script.push_str(
+        r#"
+        PB.R = {
+          address: 0, pnl: 1, rounds: 2, wins: 3, losses: 4, dir_rounds: 5, dir_wins: 6,
+          buy_a: 7, buy_b: 8, buy_shares_a: 9, buy_shares_b: 10, sell_a: 11, sell_b: 12,
+          sell_shares_a: 13, sell_shares_b: 14, fees: 15, rebates: 16, maker_volume: 17,
+          taker_volume: 18, fills: 19, last: 20, buy_pre: 21, daysActive: 22, daysWon: 23
+        };
+        const M = PB.MICRO;
+        const row = ['0xaaa', 300 * M, 10, 7, 3, 10, 7, 1000 * M, 0, 2000 * M, 0, 0, 0, 0, 0, 10 * M, 0, 0, 1000 * M, 10, 1000, 0, 2, 2];
+        const edge = PB.calc.edge(row); // dirRate=0.7, avgBuy=0.5 -> edge=+0.2
+        const capRet = PB.calc.capReturn(row); // pnl=300 / stake=100 -> 3.0
+        const rounds = [
+          { date: '2026-12-01', buy: 100 * M, sell: 0, pnl: 90 * M },
+          { date: '2026-12-01', buy: 200 * M, sell: 0, pnl: 100 * M },
+          { date: '2026-12-01', buy: 100 * M, sell: 0, pnl: -50 * M },
+          { date: '2026-12-02', buy: 100 * M, sell: 0, pnl: 80 * M },
+          { date: '2026-12-02', buy: 100 * M, sell: 0, pnl: 40 * M },
+          { date: '2026-12-02', buy: 100 * M, sell: 0, pnl: 40 * M },
+        ];
+        const q = PB.calc.qualityStats(row, rounds, { amount: 50 * M }, 1000 * M);
+        const curStrong = ['0xaaa', 180 * M, 6, 5, 1, 6, 5, 600 * M, 0, 1200 * M, 0, 0, 0, 0, 0, 5 * M, 0, 0, 600 * M, 6, 2000, 0, 1, 1];
+        const baseMed = ['0xaaa', 100 * M, 20, 10, 10, 20, 10, 2000 * M, 0, 4000 * M, 0, 0, 0, 0, 0, 15 * M, 0, 0, 2000 * M, 20, 2000, 0, 5, 3];
+        const momUp = PB.calc.watchMomentum(curStrong, null, baseMed, null);
+        const curWeak = ['0xaaa', -90 * M, 6, 1, 5, 6, 1, 600 * M, 0, 1200 * M, 0, 0, 0, 0, 0, 5 * M, 0, 0, 600 * M, 6, 2000, 0, 1, 0];
+        const momDown = PB.calc.watchMomentum(curWeak, null, baseMed, null);
+        process.stdout.write(JSON.stringify({ edge, capRet, q, momUp: momUp.state, momDown: momDown.state }));
+        "#,
+    );
+    let Some(out) = run_node(&script, &json!({})) else {
+        panic!("Node 必须可用以执行前端指标计算断言");
+    };
+    assert!((out["edge"].as_f64().unwrap() - 0.2).abs() < 1e-9, "{out}");
+    assert!((out["capRet"].as_f64().unwrap() - 3.0).abs() < 1e-9, "{out}");
+    // estCapital = maxStake(200M) + dd(50M) = 250M; turnover = 1000M / 250M = 4.0; calmar = 300M / 50M = 6.0
+    assert_eq!(out["q"]["estCapital"], json!(250_000_000));
+    assert!((out["q"]["turnover"].as_f64().unwrap() - 4.0).abs() < 1e-9);
+    assert!((out["q"]["calmar"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+    // top3 wins = 100 + 90 + 80 = 270M, trimmedPnl = 300 - 270 = 30M
+    assert_eq!(out["q"]["trimmedPnl"], json!(30_000_000));
+    assert_eq!(out["momUp"], json!("up"));
+    assert_eq!(out["momDown"], json!("down"));
+}

@@ -239,6 +239,52 @@
     });
   }
 
+  // 资金效率与盈利质量: 估算本金、日均资金效率、资金周转、超额胜率 Edge、盈利集中度(去极值)与收益回撤比
+  function drawQualityCard(range, row, prof, rounds, failedDays) {
+    var R = PB.R, stake = range.stakeOf(row);
+    var q = calc.qualityStats(row, rounds, prof.drawdown, stake.invested);
+    var capSub = [];
+    if (q.dailyCapEff != null) capSub.push('日均 ' + fmt.signedPct(q.dailyCapEff, 1));
+    if (q.turnover != null) capSub.push('周转 ' + fmt.num(q.turnover, 1) + '×');
+    var edgeSub = q.edge == null ? '无有效方向样本'
+      : q.edge > 0.02 ? '方向胜率显著高于均买价'
+        : q.edge < -0.02 ? '方向胜率低于隐含概率' : '接近市场隐含概率';
+    var topSub = q.trimmedPnl != null
+      ? h('span', null, '剔除最赚 3 轮后 ', ui.pnl(q.trimmedPnl, { compact: true }))
+      : '盈利 ' + fmt.int(q.winRounds) + ' / ' + fmt.int(q.roundsCount) + ' 轮';
+    var calmarVal = q.calmar == null ? '–' : !isFinite(q.calmar) ? '∞' : fmt.num(q.calmar, 2) + '×';
+    var calmarTone = q.calmar == null ? '' : !isFinite(q.calmar) ? 'gain' : ui.tone(q.calmar);
+    var calmarSub = prof.drawdown && prof.drawdown.amount > 0
+      ? '净盈亏 ÷ 最大回撤 ' + fmt.compact(prof.drawdown.amount)
+      : row[R.pnl] > 0 ? '区间零回撤' : '无有效回撤比';
+    var kpis = h('div', { class: 'kpis quality-kpis' },
+      ui.kpi('估算本金 / 效率', q.estCapital > 0 ? fmt.compact(q.estCapital) : '–', capSub.join(' · ') || '单轮最大仓位 + 最大回撤', {
+        title: '估算所需本金 = 单轮最大下注额(' + fmt.usd(q.maxStake) + ') + 最大回撤(' + fmt.usd(prof.drawdown ? prof.drawdown.amount : 0) + ') ≈ ' +
+          fmt.usd(q.estCapital) + ' USDT(90 分位单轮下注 ' + fmt.usd(q.p90Stake) + ')。区间总资金效率 ' +
+          (q.totalCapEff == null ? '–' : fmt.signedPct(q.totalCapEff, 1)) + ', 活跃 ' + q.daysActive + ' 天。'
+      }),
+      ui.kpi('超额胜率 Edge', q.edge == null ? '–' : fmt.signedPct(q.edge, 1), edgeSub, {
+        tone: q.edge == null ? '' : ui.tone(q.edge),
+        title: '超额胜率 = 方向胜率(' + fmt.pct(calc.dirRate(row), 1) + ') − 均买价(' + fmt.price(calc.avgBuy(row), 3) + '), 未扣手续费。正数代表选向能力跑赢买入成本隐含的市场概率。'
+      }),
+      ui.kpi('盈利稳定性', q.top3Share == null ? '–' : 'Top3 占 ' + fmt.pct(q.top3Share, 0), topSub, {
+        title: '盈利最多的 3 轮合计 ' + fmt.signed(q.top3Sum) + ' USDT, 占全部盈利轮次总盈利的 ' + fmt.pct(q.top3Share, 1) +
+          (q.trimmedPnl != null ? '。去掉这 3 轮后净盈亏为 ' + fmt.signed(q.trimmedPnl) + ' USDT, 用来辨别是稳健复利还是偶发运气。' : '。')
+      }),
+      ui.kpi('收益 / 回撤比', calmarVal, calmarSub, {
+        tone: calmarTone,
+        title: 'Calmar 收益回撤比 = 区间净盈亏 ÷ 最大回撤。越大说明单位回撤换取的收益越高。'
+      }));
+    var verifyParts = ['已核对 ' + fmt.int(rounds.length) + ' 轮已结算成交'];
+    if (stake.minted > 0) verifyParts.push('含铸造后卖出本金约 ' + fmt.usd(stake.minted) + ' USDT(*)');
+    if (failedDays && failedDays.length) verifyParts.push('另有 ' + failedDays.length + ' 天明细读取失败未计入');
+    else verifyParts.push('所选区间数据完整');
+    var verify = h('p', { class: 'note quality-verify' }, '账目口径: ' + verifyParts.join(' · ') + '（仅统计已结算轮次，不含未平仓持仓与链上余额）。');
+    var card = ui.card('资金效率与盈利质量', '按真实单轮峰值仓位、回撤与去极值盈亏评估可复制性', kpis, verify);
+    card.classList.add('quality-card');
+    return card;
+  }
+
   function drawCurve(range, prof, rounds) {
     var chart = h('div'), last = rounds[rounds.length - 1], offset = last ? last.offset : 0, interval = PB.meta.interval, down = prof.drawdown;
     PB.charts.line(chart, {
@@ -333,7 +379,7 @@
     return card;
   }
 
-  function drawProfile(row, prof, rounds) {
+  function drawProfile(row, prof, rounds, address, range) {
     var R = PB.R, interval = PB.meta.interval;
     // 方向
     var up = prof.sides[0], down = prof.sides[1], buyA = row[R.buy_a], buyB = row[R.buy_b], total = buyA + buyB;
@@ -402,12 +448,60 @@
         h('td', { class: 'num ' + ui.tone(result.sum) }, result.n ? (result.sum > 0 ? '+' : '') + result.sum.toFixed(2) : '–'),
         h('td', { class: 'num ' + ui.tone(mean || 0) }, mean == null ? '–' : fmt.signedPct(mean, 1))];
     }
+    // 已录订单簿延迟跟单实测(+0s / +2s / +5s / +10s): 仅在线且非快照时异步读取, 不阻塞页面
+    function copyCheckBox() {
+      var wrap = h('div', { class: 'copycheck-box' });
+      if (!address || !range || PB.meta.snapshot) return null;
+      wrap.appendChild(h('p', { class: 'note', role: 'status' }, '正在对照已录盘口测算 +0s / +2s / +5s / +10s 延迟跟单…'));
+      var daysCount = range.rolling ? 2 : range.dates.length;
+      PB.source.copycheck(address, range.end, daysCount, 100).then(function (reply) {
+        if (!wrap.isConnected) return;
+        PB.clear(wrap);
+        if (!reply || !reply.available) {
+          wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 尚未启用订单簿录制（启动时加 --record 可按真实逐档盘口测算 +0s/+2s/+5s/+10s 延迟跟单滑点与收益）。'));
+          return;
+        }
+        if (!reply.recordedMatched) {
+          wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 所选区间内它的 ' + fmt.int(reply.totalDirectional || 0) + ' 轮定向交易与本地已录订单簿暂无重叠轮次。'));
+          return;
+        }
+        var rows = reply.delays || [];
+        wrap.appendChild(h('div', { class: 'copycheck-head' },
+          h('b', null, '已录盘口延迟实测（每轮 ' + fmt.num(reply.budget || 100, 0) + ' USDT 真实逐档吃单）'),
+          h('span', { class: 'note' }, '命中 ' + fmt.int(reply.recordedMatched) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮定向交易')));
+        wrap.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
+          h('thead', null, h('tr', null,
+            h('th', { class: 'left' }, '延迟'),
+            h('th', null, '成交轮数'),
+            h('th', null, '胜率'),
+            h('th', { title: '按当时卖盘逐档吃单均价 − 该地址当轮买入均价' }, '平均滑点'),
+            h('th', { title: '扣真实吃单费率后的累计净收益率' }, '跟单 ROI'),
+            h('th', { title: '延迟同样秒数反向买对立面的净收益率' }, '反买 ROI'))),
+          h('tbody', null, rows.map(function (d) {
+            var f = d.follow || {}, r = d.fade || {};
+            var slipVal = f.avgSlippage;
+            var slip = slipVal == null ? '–' : (slipVal > 0 ? '+' : '') + slipVal.toFixed(3);
+            return h('tr', null,
+              h('td', { class: 'left num' }, '+' + d.delay + 's'),
+              h('td', { class: 'num' }, fmt.int(f.filled || 0)),
+              h('td', { class: 'num' }, f.winRate == null ? '–' : fmt.pct(f.winRate, 0)),
+              h('td', { class: 'num ' + (slipVal > 0.01 ? 'loss' : slipVal < -0.005 ? 'gain' : '') }, slip),
+              h('td', { class: 'num ' + ui.tone(f.roi || 0) }, f.roi == null ? '–' : fmt.signedPct(f.roi, 1)),
+              h('td', { class: 'num ' + ui.tone(r.roi || 0) }, r.roi == null ? '–' : fmt.signedPct(r.roi, 1)));
+          })))));
+      }, function () {
+        if (!wrap.isConnected) return;
+        PB.clear(wrap);
+      });
+      return wrap;
+    }
     var copy = ui.card('跟单参考', '每一轮跟 1 USDT, 理论上会怎样',
       h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
         h('thead', null, h('tr', null, h('th', { class: 'left' }, '做法'), h('th', null, '轮数'), h('th', null, '胜率'), h('th', { title: '每轮 1 USDT, 合计赚或亏多少 USDT' }, '合计'), h('th', null, '平均每轮'))),
         h('tbody', null, h('tr', null, copyLine('跟它的净方向', prof.follow)), h('tr', null, copyLine('反着买', prof.fade))))),
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
-        '假设每轮按它的平均买入价吃单买 1 USDT(吃单费率按 ' + (FEE * 100) + '% 估: 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣), 拿到结算。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。'));
+        '假设每轮按它的平均买入价吃单买 1 USDT(吃单费率按 ' + (FEE * 100) + '% 估: 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣), 拿到结算。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。'),
+      copyCheckBox());
 
     return [h('div', { class: 'cols-3' }, direction, prices, timing), h('div', { class: 'cols-2' }, habit, copy)];
   }
@@ -1837,6 +1931,7 @@
   PB.views.address = {
     title: '地址详情',
     usesRange: true,
+    usesRolling: true,
     repaint: function () {
       if (!headSlot || !headSlot.node.isConnected) return false;
       ui.keepFocus(headSlot.node, function () {
@@ -1845,7 +1940,7 @@
       return true;
     },
     load: function (ctx) {
-      return PB.data.range(ctx.end, ctx.days).then(function (range) {
+      return PB.data.spanRange(ctx).then(function (range) {
         if (!PB.isAddress(ctx.arg)) return { range: range, address: null };
         PB.data.wantNames([ctx.arg]);
         var data = { range: range, address: ctx.arg, detail: null };
@@ -1867,6 +1962,7 @@
       var row = range.row(data.address), address = row ? row[0] : data.address;
       if (state.address !== address.toLowerCase()) state = fresh(address.toLowerCase(), state.size);
       if (state.dates !== range.dates.join(',')) Object.assign(state, { dates: range.dates.join(','), hour: null, hourDate: null, hourDay: null, hourScope: 'all', page: 1 });
+      if (state.rolling !== (range.rolling || 0)) Object.assign(state, { rolling: range.rolling || 0, hour: null, hourDate: null, hourDay: null, hourScope: 'all', page: 1 });
       var box = h('div', { class: 'stack' });
       var headWrap = h('div', null, drawHead(address, range));
       headSlot = { node: headWrap, address: address, range: range };
@@ -1882,12 +1978,12 @@
       }
       box.appendChild(drawHero(address, range, row));
       if (severalMarkets()) box.appendChild(drawMarkets(address, range));
-      // 页内定位条: 类型 · 活跃 · 曲线 · 每小时 · 价位 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
+      // 页内定位条: 类型 · 质量 · 活跃 · 曲线 · 每小时 · 价位 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
       var jumps = h('div'), targets = {};
       box.appendChild(jumps);
       function placeJumps() {
         PB.clear(jumps).appendChild(ui.jumpBar('跳到这一页的', [
-          { label: '类型', target: targets.style }, { label: '活跃', target: targets.activity }, { label: '曲线', target: targets.curve },
+          { label: '类型', target: targets.style }, { label: '质量', target: targets.quality }, { label: '活跃', target: targets.activity }, { label: '曲线', target: targets.curve },
           { label: '每小时', target: targets.hourly }, { label: '价位', target: targets.levels }, { label: '画像', target: targets.profile }, { label: '逐轮明细', target: targets.rounds }
         ], { class: 'jump-bar page-jumps' }));
       }
@@ -1896,6 +1992,7 @@
       var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
       box.appendChild(targets.style = drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
       box.appendChild(drawKpis(range, row, prof));
+      if (prof) box.appendChild(targets.quality = drawQualityCard(range, row, prof, rounds, detail && detail.failed));
       if (!detail) {
         // 明细还在路上: 先把上面这些给人看, 到了整页补上(换了页面就不补了)
         box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
@@ -1920,7 +2017,7 @@
       box.appendChild(targets.hourly = hourly.card);
       // 离线快照里没有逐笔成交, 不放
       if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));
-      drawProfile(row, prof, rounds).forEach(function (node, index) {
+      drawProfile(row, prof, rounds, address, range).forEach(function (node, index) {
         box.appendChild(node);
         if (!index) targets.profile = node;
       });

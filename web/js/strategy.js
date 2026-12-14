@@ -1021,6 +1021,66 @@
     return box;
   }
 
+  // ---------- 同周期跨市场同向联动 ----------
+  // 和当前市场周期相同的其他市场(如 BTC 5m vs ETH 5m / SOL 5m): 统计同一时刻收盘方向是否一致
+  function correlateSection() {
+    var box = h('div'), key = rangeKey();
+    if (PB.meta.snapshot || (PB.meta.markets || []).length < 2) return box;
+    var peers = (PB.meta.markets || []).filter(function (m) {
+      return m && m.series !== PB.meta.series && m.interval === PB.meta.interval;
+    });
+    if (!peers.length) return box;
+    box.appendChild(ui.card('同周期市场联动', rangeText(key) + ' · 与其他 ' + PB.spanText(PB.meta.interval) + ' 市场对比',
+      h('p', { class: 'note card-body', role: 'status' }, '正在计算同周期市场联动…')));
+    function load() {
+      PB.source.correlate(endDay(), state.days).then(function (reply) {
+        if (!box.isConnected || rangeKey() !== key) return;
+        paint(reply);
+      }, function (error) {
+        if (!box.isConnected || rangeKey() !== key) return;
+        var again = h('button', { class: 'btn small', type: 'button' }, '重试');
+        again.addEventListener('click', load);
+        PB.clear(box).appendChild(ui.card('同周期市场联动', rangeText(key),
+          h('p', { class: 'note card-body loss' }, '没算出来: ' + ((error && error.message) || '请求失败') + ' ', again)));
+      });
+    }
+    function paint(reply) {
+      var list = (reply && reply.markets) || [];
+      var active = list.filter(function (item) { return item.overlap > 0; });
+      PB.clear(box);
+      if (!active.length) {
+        box.appendChild(ui.card('同周期市场联动', rangeText(key),
+          h('p', { class: 'note card-body' }, '所选区间内暂无与 ' + PB.marketLabel() + ' 同步结算的同周期市场数据(需对应市场已拉取缓存)。')));
+        return;
+      }
+      var table = ui.table({
+        rows: active,
+        columns: [
+          { title: '对照市场', align: 'left', cls: 'left nowrap', cell: function (row) {
+            return h('a', { class: 'link', href: PB.marketHref(row.series, '/strategy'), title: '切到 ' + row.label + ' 的策略页' }, row.label);
+          } },
+          { title: '重合有效轮', align: 'num', tip: '两个市场在同一开盘时刻均已结算且均分出涨跌的轮数', cell: function (row) { return fmt.int(row.overlap); } },
+          { title: '同向率', align: 'num', tip: '同一轮两个市场同时收涨或同时收跌的比例', cell: function (row) {
+            var r = row.sameRate;
+            if (r == null) return h('span', { class: 'muted' }, '–');
+            var cls = r >= 0.68 ? 'gain' : r <= 0.35 ? 'loss' : '';
+            return h('span', { class: 'nowrap' }, ui.mini(r, r >= 0.5 ? 'bg-gain' : 'bg-loss'), ' ', h('b', { class: 'num ' + cls }, fmt.pct(r, 1)));
+          } },
+          { title: '本盘涨时同涨', align: 'num', tip: PB.marketLabel() + ' 收涨时，对照市场也收涨的比例', cell: function (row) { return fmt.pct(row.upSync, 1); } },
+          { title: '本盘跌时同跌', align: 'num', tip: PB.marketLabel() + ' 收跌时，对照市场也收跌的比例', cell: function (row) { return fmt.pct(row.downSync, 1); } },
+          { title: '同时平局', align: 'num', tip: '同一时刻两个市场均判平局的轮数(多市场同时平局常提示价格源异常)', cell: function (row) { return row.bothTie ? h('b', { class: 'loss' }, fmt.int(row.bothTie)) : h('span', { class: 'muted' }, '0'); } }
+        ]
+      });
+      var card = ui.card('同周期市场联动', PB.marketLabel() + ' 与同为 ' + PB.spanText(PB.meta.interval) + ' 周期市场的收盘方向一致性 · ' + rangeText(key),
+        table,
+        h('p', { class: 'note card-body' }, '按完全相同的开盘时间戳对齐。同向率高说明标的高度共振，多市场同时同向押注会放大同侧风险，而短时背离可用于观察补涨/对冲机会。'));
+      card.classList.add('correlate-card');
+      box.appendChild(card);
+    }
+    load();
+    return box;
+  }
+
   // ---------- 视图 ----------
   PB.views.strategy = {
     title: '策略',
@@ -1046,8 +1106,9 @@
       var head = h('div', { class: 'page-head' }, h('div', null, h('h1', null, '策略'),
         h('div', { class: 'sub' }, '从已经拉下来的轮次里找规律(不用录订单簿): 涨跌、多早能看出结果、连续以后的下一轮、常见打法的成绩; 录了订单簿还能看盘口、按规则回测')));
       root.appendChild(head);
-      var patterns = patternSection(), recorder = recorderCard(data.recorder, ctx), backtest = null, recorded = null;
+      var patterns = patternSection(), correlate = correlateSection(), recorder = recorderCard(data.recorder, ctx), backtest = null, recorded = null;
       var stack = h('div', { class: 'stack' }, h('div', { class: 'card' }, rangeBar(ctx)), patterns);
+      stack.appendChild(correlate);
       stack.appendChild(h('div', { class: 'section-head' }, h('h2', null, '订单簿: 盘口和回测'),
         h('span', { class: 'sub' }, '要先把订单簿录下来; 下面的定价、盘口和回测都按当时录到的盘口算')));
       stack.appendChild(recorder);
