@@ -279,8 +279,15 @@ fn frontend_bugfix_regressions_are_in_place() {
         "var clusterCache = new Map();",
         "repaint: function () {",
         "if (clusterCtrl) clusterCtrl.refresh();",
+        "class: 'rc-row-btn',",
+        "ui.address(m.address),\n                  m.isLead ? h('span', { class: 'chip rc-lead-tag' }, '领头') : null",
     ] {
-        assert!(rounds.contains(line), "rounds.js 缺少缓存与局部重绘修复: {line}");
+        assert!(rounds.contains(line), "rounds.js 缺少缓存、局部重绘或集群折叠优化: {line}");
     }
+    let round_view = &rounds[rounds.find("PB.views.round = {").unwrap()..];
+    let pos_entries = round_view.find("'这一轮的全部地址'").unwrap();
+    let pos_watched = round_view.find("ui.card('谁赚谁亏'").unwrap();
+    let pos_cluster = round_view.find("var clusterCtrl = roundClustersCard(start, offset);").unwrap();
+    assert!(pos_entries < pos_watched && pos_watched < pos_cluster, "单轮复盘页「这一轮的全部地址」优先级必须在「谁赚谁亏」与「本轮疑似同集群钱包」之上");
 }
 

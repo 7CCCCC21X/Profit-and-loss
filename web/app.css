@@ -1445,25 +1445,46 @@ html.flow-max .back-top { display: none; }
 }
 
 /* ---------- 单轮疑似集群识别 & 勾选对比 ---------- */
-.rc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 10px; }
-.rc-summary { margin: 0 0 10px; font-size: 12.5px; }
-.rc-list { display: flex; flex-direction: column; gap: 12px; }
-.rc-group { border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; background: var(--surface); }
+.rc-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 10px; padding: 0; border-bottom: 0; }
+.rc-ctrl-slot { display: inline-flex; flex-wrap: wrap; align-items: center; }
+.rc-params { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rc-summary { margin: 0; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.rc-summary b.gain { color: var(--gain-text); }
+.rc-list { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); }
+.rc-col-head { display: grid; grid-template-columns: minmax(190px, 1.55fr) 96px 124px minmax(205px, 1.25fr) 96px 132px; gap: 10px; align-items: center; padding: 7px 12px 7px 10px; border-left: 3px solid transparent; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 550; color: var(--text-2); }
+.rc-col-head .right { text-align: right; }
+.rc-group { border-bottom: 1px solid var(--border); border-left: 3px solid transparent; background: var(--surface); }
+.rc-group:last-child { border-bottom: 0; }
 .rc-group.is-high { border-left-color: var(--up); }
 .rc-group.is-mid { border-left-color: var(--accent); }
 .rc-group.is-low { border-left-color: var(--border-strong); }
-.rc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
-.rc-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
-.rc-idx { font-weight: 650; }
-.rc-badge { font-size: 11.5px; font-weight: 600; padding: 1px 8px; }
+.rc-row { display: grid; grid-template-columns: minmax(0, 1fr) 132px; gap: 10px; align-items: center; padding: 0 12px 0 0; transition: background .12s ease; }
+.rc-row:hover { background: var(--hover); }
+.rc-group.is-open > .rc-row { background: color-mix(in srgb, var(--surface-2) 60%, var(--surface)); }
+.rc-row-btn { appearance: none; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; display: grid; grid-template-columns: minmax(190px, 1.55fr) 96px 124px minmax(205px, 1.25fr) 96px; gap: 10px; align-items: center; padding: 9px 0 9px 10px; min-width: 0; width: 100%; }
+.rc-row-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.rc-cell-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; }
+.rc-chev { width: 12px; text-align: center; color: var(--text-2); font-size: 11px; flex: 0 0 auto; }
+.rc-idx { font-weight: 650; flex: 0 0 auto; }
+.rc-preview { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.rc-cell-side { font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
+.rc-cell-span { font-size: 12.5px; color: var(--text-2); }
+.rc-cell-span b { color: var(--text); font-weight: 600; }
+.rc-cell-hist { font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rc-hist-line { color: var(--text-2); }
+.rc-hist-line b { color: var(--text); font-weight: 600; }
+.rc-hist-line b.gain { color: var(--gain-text); }
+.rc-cell-pnl { text-align: right; font-size: 13px; font-weight: 600; }
+.rc-row-act { display: flex; justify-content: flex-end; align-items: center; }
+.rc-badge { font-size: 11px; font-weight: 600; padding: 1px 6px; flex: 0 0 auto; }
 .rc-badge.is-high { color: var(--up); background: color-mix(in srgb, var(--up) 14%, transparent); border-color: color-mix(in srgb, var(--up) 35%, transparent); }
 .rc-badge.is-mid { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 .rc-badge.is-low { color: var(--text-2); }
-.rc-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 8px; padding: 6px 9px; border-radius: 7px; background: var(--surface-2); font-size: 12px; color: var(--text-2); }
-.rc-stat b { color: var(--text); font-weight: 600; }
-.rc-stat b.gain { color: var(--gain-text); }
+.rc-drawer { border-top: 1px solid var(--border); background: var(--surface-2); padding: 8px 12px 10px; }
+.rc-drawer-note { font-size: 12px; color: var(--text-2); margin: 0 0 6px; }
 .rc-member-addr { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .rc-lead-tag { font-size: 11px; padding: 0 5px; color: var(--up); background: color-mix(in srgb, var(--up) 12%, transparent); border-color: color-mix(in srgb, var(--up) 30%, transparent); }
+.rc-table { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .rc-table .tbl th, .rc-table .tbl td { padding-top: 6px; padding-bottom: 6px; font-size: 12.5px; }
 
 .rc-pick-bar { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -1472,9 +1493,19 @@ html.flow-max .back-top { display: none; }
 .rc-check-wrap { display: inline-flex; align-items: center; justify-content: center; padding: 4px; cursor: pointer; }
 .rc-check { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .tbl tbody tr.is-picked td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+@media (max-width: 1080px) {
+  .rc-col-head { display: none; }
+  .rc-row { grid-template-columns: minmax(0, 1fr) auto; padding: 4px 10px 4px 0; }
+  .rc-row-btn { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; padding: 6px 0 6px 10px; }
+  .rc-cell-name { flex: 1 1 220px; }
+  .rc-cell-pnl { text-align: left; }
+}
 @media (max-width: 560px) {
-  .rc-group { padding: 8px 10px; }
-  .rc-meta { gap: 4px 10px; font-size: 11.5px; }
+  .rc-row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 6px 10px 8px 10px; }
+  .rc-row-btn { padding: 2px 0; gap: 4px 10px; }
+  .rc-row-act { justify-content: flex-start; }
+  .rc-drawer { padding: 8px; }
+  .rc-summary { white-space: normal; }
   .rc-pick-hint { display: none; }
 }
 

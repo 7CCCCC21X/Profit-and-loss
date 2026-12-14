@@ -1302,40 +1302,48 @@
   }
 
   // 单轮疑似同集群钱包自动识别(仅在联网/本地服务模式下展示, 异步加载不阻塞主视图; 按参数缓存, 防止昵称/API 标记到达时重复请求)
-  var clusterPrefs = { scope: 'win', days: 3, gap: 15 };
+  var clusterPrefs = { scope: 'win', days: 3, gap: 15, tier: 'strong' };
   var clusterCache = new Map();
   var CLUSTER_CACHE_MAX = 16;
   function roundClustersCard(start, offset) {
     if (PB.meta.snapshot) return null;
     var body = h('div', { class: 'rc-body' });
     var seq = 0, lastReply = null;
+    var openKeys = new Set(), openInitKey = null;
+
+    function clusterKey(c, idx) {
+      var lead = (c.members || [])[0];
+      return (lead ? lead.address.toLowerCase() : String(idx)) + '|' + c.side;
+    }
 
     function buildControls() {
-      return h('div', { class: 'toolbar rc-toolbar' },
+      return h('div', { class: 'rc-params' },
         ui.seg([
-          { value: 'win', label: '本轮盈利钱包' },
-          { value: 'all', label: '全部定向钱包' }
+          { value: 'win', label: '盈利', title: '仅识别本轮盈利的定向钱包' },
+          { value: 'all', label: '全部定向', title: '识别本轮全部定向钱包(含盈利与亏损)' }
         ], clusterPrefs.scope, function (v) { clusterPrefs.scope = v; load(); }, '筛选识别范围'),
         ui.seg([
-          { value: '1', label: '当天场次' },
-          { value: '3', label: '近 3 天场次' },
-          { value: '7', label: '近 7 天场次' }
+          { value: '1', label: '1天', title: '仅用当天场次核验' },
+          { value: '3', label: '3天', title: '用近 3 天场次核验重合度' },
+          { value: '7', label: '7天', title: '用近 7 天场次核验重合度' }
         ], String(clusterPrefs.days), function (v) { clusterPrefs.days = parseInt(v, 10) || 3; load(); }, '历史场次核验范围'),
         ui.seg([
-          { value: '5', label: '±5s' },
-          { value: '15', label: '±15s' },
-          { value: '30', label: '±30s' }
+          { value: '5', label: '±5s', title: '首笔与末笔时间容差 ±5 秒' },
+          { value: '15', label: '±15s', title: '首笔与末笔时间容差 ±15 秒' },
+          { value: '30', label: '±30s', title: '首笔与末笔时间容差 ±30 秒' }
         ], String(clusterPrefs.gap), function (v) { clusterPrefs.gap = parseInt(v, 10) || 15; load(); }, '首笔与末笔时间容差'));
     }
 
-    var ctrlHolder = h('div');
+    var ctrlHolder = h('div', { class: 'rc-ctrl-slot' });
     function syncControls() { PB.clear(ctrlHolder).appendChild(buildControls()); }
 
     function paint(reply) {
       lastReply = reply;
       PB.clear(body);
       if (!reply || !reply.available) {
-        body.appendChild(h('p', { class: 'note' }, (reply && reply.reason) || '这一轮还没有已结算缓存明细，暂无法识别集群。'));
+        body.appendChild(h('div', { class: 'toolbar rc-toolbar' },
+          h('span', { class: 'note' }, (reply && reply.reason) || '这一轮还没有已结算缓存明细，暂无法识别集群。'),
+          h('span', { class: 'spacer' }), ctrlHolder));
         return;
       }
       var clusters = reply.clusters || [];
@@ -1356,9 +1364,9 @@
           wideBtn.addEventListener('click', function () { clusterPrefs.gap = 30; syncControls(); load(); });
           extra = [' ', wideBtn];
         }
-        body.appendChild(h('p', { class: 'note' },
-          '在当前条件（' + (scope === 'win' ? '本轮盈利' : '全部定向') + '共 ' + fmt.int(reply.analyzed || 0) + ' 个钱包 · 首笔与末笔均在 ±' + gap + ' 秒内）下，未发现同方向首尾同步的钱包组。',
-          extra));
+        body.appendChild(h('div', { class: 'toolbar rc-toolbar' },
+          h('span', { class: 'note' }, '当前条件下未发现同方向首尾同步组（已扫 ' + fmt.int(reply.analyzed || 0) + ' 个钱包 · ±' + gap + 's）', extra),
+          h('span', { class: 'spacer' }), ctrlHolder));
         return;
       }
 
@@ -1372,10 +1380,45 @@
       });
       PB.data.wantNames(allAddrs);
 
-      body.appendChild(h('p', { class: 'note rc-summary' },
-        '共识别 ' + fmt.int(clusters.length) + ' 组（',
-        h('b', { class: highCnt ? 'gain' : '' }, '高度疑似 ' + fmt.int(highCnt)), ' · 中度 ' + fmt.int(midCnt) + ' · 仅本轮贴近 ' + fmt.int(onlyCnt),
-        '）· 已分析 ' + fmt.int(reply.analyzed || 0) + ' 个' + (scope === 'win' ? '本轮盈利' : '定向') + '钱包 · 历史场次核验：' + (dateSpan || ('近 ' + days + ' 天'))));
+      var strongCnt = highCnt + midCnt;
+      var activeTier = strongCnt > 0 ? clusterPrefs.tier : 'all';
+      var shown = activeTier === 'strong'
+        ? clusters.filter(function (c) { return c.strength === 'high' || c.strength === 'mid'; })
+        : clusters;
+
+      // 每组参数首次渲染时仅默认展开最强第 1 组, 其余折叠成清爽单行; 后续昵称/标记到达局部重绘保持用户展开状态
+      var initKey = start + '|' + scope + '|' + days + '|' + gap + '|' + activeTier;
+      if (openInitKey !== initKey) {
+        openInitKey = initKey;
+        openKeys.clear();
+        if (shown.length) openKeys.add(clusterKey(shown[0], 0));
+      }
+
+      var allExpanded = shown.length > 0 && shown.every(function (c, idx) { return openKeys.has(clusterKey(c, idx)); });
+      var toggleAllBtn = shown.length > 1 ? h('button', { class: 'btn small rc-toggle-all', type: 'button' }, allExpanded ? '全部收起' : '全部展开') : null;
+      if (toggleAllBtn) {
+        toggleAllBtn.addEventListener('click', function () {
+          if (allExpanded) openKeys.clear();
+          else shown.forEach(function (c, idx) { openKeys.add(clusterKey(c, idx)); });
+          paint(lastReply);
+        });
+      }
+
+      var tierSeg = strongCnt > 0 && onlyCnt > 0
+        ? ui.seg([
+          { value: 'strong', label: '高/中疑似 (' + fmt.int(strongCnt) + ')', title: '只看经过历史多轮场次核验的高/中度疑似集群，隐藏弱信号噪音' },
+          { value: 'all', label: '全部 (' + fmt.int(clusters.length) + ')', title: '显示全部组（含仅本轮时间贴近的弱信号组）' }
+        ], activeTier, function (v) { clusterPrefs.tier = v; paint(lastReply); }, '筛选集群可信度')
+        : null;
+
+      var statTitle = '已分析 ' + fmt.int(reply.analyzed || 0) + ' 个' + (scope === 'win' ? '本轮盈利' : '定向') + '钱包 · 历史场次核验：' + (dateSpan || ('近 ' + days + ' 天'));
+      var summaryNode = h('span', { class: 'note rc-summary', title: statTitle },
+        strongCnt > 0
+          ? [h('b', { class: highCnt ? 'gain' : '' }, '高 ' + fmt.int(highCnt)), ' · 中 ' + fmt.int(midCnt) + ' · 仅本轮 ' + fmt.int(onlyCnt) + ' · 已扫 ' + fmt.int(reply.analyzed || 0) + ' 钱包']
+          : ['仅本轮贴近 ' + fmt.int(onlyCnt) + ' 组（暂无多轮历史强疑似）· 已扫 ' + fmt.int(reply.analyzed || 0) + ' 钱包']);
+
+      body.appendChild(h('div', { class: 'toolbar rc-toolbar' },
+        tierSeg, summaryNode, h('span', { class: 'spacer' }), ctrlHolder, toggleAllBtn));
 
       var clock = function (sec) { return fmt.clockSeconds(start + sec, offset); };
       var endDay = dates.length ? dates[dates.length - 1] : null;
@@ -1391,93 +1434,139 @@
         });
         return node;
       }
+
       var list = h('div', { class: 'rc-list' });
-      clusters.forEach(function (c, idx) {
+      list.appendChild(h('div', { class: 'rc-col-head', 'aria-hidden': 'true' },
+        h('span', null, '集群 / 成员预览'),
+        h('span', null, '方向 · 人数'),
+        h('span', null, '本轮首/末跨度'),
+        h('span', null, '近' + days + '天重合 / 同向 / 双同步'),
+        h('span', { class: 'right' }, '合计盈亏'),
+        h('span', { class: 'right' }, '操作')));
+
+      shown.forEach(function (c, idx) {
+        var key = clusterKey(c, idx);
+        var isOpen = openKeys.has(key);
         var toneCls = c.strength === 'high' ? 'is-high' : c.strength === 'mid' ? 'is-mid' : 'is-low';
+        var shortLabel = c.strength === 'high' ? '高疑似' : c.strength === 'mid' ? '中疑似' : '仅本轮';
         var members = c.members || [];
         var lead = members[0];
         var second = members[1];
+        var previewNames = members.slice(0, 2).map(function (m) {
+          return PB.nameOf(m.address) || fmt.short(m.address);
+        }).join('、') + (members.length > 2 ? ' 等' : '');
+
         var pairBtn = (lead && second)
           ? pairJumpLink(lead.address, second.address, 'btn small' + (c.strength === 'high' ? ' primary' : ''),
             members.length === 2 ? '对比这两个钱包 →' : '对比前 2 个钱包 →',
             '打开双钱包集群对比，逐轮核对它们在近 ' + days + ' 天的重合场次与每轮首尾秒差')
           : null;
 
-        var metaItems = [
-          h('span', { class: 'rc-stat', title: '本轮组内全部成员首笔下单最早到最晚的跨度' },
-            '本轮首笔跨度 ', h('b', { class: 'num' }, fmt.int(c.firstSpan) + 's'),
-            h('small', { class: 'muted' }, ' (' + fmt.offset(c.minFirst) + '–' + fmt.offset(c.maxFirst) + ')')),
-          h('span', { class: 'rc-stat', title: '本轮组内全部成员末笔下单最早到最晚的跨度' },
-            '本轮末笔跨度 ', h('b', { class: 'num' }, fmt.int(c.lastSpan) + 's'),
-            h('small', { class: 'muted' }, ' (' + fmt.offset(c.minLast) + '–' + fmt.offset(c.maxLast) + ')'))
-        ];
+        var histSummary;
         if (c.historyLoaded === false) {
-          metaItems.push(h('span', { class: 'rc-stat muted' }, '本轮候选钱包较多，该组暂未加载历史场次，可点右侧直接双钱包对比核验'));
+          histSummary = h('span', { class: 'muted nowrap', title: '本轮候选钱包较多，该组暂未加载历史场次，可点右侧直接双钱包对比核验' }, '待对比核验');
         } else if (c.maxOverlap >= 2 && c.avgJaccard != null) {
-          metaItems.push(
-            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天内成员两两之间参与场次的平均重合度 (Jaccard = 共同场次 / 并集场次)' },
-              '近' + days + '天场次重合 ', h('b', { class: 'num ' + (c.avgJaccard >= 0.65 ? 'gain' : '') }, fmt.pct(c.avgJaccard, 0))),
-            h('span', { class: 'rc-stat', title: '本组全部成员都共同参与过的轮次数(交集)' },
-              '共同场次 ', h('b', { class: 'num' }, fmt.int(c.commonRounds) + ' 轮')),
-            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天重合定向轮次中的平均同向率' },
-              '历史同向 ', h('b', { class: 'num' }, c.avgSameRate != null ? fmt.pct(c.avgSameRate, 0) : '–')),
-            h('span', { class: 'rc-stat', title: '近 ' + days + ' 天同向轮次中，首笔与末笔同时在 ±' + gap + 's 内的比例' },
-              '历史首尾双同步 ', h('b', { class: 'num' }, c.avgBothSyncRate != null ? fmt.pct(c.avgBothSyncRate, 0) : '–'))
-          );
+          histSummary = h('span', {
+            class: 'rc-hist-line num nowrap',
+            title: '共同场次 ' + fmt.int(c.commonRounds) + ' 轮 · 两两平均重合度 ' + fmt.pct(c.avgJaccard, 0) + ' · 同向 ' + (c.avgSameRate != null ? fmt.pct(c.avgSameRate, 0) : '–') + ' · 首尾双同步 ' + (c.avgBothSyncRate != null ? fmt.pct(c.avgBothSyncRate, 0) : '–')
+          },
+            '重合 ', h('b', { class: c.avgJaccard >= 0.65 ? 'gain' : '' }, fmt.pct(c.avgJaccard, 0)),
+            h('span', { class: 'muted' }, ' · '),
+            '同向 ', h('b', null, c.avgSameRate != null ? fmt.pct(c.avgSameRate, 0) : '–'),
+            h('span', { class: 'muted' }, ' · '),
+            '双同步 ', h('b', { class: c.avgBothSyncRate != null && c.avgBothSyncRate >= 0.65 ? 'gain' : '' }, c.avgBothSyncRate != null ? fmt.pct(c.avgBothSyncRate, 0) : '–'));
         } else {
-          metaItems.push(h('span', { class: 'rc-stat muted' }, '近' + days + '天仅共同出现本轮(1 轮)，暂缺多轮场次验证'));
+          histSummary = h('span', { class: 'muted nowrap' }, '仅本轮 (1 轮)');
         }
 
-        var tbl = ui.table({
-          rows: members,
-          columns: [
-            { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (m) {
-              return h('span', { class: 'rc-member-addr' },
-                m.isLead ? h('span', { class: 'chip rc-lead-tag' }, '领头') : null,
-                ui.address(m.address));
-            } },
-            { key: 'span', title: '本轮首笔→末笔', align: 'left', cls: 'left', cell: function (m) {
-              return h('span', { class: 'nowrap num', title: fmt.openSpan(m.tFirst, m.tLast, clock) + ' · ' + fmt.int(m.fills) + ' 笔' },
-                fmt.openSpan(m.tFirst, m.tLast));
-            } },
-            { key: 'gap', title: '距领头 (首 / 末)', cell: function (m) {
-              if (m.isLead) return h('span', { class: 'muted' }, '基准');
-              var tight = Math.abs(m.firstGapFromLead) <= 5 && Math.abs(m.lastGapFromLead) <= 5;
-              return h('span', { class: 'nowrap num ' + (tight ? 'gain' : '') },
-                fmtSignedSec(m.firstGapFromLead) + ' / ' + fmtSignedSec(m.lastGapFromLead));
-            } },
-            { key: 'buy', title: '本轮买入', cell: function (m) { return fmt.usd(m.buy); } },
-            { key: 'pnl', title: '本轮盈亏', cell: function (m) { return ui.pnl(m.pnl); } },
-            { key: 'hist', title: '近' + days + '天轮数', cell: function (m) { return m.histRounds != null ? fmt.int(m.histRounds) + ' 轮' : h('span', { class: 'muted' }, '–'); } },
-            { key: 'overlap', title: '与领头场次重合', tip: '与领头钱包近 ' + days + ' 天的重合轮数、场次重合度(Jaccard)以及首尾双同步轮数', cell: function (m) {
-              if (m.isLead) return h('span', { class: 'muted' }, '基准');
-              if (c.historyLoaded === false) return h('span', { class: 'muted nowrap' }, '未加载');
-              if (m.overlapWithLead < 2) return h('span', { class: 'muted nowrap' }, '仅本轮 (1 轮)');
-              return h('span', { class: 'nowrap num' },
-                fmt.int(m.overlapWithLead) + ' 轮',
-                m.jaccardWithLead != null ? [' ', h('b', { class: m.jaccardWithLead >= 0.65 ? 'gain' : '' }, fmt.pct(m.jaccardWithLead, 0))] : null,
-                m.bothSyncWithLead >= 2 ? h('small', { class: 'muted' }, ' · 双同步 ' + fmt.int(m.bothSyncWithLead)) : null);
-            } },
-            { key: 'act', title: '', align: 'right', cell: function (m) {
-              if (m.isLead || !lead) return null;
-              return pairJumpLink(lead.address, m.address, 'btn small', '比对领头',
-                '与领头钱包做近 ' + days + ' 天双钱包集群对比');
-            } }
-          ],
-          onRow: function (m) { PB.go('/address/' + m.address); }
+        var rowBtn = h('button', {
+          type: 'button',
+          class: 'rc-row-btn',
+          'aria-expanded': isOpen ? 'true' : 'false',
+          title: isOpen ? '点击收起成员明细' : '点击展开查看组内全部 ' + fmt.int(members.length) + ' 个钱包'
+        },
+          h('span', { class: 'rc-cell-name' },
+            h('span', { class: 'rc-chev', 'aria-hidden': 'true' }, isOpen ? '▾' : '▸'),
+            h('b', { class: 'rc-idx num' }, '#' + (idx + 1)),
+            h('span', { class: 'chip rc-badge ' + toneCls, title: c.strengthLabel }, shortLabel),
+            h('span', { class: 'rc-preview muted' }, previewNames)),
+          h('span', { class: 'rc-cell-side nowrap' },
+            ui.side(c.side, c.side === 0 ? 'Up' : 'Down'),
+            h('span', { class: 'muted' }, '·'),
+            h('span', { class: 'muted num' }, fmt.int(c.memberCount) + ' 人')),
+          h('span', {
+            class: 'rc-cell-span num nowrap',
+            title: '首笔 ' + fmt.offset(c.minFirst) + '–' + fmt.offset(c.maxFirst) + ' · 末笔 ' + fmt.offset(c.minLast) + '–' + fmt.offset(c.maxLast)
+          }, '首 ', h('b', null, fmt.int(c.firstSpan) + 's'), h('span', { class: 'muted' }, ' · '), '末 ', h('b', null, fmt.int(c.lastSpan) + 's')),
+          h('span', { class: 'rc-cell-hist' }, histSummary),
+          h('span', { class: 'rc-cell-pnl right num nowrap' }, ui.pnl(c.totalPnl)));
+
+        rowBtn.addEventListener('click', function () {
+          if (openKeys.has(key)) openKeys.delete(key);
+          else openKeys.add(key);
+          paint(lastReply);
         });
 
-        list.appendChild(h('div', { class: 'rc-group ' + toneCls },
-          h('div', { class: 'rc-head' },
-            h('div', { class: 'rc-head-left' },
-              h('b', { class: 'rc-idx' }, '集群 #' + (idx + 1)),
-              h('span', { class: 'chip rc-badge ' + toneCls }, c.strengthLabel),
-              ui.side(c.side, c.side === 0 ? '净买 Up' : '净买 Down'),
-              h('span', { class: 'muted nowrap' }, fmt.int(c.memberCount) + ' 个钱包' + (c.totalMembers > c.memberCount ? ' (同刻共 ' + fmt.int(c.totalMembers) + ' 个)' : '')),
-              h('span', { class: 'nowrap' }, '合计盈亏 ', ui.pnl(c.totalPnl))),
-            pairBtn),
-          h('div', { class: 'rc-meta' }, metaItems),
-          h('div', { class: 'watch-table rc-table' }, tbl)));
+        var drawer = null;
+        if (isOpen) {
+          var noteParts = [
+            '首笔 ' + fmt.offset(c.minFirst) + '–' + fmt.offset(c.maxFirst),
+            '末笔 ' + fmt.offset(c.minLast) + '–' + fmt.offset(c.maxLast)
+          ];
+          if (c.historyLoaded === false) noteParts.push('候选钱包较多，该组暂未加载历史场次');
+          else if (c.maxOverlap >= 2) noteParts.push('全员共同场次 ' + fmt.int(c.commonRounds) + ' 轮');
+          if (c.totalMembers > c.memberCount) noteParts.push('同时间窗共 ' + fmt.int(c.totalMembers) + ' 个钱包，按历史相关度拆出本核心组');
+
+          var tbl = ui.table({
+            rows: members,
+            columns: [
+              { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (m) {
+                return h('span', { class: 'rc-member-addr' },
+                  ui.address(m.address),
+                  m.isLead ? h('span', { class: 'chip rc-lead-tag' }, '领头') : null);
+              } },
+              { key: 'span', title: '首笔→末笔', align: 'left', cls: 'left', cell: function (m) {
+                return h('span', { class: 'nowrap num', title: fmt.openSpan(m.tFirst, m.tLast, clock) + ' · ' + fmt.int(m.fills) + ' 笔' },
+                  fmt.openSpan(m.tFirst, m.tLast));
+              } },
+              { key: 'gap', title: '距领头 (首/末)', cell: function (m) {
+                if (m.isLead) return h('span', { class: 'muted' }, '基准');
+                var tight = Math.abs(m.firstGapFromLead) <= 5 && Math.abs(m.lastGapFromLead) <= 5;
+                return h('span', { class: 'nowrap num ' + (tight ? 'gain' : '') },
+                  fmtSignedSec(m.firstGapFromLead) + ' / ' + fmtSignedSec(m.lastGapFromLead));
+              } },
+              { key: 'buy', title: '本轮买入', cell: function (m) { return fmt.usd(m.buy); } },
+              { key: 'pnl', title: '本轮盈亏', cell: function (m) { return ui.pnl(m.pnl); } },
+              { key: 'overlap', title: '近' + days + '天重合', tip: '近 ' + days + ' 天与领头钱包的重合度(Jaccard)、重合/总轮数，悬停看双同步轮数', cell: function (m) {
+                if (m.isLead) return h('span', { class: 'muted num nowrap' }, m.histRounds != null ? fmt.int(m.histRounds) + ' 轮 · 基准' : '基准');
+                if (c.historyLoaded === false) return h('span', { class: 'muted nowrap' }, '未加载');
+                var totalTxt = m.histRounds != null ? '/' + fmt.int(m.histRounds) + '轮' : '轮';
+                if (m.overlapWithLead < 2) return h('span', { class: 'muted num nowrap' }, '仅本轮' + (m.histRounds != null ? ' (共' + fmt.int(m.histRounds) + '轮)' : ''));
+                var tip = '近 ' + days + ' 天共参与 ' + (m.histRounds != null ? fmt.int(m.histRounds) : '–') + ' 轮，与领头重合 ' + fmt.int(m.overlapWithLead) + ' 轮' +
+                  (m.bothSyncWithLead >= 2 ? '，首尾双同步 ' + fmt.int(m.bothSyncWithLead) + ' 轮' : '');
+                return h('span', { class: 'nowrap num', title: tip },
+                  m.jaccardWithLead != null ? [h('b', { class: m.jaccardWithLead >= 0.65 ? 'gain' : '' }, fmt.pct(m.jaccardWithLead, 0)), ' '] : null,
+                  h('small', { class: 'muted' }, fmt.int(m.overlapWithLead) + totalTxt));
+              } },
+              { key: 'act', title: '', align: 'right', cell: function (m) {
+                if (m.isLead || !lead) return null;
+                return pairJumpLink(lead.address, m.address, 'btn small', '比对',
+                  '与领头钱包做近 ' + days + ' 天双钱包集群对比');
+              } }
+            ],
+            onRow: function (m) { PB.go('/address/' + m.address); }
+          });
+
+          drawer = h('div', { class: 'rc-drawer' },
+            h('div', { class: 'rc-drawer-note' }, noteParts.join(' · ')),
+            h('div', { class: 'watch-table rc-table' }, tbl));
+        }
+
+        list.appendChild(h('div', { class: 'rc-group ' + toneCls + (isOpen ? ' is-open' : '') },
+          h('div', { class: 'rc-row' },
+            rowBtn,
+            h('div', { class: 'rc-row-act' }, pairBtn)),
+          drawer));
       });
       body.appendChild(list);
     }
@@ -1489,8 +1578,10 @@
         paint(clusterCache.get(cKey));
         return;
       }
-      PB.clear(body).appendChild(h('p', { class: 'note', role: 'status' },
-        '正在识别本轮' + (clusterPrefs.scope === 'win' ? '盈利' : '定向') + '集群并核验近 ' + clusterPrefs.days + ' 天场次重合度…'));
+      PB.clear(body).appendChild(h('div', { class: 'toolbar rc-toolbar' },
+        h('span', { class: 'note', role: 'status' },
+          '正在识别本轮' + (clusterPrefs.scope === 'win' ? '盈利' : '定向') + '集群并核验近 ' + clusterPrefs.days + ' 天场次重合度…'),
+        h('span', { class: 'spacer' }), ctrlHolder));
       PB.source.roundClusters(start, clusterPrefs.days, clusterPrefs.scope, clusterPrefs.gap).then(function (reply) {
         if (reply && reply.available) {
           clusterCache.delete(cKey);
@@ -1503,15 +1594,17 @@
         if (!body.isConnected || my !== seq) return;
         var again = h('button', { class: 'btn small', type: 'button' }, '重试');
         again.addEventListener('click', function () { again.disabled = true; load(true); });
-        PB.clear(body).appendChild(h('p', { class: 'note loss' }, '识别失败: ' + ((error && error.message) || '请求失败') + ' ', again));
+        PB.clear(body).appendChild(h('div', { class: 'toolbar rc-toolbar' },
+          h('span', { class: 'note loss' }, '识别失败: ' + ((error && error.message) || '请求失败') + ' ', again),
+          h('span', { class: 'spacer' }), ctrlHolder));
       });
     }
 
     syncControls();
     load(false);
     var node = ui.card('本轮疑似同集群钱包',
-      '自动揪出本轮同方向、首笔与末笔时间双双贴近的钱包，并交叉验证近期买场次重合度',
-      ctrlHolder, body);
+      '按同方向首尾时间贴近与近期重合场次识别，点击任意集群展开成员',
+      body);
     return {
       node: node,
       refresh: function () {
@@ -1564,6 +1657,7 @@
 
       var box = h('div', { class: 'stack' });
       root.appendChild(box);
+      var chartsRow = null;
       if (round) {
         var delta = change(round), sharesA = round[D.sharesA], sharesB = round[D.sharesB];
         box.appendChild(h('div', { class: 'kpis' },
@@ -1592,13 +1686,14 @@
               cls: index === 0 ? 'fill-pre' : null };
           })
         });
-        box.appendChild(h('div', { class: 'cols-2' },
+        chartsRow = h('div', { class: 'cols-2' },
           ui.card('Up 的价格走势', '每一格里的成交均价; 1 减去它就是 Down 的价格', path),
-          ui.card('成交额分布', '钱是什么时候进来的(USDT, 吃单一侧)', flow)));
+          ui.card('成交额分布', '钱是什么时候进来的(USDT, 吃单一侧)', flow));
       }
 
       if (!data.detail) {
         box.appendChild(h('div', { class: 'card' }, ui.empty('这一轮的地址明细取不到', data.error || '')));
+        if (chartsRow) box.appendChild(chartsRow);
         return;
       }
       var record = function (row) { return [start].concat(row.slice(1)); };
@@ -1609,50 +1704,7 @@
         return item;
       });
 
-      // 谁赚谁亏: 按净方向分组
-      var groups = [{ label: '净买 Up', side: 0, count: 0, pnl: 0, buy: 0, winners: 0 }, { label: '净买 Down', side: 1, count: 0, pnl: 0, buy: 0, winners: 0 },
-        { label: '两边一样多', side: null, count: 0, pnl: 0, buy: 0, winners: 0 }];
-      entries.forEach(function (item) {
-        var group = groups[item.side == null ? 2 : item.side];
-        group.count++;
-        group.pnl += item.pnl;
-        group.buy += item.buy;
-        if (item.pnl > 0) group.winners++;
-      });
-      var watchedHost = h('div');
-      function paintWatched() {
-        var watched = entries.filter(function (item) { return PB.watch.has(item.address); });
-        ui.keepFocus(watchedHost, function () {
-          PB.clear(watchedHost).appendChild(ui.card('观察列表里的地址', watched.length ? '这一轮有 ' + watched.length + ' 个在场' : '', watched.length ? ui.table({
-            columns: [
-              { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
-              { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
-              { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
-              { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
-              { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
-            ],
-            rows: watched.sort(function (a, b) { return b.pnl - a.pnl; }),
-            onRow: function (item) { PB.go('/address/' + item.address); }
-          }) : ui.empty('观察列表里的地址这一轮都没有参与')));
-        });
-      }
-      paintWatched();
-      box.appendChild(h('div', { class: 'cols-2' },
-        ui.card('谁赚谁亏', '按这一轮的净方向分组' + (data.detail.partial ? '(快照里只有部分地址)' : ''), ui.table({
-          columns: [
-            { key: 'label', title: '净方向', align: 'left', cls: 'left', cell: function (g) { return g.side == null ? g.label : ui.side(g.side, g.label); } },
-            { key: 'count', title: '地址数', cell: function (g) { return fmt.int(g.count); } },
-            { key: 'win', title: '盈利占比', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null, 0); } },
-            { key: 'buy', title: '买入额', cell: function (g) { return fmt.usd(g.buy); } },
-            { key: 'pnl', title: '合计盈亏', cell: function (g) { return ui.pnl(g.pnl); } }
-          ],
-          rows: groups
-        })),
-        watchedHost));
-
-      var clusterCtrl = roundClustersCard(start, offset);
-      if (clusterCtrl) box.appendChild(clusterCtrl.node);
-
+      // 1) 优先级最高: "这一轮的全部地址" 紧跟 KPI 首屏直达, 打开即看盈亏排名、筛选与勾选对比
       var holder = h('div'), shownRows = entries;
       var pickBar = h('span', { class: 'rc-pick-bar' });
       var exportBtn = h('button', { class: 'btn', type: 'button', title: '导出这一轮当前筛选和排序后的地址明细(所有页)' }, '导出 CSV');
@@ -1705,6 +1757,55 @@
         holder));
       syncPickBar();
       drawEntries(holder, entries, syncExport, syncPickBar);
+
+      // 2) 谁赚谁亏 & 观察列表里的地址
+      var groups = [{ label: '净买 Up', side: 0, count: 0, pnl: 0, buy: 0, winners: 0 }, { label: '净买 Down', side: 1, count: 0, pnl: 0, buy: 0, winners: 0 },
+        { label: '两边一样多', side: null, count: 0, pnl: 0, buy: 0, winners: 0 }];
+      entries.forEach(function (item) {
+        var group = groups[item.side == null ? 2 : item.side];
+        group.count++;
+        group.pnl += item.pnl;
+        group.buy += item.buy;
+        if (item.pnl > 0) group.winners++;
+      });
+      var watchedHost = h('div');
+      function paintWatched() {
+        var watched = entries.filter(function (item) { return PB.watch.has(item.address); });
+        ui.keepFocus(watchedHost, function () {
+          PB.clear(watchedHost).appendChild(ui.card('观察列表里的地址', watched.length ? '这一轮有 ' + watched.length + ' 个在场' : '', watched.length ? ui.table({
+            columns: [
+              { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
+              { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
+              { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
+              { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
+              { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
+            ],
+            rows: watched.sort(function (a, b) { return b.pnl - a.pnl; }),
+            onRow: function (item) { PB.go('/address/' + item.address); }
+          }) : ui.empty('观察列表里的地址这一轮都没有参与')));
+        });
+      }
+      paintWatched();
+      box.appendChild(h('div', { class: 'cols-2' },
+        ui.card('谁赚谁亏', '按这一轮的净方向分组' + (data.detail.partial ? '(快照里只有部分地址)' : ''), ui.table({
+          columns: [
+            { key: 'label', title: '净方向', align: 'left', cls: 'left', cell: function (g) { return g.side == null ? g.label : ui.side(g.side, g.label); } },
+            { key: 'count', title: '地址数', cell: function (g) { return fmt.int(g.count); } },
+            { key: 'win', title: '盈利占比', cell: function (g) { return fmt.pct(g.count ? g.winners / g.count : null, 0); } },
+            { key: 'buy', title: '买入额', cell: function (g) { return fmt.usd(g.buy); } },
+            { key: 'pnl', title: '合计盈亏', cell: function (g) { return ui.pnl(g.pnl); } }
+          ],
+          rows: groups
+        })),
+        watchedHost));
+
+      // 3) 本轮疑似同集群钱包(精简折叠概览版)
+      var clusterCtrl = roundClustersCard(start, offset);
+      if (clusterCtrl) box.appendChild(clusterCtrl.node);
+
+      // 4) 价格走势与成交额分布图
+      if (chartsRow) box.appendChild(chartsRow);
+
       roundSlot = {
         node: box,
         refresh: function () {
