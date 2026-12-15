@@ -553,9 +553,9 @@
           return entry.momentum.state === 'up' ? 3 : entry.momentum.state === 'flat' ? 2 : entry.momentum.state === 'down' ? 1 : 0;
         },
         cell: function (entry) { return momentumCell(entry); } },
-      metric('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
-        var start = r[R.last], offset = range.offsetFor(start);
-        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
+      metric('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last] || null; }, function (r) {
+        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+        return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
       })
     ];
     // 手机上先看净盈亏、ROI 和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
@@ -781,9 +781,9 @@
       metricCol('rounds', '轮数', '参与并已结算的轮数', function (r) { return r[R.rounds]; }, function (r) { return fmt.int(r[R.rounds]); }),
       metricCol('winRate', '胜率', '盈利的轮数 ÷ 参与的轮数', calc.winRate, function (r) { return fmt.pct(calc.winRate(r)); }),
       metricCol('volume', '成交额', '买入额 + 卖出额', calc.volume, function (r) { return fmt.usd(calc.volume(r)); }),
-      metricCol('last', '最近活跃', '所选日期内最后一次成交所在的轮次', function (r) { return r[R.last]; }, function (r) {
-        var start = r[R.last], offset = range.offsetFor(start);
-        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
+      metricCol('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last]; }, function (r) {
+        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+        return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
       }),
       { key: 'actions', title: '操作', align: 'center', cls: 'center', cell: function (entry) {
         if (entry.remark) {

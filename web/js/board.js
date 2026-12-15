@@ -6,10 +6,12 @@
 
   var saved = PB.store.get('board', {});
   // 默认不显示的列。加了 ROI(净盈亏 ÷ 投入, 排在净盈亏后面)以后, "利润率"(净盈亏 ÷ 成交额, 没卖出过的地址两个数一样)默认收起来;
-  // 以前存过"显示哪些列"的浏览器也照这样挪一次(saved.roi 记着挪过了), 想看的在"显示列"里勾回来
-  var hiddenColumns = saved.hidden || ['margin', 'fees', 'rebates', 'stake', 'perRound', 'last'];
+  // 以前存过"显示哪些列"的浏览器也照这样挪一次(saved.roi 记着挪过了), 想看的在"显示列"里勾回来;
+  // v3 默认放开"最后交易"(last), 老浏览器自动显示一次, 若用户之后在"显示列"手动关掉则保持隐藏
+  var hiddenColumns = saved.hidden ? saved.hidden.slice() : ['margin', 'fees', 'rebates', 'stake', 'perRound'];
   if (saved.hidden && !saved.roi && hiddenColumns.indexOf('margin') < 0) hiddenColumns = hiddenColumns.concat(['margin']);
   if (!PB.store.get('board-cols-v2', false) && hiddenColumns.indexOf('capReturn') < 0) hiddenColumns = hiddenColumns.concat(['capReturn']);
+  if (!PB.store.get('board-cols-v3', false)) hiddenColumns = hiddenColumns.filter(function (key) { return key !== 'last'; });
   var state = {
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
     quick: 'all', query: '', minRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
@@ -25,6 +27,7 @@
     ? { key: saved.whoSort.key, dir: saved.whoSort.dir } : null;
   function persist() {
     PB.store.set('board-cols-v2', true);
+    PB.store.set('board-cols-v3', true);
     PB.store.set('board', { size: state.size, hidden: state.hidden, roi: true, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });
   }
 
@@ -110,6 +113,10 @@
       { key: 'roi', title: 'ROI', tip: '净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入就是买入花掉的钱; 卖出的份额比买入多的(先铸造再卖的做市地址, 带 * 的)把铸造的本金也算进投入。没有买入的写 –',
         value: function (r) { return range.roi(r); }, cell: function (r) { return ui.roi(r[R.pnl], range.stakeOf(r)); } },
       { key: 'rounds', title: '轮数', tip: '参与并已结算的轮数', value: function (r) { return r[R.rounds]; }, cell: function (r) { return fmt.int(r[R.rounds]); } },
+      { key: 'last', title: '最后交易', tip: '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久, 点表头可按最近交易排序', value: function (r) { return r[R.last] || null; }, cell: function (r) {
+        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+        return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
+      } },
       { key: 'winRate', title: '胜率', tip: '盈利的轮数 ÷ 参与的轮数', value: calc.winRate, cell: function (r) { return fmt.pct(calc.winRate(r)); } },
       { key: 'dirRate', title: '方向胜率', tip: '净方向押对的轮数 ÷ 有净方向的轮数, 后面写着押中几次 / 有效几次(样本少的别太当真)。只看方向判断准不准, 不管仓位大小', value: calc.dirRate, cell: function (r) {
         var rate = calc.dirRate(r);
@@ -145,11 +152,7 @@
       } },
       { key: 'perRound', title: '每轮盈亏', tip: '净盈亏 ÷ 轮数', value: calc.perRound, cell: function (r) { var v = calc.perRound(r); return v == null ? '–' : ui.pnl(v); } },
       { key: 'lean', title: '方向偏好', align: 'left', cls: 'left', tip: '买入金额里 Up 和 Down 各占多少; 按 Up 的占比排序', value: calc.upShare, cell: function (r) { return ui.leanBar(r[R.buy_a], r[R.buy_b]); } },
-      { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } },
-      { key: 'last', title: '最近活跃', tip: '所选日期内最后一次成交所在的轮次', value: function (r) { return r[R.last]; }, cell: function (r) {
-        var start = r[R.last], offset = range.offsetFor(start);
-        return range.multi || range.rolling ? fmt.dateTime(start, offset) : fmt.clock(start, offset);
-      } }
+      { key: 'phases', title: '入场时间', align: 'center', cls: 'center', tip: '买入金额在一轮里的时间分布: 灰色是开盘前, 后面每根是一段(一轮 ' + PB.roundSpan() + ', 每段 ' + PB.spanText((PB.meta.interval || 300) / 5) + '); 按最后两段的占比排序', value: calc.lateShare, cell: function (r) { return ui.phaseBars(calc.phases(r)); } }
     ];
     if (range.multi) {
       list.push({ key: 'days', title: '盈利天数', tip: '盈利的天数 / 有成交的天数', value: calc.daysWon, cell: function (r) { return calc.daysWon(r) + ' / ' + calc.daysActive(r); } });
@@ -232,7 +235,7 @@
       var line = [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
         ratio(calc.dirRate(row)), row[R.dir_rounds], row[R.dir_wins], ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
         ratio(calc.avgBuy(row)), ratio(calc.margin(row)), ratio(calc.makerShare(row)), usd(row[R.fees]), usd(row[R.rebates]),
-        usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTime(row[R.last], range.offsetFor(row[R.last])),
+        usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTimeSeconds(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : ''),
         usd(range.stakeOf(row).invested), ratio(range.roi(row)), usd(row[R.buy_pre])];
       line.push(ratio(calc.edge(row)), ratio(calc.capReturn(row)));

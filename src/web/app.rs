@@ -135,12 +135,12 @@ pub fn market_symbol(series: &str) -> String {
 }
 
 /// 汇总页每个地址一行的各列(markets 是它在各个市场的, 见 OVERALL_MARKET_FIELDS; invested 是投入, 算 ROI 用: 买入花掉的钱,
-/// 卖出的份额比买入多的把铸造的本金也算上, 各个市场每天各算各的再加)
-pub const OVERALL_FIELDS: [&str; 11] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested"];
+/// 卖出的份额比买入多的把铸造的本金也算上, 各个市场每天各算各的再加; last 是最后一次成交的 Unix 秒)
+pub const OVERALL_FIELDS: [&str; 12] = ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested", "last"];
 /// 汇总页只要一个地址时, 它每一天一行的各列(markets 是它那天在各个市场的, 各列同 OVERALL_MARKET_FIELDS)
 pub const OVERALL_DAILY_FIELDS: [&str; 11] = ["date", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested"];
-/// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数)
-pub const OVERALL_MARKET_FIELDS: [&str; 10] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "invested"];
+/// 汇总页里一个地址在一个市场的各列(market 是看板管的第几个市场, 从 0 数; last 是该市场最后一次成交的 Unix 秒)
+pub const OVERALL_MARKET_FIELDS: [&str; 11] = ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "invested", "last"];
 
 /// 排在前面的几个市场是常用的(BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 后台同步照常拉; 后面的自动历史补拉可以让一让(见 [`Market::new`])
 pub const MAIN_MARKETS: usize = 3;
@@ -530,19 +530,33 @@ impl App {
         struct Person {
             address: String,
             total: Sums,
-            markets: Vec<(usize, Sums)>,
+            last: i64,
+            markets: Vec<(usize, Sums, i64)>,
             last_market: usize,
         }
-        // 写进回答: 一个市场的是 [第几个市场, 九个数]; 一个地址、一天的是 [地址或日期, 前八个数, 各个市场的, 投入]
-        // (投入是后来加的, 放在最后面, 以前各列的位置不动)
-        fn market_cells(markets: &[(usize, Sums)]) -> Value {
-            Value::from(markets.iter().map(|(at, own)| std::iter::once(Value::from(*at)).chain(own.iter().map(|cell| Value::from(*cell))).collect::<Vec<_>>()).collect::<Vec<_>>())
+        // 写进回答: 一个市场的是 [第几个市场, 九个数, 最后成交时间]; 一个地址的是 [地址, 前八个数, 各个市场的, 投入, 最后成交时间]
+        // 一天的是 [日期, 前八个数, 各个市场的, 投入] (投入、最后成交时间都是追加在末尾, 以前各列的位置不动)
+        fn market_cells(markets: &[(usize, Sums, i64)]) -> Value {
+            Value::from(
+                markets
+                    .iter()
+                    .map(|(at, own, last)| {
+                        std::iter::once(Value::from(*at))
+                            .chain(own.iter().map(|cell| Value::from(*cell)))
+                            .chain(std::iter::once(Value::from(*last)))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )
         }
-        fn line_cells(head: String, total: &Sums, markets: &[(usize, Sums)]) -> Value {
+        fn line_cells(head: String, total: &Sums, markets: &[(usize, Sums, i64)], last: Option<i64>) -> Value {
             let mut cells: Vec<Value> = vec![Value::from(head)];
             cells.extend(total[..8].iter().map(|cell| Value::from(*cell)));
             cells.push(market_cells(markets));
             cells.push(Value::from(total[8]));
+            if let Some(last) = last {
+                cells.push(Value::from(last));
+            }
             Value::from(cells)
         }
         let began = Instant::now();
@@ -550,8 +564,8 @@ impl App {
         let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
         let wanted = address.map(str::to_ascii_lowercase);
         let mut people: IndexMap<String, Person> = IndexMap::new();
-        // 只要一个地址的时候, 另外记下它每一天的: 第几天 -> (合计, [(第几个市场, 这个市场的)])
-        type DaySums = (Sums, Vec<(usize, Sums)>);
+        // 只要一个地址的时候, 另外记下它每一天的: 第几天 -> (合计, [(第几个市场, 这个市场的, 最后成交时间)])
+        type DaySums = (Sums, Vec<(usize, Sums, i64)>);
         let mut daily: Vec<DaySums> = vec![([0; 9], Vec::new()); dates.len()];
         let (mut pending, mut broken) = (0usize, Vec::<String>::new());
         let mut summaries = Vec::with_capacity(self.markets.len());
@@ -608,7 +622,7 @@ impl App {
                     if is_wanted {
                         let (total, markets) = &mut daily[day_at];
                         total.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell);
-                        markets.push((index, cells));
+                        markets.push((index, cells, row.last));
                     }
                     let person = if let Some(person) = people.get_mut(key_ref) {
                         person
@@ -616,6 +630,7 @@ impl App {
                         people.entry(key_ref.to_string()).or_insert_with(|| Person {
                             address: row.address.clone(),
                             total: [0; 9],
+                            last: 0,
                             markets: Vec::new(),
                             last_market: usize::MAX,
                         })
@@ -627,10 +642,18 @@ impl App {
                     for (sum, cell) in person.total.iter_mut().zip(cells) {
                         *sum += cell;
                     }
+                    if row.last > person.last {
+                        person.last = row.last;
+                    }
                     if wanted.is_none() || is_wanted {
-                        match person.markets.iter_mut().find(|(at, _)| *at == index) {
-                            Some((_, own)) => own.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell),
-                            None => person.markets.push((index, cells)),
+                        match person.markets.iter_mut().find(|(at, _, _)| *at == index) {
+                            Some((_, own, own_last)) => {
+                                own.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell);
+                                if row.last > *own_last {
+                                    *own_last = row.last;
+                                }
+                            }
+                            None => person.markets.push((index, cells, row.last)),
                         }
                     }
                 }
@@ -651,7 +674,7 @@ impl App {
         let line = |person: &Person| {
             let mut markets = person.markets.clone();
             markets.sort_by(|a, b| b.1[0].abs().cmp(&a.1[0].abs()).then(a.0.cmp(&b.0)));
-            line_cells(person.address.clone(), &person.total, &markets)
+            line_cells(person.address.clone(), &person.total, &markets, Some(person.last))
         };
         let mut reply = json!({
             "end": end.to_string(), "days": count, "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>(), "pending": pending,
@@ -687,7 +710,7 @@ impl App {
                         .map(|(day, (total, markets))| {
                             let mut markets = markets.clone();
                             markets.sort_by(|a, b| b.1[1].cmp(&a.1[1]).then(a.0.cmp(&b.0)));
-                            line_cells(day.to_string(), total, &markets)
+                            line_cells(day.to_string(), total, &markets, None)
                         })
                         .collect::<Vec<_>>(),
                 );

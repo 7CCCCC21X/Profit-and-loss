@@ -38,8 +38,8 @@ pub mod watch;
 pub const APP_VERSION: &str = crate::version::NUMBER;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
-/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS; 3: 加了 taker_rounds)
-pub const DAY_VERSION: i64 = 3;
+/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS; 3: 加了 taker_rounds; 4: last 精确到最后一次成交秒时间戳)
+pub const DAY_VERSION: i64 = 4;
 /// 一轮收盘后过这么多秒就去问结果(比命令行积极得多)。
 ///
 /// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到(之后 [`VERIFY_AFTER`] 秒还会再核对一次)。
@@ -174,7 +174,7 @@ pub const TAKER_SLACK: i64 = 3;
 /// 页面上写的门槛(PB.calc.STYLE.pair)要和它一样(有测试盯着)。
 pub const PAIR_LOW: (i64, i64) = (97, 100);
 
-/// 排行榜的一行: 地址 + 合计 + 最后一次成交所在轮次的开始时间 + 判断交易类型用的几项
+/// 排行榜的一行: 地址 + 合计 + 最后一次成交的时间(Unix 秒) + 判断交易类型用的几项
 pub fn row_fields() -> Vec<&'static str> {
     let mut fields = vec!["address"];
     fields.extend(SUM_FIELDS);

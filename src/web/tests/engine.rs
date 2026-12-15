@@ -78,7 +78,7 @@ fn day_payload_has_every_address_and_round() {
     assert_eq!(me[row("gain")], usd("48"));
     assert_eq!(json!([me[row("buy_a")], me[row("buy_shares_a")]]), json!([usd("100"), usd("200")]));
     assert_eq!(me[row("buy_p2")], usd("100")); // 都是开盘后第 60 秒买的 = 第 2 段
-    assert_eq!(me[row("last")], MIDNIGHT + 300);
+    assert_eq!(me[row("last")], MIDNIGHT + 360); // 第 2 轮(MIDNIGHT + 300) 开盘后第 60 秒成交
     assert_eq!(rows[ME2][row("buy_b")], usd("40"));
     // 排序: 净盈亏从高到低
     let pnls = column(&data["rows"], row("pnl"));
@@ -379,3 +379,27 @@ fn top_addresses_are_the_recent_winners() {
     assert!(!listed.is_empty());
     assert_eq!(listed, winners);
 }
+
+#[test]
+fn row_last_tracks_exact_trade_second_including_pre_open() {
+    let bench = Bench::new("engine-last-exact");
+    // 第 1 轮(MIDNIGHT): ME 在开盘后第 250 秒成交 -> MIDNIGHT + 250
+    settle(&bench.cache, MIDNIGHT, &Trade { second: 250, ..Trade::default() });
+    // 第 2 轮(MIDNIGHT + 300): ME 仅在盘前 -120 秒成交 -> MIDNIGHT + 180 (比第 1 轮更早!)
+    settle(&bench.cache, MIDNIGHT + 300, &Trade { second: -120, ..Trade::default() });
+    // 第 3 轮(MIDNIGHT + 600): ME2 在开盘后第 17 秒成交 -> MIDNIGHT + 617
+    settle(&bench.cache, MIDNIGHT + 600, &Trade { buyer: ME2, second: 17, ..Trade::default() });
+
+    let engine = bench.engine();
+    let data = bench.day_data(&engine);
+    let rows = by_address(&data["rows"]);
+    assert_eq!(rows[ME][row("last")], MIDNIGHT + 250, "盘前成交时间更早时不应覆盖第 1 轮更晚的成交时间");
+    assert_eq!(rows[ME2][row("last")], MIDNIGHT + 617, "精确到秒的最后一次成交时间");
+
+    let people = engine.day_people(day(), true).unwrap().unwrap();
+    let me_person = people.rows.iter().find(|p| p.address == ME).unwrap();
+    let me2_person = people.rows.iter().find(|p| p.address == ME2).unwrap();
+    assert_eq!(me_person.last, MIDNIGHT + 250);
+    assert_eq!(me2_person.last, MIDNIGHT + 617);
+}
+

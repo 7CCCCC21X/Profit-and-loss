@@ -3235,11 +3235,13 @@
       var row = { address: line[at.address], markets: [] };
       OVERALL_SUMS.forEach(function (name) { row[name] = line[at[name]] || 0; });
       row.invested = picked(line, at.invested);
+      if (at.last != null) row.last = picked(line, at.last);
       row.markets = (line[at.markets] || []).map(function (cells) {
         var index = cells[own.market], info = markets[index] || {};
         var item = { index: index, series: info.series || '', label: info.label || '?', name: info.name || info.label || '?', interval: info.interval || 0 };
         OVERALL_SUMS.forEach(function (name) { item[name] = cells[own[name]] || 0; });
         item.invested = picked(cells, own.invested);
+        if (own.last != null) item.last = picked(cells, own.last);
         return item;
       });
       return row;
@@ -3276,13 +3278,14 @@
     return { days: (days || []).length, active: active.length, total: total, mean: active.length ? total / active.length : 0, top: top };
   };
 
-  // 汇总页的排序: 总盈亏、成交额、轮数、胜率、玩了几个市场; 一样的按总盈亏、再按地址
+  // 汇总页的排序: 总盈亏、成交额、轮数、胜率、玩了几个市场、最后交易; 一样的按总盈亏、再按地址
   calc.overallSorters = {
     pnl: function (row) { return row.pnl; }, volume: function (row) { return row.volume; }, rounds: function (row) { return row.rounds; },
     rate: function (row) { return row.rounds ? row.wins / row.rounds : -1; }, markets: function (row) { return row.markets.length; },
     fees: function (row) { return row.fees - row.rebates; },
     // ROI: 净盈亏 ÷ 投入; 没有投入的(null)不管从大到小还是从小到大都排最后
-    roi: function (row) { return calc.roiOf(row.pnl, row.invested); }
+    roi: function (row) { return calc.roiOf(row.pnl, row.invested); },
+    last: function (row) { return row.last > 0 ? row.last : null; }
   };
   calc.sortOverall = function (rows, key, dir) {
     var pick = calc.overallSorters[key] || calc.overallSorters.pnl, sign = dir === 'asc' ? 1 : -1;

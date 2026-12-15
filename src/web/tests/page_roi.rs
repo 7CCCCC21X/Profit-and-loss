@@ -141,7 +141,7 @@ fn the_overall_board_sorts_by_roi() {
 fn page_glue_for_roi_is_in_place() {
     let board = embedded("js/board.js");
     for line in [
-        "  var hiddenColumns = saved.hidden || ['margin', 'fees', 'rebates', 'stake', 'perRound', 'last'];",
+        "  var hiddenColumns = saved.hidden ? saved.hidden.slice() : ['margin', 'fees', 'rebates', 'stake', 'perRound'];",
         "  if (saved.hidden && !saved.roi && hiddenColumns.indexOf('margin') < 0) hiddenColumns = hiddenColumns.concat(['margin']);",
         "    { key: 'roi', label: 'ROI 榜', sort: 'roi', dir: 'desc', minRounds: 10, minVolume: 1000, tip: '至少 10 轮、成交额 1000 以上, 按 ROI(净盈亏 ÷ 投入)从高到低排: 找本金用得最有效的地址' },",
         "    if (key === 'margin') key = 'roi';",

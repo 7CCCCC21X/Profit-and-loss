@@ -87,8 +87,9 @@ impl DayBoard {
                 }
             };
             add_record(total, &values, win);
-            if start > total[width] {
-                total[width] = start;
+            let last_at = start.saturating_add(values.get(f::T_LAST).copied().unwrap_or(0));
+            if last_at > total[width] {
+                total[width] = last_at;
             }
             let prev_hours = total[width + 1 + st::ACTIVE_HOURS];
             add_style(&mut total[width + 1..], &values, hour.min(23));
@@ -250,7 +251,7 @@ impl<'de> Deserialize<'de> for SlimRow {
 }
 
 /// 汇总页(全部市场合起来)要的几格, 下标是排行榜一行里的(第 0 格是地址, 所以 SUM_FIELDS 里的要再加 1)。
-const PEOPLE_CELLS: [usize; 16] = [
+const PEOPLE_CELLS: [usize; 17] = [
     1 + s::PNL,
     1 + s::ROUNDS,
     1 + s::WINS,
@@ -267,6 +268,7 @@ const PEOPLE_CELLS: [usize; 16] = [
     1 + s::BUY_SHARES_B,
     1 + s::SELL_SHARES_B,
     1 + s::DIR_ROUNDS,
+    1 + SUM_FIELDS.len(),
 ];
 
 /// 排行榜的一行里只取地址和 PEOPLE_CELLS 那几格, 别的格子跳过不读。
@@ -345,6 +347,8 @@ pub struct PersonDay {
     pub invested: i64,
     /// 有净方向敞口(非对冲持平)的轮数(供 cohorts 精确计算定向场次重合度)
     pub dir_rounds: i64,
+    /// 该地址在这一天这个市场最后一次成交的 Unix 秒时间戳
+    pub last: i64,
 }
 
 /// 一个市场一天里每个地址一行(见 [`Engine::day_people`]), 连同这一天的概况和算的时候的数据签名。
@@ -1313,7 +1317,7 @@ impl Engine {
             .into_iter()
             .filter_map(|row| {
                 let address = row.address?;
-                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds] =
+                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds, last] =
                     row.cells;
                 let minted = (sold_a - bought_a).max(sold_b - bought_b).max(0);
                 Some(PersonDay {
@@ -1328,6 +1332,7 @@ impl Engine {
                     volume: buy_a + sell_a + buy_b + sell_b,
                     invested: buy_a + buy_b + minted,
                     dir_rounds,
+                    last,
                 })
             })
             .collect();

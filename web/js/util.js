@@ -182,6 +182,20 @@
       return pad(date.getUTCMonth() + 1) + '-' + pad(date.getUTCDate());
     },
     dateTime: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clock(seconds, offset); },
+    dateTimeSeconds: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clockSeconds(seconds, offset); },
+    // 最后一次交易时间: 单日展示 HH:MM:SS(精确到秒), 多日/滚动区间展示 MM-DD HH:MM, 悬停给完整时间 + 距今多久(非快照)
+    lastTrade: function (seconds, offset, withDate) {
+      if (!(seconds > 0)) return { text: '–', title: '' };
+      var full = fmt.dateTimeSeconds(seconds, offset);
+      var text = withDate ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset);
+      var title = full;
+      if (!(PB.meta && PB.meta.snapshot)) {
+        var now = typeof PB.now === 'function' ? PB.now() : Math.floor(Date.now() / 1000);
+        var age = now - seconds;
+        if (age >= 0 && age < 30 * 86400) title = full + ' · ' + fmt.ago(age);
+      }
+      return { text: text, title: title };
+    },
     // 距开盘的秒数 -> "第 42 秒" / "开盘前 3 分"
     // 距这一轮开盘的秒数: 开盘前的写"开盘前 2.4 秒 / 12 秒 / 3 分 / 2 小时", 开盘后的写"第 N 秒"(地址页、轮次复盘)
     offset: function (seconds) {

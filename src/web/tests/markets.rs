@@ -224,8 +224,8 @@ fn the_overall_board_adds_every_market_up_by_address() {
         let cell = |name: &str| row[at(name)].as_i64().unwrap();
         cell("buy_a") + cell("buy_b") + (cell("sell_shares_a") - cell("buy_shares_a")).max(cell("sell_shares_b") - cell("buy_shares_b")).max(0)
     };
-    // 小写地址 -> (总盈亏, 成交额, 轮数, [(第几个市场, 盈亏)], 投入, 买入额)
-    type Sums = (i64, i64, i64, Vec<(usize, i64)>, i64, i64);
+    // 小写地址 -> (总盈亏, 成交额, 轮数, [(第几个市场, 盈亏, 最后交易秒)], 投入, 买入额, 最后交易秒)
+    type Sums = (i64, i64, i64, Vec<(usize, i64, i64)>, i64, i64, i64);
     let mut expected: std::collections::BTreeMap<String, Sums> = std::collections::BTreeMap::new();
     for (index, series) in [SERIES, QUARTER].iter().enumerate() {
         let day = board.get_json(&format!("/api/day?date=2026-12-03&series={series}"));
@@ -234,13 +234,15 @@ fn the_overall_board_adds_every_market_up_by_address() {
         for row in day["rows"].as_array().unwrap() {
             let key = row[0].as_str().unwrap().to_lowercase();
             let pnl = row[at("pnl")].as_i64().unwrap();
+            let last = row[at("last")].as_i64().unwrap();
             let entry = expected.entry(key).or_default();
             entry.0 += pnl;
             entry.1 += volume(row, &at);
             entry.2 += row[at("rounds")].as_i64().unwrap();
-            entry.3.push((index, pnl));
+            entry.3.push((index, pnl, last));
             entry.4 += invested(row, &at);
             entry.5 += row[at("buy_a")].as_i64().unwrap() + row[at("buy_b")].as_i64().unwrap();
+            entry.6 = entry.6.max(last);
         }
     }
     let rows = overall["rows"].as_array().unwrap();
@@ -248,16 +250,19 @@ fn the_overall_board_adds_every_market_up_by_address() {
     assert_eq!(rows.len(), expected.len());
     assert!(rows.iter().any(|row| row[9].as_array().unwrap().len() == 2), "有两个市场都玩过的地址");
     for row in rows {
-        let (pnl, volume, rounds, markets, put, _) = &expected[&row[0].as_str().unwrap().to_lowercase()];
+        let (pnl, volume, rounds, markets, put, _, last) = &expected[&row[0].as_str().unwrap().to_lowercase()];
         assert_eq!((row[1].as_i64().unwrap(), row[2].as_i64().unwrap(), row[3].as_i64().unwrap()), (*pnl, *volume, *rounds), "{row}");
-        let mut own: Vec<(usize, i64)> = row[9].as_array().unwrap().iter().map(|item| (item[0].as_u64().unwrap() as usize, item[1].as_i64().unwrap())).collect();
+        let mut own: Vec<(usize, i64, i64)> =
+            row[9].as_array().unwrap().iter().map(|item| (item[0].as_u64().unwrap() as usize, item[1].as_i64().unwrap(), item[10].as_i64().unwrap())).collect();
         own.sort_unstable();
         assert_eq!(&own, markets, "{row}");
         let sum: i64 = row[9].as_array().unwrap().iter().map(|item| item[1].as_i64().unwrap()).sum();
         assert_eq!(sum, *pnl, "各市场加起来就是总盈亏");
-        // 投入在最后一格(以前各列的位置不动), 各市场的加起来就是它
+        // 投入在下标 10, 最后交易时间在下标 11; 各市场最后交易时间取最大就是它
         assert_eq!(row[10].as_i64().unwrap(), *put, "{row}");
         assert_eq!(row[9].as_array().unwrap().iter().map(|item| item[9].as_i64().unwrap()).sum::<i64>(), *put, "{row}");
+        assert_eq!(row[11].as_i64().unwrap(), *last, "{row}");
+        assert!(*last > 0, "每个有成交的地址都记录了精确的最后交易时间");
     }
     assert!(expected.values().any(|sums| sums.4 > sums.5), "有卖出的份额比买入多的地址: 投入里算了铸造的本金");
     assert!(expected.values().any(|sums| sums.4 == sums.5 && sums.5 > 0), "也有只买入的地址: 投入就是买入额");

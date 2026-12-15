@@ -291,3 +291,65 @@ fn frontend_bugfix_regressions_are_in_place() {
     assert!(pos_entries < pos_watched && pos_watched < pos_cluster, "单轮复盘页「这一轮的全部地址」优先级必须在「谁赚谁亏」与「本轮疑似同集群钱包」之上");
 }
 
+/// 排行榜「最后交易」时间: 精确到秒格式化、单日/多日展示、总榜解析与排序、以及排行榜与全部市场页默认展示。
+#[test]
+fn leaderboard_last_trade_time_format_sort_and_glue() {
+    let body = r#"
+        var off = 8 * 3600;
+        var ts = Date.UTC(2026, 11, 3, 6, 30, 45) / 1000; // UTC+8 => 12-03 14:30:45
+        PB.now = function () { return ts + 125; };        // 2 分钟前
+        var one = PB.fmt.lastTrade(ts, off, false);
+        var multi = PB.fmt.lastTrade(ts, off, true);
+        var empty = PB.fmt.lastTrade(0, off, false);
+
+        var reply = {
+          fields: ["address", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "markets", "invested", "last"],
+          marketFields: ["market", "pnl", "volume", "rounds", "wins", "losses", "fees", "rebates", "fills", "invested", "last"],
+          markets: [
+            { series: "btc-updown-5m", label: "BTC 5 分钟", name: "BTC", interval: 300 },
+            { series: "eth-updown-5m", label: "ETH 5 分钟", name: "ETH", interval: 300 }
+          ],
+          rows: [
+            ["0xA", 10, 100, 2, 1, 1, 0, 0, 2, [[0, 10, 100, 2, 1, 1, 0, 0, 2, 50, ts - 600]], 50, ts - 600],
+            ["0xB", 20, 100, 2, 2, 0, 0, 0, 2, [[0, 10, 50, 1, 1, 0, 0, 0, 1, 25, ts - 120], [1, 10, 50, 1, 1, 0, 0, 0, 1, 25, ts]], 50, ts],
+            ["0xC", 5, 100, 1, 1, 0, 0, 0, 1, [[0, 5, 100, 1, 1, 0, 0, 0, 1, 50, 0]], 50, 0]
+          ]
+        };
+        var rows = PB.calc.overallRows(reply);
+        var byDesc = PB.calc.sortOverall(rows, 'last', 'desc').map(function (r) { return r.address; });
+        var byAsc = PB.calc.sortOverall(rows, 'last', 'asc').map(function (r) { return r.address; });
+        output({
+          dtSec: PB.fmt.dateTimeSeconds(ts, off),
+          one: one,
+          multi: multi,
+          empty: empty,
+          parsedLast: rows.map(function (r) { return [r.address, r.last, r.markets.map(function (m) { return m.last; })]; }),
+          byDesc: byDesc,
+          byAsc: byAsc
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["dtSec"], json!("12-03 14:30:45"));
+    assert_eq!(found["one"]["text"], json!("14:30:45"));
+    assert_eq!(found["one"]["title"], json!("12-03 14:30:45 · 2 分钟前"));
+    assert_eq!(found["multi"]["text"], json!("12-03 14:30"));
+    assert_eq!(found["multi"]["title"], json!("12-03 14:30:45 · 2 分钟前"));
+    assert_eq!(found["empty"], json!({"text": "–", "title": ""}));
+    assert_eq!(found["byDesc"], json!(["0xB", "0xA", "0xC"]), "按最后交易降序: 最近成交的排最前, 0 垫底");
+    assert_eq!(found["byAsc"], json!(["0xA", "0xB", "0xC"]), "按最后交易升序: 最早的排最前, 0 仍垫底");
+
+    let board = embedded("js/board.js");
+    assert!(board.contains("if (!PB.store.get('board-cols-v3', false)) hiddenColumns = hiddenColumns.filter(function (key) { return key !== 'last'; });"));
+    let rounds_at = board.find("      { key: 'rounds', title: '轮数'").unwrap();
+    let last_at = board.find("      { key: 'last', title: '最后交易'").unwrap();
+    let win_at = board.find("      { key: 'winRate', title: '胜率'").unwrap();
+    assert!(rounds_at < last_at && last_at < win_at, "排行榜「最后交易」应紧跟在「轮数」后面");
+
+    let all = embedded("js/all.js");
+    assert!(all.contains("{ key: 'last', title: '最后交易', sort: true,"));
+    assert!(all.contains("if (key === 'last') return (up ? '最早活跃的' : '最近刚交易的') + tag;"));
+}
+
+
