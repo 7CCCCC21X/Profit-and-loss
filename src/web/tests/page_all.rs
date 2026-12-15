@@ -298,7 +298,8 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
         var off = 8 * 3600;
         var ts = Date.UTC(2026, 11, 3, 6, 30, 45) / 1000; // UTC+8 => 12-03 14:30:45
         PB.now = function () { return ts + 125; };        // 2 分钟前
-        var one = PB.fmt.lastTrade(ts, off, false);
+        var one = PB.fmt.lastTrade(ts, off, false, '2026-12-03');
+        var crossDay = PB.fmt.lastTrade(ts, off, false, '2026-12-04'); // 盘前落在前一天: 自动带日期
         var multi = PB.fmt.lastTrade(ts, off, true);
         var empty = PB.fmt.lastTrade(0, off, false);
 
@@ -321,6 +322,7 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
         output({
           dtSec: PB.fmt.dateTimeSeconds(ts, off),
           one: one,
+          crossDay: crossDay,
           multi: multi,
           empty: empty,
           parsedLast: rows.map(function (r) { return [r.address, r.last, r.markets.map(function (m) { return m.last; })]; }),
@@ -334,6 +336,7 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
     assert_eq!(found["dtSec"], json!("12-03 14:30:45"));
     assert_eq!(found["one"]["text"], json!("14:30:45"));
     assert_eq!(found["one"]["title"], json!("12-03 14:30:45 · 2 分钟前"));
+    assert_eq!(found["crossDay"]["text"], json!("12-03 14:30"), "单日视图跨午夜盘前成交应自动带日期避免误读为当天未来时间");
     assert_eq!(found["multi"]["text"], json!("12-03 14:30"));
     assert_eq!(found["multi"]["title"], json!("12-03 14:30:45 · 2 分钟前"));
     assert_eq!(found["empty"], json!({"text": "–", "title": ""}));
@@ -342,6 +345,8 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
 
     let board = embedded("js/board.js");
     assert!(board.contains("if (!PB.store.get('board-cols-v3', false)) hiddenColumns = hiddenColumns.filter(function (key) { return key !== 'last'; });"));
+    assert!(board.contains("if (sortAt > 2 && page.lastSort != null && page.lastSort !== state.sort) sortMoved = true;"));
+    assert!(board.contains("var before = holder.querySelector('.table-wrap'), left = before && !sortMoved ? before.scrollLeft : 0;"));
     let rounds_at = board.find("      { key: 'rounds', title: '轮数'").unwrap();
     let last_at = board.find("      { key: 'last', title: '最后交易'").unwrap();
     let win_at = board.find("      { key: 'winRate', title: '胜率'").unwrap();
@@ -350,6 +355,32 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
     let all = embedded("js/all.js");
     assert!(all.contains("{ key: 'last', title: '最后交易', sort: true,"));
     assert!(all.contains("if (key === 'last') return (up ? '最早活跃的' : '最近刚交易的') + tag;"));
+
+    let versus = embedded("js/versus.js");
+    for line in [
+        "function when(item) { return range.multi || range.rolling ? fmt.dateTime(item.last, range.offsetFor(item.last)) : fmt.clockSeconds(item.last, range.offsetFor(item.last)); }",
+        "var multi = !!(range.multi || range.rolling), end = range.dates[range.dates.length - 1];",
+        "if (ctx.rolling) parts.push('rolling=' + ctx.rolling);",
+        "range.rolling ? '近 ' + range.rolling + 'H 盈利最多'",
+    ] {
+        assert!(versus.contains(line), "versus.js 缺少近 24H 修复: {line}");
+    }
+
+    let watch = embedded("js/watch.js");
+    assert!(watch.contains("metricCol('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last] || null; }"));
+
+    let data = embedded("js/data.js");
+    assert!(data.contains("if (day.index && !day.index.has(key)) return Promise.resolve([]);"));
+    let address = embedded("js/address.js");
+    for line in [
+        "range.multi || range.rolling ? fmt.dateTime(item.start, item.offset) : fmt.clock(item.start, item.offset)",
+        "if (PB.meta.lab && PB.meta.lab.hasBook === false && !PB.meta.lab.managed)",
+        "function paintDetail(detail) {",
+        "data.asking.then(function () { if (detailSlot.isConnected) paintDetail(data.detail); });",
+    ] {
+        assert!(address.contains(line), "address.js 缺少修复或增量挂载优化: {line}");
+    }
 }
+
 
 

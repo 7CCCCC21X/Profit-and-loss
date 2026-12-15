@@ -213,7 +213,7 @@
 
   function drawKpis(range, row, prof) {
     var R = PB.R;
-    function when(item) { return item ? (range.multi ? fmt.dateTime(item.start, item.offset) : fmt.clock(item.start, item.offset)) + ' 那一轮' : ''; }
+    function when(item) { return item ? (range.multi || range.rolling ? fmt.dateTime(item.start, item.offset) : fmt.clock(item.start, item.offset)) + ' 那一轮' : ''; }
     var kpis = [
       ui.kpi('买入额', fmt.compact(calc.buy(row)), '卖出额 ' + fmt.compact(calc.sell(row)), { title: '买入 ' + fmt.usd(calc.buy(row)) + ' · 卖出 ' + fmt.usd(calc.sell(row)) }),
       ui.kpi('均买价', fmt.price(calc.avgBuy(row)), '每轮买入 ' + fmt.compact(calc.stake(row)), { title: '买入金额 ÷ 买入份额' }),
@@ -462,6 +462,10 @@
     function copyCheckBox() {
       var wrap = h('div', { class: 'copycheck-box' });
       if (!address || !range || PB.meta.snapshot) return null;
+      if (PB.meta.lab && PB.meta.lab.hasBook === false && !PB.meta.lab.managed) {
+        wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 尚未启用订单簿录制（启动时加 --record 可按真实逐档盘口测算 +0s/+2s/+5s/+10s 延迟跟单滑点与收益）。'));
+        return wrap;
+      }
       var seq = 0;
       function loadCopy() {
         var my = ++seq;
@@ -918,7 +922,10 @@
     var body = h('div', { class: 'levels-body' }, h('p', { class: 'note', role: 'status' }, '正在看看拉过多少…'));
     var card = ui.card('按成交价位的盈亏', '它在每个价位买到(卖出)多少、拿到结算是赚是亏 · 不含手续费和返佣', body);
     card.classList.add('levels-card');
-    var levelDates = range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates : range.dates;
+    var addrKey = address.toLowerCase();
+    var levelDates = range.rolling && range.rollingDates && range.rollingDates.length
+      ? range.rollingDates
+      : range.days.filter(function (day) { return !day.index || day.index.has(addrKey); }).map(function (day) { return day.date; });
     var levelSub = range.rolling
       ? '按自然日(' + levelDates.join('、') + ')已缓存的逐笔成交统计(含跨零点两日全天)'
       : '它挂单、吃单分别接了哪些价格, 哪些价位赚、哪些亏';
@@ -928,6 +935,7 @@
     function missing(reply) { return reply && !reply.failedRequest ? Math.max(0, (reply.rounds || 0) - (reply.levelsDone || 0)) : 0; }
     // peek: 只看缓存里有的(打开页面时); 不然去拉还没有的(点了"拉取"以后, 拉全了的日子不再问)
     function ask(peek) {
+      if (!levelDates.length) return Promise.resolve();
       return PB.mapLimit(levelDates, 3, function (date) {
         if (!card.isConnected) return Promise.resolve();
         var known = replies[date];
@@ -2020,115 +2028,129 @@
           { label: '每小时', target: targets.hourly }, { label: '价位', target: targets.levels }, { label: '画像', target: targets.profile }, { label: '逐轮明细', target: targets.rounds }
         ], { class: 'jump-bar page-jumps' }));
       }
-      var detail = data.detail;
-      var rounds = detail && detail.available ? detail.rounds : null;
-      var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
+      var kpisSlot = h('div'), qualitySlot = h('div'), detailSlot = h('div', { class: 'stack' });
       box.appendChild(targets.style = drawStyle(address, row, range));      // 按排行榜那一行判断, 没有逐轮明细(快照里没带)也能看
-      box.appendChild(drawKpis(range, row, prof));
-      if (prof) box.appendChild(targets.quality = drawQualityCard(range, row, prof, rounds, detail && detail.failed));
-      if (!detail) {
-        // 明细还在路上: 先把上面这些给人看, 到了整页补上(换了页面就不补了)
-        box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
-          '正在读每一轮的明细…(读到了就补上累计盈亏、每小时盈亏、账号与活跃和逐轮明细)')));
-        data.asking.then(function () { if (box.isConnected) ctx.redraw(); });
-        placeJumps();
-        return;
-      }
-      // 有几天的明细没读出来: 只是那几天缺着, 写明是哪几天, "重试"只重新要明细
-      if (detail.failed && detail.failed.length) box.appendChild(missingDays(detail.failed, function () {
-        return PB.data.addressRange(data.address, range).then(function (again) { data.detail = again; if (box.isConnected) ctx.redraw(); });
-      }));
-      var activity = drawActivity(address, range, rounds, pickSlot);
-      box.appendChild(targets.activity = activity.card);
-      if (!prof) {
-        box.appendChild(h('div', { class: 'card' }, ui.noDetail()));
-        placeJumps();
-        return;
-      }
-      box.appendChild(targets.curve = drawCurve(range, prof, rounds));
-      var hourly = drawHourly(range, rounds, pickHour, pickCell);
-      box.appendChild(targets.hourly = hourly.card);
-      // 离线快照里没有逐笔成交, 不放
-      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));
-      drawProfile(row, prof, rounds, address, range).forEach(function (node, index) {
-        box.appendChild(node);
-        if (!index) targets.profile = node;
-      });
+      box.appendChild(kpisSlot);
+      box.appendChild(qualitySlot);
+      box.appendChild(detailSlot);
 
-      var holder = h('div'), title = h('h2', { style: { 'font-size': '14px' } }, '每一轮的明细');
-      // 表头一行: 标题、几轮(只看某个钟点时写明是哪个小时、哪一天的, 给一个"看全部")、筛选、导出。
-      // 换筛选只重画会变的那几块, 筛选按钮(和上面的焦点)原样留着
-      var info = h('span', { class: 'bits' }), exports = h('span', { class: 'bits' });
-      var tieCount = rounds.filter(function (item) { return item.win === 2; }).length;
-      var filter = ui.seg([
-        { value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
-        { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' },
-        { value: 'tie', label: tieCount ? '平局(' + fmt.int(tieCount) + ')' : '平局', title: '只看收盘价与开盘价相同的平局轮次' }
-      ],
-        state.filter, function (value) {
-          state.filter = value;
+      function paintDetail(detail) {
+        var box = detailSlot;
+        var rounds = detail && detail.available ? detail.rounds : null;
+        var prof = rounds && rounds.length ? profile(rounds, PB.meta.interval) : null;
+        PB.clear(kpisSlot).appendChild(drawKpis(range, row, prof));
+        PB.clear(qualitySlot);
+        targets.quality = targets.activity = targets.curve = targets.hourly = targets.levels = targets.profile = targets.rounds = null;
+        if (prof) qualitySlot.appendChild(targets.quality = drawQualityCard(range, row, prof, rounds, detail && detail.failed));
+        PB.clear(box);
+        if (!detail) {
+          // 明细还在路上: 先把上面这些给人看, 到了局部补上(不销毁上面的「各市场盈亏」也不重发请求)
+          box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
+            '正在读每一轮的明细…(读到了就补上累计盈亏、每小时盈亏、账号与活跃和逐轮明细)')));
+          placeJumps();
+          return;
+        }
+        // 有几天的明细没读出来: 只是那几天缺着, 写明是哪几天, "重试"只重新要明细
+        if (detail.failed && detail.failed.length) box.appendChild(missingDays(detail.failed, function () {
+          return PB.data.addressRange(data.address, range).then(function (again) { data.detail = again; if (detailSlot.isConnected) paintDetail(again); });
+        }));
+        var activity = drawActivity(address, range, rounds, pickSlot);
+        box.appendChild(targets.activity = activity.card);
+        if (!prof) {
+          box.appendChild(h('div', { class: 'card' }, ui.noDetail()));
+          placeJumps();
+          return;
+        }
+        box.appendChild(targets.curve = drawCurve(range, prof, rounds));
+        var hourly = drawHourly(range, rounds, pickHour, pickCell);
+        box.appendChild(targets.hourly = hourly.card);
+        // 离线快照里没有逐笔成交, 不放
+      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));
+        drawProfile(row, prof, rounds, address, range).forEach(function (node, index) {
+          box.appendChild(node);
+          if (!index) targets.profile = node;
+        });
+
+        var holder = h('div'), title = h('h2', { style: { 'font-size': '14px' } }, '每一轮的明细');
+        // 表头一行: 标题、几轮(只看某个钟点时写明是哪个小时、哪一天的, 给一个"看全部")、筛选、导出。
+        // 换筛选只重画会变的那几块, 筛选按钮(和上面的焦点)原样留着
+        var info = h('span', { class: 'bits' }), exports = h('span', { class: 'bits' });
+        var tieCount = rounds.filter(function (item) { return item.win === 2; }).length;
+        var filter = ui.seg([
+          { value: 'all', label: '全部' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
+          { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' },
+          { value: 'tie', label: tieCount ? '平局(' + fmt.int(tieCount) + ')' : '平局', title: '只看收盘价与开盘价相同的平局轮次' }
+        ],
+          state.filter, function (value) {
+            state.filter = value;
+            state.page = 1;
+            drawTableHead();
+            drawRounds(holder, range, rounds.slice());
+          }, '筛选轮次');
+        var tableHead = h('div', { class: 'toolbar' }, title, info, filter, h('span', { class: 'spacer' }), exports);
+        var tableCard = h('section', { class: 'card flush' }, tableHead, holder);
+        function drawTableHead() {
+          PB.clear(info);
+          if (state.hour == null) info.appendChild(h('span', { class: 'muted' }, '共 ' + fmt.int(rounds.length) + ' 轮'));
+          else {
+            var count = rounds.filter(inHour).length;
+            var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(rounds.length) + ' 轮');
+            all.addEventListener('click', function () {
+              pickHour(state.hour, false, state.hourDate, state.hourDay);
+              title.setAttribute('tabindex', '-1');
+              title.focus({ preventScroll: true });
+            });
+            var where = state.hourDate ? PB.dates.short(state.hourDate) + ' ' : state.hourDay != null ? '每个' + calc.WEEKDAYS[state.hourDay] + ' ' : '';
+            info.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + where + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
+            info.appendChild(all);
+          }
+          // 导出: 没筛就是全部; 筛了的话导出的是表里现在这些(按表的排序, 不分页), 另给一个"导出全部"
+          PB.clear(exports);
+          var picked = filtering() ? pickRounds(range, rounds) : null;
+          var main = h('button', { class: 'btn', type: 'button', title: picked ? '导出表里现在筛出来的轮次(所有页), 顺序和表格一样' : '导出所选日期里的每一轮' },
+            picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
+          main.disabled = !!picked && !picked.length;
+          main.addEventListener('click', function () {
+            picked = filtering() ? pickRounds(range, rounds) : null;
+            if (picked) exportRounds(address, range, picked, true, detail.failed);
+            else exportRounds(address, range, rounds, false, detail.failed);
+          });
+          exports.appendChild(main);
+          if (picked) {
+            var whole = h('button', { class: 'btn ghost', type: 'button', title: '不管筛选, 导出所选日期里的每一轮' }, '导出全部');
+            whole.addEventListener('click', function () { exportRounds(address, range, rounds, false, detail.failed); });
+            exports.appendChild(whole);
+          }
+        }
+        // 只看某个钟点(date: 只看那一天的; day: 只看那个星期几的; 再点一次同一个是看全部, only 是一定只看它):
+        // 上面的卡片、表头、表跟着变; 表在屏幕下面看不到的话, 滚过去
+        function pickHour(hour, only, date, day) {
+          date = date || null;
+          day = day == null ? null : day;
+          if (state.hour === hour && state.hourDate === date && state.hourDay === day && !only) { state.hour = null; state.hourDate = null; state.hourDay = null; }
+          else { state.hour = hour; state.hourDate = date; state.hourDay = day; }
           state.page = 1;
+          hourly.show();
+          activity.show();
           drawTableHead();
           drawRounds(holder, range, rounds.slice());
-        }, '筛选轮次');
-      var tableHead = h('div', { class: 'toolbar' }, title, info, filter, h('span', { class: 'spacer' }), exports);
-      var tableCard = h('section', { class: 'card flush' }, tableHead, holder);
-      function drawTableHead() {
-        PB.clear(info);
-        if (state.hour == null) info.appendChild(h('span', { class: 'muted' }, '共 ' + fmt.int(rounds.length) + ' 轮'));
-        else {
-          var count = rounds.filter(inHour).length;
-          var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(rounds.length) + ' 轮');
-          all.addEventListener('click', function () {
-            pickHour(state.hour, false, state.hourDate, state.hourDay);
-            title.setAttribute('tabindex', '-1');
-            title.focus({ preventScroll: true });
-          });
-          var where = state.hourDate ? PB.dates.short(state.hourDate) + ' ' : state.hourDay != null ? '每个' + calc.WEEKDAYS[state.hourDay] + ' ' : '';
-          info.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + where + hourSpan(state.hour) + ' · ' + fmt.int(count) + ' 轮'));
-          info.appendChild(all);
+          if (state.hour != null && tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
+            var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            tableCard.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
+          }
         }
-        // 导出: 没筛就是全部; 筛了的话导出的是表里现在这些(按表的排序, 不分页), 另给一个"导出全部"
-        PB.clear(exports);
-        var picked = filtering() ? pickRounds(range, rounds) : null;
-        var main = h('button', { class: 'btn', type: 'button', title: picked ? '导出表里现在筛出来的轮次(所有页), 顺序和表格一样' : '导出所选日期里的每一轮' },
-          picked ? '导出筛选结果(' + fmt.int(picked.length) + ' 轮)' : '导出 CSV');
-        main.disabled = !!picked && !picked.length;
-        main.addEventListener('click', function () {
-          picked = filtering() ? pickRounds(range, rounds) : null;
-          if (picked) exportRounds(address, range, picked, true, detail.failed);
-          else exportRounds(address, range, rounds, false, detail.failed);
-        });
-        exports.appendChild(main);
-        if (picked) {
-          var whole = h('button', { class: 'btn ghost', type: 'button', title: '不管筛选, 导出所选日期里的每一轮' }, '导出全部');
-          whole.addEventListener('click', function () { exportRounds(address, range, rounds, false, detail.failed); });
-          exports.appendChild(whole);
-        }
-      }
-      // 只看某个钟点(date: 只看那一天的; day: 只看那个星期几的; 再点一次同一个是看全部, only 是一定只看它):
-      // 上面的卡片、表头、表跟着变; 表在屏幕下面看不到的话, 滚过去
-      function pickHour(hour, only, date, day) {
-        date = date || null;
-        day = day == null ? null : day;
-        if (state.hour === hour && state.hourDate === date && state.hourDay === day && !only) { state.hour = null; state.hourDate = null; state.hourDay = null; }
-        else { state.hour = hour; state.hourDate = date; state.hourDay = day; }
-        state.page = 1;
-        hourly.show();
-        activity.show();
+        function pickCell(date, hour) { pickHour(hour, false, date); }
+        function pickSlot(day, hour) { pickHour(hour, false, null, day); }
+        box.appendChild(targets.rounds = tableCard);
+        placeJumps();
         drawTableHead();
         drawRounds(holder, range, rounds.slice());
-        if (state.hour != null && tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
-          var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-          tableCard.scrollIntoView({ block: 'start', behavior: still ? 'auto' : 'smooth' });
-        }
       }
-      function pickCell(date, hour) { pickHour(hour, false, date); }
-      function pickSlot(day, hour) { pickHour(hour, false, null, day); }
-      box.appendChild(targets.rounds = tableCard);
-      placeJumps();
-      drawTableHead();
-      drawRounds(holder, range, rounds.slice());
+
+      paintDetail(data.detail);
+      if (!data.detail && data.asking) {
+        data.asking.then(function () { if (detailSlot.isConnected) paintDetail(data.detail); });
+      }
     }
   };
 })();

@@ -144,7 +144,7 @@ fn page_requests_become_checked_arguments() {
     let site = site(&bench, Arc::new(Lab::new(common, false, Lines::default().log())));
     assert_eq!(
         ok(&site, "/api/meta")["lab"],
-        json!({"managed": false, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID})
+        json!({"managed": false, "hasBook": true, "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID})
     );
     let status = ok(&site, "/api/recorder");
     let store = status["store"].as_object().unwrap();

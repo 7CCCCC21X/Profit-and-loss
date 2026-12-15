@@ -775,6 +775,7 @@
       var win = range.rollingWindow;
       return mapLimit(range.rollingDates, 3, function (date) {
         return data.day(date).then(function (day) {
+          if (day.index && !day.index.has(key)) return { day: day, rows: [] };
           return data.addressDays([address], day).then(function (found) { return { day: day, rows: found.get(key) }; });
         }).catch(function (error) {
           return { date: date, failed: (error && error.message) || String(error) };
@@ -794,6 +795,8 @@
       });
     }
     return mapLimit(range.days, 3, function (day) {
+      // 榜单里已经知道这一天它没有已结算成交: 直接返回空, 不发 /api/address 请求也不扫库
+      if (day.index && !day.index.has(key)) return Promise.resolve([]);
       return data.addressDays([address], day).then(function (found) { return found.get(key); }, function (error) {
         return { failed: (error && error.message) || String(error) };
       });

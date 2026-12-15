@@ -31,7 +31,7 @@ const WAL_KEEP_BYTES: i64 = 32 * 1024 * 1024;
 /// 清理过期缓存时, 一批最多删的对手方数据是轮次的这么多倍(一条只是一个地址在一轮里的, 很小)
 const PAIRS_PER_ROUND: usize = 20;
 /// WAL 只读连接池大小
-const READ_POOL_SIZE: usize = 6;
+const READ_POOL_SIZE: usize = 12;
 /// 磁盘空间统计缓存时长
 const SPACE_CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -313,25 +313,75 @@ pub fn decode_stats(blob: Option<&[u8]>) -> Res<Stats> {
     Ok(stats)
 }
 
+fn parse_i64_array(slice: &[u8]) -> Option<Vec<i64>> {
+    let inner = slice.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    let mut out = Vec::with_capacity(FIELDS.len());
+    let mut i = 0;
+    let len = inner.len();
+    while i < len {
+        while i < len && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let neg = if inner[i] == b'-' {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let start = i;
+        let mut acc: i128 = 0;
+        while i < len && inner[i].is_ascii_digit() {
+            acc = acc * 10 + (inner[i] - b'0') as i128;
+            if acc > (i64::MAX as i128) + 1 {
+                return None;
+            }
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let val = if neg { (-acc).try_into().ok()? } else { acc.try_into().ok()? };
+        out.push(val);
+        while i < len && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len {
+            if inner[i] != b',' {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// 从一轮的压缩明细里只取这些地址的记录, 返回 小写地址 -> 记录(这一轮没有成交的地址不在结果里)。
 ///
-/// 比整轮解析快得多: 解压后直接在字节串里找每个地址的键。
+/// 比整轮解析快得多: 解压后原地转小写, 直接在字节串里找每个地址的键并用快速整型解析。
 pub fn find_records<A: AsRef<str>>(blob: &[u8], addresses: &[A]) -> Res<IndexMap<String, Vec<i64>>> {
-    let raw = decompress(blob)?;
-    let lowered = raw.to_ascii_lowercase();
+    let mut raw = decompress(blob)?;
+    raw.make_ascii_lowercase();
     let mut found = IndexMap::new();
+    let mut needle = Vec::with_capacity(48);
     for address in addresses {
         let key = address.as_ref().to_lowercase();
-        let mut needle = Vec::with_capacity(key.len() + 4);
+        needle.clear();
         needle.push(b'"');
         needle.extend(key.bytes().filter(u8::is_ascii));
         needle.extend_from_slice(b"\":[");
-        let Some(position) = memchr::memmem::find(&lowered, &needle) else {
+        let Some(position) = memchr::memmem::find(&raw, &needle) else {
             continue;
         };
         let begin = position + needle.len() - 1;
         let end = memchr::memchr(b']', &raw[begin..]).ok_or_else(|| data_error("明细", "记录没有结尾"))? + begin;
-        let mut values: Vec<i64> = serde_json::from_slice(&raw[begin..=end]).map_err(|err| data_error("明细", err))?;
+        let slice = &raw[begin..=end];
+        let mut values = match parse_i64_array(slice) {
+            Some(values) => values,
+            None => serde_json::from_slice::<Vec<i64>>(slice).map_err(|err| data_error("明细", err))?,
+        };
         if values.len() < FIELDS.len() {
             values.resize(FIELDS.len(), 0); // 和 decode_stats 一样: 更早的版本存的记录字段少, 补 0
         }

@@ -403,3 +403,17 @@ fn row_last_tracks_exact_trade_second_including_pre_open() {
     assert_eq!(me2_person.last, MIDNIGHT + 617);
 }
 
+#[test]
+fn address_days_skips_inactive_day_scan_via_cached_active_set() {
+    let bench = Bench::new("engine-addr-skip");
+    settle(&bench.cache, MIDNIGHT, &Trade::default());
+    let engine = bench.engine();
+    // 先把当天的 people_cache / active_cache 算热, 再破坏该轮明细: 只要当天未成交的地址直接走内存短路, 就不会读坏掉的 BLOB
+    assert!(engine.day_people(day(), true).unwrap().is_some());
+    spoil(&bench.cache, MIDNIGHT);
+    let absent = "0x000000000000000000000000000000000000dead".to_string();
+    let found = engine.address_days(day(), std::slice::from_ref(&absent)).unwrap();
+    assert!(found[&absent].is_empty(), "当天 0 成交的地址应当直接由活跃集合短路返回空, 不扫坏掉的明细");
+}
+
+

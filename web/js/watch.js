@@ -554,7 +554,8 @@
         },
         cell: function (entry) { return momentumCell(entry); } },
       metric('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last] || null; }, function (r) {
-        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+        var ts = r[R.last], expectedDay = !range.multi && !range.rolling && range.dates.length === 1 ? range.dates[0] : null;
+        var info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling, expectedDay);
         return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
       })
     ];
@@ -781,8 +782,9 @@
       metricCol('rounds', '轮数', '参与并已结算的轮数', function (r) { return r[R.rounds]; }, function (r) { return fmt.int(r[R.rounds]); }),
       metricCol('winRate', '胜率', '盈利的轮数 ÷ 参与的轮数', calc.winRate, function (r) { return fmt.pct(calc.winRate(r)); }),
       metricCol('volume', '成交额', '买入额 + 卖出额', calc.volume, function (r) { return fmt.usd(calc.volume(r)); }),
-      metricCol('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last]; }, function (r) {
-        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+      metricCol('last', '最后交易', '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', function (r) { return r[R.last] || null; }, function (r) {
+        var ts = r[R.last], expectedDay = !range.multi && !range.rolling && range.dates.length === 1 ? range.dates[0] : null;
+        var info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling, expectedDay);
         return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
       }),
       { key: 'actions', title: '操作', align: 'center', cls: 'center', cell: function (entry) {

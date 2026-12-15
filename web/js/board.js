@@ -114,7 +114,8 @@
         value: function (r) { return range.roi(r); }, cell: function (r) { return ui.roi(r[R.pnl], range.stakeOf(r)); } },
       { key: 'rounds', title: '轮数', tip: '参与并已结算的轮数', value: function (r) { return r[R.rounds]; }, cell: function (r) { return fmt.int(r[R.rounds]); } },
       { key: 'last', title: '最后交易', tip: '所选日期内最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久, 点表头可按最近交易排序', value: function (r) { return r[R.last] || null; }, cell: function (r) {
-        var ts = r[R.last], info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling);
+        var ts = r[R.last], expectedDay = !range.multi && !range.rolling && range.dates.length === 1 ? range.dates[0] : null;
+        var info = fmt.lastTrade(ts, range.offsetFor(ts), range.multi || range.rolling, expectedDay);
         return h('span', { class: 'nowrap num' + (ts > 0 ? '' : ' muted'), title: info.title || null }, info.text);
       } },
       { key: 'winRate', title: '胜率', tip: '盈利的轮数 ÷ 参与的轮数', value: calc.winRate, cell: function (r) { return fmt.pct(calc.winRate(r)); } },
@@ -680,14 +681,17 @@
       return { key: column.key, title: column.title, tip: column.tip, align: column.align, cls: column.cls, sort: !column.fixed, cell: column.cell };
     }));
     // 手机上: 正在排序的那一列挪到地址后面(比如方向榜的方向胜率), 决定名次的数不用横着滑才看得到
-    if (ui.narrowScreen()) {
+    var narrow = ui.narrowScreen(), sortMoved = false;
+    if (narrow) {
       var sortAt = -1;
       tableColumns.forEach(function (column, index) { if (index > 1 && column.key === state.sort) sortAt = index; });
       if (sortAt > 2) tableColumns.splice(2, 0, tableColumns.splice(sortAt, 1)[0]);
+      if (sortAt > 2 && page.lastSort != null && page.lastSort !== state.sort) sortMoved = true;
     }
+    page.lastSort = state.sort;
 
-    // 重画(查到了昵称、换了排序、翻了页)时表格横着滑到哪儿还在哪儿: 手机上滑到后面几列看着, 不会一下子跳回最左边
-    var before = holder.querySelector('.table-wrap'), left = before ? before.scrollLeft : 0;
+    // 重画(查到了昵称、翻了页、升降序反转)时保持横向滚动位置; 手机上换了排序列并把它前移到地址旁时复位到最左, 避免被固定的地址列裁切遮挡
+    var before = holder.querySelector('.table-wrap'), left = before && !sortMoved ? before.scrollLeft : 0;
     PB.clear(holder);
     if (!rows.length) {
       var clear = range.rows.length && activeFilters().length ? h('button', { class: 'btn', type: 'button' }, '清空筛选条件') : null;

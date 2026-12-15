@@ -230,7 +230,7 @@ fn page_glue_for_the_flow_graph_is_in_place() {
     for line in [
         "        flowCard = ui.card('资金流向图', '它和对手之间钱往哪边走: 左边的付钱给它(它卖给对方), 右边的收了它的钱(它从对方买) · 线越粗成交额越大, 颜色是它赢还是输', body);",
         "      expand: function (address, progress) { return loadPeers(address, current.dates, progress, function () { return view.root.isConnected; }); },",
-        "      file: 'predict-flow-' + PB.fileTag() + current.address.slice(0, 10) + '-' + range.dates[0] + (multi ? '_' + end : '')",
+        "      file: 'predict-flow-' + PB.fileTag() + current.address.slice(0, 10) + '-' + (range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + end : ''))",
         "        var first = at.first == null ? null : row[at.first];",
     ] {
         assert!(versus.contains(line), "versus.js 里没有这一句: {line}");

@@ -183,11 +183,12 @@
     },
     dateTime: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clock(seconds, offset); },
     dateTimeSeconds: function (seconds, offset) { return fmt.monthDay(seconds, offset) + ' ' + fmt.clockSeconds(seconds, offset); },
-    // 最后一次交易时间: 单日展示 HH:MM:SS(精确到秒), 多日/滚动区间展示 MM-DD HH:MM, 悬停给完整时间 + 距今多久(非快照)
-    lastTrade: function (seconds, offset, withDate) {
+    // 最后一次交易时间: 单日展示 HH:MM:SS(精确到秒), 多日/滚动区间/跨日盘前成交展示 MM-DD HH:MM, 悬停给完整时间 + 距今多久(非快照)
+    lastTrade: function (seconds, offset, withDate, expectedDay) {
       if (!(seconds > 0)) return { text: '–', title: '' };
       var full = fmt.dateTimeSeconds(seconds, offset);
-      var text = withDate ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset);
+      var showDate = !!withDate || (!!expectedDay && fmt.monthDay(seconds, offset) !== String(expectedDay).slice(-5));
+      var text = showDate ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset);
       var title = full;
       if (!(PB.meta && PB.meta.snapshot)) {
         var now = typeof PB.now === 'function' ? PB.now() : Math.floor(Date.now() / 1000);

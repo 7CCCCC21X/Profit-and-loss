@@ -170,6 +170,7 @@
         { title: '付出的手续费 − 拿到的挂单返佣; 负数是返佣比手续费多' }));
     var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
     var withDate = (reply.dates || []).length > 1;
+    var expectedDay = !withDate && reply.dates && reply.dates.length === 1 ? reply.dates[0] : null;
     var table = ui.table({
       columns: [
         { key: 'market', title: '市场', align: 'left', cls: 'left', cell: function (item) {
@@ -182,7 +183,7 @@
         { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume); } },
         { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
         { key: 'last', title: '最后交易', tip: '所选日期内在这个市场最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', cell: function (item) {
-          var info = fmt.lastTrade(item.last, PB.meta.utcOffset || 0, withDate);
+          var info = fmt.lastTrade(item.last, PB.meta.utcOffset || 0, withDate, expectedDay);
           return h('span', { class: 'nowrap num' + (item.last > 0 ? '' : ' muted'), title: info.title || null }, info.text);
         } },
         { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(winRate(item), 0); } },
@@ -571,6 +572,7 @@
       var top = Math.max.apply(null, page.map(function (row) { return Math.abs(row.pnl); }).concat([1]));
       var narrow = ui.narrowScreen();       // 手机上只留 名次 / 地址 / 总盈亏(下面一小行写几个市场), 一行不用横着滑
       var withDate = (reply.dates || []).length > 1;
+      var expectedDay = !withDate && reply.dates && reply.dates.length === 1 ? reply.dates[0] : null;
       box.appendChild(ui.table({
         columns: [
           { key: 'rank', title: '#', tip: '按现在的排法在全部地址里排第几(设了成交额门槛时, 不到门槛的不排)', cell: function (row) { return fmt.int(ranks[row.address.toLowerCase()]); } },
@@ -581,7 +583,7 @@
             if (narrow) {
               // 手机上: 盈亏下面一小行写玩了几个市场、最后交易时间、盈亏最多的那一个
               var first = row.markets[0], roi = roiOf(row);
-              var lastInfo = row.last > 0 ? fmt.lastTrade(row.last, PB.meta.utcOffset || 0, withDate) : null;
+              var lastInfo = row.last > 0 ? fmt.lastTrade(row.last, PB.meta.utcOffset || 0, withDate, expectedDay) : null;
               return h('span', { class: 'pnl-stack' }, ui.pnl(row.pnl), h('small', { class: 'muted' }, (roi == null ? '' : 'ROI ' + fmt.signedPct(roi, 1) + ' · ') + row.markets.length + ' 个市场' + (lastInfo ? ' · ' + lastInfo.text : '')),
                 first && row.markets.length > 1 ? h('small', { class: 'muted' }, shortName(first) + ' ' + fmt.signed(first.pnl)) : null);
             }
@@ -591,7 +593,7 @@
           narrow ? null : { key: 'volume', title: '成交额', sort: true, cell: function (row) { return fmt.usd(row.volume, 0); } },
           narrow ? null : { key: 'rounds', title: '轮数', sort: true, cell: function (row) { return fmt.int(row.rounds); } },
           narrow ? null : { key: 'last', title: '最后交易', sort: true, tip: '所选日期内各市场最后一次成交的时间(精确到秒), 悬停看完整时间与距今多久', cell: function (row) {
-            var info = fmt.lastTrade(row.last, PB.meta.utcOffset || 0, withDate);
+            var info = fmt.lastTrade(row.last, PB.meta.utcOffset || 0, withDate, expectedDay);
             return h('span', { class: 'nowrap num' + (row.last > 0 ? '' : ' muted'), title: info.title || null }, info.text);
           } },
           narrow ? null : { key: 'rate', title: '胜率', sort: true, tip: '赚钱的轮次占它参与的轮次(各市场合起来)', cell: function (row) { return fmt.pct(winRate(row), 0); } },

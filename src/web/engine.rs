@@ -896,6 +896,8 @@ pub struct Engine {
     /// 没收齐的日期的合计, 最近用过的排在后面
     boards: Mutex<IndexMap<Date, Shared<DayBoard>>>,
     day_locks: Mutex<HashMap<Date, Shared<()>>>,
+    /// (日期, 小写地址) 单飞锁: 避免 /api/address 与 /api/versus 等并发重复解压同一天全部轮次
+    address_locks: Mutex<HashMap<(Date, String), Shared<()>>>,
     /// (日期, 小写地址) -> 逐轮记录, 最近用过的排在后面
     address_cache: Mutex<IndexMap<(Date, String), AddressDay>>,
     top_cache: Mutex<IndexMap<String, Arc<Vec<Value>>>>,
@@ -932,6 +934,7 @@ impl Engine {
             slot_cache: Mutex::default(),
             boards: Mutex::default(),
             day_locks: Mutex::default(),
+            address_locks: Mutex::default(),
             address_cache: Mutex::default(),
             top_cache: Mutex::default(),
             totals_cache: Mutex::default(),
@@ -1482,6 +1485,18 @@ impl Engine {
         Ok(find_records(blob, &[key.as_str()])?.swap_remove(&key))
     }
 
+    fn address_lock(&self, day: Date, key: &str) -> Shared<()> {
+        let mut locks = locked(&self.address_locks);
+        let slot = (day, key.to_string());
+        if let Some(lock) = locks.get(&slot) {
+            return lock.clone();
+        }
+        if locks.len() > 2048 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks.entry(slot).or_default().clone()
+    }
+
     /// 这些地址在某一天每一轮的记录: 小写地址 -> [[开始时间, ...FIELDS], ...](按时间先后)。
     pub fn address_days(&self, day: Date, addresses: &[String]) -> Out<IndexMap<String, Vec<Vec<i64>>>> {
         let slots = self.slots(day)?;
@@ -1495,6 +1510,9 @@ impl Engine {
         let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else {
             return Ok(keys.into_iter().map(|key| (key, Vec::new())).collect());
         };
+        // 单地址查询(如地址页 /api/address 与 /api/versus?peek=1 并发)按 (day, key) 单飞, 避免重复解压同一天全部轮次
+        let single_lock = (keys.len() == 1).then(|| self.address_lock(day, &keys[0]));
+        let _single_guard = single_lock.as_ref().map(|lock| locked(lock));
         let stamps: HashMap<i64, Stamp> = self
             .cache
             .round_stamps(&self.series, first, last)?
@@ -1512,6 +1530,22 @@ impl Engine {
                 })
                 .collect()
         };
+        // 若这一天的活跃地址集合已在内存(active_cache / people_cache)且签名一致, 当天 0 成交的地址直接跳过扫库
+        let needs_scan = entries.iter().any(|entry| entry.done.len() < stamps.len());
+        if needs_scan && !stamps.is_empty() {
+            if let Ok(info) = self.day_info(day) {
+                if info.settled == stamps.len() as i64 {
+                    if let Ok(Some(active_set)) = self.day_active(day, &info, false) {
+                        for (index, key) in keys.iter().enumerate() {
+                            if entries[index].done.len() < stamps.len() && !active_set.contains(key) {
+                                entries[index].done = stamps.clone();
+                                entries[index].rows.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut todo: BTreeSet<i64> = BTreeSet::new();
         for entry in &entries {
             todo.extend(stamps.keys().filter(|start| !entry.done.contains_key(start)));

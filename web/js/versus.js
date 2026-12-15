@@ -218,7 +218,7 @@
       }
       pick('最近查过', recent());
       pick('观察列表', PB.watch.items.map(function (item) { return item.address; }));
-      pick(range.multi ? '这几天盈利最多' : '当天盈利最多', range.rows.slice(0, 3).map(function (row) { return row[0]; }));
+      pick(range.rolling ? '近 ' + range.rolling + 'H 盈利最多' : range.multi ? '这几天盈利最多' : '当天盈利最多', range.rows.slice(0, 3).map(function (row) { return row[0]; }));
       PB.clear(shortcuts);
       groups.forEach(function (group) { shortcuts.appendChild(group); });
       shortcuts.classList.toggle('hidden', !groups.length);
@@ -373,7 +373,7 @@
 
   function columns(merged, range) {
     var total = merged.sums.usd, biggest = merged.rows.length ? merged.rows[0].usd : 0;
-    function when(item) { return range.multi ? fmt.dateTime(item.last, range.offsetFor(item.last)) : fmt.clockSeconds(item.last, range.offsetFor(item.last)); }
+    function when(item) { return range.multi || range.rolling ? fmt.dateTime(item.last, range.offsetFor(item.last)) : fmt.clockSeconds(item.last, range.offsetFor(item.last)); }
     return [
       { key: 'address', title: '对手方', align: 'left', cls: 'left', sticky: true, cell: function (item) {
         return h('span', { class: 'addr-row' }, ui.address(item.address), item.self ? h('span', { class: 'chip', title: '吃到了自己挂的单; 两条腿各算一次成交额' }, '自成交') : null);
@@ -436,7 +436,8 @@
       ['对手数', rows.length + ' 个'],
       ['昵称或备注名一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称']
     ]);
-    PB.csv(PB.partialName('对手方-' + PB.fileTag() + current.address.slice(0, 10) + '-' + range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '') + '.csv',
+    var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+    PB.csv(PB.partialName('对手方-' + PB.fileTag() + current.address.slice(0, 10) + '-' + spanTag + '.csv',
       info.partial || failedDays.length > 0 || lostRounds > 0),
       ['对手方地址', '昵称或备注名', 'API用户', '类型', '成交额', '占比', '笔数', '相遇轮数', '它吃单金额', '它挂单金额', '它买入金额', '它卖出金额', '份额', '它对这个对手的输赢', '最近成交(Unix秒)'],
       rows.map(function (item) {
@@ -785,12 +786,15 @@
   }
   var FLOW_HEAVY = 300;      // 展开一个对手要拉的轮数超过这么多: 先说一声要多久, 再点一次才拉
   function makeFlow(current, frame, range, ctx, rows, note) {
-    var multi = range.multi, end = range.dates[range.dates.length - 1];
+    var multi = !!(range.multi || range.rolling), end = range.dates[range.dates.length - 1];
     function one(seconds) { var offset = range.offsetFor(seconds); return multi ? fmt.dateTime(seconds, offset) : fmt.clockSeconds(seconds, offset); }
     function query() {
       var parts = [];
-      if (ctx.end && ctx.end !== PB.today()) parts.push('end=' + ctx.end);
-      if (ctx.days !== 1) parts.push('days=' + ctx.days);
+      if (ctx.rolling) parts.push('rolling=' + ctx.rolling);
+      else {
+        if (ctx.end && ctx.end !== PB.today()) parts.push('end=' + ctx.end);
+        if (ctx.days !== 1) parts.push('days=' + ctx.days);
+      }
       return parts.length ? '?' + parts.join('&') : '';
     }
     var view = PB.flow.create({
@@ -819,7 +823,7 @@
       open: function (address) { PB.go('/address/' + address); },
       names: false,          // 名字变了: 页面自己重画(连这张图)
       title: '资金流向图(' + range.label() + ')',
-      file: 'predict-flow-' + PB.fileTag() + current.address.slice(0, 10) + '-' + range.dates[0] + (multi ? '_' + end : '')
+      file: 'predict-flow-' + PB.fileTag() + current.address.slice(0, 10) + '-' + (range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + end : ''))
     });
     return view;
   }
@@ -1229,7 +1233,7 @@
       }
       addGroup('观察列表', PB.watch.items.map(function (i) { return i.address; }));
       if (PB.remarkEntries) addGroup('已备注', PB.remarkEntries().map(function (e) { return e.address; }));
-      addGroup(range.multi ? '区间盈利最多' : '当天盈利最多', range.rows.slice(0, 4).map(function (r) { return r[0]; }));
+      addGroup(range.rolling ? '近 ' + range.rolling + 'H 盈利最多' : range.multi ? '区间盈利最多' : '当天盈利最多', range.rows.slice(0, 4).map(function (r) { return r[0]; }));
       PB.clear(quickBox);
       groups.forEach(function (g) { quickBox.appendChild(g); });
       quickBox.classList.toggle('hidden', !groups.length);
