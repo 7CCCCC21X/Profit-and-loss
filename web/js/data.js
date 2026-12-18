@@ -121,6 +121,7 @@
           .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
         return request('/api/postalert' + (qs ? '?' + qs : ''));
       },
+      clusters: function (payload) { return post('/api/clusters', payload || {}); },
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -451,6 +452,7 @@
       predators: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方反查数据。请运行 predict web 查看。')); },
       smartMoney: function () { return Promise.reject(new Error('快照是离线文件, 里面没有聪明钱多日分榜数据。请运行 predict web 查看。')); },
       postAlert: function () { return Promise.reject(new Error('快照是离线文件, 里面没有报警后收益追踪数据。请运行 predict web 查看。')); },
+      clusters: function () { return Promise.reject(new Error('快照是离线文件, 里面没有批量钱包集群分析数据。请运行 predict web 查看。')); },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },

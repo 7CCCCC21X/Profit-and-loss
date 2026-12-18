@@ -1827,5 +1827,32 @@ html.flow-max .back-top { display: none; }
   color: var(--tie-text); background: color-mix(in srgb, var(--down) 14%, transparent);
 }
 
+.res-clu-custom { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.res-clu-textarea {
+  width: 100%; font-family: var(--mono); font-size: 12.5px; padding: 8px 10px;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); resize: vertical;
+}
+.res-clu-card { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; }
+.res-clu-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.res-clu-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.res-clu-id { font-size: 15px; }
+.res-clu-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.res-flag-chip.is-fund {
+  background: color-mix(in srgb, var(--vol) 14%, transparent); color: var(--vol); font-weight: 600;
+}
+.res-flag-chip.is-beh {
+  background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent);
+}
+.res-clu-fundbox {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--vol) 35%, var(--border));
+  background: color-mix(in srgb, var(--vol) 7%, var(--surface));
+}
+.res-clu-funditem {
+  font-size: 12px; padding: 2px 8px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border);
+}
+
 
 

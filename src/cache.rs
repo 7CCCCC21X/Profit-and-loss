@@ -2023,7 +2023,6 @@ impl Cache {
     }
 
     /// 批量读出已缓存的多个钱包链上外部充提记录(供钱包集群资金关联分析复用, 零外网请求)。
-    #[allow(dead_code)]
     pub fn load_wallet_funding_batch<A: AsRef<str>>(&self, addresses: &[A]) -> Res<HashMap<String, WalletFundingRecord>> {
         let mut out = HashMap::new();
         if addresses.is_empty() {

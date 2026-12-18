@@ -46,6 +46,16 @@
       rule: '',
       sort: 'triggeredAt',
       dir: 'desc'
+    },
+    // 阶段 4: 批量钱包集群发现状态
+    clu: {
+      seed: 'top',
+      series: '',
+      days: 14,
+      end: '',
+      fetchFunding: false,
+      customText: '',
+      customAddresses: []
     }
   };
 
@@ -70,12 +80,13 @@
     return '盘中 +' + n + 's';
   }
 
-  // 共享子导航: 挂在「钱包研究」(#/research) 与「异常盈利榜」(#/anomalies) 顶部
+  // 共享 5 模块子导航: 挂在「钱包研究」(#/research) 与「异常盈利榜」(#/anomalies) 顶部
   PB.researchTabs = function (activeKey) {
     var tabs = [
       { key: 'smartmoney', label: '聪明钱榜', desc: '稳定盈利 / 方向预测 / 低价反转 / 新号爆发 4 类聪明钱', href: '/research?tab=smartmoney' },
       { key: 'anomalies', label: '异常盈利榜', desc: '全站 10 窗口异动与特殊策略', href: '/anomalies' },
       { key: 'predators', label: '我的亏损对手', desc: '反查持续吃我挂单的毒流与盘口异动', href: '/research?tab=predators' },
+      { key: 'clusters', label: '钱包集群榜', desc: '最多 50 钱包 N×N 行为同步 + 链上资金共源/同步充提集群发现', href: '/research?tab=clusters' },
       { key: 'postalert', label: '报警后追踪', desc: '检验发现异常地址后 +1h / +6h / +24h / +7d 真实延续盈利', href: '/research?tab=postalert' }
     ];
     var bar = h('div', { class: 'res-tabs', role: 'tablist', 'aria-label': '钱包研究模块' });
@@ -299,7 +310,7 @@
     );
 
     var roundCols = [
-      { key: 'start', title: '轮次时间', cell: function (m) { return PB.link('/round/' + m.start, { class: 'mono' }, fmt.dateTime(m.start, tzOffset())); } },
+      { key: 'start', title: '轮次时间', align: 'left', cell: function (m) { return PB.link('/round/' + m.start, { class: 'mono' }, fmt.dateTime(m.start, tzOffset())); } },
       { key: 'gainFromMe', title: '从我赚走', align: 'right', cell: function (m) { return h('span', { class: 'num ' + (m.gainFromMe > 0 ? 'loss' : m.gainFromMe < 0 ? 'gain' : '') }, fmt.signed(m.gainFromMe)); } },
       { key: 'myMakerUsd', title: '吃我挂单额', align: 'right', cell: function (m) { return h('span', { class: 'num' }, fmt.usd(m.myMakerUsd, 0)); } },
       { key: 'myTakerUsd', title: '我吃对方额', align: 'right', cell: function (m) { return h('span', { class: 'num muted' }, fmt.usd(m.myTakerUsd, 0)); } },
@@ -646,7 +657,7 @@
           {
             key: 'address',
             title: '对手地址与特征',
-            cls: 'left',
+            align: 'left',
             cell: function (r) {
               var name = displayName(r);
               return h('div', { class: 'res-peer-cell' },
@@ -1180,7 +1191,7 @@
         {
           key: 'address',
           title: '钱包地址',
-          cls: 'left',
+          align: 'left',
           cell: function (r) {
             return h('div', { class: 'res-peer-cell' },
               h('div', { class: 'res-peer-main' },
@@ -1474,7 +1485,7 @@
       var byRule = data.byRule || [];
       if (byRule.length) {
         var ruleCols = [
-          { key: 'rule', title: '触发规则（点击筛选下方明细）', cls: 'left', cell: function (r) { return h('strong', null, r.rule); } },
+          { key: 'rule', title: '触发规则（点击筛选下方明细）', align: 'left', cell: function (r) { return h('strong', null, r.rule); } },
           { key: 'alerts', title: '触发次数', align: 'right', cell: function (r) { return h('span', { class: 'num' }, String(r.alerts)); } },
           { key: 'h1', title: '+1h 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.h1); } },
           { key: 'h6', title: '+6h 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.h6); } },
@@ -1511,12 +1522,12 @@
           return h('span', { class: 'anom-pill lvl-1' }, '🟡 一级');
         };
         var alertCols = [
-          { key: 'triggeredAt', title: '触发时间', cls: 'nowrap', cell: function (r) { return h('span', { class: 'num' }, fmt.dateTime(r.triggeredAt, tzOffset())); } },
-          { key: 'level', title: '等级', cell: function (r) { return lvlPill(r.level); } },
+          { key: 'triggeredAt', title: '触发时间', align: 'left', cls: 'nowrap', cell: function (r) { return h('span', { class: 'num' }, fmt.dateTime(r.triggeredAt, tzOffset())); } },
+          { key: 'level', title: '等级', align: 'left', cell: function (r) { return lvlPill(r.level); } },
           {
             key: 'address',
             title: '钱包与触发原因',
-            cls: 'left',
+            align: 'left',
             cell: function (r) {
               return h('div', { class: 'res-peer-cell' },
                 h('div', { class: 'res-peer-main' },
@@ -1579,6 +1590,385 @@
     else loadPa();
   }
 
+  // =========================================================================
+  // 阶段 4: 批量钱包集群榜 (最多 50 钱包 N×N + 链上资金共源/归集/同步充提)
+  // =========================================================================
+  var CLU_SEEDS = [
+    { key: 'top', label: '近区间盈利前 30' },
+    { key: 'watchlist', label: '观察列表 (≤50)' },
+    { key: 'predators', label: '我的亏损对手前 30' },
+    { key: 'anomalies', label: '异常报警历史钱包' }
+  ];
+
+  var FUNDING_TAGS = { '资金直转': true, '共用私人入金源': true, '共用私人归集': true, '充提时间同步': true, '建号时间接近': true };
+
+  function confBadge(conf, label) {
+    if (conf === 'very_high') return h('span', { class: 'anom-pill lvl-3' }, label || '极高置信度');
+    if (conf === 'high') return h('span', { class: 'anom-pill lvl-2' }, label || '高置信度');
+    return h('span', { class: 'anom-pill lvl-1' }, label || '中置信度');
+  }
+
+  function parsePastedAddresses(text) {
+    var tokens = String(text || '').split(/[\s,;，；\t\r\n]+/).filter(Boolean);
+    var out = [], seen = {}, invalid = [];
+    tokens.forEach(function (tok) {
+      var addr = resolveInputAddress(tok);
+      if (!addr) { invalid.push(tok); return; }
+      var low = addr.toLowerCase();
+      if (!seen[low]) { seen[low] = true; out.push(addr); }
+    });
+    return { addresses: out, invalid: invalid };
+  }
+
+  function exportClustersCsv(data) {
+    var pairs = (data && data.pairs) || [];
+    var headers = [
+      '钱包A', '名称A', '钱包B', '名称B', '关联评分', '置信度', '证据标签',
+      '重合轮数', 'Jaccard', '同向轮数', '首笔≤15s同步', '首尾双≤15s', '仓位倍数中位数', '仓位IQR',
+      '相邻轮换次数', '作息余弦', '共同对手方', '直转笔数', '共用私人入金源数', '共用私人归集数', '充提同步间隔(秒)'
+    ];
+    var esc = function (v) {
+      var s = v == null ? '' : String(v);
+      return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    var lines = [
+      '# 钱包研究 - 批量钱包集群关联证据表',
+      '# 市场: ' + (data.marketLabel || data.series) + ' | 区间: ' + (data.start || '') + ' ~ ' + (data.end || '') + ' (' + data.days + '天) | 扫描钱包: ' + data.scannedWallets + ' | 发现集群: ' + data.clusterCount,
+      headers.map(esc).join(',')
+    ];
+    pairs.forEach(function (p) {
+      var f = p.funding || {};
+      lines.push([
+        p.a, p.aName || shortAddr(p.a),
+        p.b, p.bName || shortAddr(p.b),
+        p.score, p.confidenceLabel || p.confidence,
+        (p.tags || []).join(' / '),
+        p.overlap, p.jaccard, p.sameSide + '/' + p.dirOverlap,
+        p.sync15, p.syncBoth15,
+        p.medianSizeRatio != null ? p.medianSizeRatio.toFixed(2) + 'x' : '',
+        p.iqrSizeRatio != null ? p.iqrSizeRatio.toFixed(2) : '',
+        p.adjacentSwitches, p.hourCosine, p.sharedCounterparties,
+        (f.directTransfers || []).length,
+        (f.sharedInPeers || []).length,
+        (f.sharedOutPeers || []).length,
+        (f.syncedGapsSec || []).map(function (g) { return g + 's'; }).join(' / ')
+      ].map(esc).join(','));
+    });
+    var blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'wallet-clusters-' + (data.end || PB.today()) + '-' + (data.days || 14) + 'd.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+    PB.toast('已导出集群关联证据 CSV（' + pairs.length + ' 对）');
+  }
+
+  function cluPayload() {
+    var c = state.clu;
+    var p = {
+      series: c.series || PB.meta.series || '',
+      end: c.end || PB.today(),
+      days: c.days || 14,
+      seed: c.seed || 'top',
+      fetchFunding: !!c.fetchFunding
+    };
+    if (c.seed === 'custom' && c.customAddresses && c.customAddresses.length) {
+      p.addresses = c.customAddresses.slice(0, 50);
+    }
+    return p;
+  }
+
+  function drawClusters(root, initial, ctx) {
+    PB.clear(root);
+    root.appendChild(PB.researchTabs('clusters'));
+
+    var markets = (PB.meta && PB.meta.markets) || [{ series: PB.meta.series, label: PB.meta.label || PB.meta.series }];
+    var lastData = (initial && initial.data) || null;
+    if (!state.clu.series) state.clu.series = (lastData && lastData.series) || PB.meta.series || (markets[0] && markets[0].series) || '';
+    if (!state.clu.end) state.clu.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+
+    var ctrlSlot = h('div', { class: 'card res-ctrl-card' });
+    var bodySlot = h('div', { class: 'res-body' });
+    root.appendChild(ctrlSlot);
+    root.appendChild(bodySlot);
+    var reqSeq = 0;
+
+    function drawControls() {
+      PB.clear(ctrlSlot);
+      // 1. 选种模式按钮行
+      var seedRow = h('div', { class: 'res-sm-types' });
+      CLU_SEEDS.forEach(function (s) {
+        var active = state.clu.seed === s.key;
+        seedRow.appendChild(h('button', {
+          type: 'button',
+          class: 'res-sm-pill' + (active ? ' active' : ''),
+          onclick: function () { state.clu.seed = s.key; drawControls(); loadClu(); }
+        }, s.label));
+      });
+      seedRow.appendChild(h('button', {
+        type: 'button',
+        class: 'res-sm-pill' + (state.clu.seed === 'custom' ? ' active' : ''),
+        onclick: function () { state.clu.seed = 'custom'; drawControls(); }
+      }, '手动粘贴 (≤50 钱包)'));
+      ctrlSlot.appendChild(seedRow);
+
+      function triggerScan(autoFromControl) {
+        if (state.clu.seed === 'custom') {
+          var parsed = parsePastedAddresses(state.clu.customText || '');
+          if (parsed.addresses.length < 2) {
+            if (!autoFromControl) PB.toast('请至少输入 2 个有效钱包地址或备注名', 'bad');
+            return;
+          }
+          if (!autoFromControl && parsed.addresses.length > 50) {
+            PB.toast('单次集群扫描最多支持 50 个钱包，已截取前 50 个', 'bad');
+          }
+          state.clu.customAddresses = parsed.addresses.slice(0, 50);
+          if (!autoFromControl && parsed.invalid.length) {
+            PB.toast('已跳过 ' + parsed.invalid.length + ' 条无法识别的条目，正在扫描 ' + state.clu.customAddresses.length + ' 个钱包');
+          }
+        }
+        loadClu();
+      }
+
+      // 2. 市场 + 截止日 + 天数 + 链上资金刷新开关
+      var marketSel = h('select', { 'aria-label': '选择市场' });
+      markets.forEach(function (m) {
+        marketSel.appendChild(h('option', { value: m.series, selected: m.series === state.clu.series ? true : null }, m.label || m.series));
+      });
+      marketSel.addEventListener('change', function () { state.clu.series = marketSel.value; triggerScan(true); });
+
+      var endIn = h('input', { type: 'date', value: state.clu.end, 'aria-label': '截止日期' });
+      endIn.addEventListener('change', function () { if (endIn.value) { state.clu.end = endIn.value; triggerScan(true); } });
+
+      var dayPills = h('span', { class: 'res-day-pills' });
+      [7, 14, 30].forEach(function (d) {
+        dayPills.appendChild(h('button', {
+          type: 'button',
+          class: 'btn small ' + (state.clu.days === d ? 'primary' : 'ghost'),
+          onclick: function () { state.clu.days = d; drawControls(); triggerScan(true); }
+        }, d + '天'));
+      });
+
+      var fundCb = h('input', { type: 'checkbox', checked: state.clu.fetchFunding ? true : null });
+      fundCb.addEventListener('change', function () { state.clu.fetchFunding = fundCb.checked; });
+
+      ctrlSlot.appendChild(h('div', { class: 'res-ctrl-row' },
+        h('label', { class: 'res-inline-lbl' }, '市场', marketSel),
+        h('label', { class: 'res-inline-lbl' }, '截止', endIn),
+        dayPills,
+        h('label', { class: 'res-check-lbl', title: '勾选后本次扫描会通过 Etherscan V2 补拉最多 12 个未缓存钱包的链上 USDT 外部充提记录（需配置 PREDICT_ETHERSCAN_API_KEY）' },
+          fundCb, '顺带刷新链上充提 (每次≤12个)'),
+        h('button', { type: 'button', class: 'btn primary small', onclick: function () { triggerScan(false); } }, '开始集群扫描')
+      ));
+
+      // 3. 自定义最多 50 地址粘贴框
+      if (state.clu.seed === 'custom') {
+        var ta = h('textarea', {
+          class: 'res-clu-textarea',
+          rows: '4',
+          placeholder: '每行或用逗号/空格分隔，粘贴最多 50 个 0x 钱包地址（也支持输入已保存的备注名/昵称）…'
+        }, state.clu.customText || '');
+        ta.value = state.clu.customText || '';
+        ta.addEventListener('input', function () { state.clu.customText = ta.value; });
+
+        ctrlSlot.appendChild(h('div', { class: 'res-clu-custom' },
+          ta,
+          h('div', { class: 'res-ctrl-row' },
+            h('button', { type: 'button', class: 'btn primary small', onclick: function () { triggerScan(false); } }, '扫描粘贴的地址'),
+            h('button', { type: 'button', class: 'btn small ghost', onclick: function () { state.clu.customText = ''; state.clu.customAddresses = []; drawControls(); } }, '清空')
+          )
+        ));
+      }
+    }
+
+    function renderClusterCard(data, clu) {
+      var members = clu.members || [];
+      var pairs = clu.pairs || [];
+      var memberAddrs = members.map(function (m) { return m.address; });
+
+      var head = h('div', { class: 'res-clu-head' },
+        h('div', { class: 'res-clu-title' },
+          h('strong', { class: 'res-clu-id' }, '集群 ' + clu.id),
+          confBadge(clu.confidence, clu.confidenceLabel + ' · ' + clu.maxScore + '分'),
+          h('span', { class: 'muted small num' }, clu.memberCount + ' 个钱包 · ' + clu.edgeCount + ' 条强关联'),
+          h('span', { class: 'num ' + (clu.combinedPnl >= 0 ? 'gain' : 'loss') }, '合计盈亏 ' + fmt.signed(clu.combinedPnl)),
+          h('span', { class: 'muted small num' }, '成交额 ' + fmt.usd(clu.combinedVolume, 0))
+        ),
+        h('div', { class: 'res-detail-ops' },
+          h('button', {
+            type: 'button', class: 'btn small',
+            onclick: function () { batchWatchSelected(memberAddrs, '集群' + clu.id + ' · ' + (data.marketLabel || data.series), function () { loadClu(); }); }
+          }, '整组加入观察 (' + memberAddrs.length + ')'),
+          members.length >= 2
+            ? PB.link('/versus?mode=pair&a=' + encodeURIComponent(members[0].address) + '&b=' + encodeURIComponent(members[1].address) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days,
+                { class: 'btn small primary' }, '头部双钱包深度对比')
+            : null
+        )
+      );
+
+      var tagsRow = h('div', { class: 'res-clu-tags' }, (clu.evidenceTags || []).map(function (t) {
+        return h('span', { class: FUNDING_TAGS[t] ? 'res-flag-chip is-fund' : 'res-flag-chip is-beh' }, t);
+      }));
+
+      var fundBox = (clu.fundingHighlights && clu.fundingHighlights.length)
+        ? h('div', { class: 'res-clu-fundbox' },
+            h('strong', { class: 'small' }, '链上资金关联线索：'),
+            clu.fundingHighlights.map(function (txt) { return h('span', { class: 'res-clu-funditem num' }, txt); })
+          )
+        : null;
+
+      // 成员简表
+      var mCols = [
+        {
+          key: 'address', title: '成员钱包', align: 'left',
+          cell: function (m) {
+            return h('div', { class: 'res-peer-main' },
+              PB.link('/address/' + m.address, { class: 'res-peer-name' }, displayName(m)),
+              h('span', { class: 'mono muted small' }, shortAddr(m.address)),
+              (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
+            );
+          }
+        },
+        { key: 'pnl', title: '区间净盈亏', align: 'right', cell: function (m) { return h('span', { class: 'num ' + (m.pnl >= 0 ? 'gain' : 'loss') }, fmt.signed(m.pnl)); } },
+        { key: 'rounds', title: '轮数', align: 'right', cell: function (m) { return h('span', { class: 'num' }, String(m.rounds)); } },
+        { key: 'volume', title: '成交额', align: 'right', cell: function (m) { return h('span', { class: 'num' }, fmt.usd(m.volume, 0)); } },
+        {
+          key: 'fundingStatus', title: '链上充提缓存', align: 'right',
+          cell: function (m) {
+            if (m.fundingStatus === 'ok') return h('span', { class: 'num muted small' }, m.fundingCount + ' 笔外部流水');
+            if (m.fundingStatus === 'error') return h('span', { class: 'loss small' }, '查询失败');
+            return h('span', { class: 'muted small' }, '未拉取');
+          }
+        },
+        {
+          key: '_op', title: '查看', align: 'right',
+          cell: function (m) {
+            return h('span', { class: 'res-row-links' },
+              PB.link('/address/' + m.address, { class: 'btn small ghost' }, '画像'),
+              PB.link('/anomalies/' + m.address, { class: 'btn small ghost' }, '诊断')
+            );
+          }
+        }
+      ];
+
+      // 两两关联证据表
+      var pCols = [
+        {
+          key: 'pair', title: '钱包对 (A ↔ B)', align: 'left',
+          cell: function (p) {
+            return h('span', null,
+              h('strong', null, p.aName || shortAddr(p.a)),
+              ' ↔ ',
+              h('strong', null, p.bName || shortAddr(p.b))
+            );
+          }
+        },
+        { key: 'score', title: '评分', align: 'right', cell: function (p) { return confBadge(p.confidence, String(p.score)); } },
+        {
+          key: 'behavior', title: '行为同步 / 轮换', align: 'right',
+          cell: function (p) {
+            var bits = [];
+            if (p.overlap > 0) bits.push('重合' + p.overlap + '轮(J=' + Math.round(p.jaccard * 100) + '%)');
+            if (p.sync15 > 0) bits.push('首同步' + p.sync15 + (p.syncBoth15 > 0 ? '/双' + p.syncBoth15 : ''));
+            if (p.medianSizeRatio != null && p.iqrSizeRatio != null && p.iqrSizeRatio <= 0.15) bits.push(p.medianSizeRatio.toFixed(2) + 'x仓位');
+            if (p.adjacentSwitches >= 4) bits.push('相邻轮换' + p.adjacentSwitches + '次');
+            return h('span', { class: 'num small' }, bits.length ? bits.join(' · ') : '–');
+          }
+        },
+        {
+          key: 'funding', title: '链上资金关联', align: 'right',
+          cell: function (p) {
+            var f = p.funding || {}, parts = [];
+            if (f.directTransfers && f.directTransfers.length) parts.push('直转' + f.directTransfers.length + '笔');
+            if (f.sharedInPeers && f.sharedInPeers.length) parts.push('共入金' + f.sharedInPeers.length);
+            if (f.sharedOutPeers && f.sharedOutPeers.length) parts.push('共归集' + f.sharedOutPeers.length);
+            if (f.syncedGapsSec && f.syncedGapsSec.length) parts.push('同步充提' + f.syncedGapsSec.length + '次(' + f.syncedGapsSec.slice(0, 3).map(function (g) { return g + 's'; }).join('/') + ')');
+            return h('span', { class: 'num small ' + (parts.length ? 'loss' : 'muted') }, parts.length ? parts.join(' · ') : '无/未缓存');
+          }
+        },
+        {
+          key: '_cmp', title: '对比', align: 'right',
+          cell: function (p) {
+            return PB.link('/versus?mode=pair&a=' + encodeURIComponent(p.a) + '&b=' + encodeURIComponent(p.b) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days,
+              { class: 'btn small ghost' }, '深度对比');
+          }
+        }
+      ];
+
+      return h('div', { class: 'card res-clu-card' },
+        head,
+        tagsRow,
+        fundBox,
+        h('div', { class: 'res-detail-sec' }, h('h3', null, '集群成员明细'), ui.table({ columns: mCols, rows: members })),
+        h('div', { class: 'res-detail-sec' }, h('h3', null, '内部关联证据矩阵'), ui.table({ columns: pCols, rows: pairs }))
+      );
+    }
+
+    function drawResult(data) {
+      PB.clear(bodySlot);
+      if (!data) return;
+      var fc = data.fundingCoverage || {};
+      var clusters = data.clusters || [];
+      var pairs = data.pairs || [];
+
+      bodySlot.appendChild(h('div', { class: 'res-cov-bar' },
+        h('span', null,
+          (data.marketLabel || data.series) + ' · ' + (data.start || '') + ' ~ ' + (data.end || '')
+          + ' · 已扫描 ', h('strong', { class: 'num' }, String(data.scannedWallets || 0)), ' 个钱包 · 发现 ',
+          h('strong', { class: 'num' }, String(clusters.length)), ' 个关联集群（', String(pairs.length), ' 对强关联） · 链上充提缓存 ',
+          h('strong', { class: 'num' }, (fc.ok || 0) + ' / ' + (data.scannedWallets || 0)),
+          fc.refreshed > 0 ? '（本次新刷新 ' + fc.refreshed + ' 个）' : ''
+        ),
+        h('div', { class: 'res-table-ops' },
+          h('button', {
+            type: 'button', class: 'btn small',
+            disabled: pairs.length === 0 ? true : null,
+            onclick: function () { exportClustersCsv(data); }
+          }, '导出关联证据 CSV')
+        )
+      ));
+
+      if (!clusters.length) {
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'empty' }, (data.scannedWallets || 0) < 2
+            ? '当前候选钱包不足 2 个，无法进行 N×N 集群对比。可切换到「近区间盈利前 30」或手动粘贴钱包地址。'
+            : '在这 ' + data.scannedWallets + ' 个钱包中未发现达到阈值的关联集群（行为同步、轮换或链上资金关联）。可尝试延长天数、切换种子或勾选刷新链上充提。')
+        ));
+      } else {
+        clusters.forEach(function (clu) {
+          bodySlot.appendChild(renderClusterCard(data, clu));
+        });
+      }
+
+      if (data.note) bodySlot.appendChild(h('p', { class: 'muted small res-disclaimer' }, '判定口径：' + data.note));
+    }
+
+    function loadClu() {
+      var seq = ++reqSeq;
+      PB.clear(bodySlot);
+      bodySlot.appendChild(h('p', { class: 'empty' }, state.clu.fetchFunding ? '正在刷新链上充提并计算 N×N 钱包集群关联…' : '正在计算 N×N 行为同步与链上资金集群关联…'));
+      PB.source.clusters(cluPayload()).then(function (res) {
+        if (seq !== reqSeq) return;
+        lastData = res;
+        drawResult(res);
+      }, function (err) {
+        if (seq !== reqSeq) return;
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'loss' }, '集群扫描失败：' + ((err && err.message) || String(err))),
+          h('button', { type: 'button', class: 'btn small', onclick: loadClu }, '重试')
+        ));
+      });
+    }
+
+    drawControls();
+    if (lastData) drawResult(lastData);
+    else loadClu();
+  }
+
   PB.views.research = {
     title: '钱包研究',
     usesRange: false,
@@ -1589,6 +1979,13 @@
       if (tab === 'postalert') {
         return PB.source.postAlert({ days: state.pa.days, level: state.pa.level, rule: state.pa.rule }).then(function (data) {
           return { tab: 'postalert', data: data };
+        });
+      }
+      if (tab === 'clusters') {
+        if (!state.clu.series) state.clu.series = (ctx && ctx.params && ctx.params.series) || PB.meta.series || '';
+        if (!state.clu.end) state.clu.end = (ctx && ctx.end) || PB.today();
+        return PB.source.clusters(cluPayload()).then(function (data) {
+          return { tab: 'clusters', data: data };
         });
       }
       if (tab === 'predators') {
@@ -1617,6 +2014,7 @@
       var tab = (loaded && loaded.tab) || 'smartmoney';
       if (tab === 'anomalies') { PB.go('/anomalies'); return; }
       if (tab === 'predators') { drawPredators(root, loaded, ctx); return; }
+      if (tab === 'clusters') { drawClusters(root, loaded, ctx); return; }
       if (tab === 'postalert') { drawPostAlert(root, loaded); return; }
       drawSmartMoney(root, loaded, ctx);
     }

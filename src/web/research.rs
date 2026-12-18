@@ -1781,3 +1781,819 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
     }))
 }
 
+// --------------------------------------------------------------------------- //
+// 阶段 4: 批量钱包集群发现 (最多 50 钱包 N×N + 链上资金共源/归集/同步充提关联)
+// --------------------------------------------------------------------------- //
+
+/// 单次集群扫描最多支持多少个钱包
+pub const MAX_CLUSTER_WALLETS: usize = 50;
+/// 外部充提时间同步判定阈值(秒): 5 分钟内同向充提视为同步(如 QQGE 与 79063945 的 13s~98s 同步提现)
+const FUNDING_SYNC_WINDOW_SEC: i64 = 300;
+/// 触发 `fetchFunding=true` 时单次请求最多外网刷新多少个未缓存钱包(避免速率限制)
+const MAX_FUNDING_REFRESH_PER_CALL: usize = 12;
+
+#[derive(Clone, Debug)]
+struct FundingEvent {
+    direction: String, // "in" | "out"
+    peer: String,      // lowercase 0x...
+    amount_usd: f64,
+    time: i64,
+    is_exchange_hot: bool,
+}
+
+#[derive(Clone)]
+struct ClusterRound {
+    side: Option<usize>,
+    t_first: i64,
+    t_last: i64,
+    buy_usd: i64,
+}
+
+#[derive(Default)]
+struct ClusterWallet {
+    spelling: String,
+    pnl: i64,
+    volume: i64,
+    rounds: BTreeMap<i64, ClusterRound>,
+    hours: [usize; 24],
+    counterparties: HashSet<String>,
+    funding_status: String,
+    funding_error: String,
+    funding_events: Vec<FundingEvent>,
+    first_trade_ms: Option<i64>,
+}
+
+struct PairEdge {
+    a_idx: usize,
+    b_idx: usize,
+    score: u32,
+    confidence: &'static str,
+    confidence_label: &'static str,
+    tags: Vec<&'static str>,
+    overlap: usize,
+    jaccard: f64,
+    same_side: usize,
+    dir_overlap: usize,
+    sync15: usize,
+    sync_last15: usize,
+    sync_both15: usize,
+    adjacent_switches: usize,
+    hour_cosine: f64,
+    median_size_ratio: Option<f64>,
+    iqr_size_ratio: Option<f64>,
+    shared_counterparties: usize,
+    // 链上资金关联证据
+    direct_transfers: Vec<Value>,
+    shared_in_peers: Vec<String>,
+    shared_out_peers: Vec<String>,
+    synced_funding_gaps: Vec<i64>,
+    creation_gap_hours: Option<f64>,
+}
+
+fn parse_funding_events(rec: &crate::cache::WalletFundingRecord) -> Vec<FundingEvent> {
+    let mut out = Vec::new();
+    let Some(arr) = rec.flows.as_array() else { return out };
+    for item in arr {
+        let Some(dir) = item.get("direction").and_then(Value::as_str) else { continue };
+        let Some(peer) = item.get("peer").and_then(Value::as_str) else { continue };
+        let peer_low = peer.trim().to_ascii_lowercase();
+        if peer_low.is_empty() {
+            continue;
+        }
+        let amount_usd = item.get("amountUsd").and_then(Value::as_f64).unwrap_or(0.0);
+        let time = item.get("time").and_then(Value::as_i64).unwrap_or(0);
+        let is_cex = item.get("isExchangeHot").and_then(Value::as_bool).unwrap_or(false)
+            || super::anomaly::known_cex_hot_wallet(&peer_low).is_some();
+        out.push(FundingEvent {
+            direction: dir.to_string(),
+            peer: peer_low,
+            amount_usd,
+            time,
+            is_exchange_hot: is_cex,
+        });
+    }
+    out
+}
+
+fn quantiles_f64(mut vals: Vec<f64>) -> Option<(f64, f64)> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let pick = |p: f64| -> f64 {
+        let idx = ((vals.len() - 1) as f64 * p).round() as usize;
+        vals[idx]
+    };
+    let med = pick(0.5);
+    let iqr = pick(0.75) - pick(0.25);
+    Some((med, iqr))
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// 批量钱包集群发现 (`POST /api/clusters`):
+/// 支持传入最多 50 个自定义地址, 或按 `seed` 自动选种(`top` / `watchlist` / `predators` / `anomalies`),
+/// 在一次 N×N 扫描里融合行为同步、轮换、仓位倍数、同对手方与 Etherscan V2 链上资金关联(直转/共源/归集/充提时间同步)。
+pub fn clusters(app: &App, body: &Value) -> Out<Value> {
+    let Some(obj) = body.as_object() else {
+        return Err(Fail::bad("请求体应当是一个 JSON 对象"));
+    };
+    let series_raw = obj.get("series").and_then(Value::as_str).unwrap_or("");
+    let market = app.market(series_raw)?;
+    let end = match obj.get("end").and_then(Value::as_str).unwrap_or("") {
+        "" => market.engine.today(),
+        text => super::parse_iso_day(text)?,
+    };
+    let days = obj
+        .get("days")
+        .and_then(Value::as_u64)
+        .map(|d| d.clamp(1, 30) as usize)
+        .unwrap_or(14);
+    let fetch_funding = obj.get("fetchFunding").and_then(Value::as_bool).unwrap_or(false);
+    let seed = obj.get("seed").and_then(Value::as_str).unwrap_or("top").trim().to_ascii_lowercase();
+    let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
+    if dates.is_empty() {
+        return Err(Fail::bad("日期范围为空"));
+    }
+
+    // 1. 解析目标钱包集合(自定义最多 50 个, 否则按 seed 自动选种)
+    let mut target_list: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    fn push_addr(list: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str, cap: usize) -> bool {
+        if list.len() >= cap {
+            return false;
+        }
+        let t = raw.trim();
+        if !is_address(t) {
+            return false;
+        }
+        let low = t.to_ascii_lowercase();
+        if seen.insert(low) {
+            list.push(t.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    let seed_used: String;
+    if let Some(arr) = obj.get("addresses").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            if arr.len() > MAX_CLUSTER_WALLETS {
+                return Err(Fail::bad(format!("单次集群分析最多支持 {MAX_CLUSTER_WALLETS} 个钱包")));
+            }
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(Fail::bad("addresses 里的每一项都应当是字符串"));
+                };
+                if !s.trim().is_empty() && !is_address(s.trim()) {
+                    return Err(Fail::bad(format!("无效的钱包地址: {}", s.trim())));
+                }
+                push_addr(&mut target_list, &mut seen_keys, s, MAX_CLUSTER_WALLETS);
+            }
+            seed_used = "custom".to_string();
+        } else {
+            seed_used = seed.clone();
+        }
+    } else {
+        seed_used = seed.clone();
+    }
+
+    if target_list.is_empty() {
+        match seed_used.as_str() {
+            "custom" => {}
+            "watchlist" => {
+                for a in app.watchlist.addresses() {
+                    if target_list.len() >= MAX_CLUSTER_WALLETS {
+                        break;
+                    }
+                    push_addr(&mut target_list, &mut seen_keys, &a, MAX_CLUSTER_WALLETS);
+                }
+            }
+            "anomalies" => {
+                if let Ok(alerts) = app.engine.cache.list_anomaly_alerts(None, 200) {
+                    for a in alerts {
+                        if target_list.len() >= 30 {
+                            break;
+                        }
+                        push_addr(&mut target_list, &mut seen_keys, &a.address, 30);
+                    }
+                }
+            }
+            "predators" => {
+                if let Some(my_addr) = app.research.config().my_addresses.first() {
+                    if let Ok(pred_val) = predators(app, market, Some(my_addr), end, days, false, 30) {
+                        if let Some(rows) = pred_val.get("rows").and_then(Value::as_array) {
+                            for r in rows {
+                                if target_list.len() >= 30 {
+                                    break;
+                                }
+                                if r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                                    if let Some(addr) = r.get("address").and_then(Value::as_str) {
+                                        push_addr(&mut target_list, &mut seen_keys, addr, 30);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // 默认 "top": 取该市场近 days 天盈利前 30 名(至少参与 3 轮)
+                let mut totals: HashMap<String, (String, i64, i64)> = HashMap::new();
+                for &day in &dates {
+                    if let Ok(Some(found)) = market.engine.day_people(day, true) {
+                        for row in found.rows.iter() {
+                            let k = row.address.to_ascii_lowercase();
+                            let e = totals.entry(k).or_insert_with(|| (row.address.clone(), 0, 0));
+                            e.1 += row.pnl;
+                            e.2 += row.rounds;
+                        }
+                    }
+                }
+                let mut ranked: Vec<(String, i64)> = totals
+                    .into_values()
+                    .filter(|(_, pnl, r)| *r >= 3 && *pnl > 0)
+                    .map(|(addr, pnl, _)| (addr, pnl))
+                    .collect();
+                ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for (addr, _) in ranked.into_iter().take(30) {
+                    push_addr(&mut target_list, &mut seen_keys, &addr, 30);
+                }
+            }
+        }
+    }
+
+    let keys: Vec<String> = target_list.iter().map(|a| a.to_ascii_lowercase()).collect();
+    if keys.len() < 2 {
+        return Ok(json!({
+            "series": market.series(),
+            "marketLabel": market_label(market.series(), market.engine.interval),
+            "start": dates.first().map(|d| d.to_string()),
+            "end": end.to_string(),
+            "days": days,
+            "seed": seed_used,
+            "scannedWallets": keys.len(),
+            "clusters": [],
+            "pairs": [],
+            "fundingCoverage": { "cached": 0, "ok": 0, "error": 0, "refreshed": 0 },
+            "note": "至少需要 2 个钱包才能进行 N×N 集群关联扫描。",
+        }));
+    }
+
+    // 2. 一次性载入全部钱包的逐轮行为数据、首次交易时间、本地已缓存对手方、以及链上外部充提记录
+    let mut wallets: Vec<ClusterWallet> = target_list
+        .iter()
+        .map(|s| ClusterWallet { spelling: s.clone(), ..Default::default() })
+        .collect();
+    let key_to_idx: HashMap<String, usize> = keys.iter().enumerate().map(|(i, k)| (k.clone(), i)).collect();
+
+    for &day in &dates {
+        if market.engine.day_info(day)?.settled == 0 {
+            continue;
+        }
+        let found = market.engine.address_days(day, &keys)?;
+        for (addr, rows) in found {
+            let Some(&idx) = key_to_idx.get(&addr.to_ascii_lowercase()) else { continue };
+            let w = &mut wallets[idx];
+            for row in rows {
+                if row.len() <= 1 + f::T_LAST {
+                    continue;
+                }
+                let start = row[0];
+                let vals = &row[1..];
+                w.pnl += vals[f::PNL];
+                w.volume += record_volume(vals);
+                let hr = market.engine.zone.hour_of(start.saturating_mul(1_000_000)).clamp(0, 23) as usize;
+                w.hours[hr] += 1;
+                w.rounds.insert(
+                    start,
+                    ClusterRound {
+                        side: net_exposure_side_lite(vals),
+                        t_first: vals[f::T_FIRST],
+                        t_last: vals[f::T_LAST],
+                        buy_usd: record_buy(vals),
+                    },
+                );
+            }
+        }
+    }
+
+    // 读取本地已缓存对手方(零外网请求)
+    for (idx, k) in keys.iter().enumerate() {
+        let starts: Vec<i64> = wallets[idx].rounds.keys().copied().collect();
+        if starts.is_empty() {
+            continue;
+        }
+        if let Ok(pmap) = market.engine.cache.get_pairs(market.series(), k, &starts) {
+            for (_, (ok, peers, _)) in pmap {
+                if !ok {
+                    continue;
+                }
+                for peer in peers.keys() {
+                    let pl = peer.to_ascii_lowercase();
+                    if pl != *k {
+                        wallets[idx].counterparties.insert(pl);
+                    }
+                }
+            }
+        }
+    }
+
+    // 读取本地首次交易时间(用于判断建号时间接近)
+    let first_trades = app.engine.cache.get_first_trades_batch(&keys).unwrap_or_default();
+    for (idx, k) in keys.iter().enumerate() {
+        wallets[idx].first_trade_ms = first_trades.get(k).copied();
+    }
+
+    // 读取链上外部充提记录(Phase 1 wallet_funding 表)
+    let now_s = app.engine.now() as i64;
+    let mut funding_map = app.engine.cache.load_wallet_funding_batch(&keys).unwrap_or_default();
+    let mut refreshed_funding = 0usize;
+    if fetch_funding {
+        for k in &keys {
+            if refreshed_funding >= MAX_FUNDING_REFRESH_PER_CALL {
+                break;
+            }
+            let needs_refresh = match funding_map.get(k) {
+                None => true,
+                Some(rec) => rec.status != "ok" || now_s - rec.fetched_at > 1800,
+            };
+            if needs_refresh {
+                let rec = app.anomaly.fetch_funding_cached(k, &[], now_s);
+                funding_map.insert(k.clone(), rec);
+                refreshed_funding += 1;
+            }
+        }
+    }
+
+    let mut funding_ok = 0usize;
+    let mut funding_err = 0usize;
+    // 统计每个外部资金对手地址在当前批次中被多少个钱包碰到(用于过滤超高频公共池噪声)
+    let mut ext_peer_wallet_count: HashMap<String, usize> = HashMap::new();
+    for (idx, k) in keys.iter().enumerate() {
+        if let Some(rec) = funding_map.get(k) {
+            wallets[idx].funding_status = rec.status.clone();
+            wallets[idx].funding_error = rec.error.clone();
+            if rec.status == "ok" {
+                funding_ok += 1;
+            } else if rec.status == "error" {
+                funding_err += 1;
+            }
+            let evs = parse_funding_events(rec);
+            let mut uniq_peers: HashSet<String> = HashSet::new();
+            for ev in &evs {
+                uniq_peers.insert(ev.peer.clone());
+            }
+            for p_addr in uniq_peers {
+                *ext_peer_wallet_count.entry(p_addr).or_insert(0) += 1;
+            }
+            wallets[idx].funding_events = evs;
+        }
+    }
+
+    // 3. N×N 全对关联矩阵分析
+    let interval = market.engine.interval.max(1);
+    let n = wallets.len();
+    let mut edges: Vec<PairEdge> = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let wa = &wallets[i];
+            let wb = &wallets[j];
+            let ka = &keys[i];
+            let kb = &keys[j];
+
+            // --- A. 行为维度 ---
+            let (mut overlap, mut dir_overlap, mut same_side, mut sync15, mut sync_last15, mut sync_both15) = (0, 0, 0, 0, 0, 0);
+            let mut size_ratios: Vec<f64> = Vec::new();
+            for (&st, ra) in &wa.rounds {
+                if let Some(rb) = wb.rounds.get(&st) {
+                    overlap += 1;
+                    if let (Some(sa), Some(sb)) = (ra.side, rb.side) {
+                        dir_overlap += 1;
+                        if sa == sb {
+                            same_side += 1;
+                        }
+                    }
+                    let c_first = (ra.t_first - rb.t_first).abs() <= 15;
+                    let c_last = (ra.t_last - rb.t_last).abs() <= 15;
+                    if c_first {
+                        sync15 += 1;
+                    }
+                    if c_last {
+                        sync_last15 += 1;
+                    }
+                    if c_first && c_last {
+                        sync_both15 += 1;
+                    }
+                    if ra.buy_usd > 0 && rb.buy_usd > 0 {
+                        size_ratios.push(rb.buy_usd as f64 / ra.buy_usd as f64);
+                    }
+                }
+            }
+            let union_cnt = wa.rounds.len() + wb.rounds.len() - overlap;
+            let jaccard = if union_cnt > 0 { overlap as f64 / union_cnt as f64 } else { 0.0 };
+            let same_rate = if dir_overlap > 0 { same_side as f64 / dir_overlap as f64 } else { 0.0 };
+            let sync15_rate = if overlap > 0 { sync15 as f64 / overlap as f64 } else { 0.0 };
+            let sync_both_rate = if overlap > 0 { sync_both15 as f64 / overlap as f64 } else { 0.0 };
+            let (med_ratio, iqr_ratio) = match quantiles_f64(size_ratios) {
+                Some((m, iqr)) => (Some((m * 100.0).round() / 100.0), Some((iqr * 100.0).round() / 100.0)),
+                None => (None, None),
+            };
+
+            let mut adj_switches = 0usize;
+            if overlap <= 2 && wa.rounds.len() >= 3 && wb.rounds.len() >= 3 {
+                for &st in wa.rounds.keys() {
+                    if wb.rounds.contains_key(&(st + interval)) && !wa.rounds.contains_key(&(st + interval)) {
+                        adj_switches += 1;
+                    }
+                    if wb.rounds.contains_key(&(st - interval)) && !wa.rounds.contains_key(&(st - interval)) {
+                        adj_switches += 1;
+                    }
+                }
+            }
+            let h_cos = cosine_24(&wa.hours, &wb.hours);
+            let shared_cp = if !wa.counterparties.is_empty() && !wb.counterparties.is_empty() {
+                wa.counterparties.intersection(&wb.counterparties).count()
+            } else {
+                0
+            };
+
+            // --- B. 链上资金维度 ---
+            let mut direct_transfers: Vec<Value> = Vec::new();
+            for ev in &wa.funding_events {
+                if ev.peer == *kb {
+                    direct_transfers.push(json!({
+                        "from": if ev.direction == "out" { wa.spelling.as_str() } else { wb.spelling.as_str() },
+                        "to": if ev.direction == "out" { wb.spelling.as_str() } else { wa.spelling.as_str() },
+                        "amountUsd": (ev.amount_usd * 100.0).round() / 100.0,
+                        "time": ev.time,
+                    }));
+                }
+            }
+            // 仅当 A 没记到时查 B 侧, 避免双向重复计同一笔直转
+            if direct_transfers.is_empty() {
+                for ev in &wb.funding_events {
+                    if ev.peer == *ka {
+                        direct_transfers.push(json!({
+                            "from": if ev.direction == "out" { wb.spelling.as_str() } else { wa.spelling.as_str() },
+                            "to": if ev.direction == "out" { wa.spelling.as_str() } else { wb.spelling.as_str() },
+                            "amountUsd": (ev.amount_usd * 100.0).round() / 100.0,
+                            "time": ev.time,
+                        }));
+                    }
+                }
+            }
+
+            let is_private_peer = |ev: &FundingEvent| -> bool {
+                !ev.is_exchange_hot
+                    && ev.peer != *ka
+                    && ev.peer != *kb
+                    && ext_peer_wallet_count.get(&ev.peer).copied().unwrap_or(0) <= 10
+            };
+            let in_a: HashSet<&str> = wa.funding_events.iter().filter(|e| e.direction == "in" && is_private_peer(e)).map(|e| e.peer.as_str()).collect();
+            let in_b: HashSet<&str> = wb.funding_events.iter().filter(|e| e.direction == "in" && is_private_peer(e)).map(|e| e.peer.as_str()).collect();
+            let shared_in: Vec<String> = in_a.intersection(&in_b).map(|s| (*s).to_string()).collect();
+
+            let out_a: HashSet<&str> = wa.funding_events.iter().filter(|e| e.direction == "out" && is_private_peer(e)).map(|e| e.peer.as_str()).collect();
+            let out_b: HashSet<&str> = wb.funding_events.iter().filter(|e| e.direction == "out" && is_private_peer(e)).map(|e| e.peer.as_str()).collect();
+            let shared_out: Vec<String> = out_a.intersection(&out_b).map(|s| (*s).to_string()).collect();
+
+            // 充提时间同步匹配(同方向且时间差 <= 300s, 一对一贪心去重, 精确复刻 QQGE/79063945 13~98s 同步提现特征!)
+            let mut synced_gaps: Vec<i64> = Vec::new();
+            let mut used_b: HashSet<usize> = HashSet::new();
+            for ea in &wa.funding_events {
+                if ea.time <= 0 {
+                    continue;
+                }
+                let mut best_match: Option<(usize, i64)> = None;
+                for (bi, eb) in wb.funding_events.iter().enumerate() {
+                    if used_b.contains(&bi) || eb.time <= 0 || ea.direction != eb.direction {
+                        continue;
+                    }
+                    let dt = (ea.time - eb.time).abs();
+                    if dt <= FUNDING_SYNC_WINDOW_SEC && best_match.is_none_or(|(_, prev)| dt < prev) {
+                        best_match = Some((bi, dt));
+                    }
+                }
+                if let Some((bi, dt)) = best_match {
+                    used_b.insert(bi);
+                    synced_gaps.push(dt);
+                }
+            }
+            synced_gaps.sort_unstable();
+
+            // 建号/首次交易时间接近(<= 24h)
+            let creation_gap_hours = match (wa.first_trade_ms, wb.first_trade_ms) {
+                (Some(fa), Some(fb)) => Some((fa - fb).abs() as f64 / 3_600_000.0),
+                _ => None,
+            };
+
+            // --- C. 透明可解释的综合打分(0..100)与证据标签 ---
+            let mut score: u32 = 0;
+            let mut tags: Vec<&'static str> = Vec::new();
+            if !direct_transfers.is_empty() {
+                score += 48;
+                tags.push("资金直转");
+            }
+            if !shared_in.is_empty() {
+                score += if shared_in.len() >= 2 { 45 } else { 35 };
+                tags.push("共用私人入金源");
+            }
+            if !shared_out.is_empty() {
+                score += if shared_out.len() >= 2 { 45 } else { 35 };
+                tags.push("共用私人归集");
+            }
+            if synced_gaps.len() >= 3 {
+                score += 42;
+                tags.push("充提时间同步");
+            } else if synced_gaps.len() == 2 {
+                score += 32;
+                tags.push("充提时间同步");
+            } else if synced_gaps.len() == 1 && synced_gaps[0] <= 120 {
+                score += 18;
+                tags.push("充提时间同步");
+            }
+            if creation_gap_hours.is_some_and(|h| h <= 24.0) {
+                score += 10;
+                tags.push("建号时间接近");
+            }
+            if overlap >= 3 && sync_both_rate >= 0.50 && (dir_overlap == 0 || same_rate >= 0.70) {
+                score += 36;
+                tags.push("首尾双同步");
+            } else if overlap >= 3 && sync15_rate >= 0.55 && (dir_overlap == 0 || same_rate >= 0.70) {
+                score += 28;
+                tags.push("首笔同步");
+            }
+            if overlap >= 5 && jaccard >= 0.50 && (dir_overlap == 0 || same_rate >= 0.70) {
+                score += 16;
+                tags.push("场次高度重合");
+            }
+            if overlap >= 4
+                && med_ratio.is_some_and(|m| m > 0.0)
+                && iqr_ratio.is_some_and(|iqr| iqr <= 0.15)
+                && (dir_overlap == 0 || same_rate >= 0.70)
+            {
+                score += 14;
+                tags.push("固定仓位倍数");
+            }
+            if adj_switches >= 4 && h_cos >= 0.72 {
+                score += 38;
+                tags.push("相邻场次轮换");
+            }
+            if shared_cp >= 2 {
+                score += 8;
+                tags.push("共同对手方");
+            }
+
+            let score = score.min(100);
+            if score < 38 {
+                continue;
+            }
+            let (confidence, confidence_label) = if score >= 70 {
+                ("very_high", "极高置信度")
+            } else if score >= 52 {
+                ("high", "高置信度")
+            } else {
+                ("medium", "中置信度")
+            };
+
+            edges.push(PairEdge {
+                a_idx: i,
+                b_idx: j,
+                score,
+                confidence,
+                confidence_label,
+                tags,
+                overlap,
+                jaccard,
+                same_side,
+                dir_overlap,
+                sync15,
+                sync_last15,
+                sync_both15,
+                adjacent_switches: adj_switches,
+                hour_cosine: h_cos,
+                median_size_ratio: med_ratio,
+                iqr_size_ratio: iqr_ratio,
+                shared_counterparties: shared_cp,
+                direct_transfers,
+                shared_in_peers: shared_in,
+                shared_out_peers: shared_out,
+                synced_funding_gaps: synced_gaps,
+                creation_gap_hours,
+            });
+        }
+    }
+    edges.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| b.overlap.cmp(&a.overlap)));
+
+    // 4. 并查集(Union-Find)归并为连通分量集群
+    let mut parent: Vec<usize> = (0..n).collect();
+    for e in &edges {
+        uf_union(&mut parent, e.a_idx, e.b_idx);
+    }
+    let mut comp_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let root = uf_find(&mut parent, i);
+        comp_members.entry(root).or_default().push(i);
+    }
+
+    let names_map = app.names(&keys).unwrap_or_default();
+    let remarks_map = app.remarks.get();
+    let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    let edge_to_json = |e: &PairEdge| -> Value {
+        let wa = &wallets[e.a_idx];
+        let wb = &wallets[e.b_idx];
+        let ka = &keys[e.a_idx];
+        let kb = &keys[e.b_idx];
+        json!({
+            "a": wa.spelling,
+            "aName": remarks_map.get(ka).or_else(|| names_map.get(ka)).cloned(),
+            "b": wb.spelling,
+            "bName": remarks_map.get(kb).or_else(|| names_map.get(kb)).cloned(),
+            "score": e.score,
+            "confidence": e.confidence,
+            "confidenceLabel": e.confidence_label,
+            "tags": e.tags,
+            "overlap": e.overlap,
+            "jaccard": (e.jaccard * 1000.0).round() / 1000.0,
+            "sameSide": e.same_side,
+            "dirOverlap": e.dir_overlap,
+            "sync15": e.sync15,
+            "syncLast15": e.sync_last15,
+            "syncBoth15": e.sync_both15,
+            "adjacentSwitches": e.adjacent_switches,
+            "hourCosine": (e.hour_cosine * 1000.0).round() / 1000.0,
+            "medianSizeRatio": e.median_size_ratio,
+            "iqrSizeRatio": e.iqr_size_ratio,
+            "sharedCounterparties": e.shared_counterparties,
+            "funding": {
+                "directTransfers": e.direct_transfers,
+                "sharedInPeers": e.shared_in_peers,
+                "sharedOutPeers": e.shared_out_peers,
+                "syncedGapsSec": e.synced_funding_gaps,
+                "creationGapHours": e.creation_gap_hours.map(|h| (h * 10.0).round() / 10.0),
+            }
+        })
+    };
+
+    struct ClusterOut {
+        max_score: u32,
+        member_count: usize,
+        combined_pnl: i64,
+        val: Value,
+    }
+    let mut cluster_list: Vec<ClusterOut> = Vec::new();
+    for (root, mut members) in comp_members {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_unstable_by(|&a, &b| wallets[b].pnl.cmp(&wallets[a].pnl));
+        let comp_edges: Vec<&PairEdge> = edges.iter().filter(|e| uf_find(&mut parent, e.a_idx) == root).collect();
+        let max_score = comp_edges.iter().map(|e| e.score).max().unwrap_or(0);
+        let avg_score = if comp_edges.is_empty() {
+            0
+        } else {
+            comp_edges.iter().map(|e| e.score as usize).sum::<usize>() / comp_edges.len()
+        };
+        let (conf, conf_label) = if max_score >= 70 {
+            ("very_high", "极高置信度")
+        } else if max_score >= 52 {
+            ("high", "高置信度")
+        } else {
+            ("medium", "中置信度")
+        };
+
+        let mut combined_pnl = 0i64;
+        let mut combined_vol = 0i64;
+        let mut combined_rounds = 0usize;
+        let mut member_vals: Vec<Value> = Vec::with_capacity(members.len());
+        for &m_idx in &members {
+            let w = &wallets[m_idx];
+            let k = &keys[m_idx];
+            combined_pnl += w.pnl;
+            combined_vol += w.volume;
+            combined_rounds += w.rounds.len();
+            member_vals.push(json!({
+                "address": w.spelling,
+                "name": names_map.get(k).cloned(),
+                "remark": remarks_map.get(k).cloned(),
+                "watched": watch_set.contains(k),
+                "pnl": w.pnl,
+                "volume": w.volume,
+                "rounds": w.rounds.len(),
+                "firstTradeMs": w.first_trade_ms,
+                "fundingStatus": w.funding_status,
+                "fundingCount": w.funding_events.len(),
+            }));
+        }
+
+        // 去重汇总证据标签(链上资金证据排最前)
+        let mut tag_set: HashSet<&'static str> = HashSet::new();
+        let mut evidence_tags: Vec<&'static str> = Vec::new();
+        let mut funding_highlights: Vec<String> = Vec::new();
+        for e in &comp_edges {
+            for &t in &e.tags {
+                if tag_set.insert(t) {
+                    evidence_tags.push(t);
+                }
+            }
+            if !e.direct_transfers.is_empty() {
+                funding_highlights.push(format!("钱包间直接转账 {} 笔", e.direct_transfers.len()));
+            }
+            if !e.shared_in_peers.is_empty() {
+                funding_highlights.push(format!("共用 {} 个私人入金来源", e.shared_in_peers.len()));
+            }
+            if !e.shared_out_peers.is_empty() {
+                funding_highlights.push(format!("共用 {} 个私人归集地址", e.shared_out_peers.len()));
+            }
+            if !e.synced_funding_gaps.is_empty() {
+                let gaps_txt: Vec<String> = e.synced_funding_gaps.iter().take(6).map(|g| format!("{g}s")).collect();
+                funding_highlights.push(format!("充提时间同步 {} 次（间隔 {}）", e.synced_funding_gaps.len(), gaps_txt.join(" / ")));
+            }
+        }
+        funding_highlights.sort();
+        funding_highlights.dedup();
+
+        let pair_vals: Vec<Value> = comp_edges.iter().map(|e| edge_to_json(e)).collect();
+        cluster_list.push(ClusterOut {
+            max_score,
+            member_count: members.len(),
+            combined_pnl,
+            val: json!({
+                "confidence": conf,
+                "confidenceLabel": conf_label,
+                "maxScore": max_score,
+                "avgScore": avg_score,
+                "memberCount": members.len(),
+                "edgeCount": comp_edges.len(),
+                "combinedPnl": combined_pnl,
+                "combinedVolume": combined_vol,
+                "combinedRounds": combined_rounds,
+                "evidenceTags": evidence_tags,
+                "fundingHighlights": funding_highlights,
+                "members": member_vals,
+                "pairs": pair_vals,
+            }),
+        });
+    }
+    cluster_list.sort_unstable_by(|a, b| {
+        b.max_score
+            .cmp(&a.max_score)
+            .then_with(|| b.member_count.cmp(&a.member_count))
+            .then_with(|| b.combined_pnl.cmp(&a.combined_pnl))
+    });
+    let final_clusters: Vec<Value> = cluster_list
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            if let Some(map) = c.val.as_object_mut() {
+                map.insert("id".into(), json!(format!("C{}", i + 1)));
+            }
+            c.val
+        })
+        .collect();
+
+    let all_pairs_json: Vec<Value> = edges.iter().take(120).map(edge_to_json).collect();
+    Ok(json!({
+        "series": market.series(),
+        "marketLabel": market_label(market.series(), market.engine.interval),
+        "start": dates.first().map(|d| d.to_string()),
+        "end": end.to_string(),
+        "days": days,
+        "seed": seed_used,
+        "scannedWallets": n,
+        "clusterCount": final_clusters.len(),
+        "strongEdgeCount": edges.len(),
+        "fundingCoverage": {
+            "cached": funding_map.len(),
+            "ok": funding_ok,
+            "error": funding_err,
+            "refreshed": refreshed_funding,
+            "hasApiKey": std::env::var(super::anomaly::ETHERSCAN_KEY_ENV)
+                .ok()
+                .or_else(|| std::env::var("PREDICT_BSCSCAN_API_KEY").ok())
+                .is_some_and(|k| !k.trim().is_empty()),
+        },
+        "clusters": final_clusters,
+        "pairs": all_pairs_json,
+        "note": "链上资金关联已自动排除已知交易所热钱包(Binance/OKX/Bybit 等)与超高频公共池，但仍保留多笔 ≤300 秒紧同步充提作为时间指纹证据。",
+    }))
+}
+
+

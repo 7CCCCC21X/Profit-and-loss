@@ -851,7 +851,7 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
     let app = &site.app;
     if !matches!(
         name,
-        "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch" | "researchconfig"
+        "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch" | "researchconfig" | "clusters"
     )
         && !(name == "logout" && site.gate.locked())
     {
@@ -932,6 +932,8 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         "anomalysettings" => app.anomaly.update_settings(&body)?,
         // 钱包研究配置修改并持久化(research.json, 如"我的地址")
         "researchconfig" => app.research.update_config(&body)?,
+        // 阶段 4: 批量钱包集群发现(最多 50 钱包 N×N + 链上资金共源/归集/同步充提关联)
+        "clusters" => super::research::clusters(app, &body)?,
         // 异常重点追踪状态修改(pin / ignore / auto / remove) 或 发送异常测试推送(action: "test")
         "anomalywatch" => {
             let action = field("action").as_str().unwrap_or("");

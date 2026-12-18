@@ -507,6 +507,229 @@ fn post_alert_strict_forward_tracking_and_pending_horizons() {
 }
 
 #[test]
+fn clusters_detects_behavioral_sync_rotation_private_funding_synced_withdrawals_and_filters_cex_noise() {
+    let board = Kit::new("research-clusters-p4").open();
+    let c1_a = "0x11111111111111111111111111111111111111aa";
+    let c1_b = "0x22222222222222222222222222222222222222bb";
+    let c1_c = "0x33333333333333333333333333333333333333cc";
+    let rot_a = "0x44444444444444444444444444444444444444dd";
+    let rot_b = "0x55555555555555555555555555555555555555ee";
+    let noise_a = "0x66666666666666666666666666666666666666f1";
+    let noise_b = "0x77777777777777777777777777777777777777f2";
+    let mm = "0x9696969696969696969696969696969696969696";
+    let private_funder = "0xf00df00df00df00df00df00df00df00df00df00d";
+    // Binance Hot Wallet (已列入 known_cex_hot_wallet)
+    let binance_hot = "0x8894e0a0c962cb723c1976a4421c95949be2d4e3";
+
+    let now_s = (board.bench.clock.clock())() as i64;
+    let mut tx_seq = 2000usize;
+    // 构造 10 轮连续结算:
+    // - 轮 0..6: c1_a & c1_b 同步交易 (t_first/t_last 差 1s, 同向买 Up, 固定 0.5x 仓位倍数 400 vs 200 份)
+    // - 轮 0..10: rot_a 只做偶数轮, rot_b 只做奇数轮 (0 重合, 相邻轮换 9 次, 同小时作息余弦 = 1.0)
+    // - 轮 0..3: noise_a 做轮 0,1,2; noise_b 做轮 7,8,9 (彼此毫无交易关系, 不同步、不轮换)
+    for r in 0..10i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let mut evs = Vec::new();
+        if r < 6 {
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 15, c1_a, mm, "Up", "Up", 400, 50));
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 16, c1_b, mm, "Up", "Up", 200, 50));
+        }
+        if r == 0 {
+            // c1_c 仅参与 1 轮小交易, 但收到 c1_b 的链上 600U 直转 -> 应通过并查集与 c1_a, c1_b 归入同一集群!
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 40, c1_c, mm, "Up", "Up", 100, 50));
+        }
+        if r % 2 == 0 {
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 25, rot_a, mm, "Up", "Up", 150, 50));
+        } else {
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 25, rot_b, mm, "Up", "Up", 150, 50));
+        }
+        if r < 3 {
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 60, noise_a, mm, "Up", "Up", 100, 50));
+        }
+        if r >= 7 {
+            tx_seq += 1;
+            evs.push(fill_event(tx_seq, st, 90, noise_b, mm, "Down", "Up", 100, 50));
+        }
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+
+    // 写入链上外部资金缓存 (wallet_funding):
+    // 1) c1_a & c1_b: 共用私人入金源 private_funder + 4 次同步提现 (精确间隔 13s, 48s, 69s, 98s)
+    // 2) c1_b -> c1_c: 600 U 钱包间直转
+    // 3) noise_a & noise_b: 都从 Binance 热钱包入金, 但间隔 10 小时 (36000s) -> CEX 噪声过滤, 绝不可错误聚类!
+    let base_t = MIDNIGHT - 7200;
+    let save_fund = |addr: &str, flows: Value| {
+        board
+            .bench
+            .cache
+            .save_wallet_funding(&crate::cache::WalletFundingRecord {
+                address: addr.to_string(),
+                fetched_at: now_s,
+                status: "ok".into(),
+                error: String::new(),
+                scanned: 200,
+                filtered: 0,
+                flows,
+            })
+            .unwrap();
+    };
+    save_fund(
+        c1_a,
+        json!([
+            { "direction": "in",  "peer": private_funder, "amountUsd": 9800.0, "time": base_t, "isExchangeHot": false },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 2000.0, "time": base_t + 1000, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1500.0, "time": base_t + 5000, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1800.0, "time": base_t + 9000, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 2200.0, "time": base_t + 13000, "isExchangeHot": true }
+        ]),
+    );
+    save_fund(
+        c1_b,
+        json!([
+            { "direction": "in",  "peer": private_funder, "amountUsd": 5000.0, "time": base_t + 400, "isExchangeHot": false },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 1000 + 69, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 5000 + 98, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 9000 + 48, "isExchangeHot": true },
+            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 13000 + 13, "isExchangeHot": true },
+            { "direction": "out", "peer": c1_c,           "amountUsd": 600.0,  "time": base_t + 20000, "isExchangeHot": false }
+        ]),
+    );
+    save_fund(
+        c1_c,
+        json!([
+            { "direction": "in", "peer": c1_b, "amountUsd": 600.0, "time": base_t + 20000, "isExchangeHot": false }
+        ]),
+    );
+    save_fund(
+        noise_a,
+        json!([
+            { "direction": "in", "peer": binance_hot, "amountUsd": 3000.0, "time": base_t, "isExchangeHot": true }
+        ]),
+    );
+    save_fund(
+        noise_b,
+        json!([
+            { "direction": "in", "peer": binance_hot, "amountUsd": 3000.0, "time": base_t + 36000, "isExchangeHot": true }
+        ]),
+    );
+
+    // 1) 调用 POST /api/clusters (自定义传入全部 7 个钱包)
+    let body = json!({
+        "series": SERIES,
+        "end": day().to_string(),
+        "days": 1,
+        "addresses": [c1_a, c1_b, c1_c, rot_a, rot_b, noise_a, noise_b],
+        "fetchFunding": false
+    });
+    let rep = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&body).unwrap().as_bytes())
+        .expect(200);
+    assert_eq!(rep["scannedWallets"], json!(7), "{rep}");
+    assert_eq!(rep["clusterCount"], json!(2), "应当恰好聚出 2 个集群 (C1 3人 + C2 轮换2人), noise_a/b 不得误聚: {rep}");
+    assert_eq!(rep["fundingCoverage"]["ok"], json!(5), "{rep}");
+
+    let clusters = rep["clusters"].as_array().unwrap();
+    // 集群 C1: c1_a + c1_b + c1_c (极高置信度, 合并了行为同步+私人共源+4次同步提现+钱包直转)
+    let c1 = &clusters[0];
+    assert_eq!(c1["id"], json!("C1"));
+    assert_eq!(c1["confidence"], json!("very_high"), "{c1}");
+    assert_eq!(c1["memberCount"], json!(3), "c1_a/b/c 应通过 Union-Find 合并为 3 人集群: {c1}");
+    let c1_tags: Vec<&str> = c1["evidenceTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for expected in ["共用私人入金源", "充提时间同步", "资金直转", "首尾双同步", "固定仓位倍数"] {
+        assert!(c1_tags.contains(&expected), "C1 缺少证据标签 {expected}: {c1_tags:?}");
+    }
+    let ab_pair = c1["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| {
+            let a = p["a"].as_str().unwrap();
+            let b = p["b"].as_str().unwrap();
+            (a.eq_ignore_ascii_case(c1_a) && b.eq_ignore_ascii_case(c1_b))
+                || (a.eq_ignore_ascii_case(c1_b) && b.eq_ignore_ascii_case(c1_a))
+        })
+        .expect("C1 应包含 c1_a <-> c1_b 证据对");
+    assert_eq!(ab_pair["funding"]["syncedGapsSec"], json!([13, 48, 69, 98]), "{ab_pair}");
+    assert_eq!(ab_pair["funding"]["sharedInPeers"], json!([private_funder]), "{ab_pair}");
+    assert_eq!(ab_pair["syncBoth15"], json!(6), "{ab_pair}");
+    assert!((ab_pair["medianSizeRatio"].as_f64().unwrap() - 0.5).abs() < 0.02, "{ab_pair}");
+
+    // 集群 C2: rot_a + rot_b (相邻场次轮换)
+    let c2 = &clusters[1];
+    assert_eq!(c2["id"], json!("C2"));
+    assert_eq!(c2["memberCount"], json!(2), "{c2}");
+    let c2_tags: Vec<&str> = c2["evidenceTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(c2_tags.contains(&"相邻场次轮换"), "C2 应识别为相邻场次轮换: {c2_tags:?}");
+
+    // noise_a 与 noise_b 绝不能出现在任何集群成员中
+    for clu in clusters {
+        for m in clu["members"].as_array().unwrap() {
+            let ma = m["address"].as_str().unwrap().to_ascii_lowercase();
+            assert_ne!(ma, noise_a, "仅共享 Binance 热钱包的 noise_a 绝不能被误聚类");
+            assert_ne!(ma, noise_b, "仅共享 Binance 热钱包的 noise_b 绝不能被误聚类");
+        }
+    }
+
+    // 2) 参数校验: >50 地址 400、非法地址 400、空 custom 不回退 top
+    let too_many: Vec<String> = (1..=51).map(|i| format!("0x{i:040x}")).collect();
+    assert_eq!(
+        board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_string(&json!({ "addresses": too_many })).unwrap().as_bytes())
+            .send()
+            .status,
+        400
+    );
+    assert_eq!(
+        board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(br#"{"addresses":["bad-addr"]}"#)
+            .send()
+            .status,
+        400
+    );
+    let empty_custom = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(br#"{"seed":"custom","addresses":[]}"#)
+        .expect(200);
+    assert_eq!(empty_custom["scannedWallets"], json!(0), "空 custom 不得偷偷回退成 top30: {empty_custom}");
+
+    // 3) CSRF 403 & 密码锁 401
+    assert_eq!(
+        board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://evil.example")
+            .body(br#"{"seed":"top"}"#)
+            .send()
+            .status,
+        403
+    );
+    let locked = board.serve(Listen { password: Some("secret-pass-2026"), ..Listen::default() });
+    assert_eq!(
+        locked
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(br#"{"seed":"top"}"#)
+            .send()
+            .status,
+        401
+    );
+}
+
+#[test]
 fn research_assets_embedded_and_safe() {
     let assets = Assets::Embedded;
     let js = assets.read("js/research.js").expect("js/research.js 应当嵌入静态资源");
@@ -514,6 +737,8 @@ fn research_assets_embedded_and_safe() {
     assert!(js.contains("PB.researchTabs"));
     assert!(js.contains("drawSmartMoney"));
     assert!(js.contains("drawPostAlert"));
+    assert!(js.contains("drawClusters"));
+    assert!(js.contains("钱包集群榜"));
     assert!(!js.contains("innerHTML"), "js/research.js 不得使用 innerHTML");
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");
