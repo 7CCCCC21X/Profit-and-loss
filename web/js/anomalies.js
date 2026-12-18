@@ -390,9 +390,10 @@
       PB.meta.anomaly = cfgWrap;
 
       var tierSum = (summary.tier3 || 0) + (summary.tier2 || 0) + (summary.tier1 || 0);
+      var activeSum = summary.active != null ? summary.active : Math.max(tierSum, summary.special || 0);
       PB.clear(kpiSlot).appendChild(h('div', { class: 'kpis' },
         ui.kpi('活跃预警钱包',
-          fmt.int(tierSum) + ' 个',
+          fmt.int(activeSum) + ' 个',
           '🔴 ' + fmt.int(summary.tier3 || 0) + ' · 🟠 ' + fmt.int(summary.tier2 || 0) + ' · 🟡 ' + fmt.int(summary.tier1 || 0) + ' · 特殊 ' + fmt.int(summary.special || 0)),
         ui.kpi('监控钱包 / 已索引轮次',
           fmt.int(summary.totalWallets || 0) + ' 个',
@@ -918,6 +919,7 @@
   PB.views.anomalies = {
     title: '异常监控',
     usesRange: false,
+    ownsRefresh: true,
     load: function (ctx) {
       if (ctx.arg && PB.isAddress(ctx.arg)) {
         return PB.source.anomalyProfile(ctx.arg).then(function (profile) { return { mode: 'detail', data: profile }; });

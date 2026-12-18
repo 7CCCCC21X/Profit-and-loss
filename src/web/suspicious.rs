@@ -422,7 +422,12 @@ pub fn suspicious(
             let mut hit_rounds = 0usize;
             let mut total_rounds = 0usize;
             let mut sample_rounds: Vec<Value> = Vec::new();
-            let mut reasons_weighted: Vec<(u32, String)> = Vec::new();
+            // 收集每对钱包证据，按信号类别去重/聚合，避免同类文案重复刷屏挤掉其他维度证据
+            let mut reasons_weighted: Vec<(u32, &'static str, i64, String)> = Vec::new();
+            let mut wash_pairs: Vec<(usize, i64, String)> = Vec::new();
+            let mut repeat_direct_pairs: Vec<(usize, i64, String)> = Vec::new();
+            let mut transfer_pairs: Vec<(usize, i64, String)> = Vec::new();
+            let mut seen_sample_keys: HashSet<(i64, String, String)> = HashSet::new();
 
             for p in &pairs {
                 let ov = p.get("overlap").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -432,6 +437,19 @@ pub fn suspicious(
                 let d_rounds = p.pointer("/directTrade/rounds").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let d_usd = p.pointer("/directTrade/usd").and_then(Value::as_i64).unwrap_or(0);
                 let d_net = p.pointer("/directTrade/netEdgeA").and_then(Value::as_i64).unwrap_or(0);
+                let a_lbl = p
+                    .get("aName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| short_addr(p.get("a").and_then(Value::as_str).unwrap_or("")));
+                let b_lbl = p
+                    .get("bName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| short_addr(p.get("b").and_then(Value::as_str).unwrap_or("")));
+                let pair_lbl = format!("{a_lbl} ↔ {b_lbl}");
                 let p_tags: Vec<&str> = p
                     .get("tags")
                     .and_then(Value::as_array)
@@ -441,53 +459,136 @@ pub fn suspicious(
                 if p_tags.contains(&"反向同步直接对敲") {
                     hit_rounds = hit_rounds.max(d_rounds);
                     total_rounds = total_rounds.max(ov.max(d_rounds));
-                    reasons_weighted.push((100, format!("反向同步且直接互成交 ({d_rounds} 轮 · {})", format_usd_short(d_usd))));
+                    wash_pairs.push((d_rounds, d_usd, pair_lbl.clone()));
                 } else if p_tags.contains(&"高频直接互成交") {
                     hit_rounds = hit_rounds.max(d_rounds);
                     total_rounds = total_rounds.max(ov.max(d_rounds));
-                    reasons_weighted.push((88, format!("高频直接互成交 ({d_rounds} 轮 · {})", format_usd_short(d_usd))));
+                    repeat_direct_pairs.push((d_rounds, d_usd, pair_lbl.clone()));
                 } else if p_tags.contains(&"反向同步(待补对手缓存)") {
                     let s_opp = p.get("sync15Opp").and_then(Value::as_u64).unwrap_or(0) as usize;
                     hit_rounds = hit_rounds.max(s_opp);
                     total_rounds = total_rounds.max(ov);
-                    reasons_weighted.push((62, format!("反向同步 {s_opp}/{ov} 轮（待补对手方缓存核实对敲）")));
+                    reasons_weighted.push((
+                        62,
+                        "opp_sync_pending",
+                        s_opp as i64,
+                        format!("反向同步 {s_opp}/{ov} 轮（{pair_lbl}，待补对手方缓存核实对敲）"),
+                    ));
                 }
                 if p_tags.contains(&"利益单向转移") {
                     hit_rounds = hit_rounds.max(d_rounds);
                     total_rounds = total_rounds.max(ov.max(d_rounds));
-                    reasons_weighted.push((94, format!("固定钱包长期单向转移利益 ({d_rounds} 轮 · 净转 {})", format_usd_short(d_net))));
+                    transfer_pairs.push((d_rounds, d_net.abs(), pair_lbl.clone()));
                 }
                 if p_tags.contains(&"首尾双同步") {
                     hit_rounds = hit_rounds.max(sync_both);
                     total_rounds = total_rounds.max(ov);
-                    reasons_weighted.push((80, format!("首尾双同步同向交易 ({sync_both}/{ov} 轮)")));
+                    reasons_weighted.push((
+                        80,
+                        "coord_sync",
+                        sync_both as i64,
+                        format!("首尾双同步同向交易 ({sync_both}/{ov} 轮 · {pair_lbl})"),
+                    ));
                 } else if p_tags.contains(&"首笔同步") {
                     hit_rounds = hit_rounds.max(sync15);
                     total_rounds = total_rounds.max(ov);
-                    reasons_weighted.push((72, format!("首笔 ≤15s 同步交易 ({sync15}/{ov} 轮)")));
+                    reasons_weighted.push((
+                        72,
+                        "coord_sync",
+                        sync15 as i64,
+                        format!("首笔 ≤15s 同步交易 ({sync15}/{ov} 轮 · {pair_lbl})"),
+                    ));
                 }
                 if p_tags.contains(&"相邻场次轮换") {
                     hit_rounds = hit_rounds.max(adj);
                     total_rounds = total_rounds.max(c.get("combinedRounds").and_then(Value::as_u64).unwrap_or(0) as usize);
-                    reasons_weighted.push((76, format!("相邻轮次交替轮换 ({adj} 次)")));
+                    reasons_weighted.push((
+                        76,
+                        "rotation",
+                        adj as i64,
+                        format!("相邻轮次交替轮换 ({adj} 次 · {pair_lbl})"),
+                    ));
                 }
                 if p_tags.contains(&"固定仓位倍数") {
                     if let Some(mr) = p.get("medianSizeRatio").and_then(Value::as_f64) {
-                        reasons_weighted.push((56, format!("固定仓位倍数 ({mr:.2}×)")));
+                        reasons_weighted.push((
+                            56,
+                            "coord_size",
+                            ov as i64,
+                            format!("固定仓位倍数 ({mr:.2}× · {pair_lbl})"),
+                        ));
                     }
                 }
                 if let Some(srs) = p.get("sampleRounds").and_then(Value::as_array) {
                     for sr in srs {
-                        if sample_rounds.len() < 10 {
-                            sample_rounds.push(sr.clone());
+                        if sample_rounds.len() >= 10 {
+                            break;
+                        }
+                        let st = sr.get("start").and_then(Value::as_i64).unwrap_or(0);
+                        let kd = sr.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+                        if seen_sample_keys.insert((st, pair_lbl.clone(), kd)) {
+                            let mut item = sr.clone();
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.entry("pairLabel".to_string()).or_insert_with(|| Value::String(pair_lbl.clone()));
+                            }
+                            sample_rounds.push(item);
                         }
                     }
                 }
             }
+            if !wash_pairs.is_empty() {
+                wash_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let (top_r, top_u, ref top_lbl) = wash_pairs[0];
+                let txt = if wash_pairs.len() == 1 {
+                    format!("反向同步且直接互成交（{top_lbl} · {top_r} 轮 · {}）", format_usd_short(top_u))
+                } else {
+                    let sum_u: i64 = wash_pairs.iter().map(|x| x.1).sum();
+                    format!(
+                        "反向同步且直接互成交（{} 对 · 合计 {}，最高 {top_lbl} {top_r} 轮）",
+                        wash_pairs.len(),
+                        format_usd_short(sum_u)
+                    )
+                };
+                reasons_weighted.push((100, "wash_direct", top_u, txt));
+            } else if !repeat_direct_pairs.is_empty() {
+                repeat_direct_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let (top_r, top_u, ref top_lbl) = repeat_direct_pairs[0];
+                let txt = if repeat_direct_pairs.len() == 1 {
+                    format!("高频直接互成交（{top_lbl} · {top_r} 轮 · {}）", format_usd_short(top_u))
+                } else {
+                    let sum_u: i64 = repeat_direct_pairs.iter().map(|x| x.1).sum();
+                    format!("高频直接互成交（{} 对 · 合计 {}）", repeat_direct_pairs.len(), format_usd_short(sum_u))
+                };
+                reasons_weighted.push((88, "wash_direct", top_u, txt));
+            }
+            if !transfer_pairs.is_empty() {
+                transfer_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let (top_r, top_u, ref top_lbl) = transfer_pairs[0];
+                let txt = if transfer_pairs.len() == 1 {
+                    format!("固定钱包长期单向转移利益（{top_lbl} · {top_r} 轮 · 净转 {}）", format_usd_short(top_u))
+                } else {
+                    let sum_u: i64 = transfer_pairs.iter().map(|x| x.1).sum();
+                    format!(
+                        "固定钱包长期单向转移利益（{} 对 · 累计净转 {}）",
+                        transfer_pairs.len(),
+                        format_usd_short(sum_u)
+                    )
+                };
+                reasons_weighted.push((94, "one_way_transfer", top_u, txt));
+            }
             if let Some(fhs) = c.get("fundingHighlights").and_then(Value::as_array) {
-                for fh in fhs.iter().take(2) {
+                for fh in fhs {
                     if let Some(txt) = fh.as_str() {
-                        reasons_weighted.push((50, txt.to_string()));
+                        let (w, cat) = if txt.contains("直接转账") {
+                            (58, "fund_direct")
+                        } else if txt.contains("入金") {
+                            (54, "fund_in")
+                        } else if txt.contains("归集") {
+                            (53, "fund_out")
+                        } else {
+                            (50, "fund_sync")
+                        };
+                        reasons_weighted.push((w, cat, 0, txt.to_string()));
                     }
                 }
             }
@@ -506,7 +607,12 @@ pub fn suspicious(
                         add_code("book_pre_drop");
                         behavior_score = behavior_score.saturating_add(if pre_drops >= 2 { 24 } else { 12 }).min(100);
                         evidence_score = evidence_score.max(70);
-                        reasons_weighted.push((92, format!("盘口骤降后立即吃单 ({pre_drops}/{cov_r} 轮)")));
+                        reasons_weighted.push((
+                            92,
+                            "book_pre_drop",
+                            pre_drops as i64,
+                            format!("盘口骤降后立即吃单 ({pre_drops}/{cov_r} 轮)"),
+                        ));
                         if let Some(samps) = pr.pointer("/markout/depthDropSamples").and_then(Value::as_array) {
                             for s in samps {
                                 merged_book_samples.push(s.clone());
@@ -520,7 +626,12 @@ pub fn suspicious(
                         add_code("predator_toxic");
                         behavior_score = behavior_score.saturating_add(16).min(100);
                         let g = pr.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
-                        reasons_weighted.push((84, format!("持续主动吃我挂单（赚走 {}）", format_usd_short(g))));
+                        reasons_weighted.push((
+                            84,
+                            "predator_toxic",
+                            g,
+                            format!("持续主动吃我挂单（赚走 {}）", format_usd_short(g)),
+                        ));
                     }
                     merged_predators.push(pr.clone());
                 }
@@ -556,7 +667,12 @@ pub fn suspicious(
                     if lw.last_active > last_active {
                         last_active = lw.last_active;
                     }
-                    reasons_weighted.push((70, format!("成员尾盘集中大额交易 ({}/{} 轮)", lw.late_rounds, lw.total_rounds)));
+                    reasons_weighted.push((
+                        70,
+                        "late_round",
+                        lw.late_buy_usd,
+                        format!("成员尾盘集中大额交易 ({}/{} 轮)", lw.late_rounds, lw.total_rounds),
+                    ));
                     merged_late.push(json!({
                         "address": lw.spelling,
                         "lateRounds": lw.late_rounds,
@@ -568,11 +684,12 @@ pub fn suspicious(
                 }
             }
 
-            // 去重并挑出最重要的 2~3 条入选原因
-            reasons_weighted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            // 按信号类别去重，挑出最重要的 2~3 条不重复维度的入选原因
+            reasons_weighted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
+            let mut seen_cats: HashSet<&'static str> = HashSet::new();
             let mut top_reasons: Vec<String> = Vec::new();
-            for (_, txt) in reasons_weighted {
-                if !top_reasons.contains(&txt) {
+            for (_, cat, _, txt) in reasons_weighted {
+                if seen_cats.insert(cat) && !top_reasons.contains(&txt) {
                     top_reasons.push(txt);
                 }
                 if top_reasons.len() >= 3 {
@@ -711,20 +828,21 @@ pub fn suspicious(
         }
     }
 
-    // 6. 补充独立单钱包线索(未归入任何集群的 盘口骤降/毒流对手 / 尾盘异常 / 历史异常盈利预警)
+    // 6. 补充独立单钱包线索(未归入任何集群的 盘口骤降/毒流对手 / 尾盘异常 / 历史异常盈利预警)，排除用户自身地址
+    let my_addr_set: HashSet<String> = cfg.my_addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
     let mut standalone_keys: HashSet<String> = HashSet::new();
     for k in pred_by_addr.keys() {
-        if !clustered_wallets.contains(k) {
+        if !clustered_wallets.contains(k) && !my_addr_set.contains(k) {
             standalone_keys.insert(k.clone());
         }
     }
     for k in anomaly_by_addr.keys() {
-        if !clustered_wallets.contains(k) {
+        if !clustered_wallets.contains(k) && !my_addr_set.contains(k) {
             standalone_keys.insert(k.clone());
         }
     }
     for k in late_by_addr.keys() {
-        if !clustered_wallets.contains(k) {
+        if !clustered_wallets.contains(k) && !my_addr_set.contains(k) {
             standalone_keys.insert(k.clone());
         }
     }

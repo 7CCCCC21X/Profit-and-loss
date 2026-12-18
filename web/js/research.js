@@ -58,11 +58,12 @@
       level: '',
       rule: '',
       sort: 'triggeredAt',
-      dir: 'desc'
+      dir: 'desc',
+      showAllRules: false
     },
-    // 阶段 4: 批量钱包集群发现状态
+    // 阶段 4: 批量钱包集群发现状态(默认智能扩展含亏损配合号)
     clu: {
-      seed: 'top',
+      seed: 'auto',
       series: '',
       days: 14,
       end: '',
@@ -109,8 +110,11 @@
     if (priority === 'needs_data') return h('span', { class: 'res-prio-pill is-needs-data' }, '🟠 ' + (label || '待补数据'));
     return h('span', { class: 'res-prio-pill is-low' }, '🔵 ' + (label || '低优先'));
   }
-  function roleBadge(m) {
+  function roleBadge(m, isPureFunding) {
     if (!m) return null;
+    if (isPureFunding || m.role === 'link_only' || m.linkType === 'link_only') {
+      return h('span', { class: 'res-role-pill is-link', title: '仅通过链上资金往来关联，未发现异常交易行为重合' }, '资金关联成员');
+    }
     if (m.role === 'peripheral') {
       var hopTxt = m.linkType === 'indirect' ? '外围·间接' + (m.hopsFromCore || 2) + '跳' : '外围·直连';
       return h('span', { class: 'res-role-pill is-periph', title: '仅通过资金或弱关联接入集群，并非核心异常行为方' }, hopTxt);
@@ -129,17 +133,20 @@
     ];
     var review = { key: 'postalert', label: '效果复盘', desc: '检验报警后 +1h / +6h / +24h / +7d 延续收益与规则复核转化', href: '/research?tab=postalert' };
     var activeDesc = '';
+    var activeNode = null;
 
     function makeTab(t, extraCls) {
       var active = t.key === activeKey;
       if (active) activeDesc = t.desc;
-      return PB.link(t.href, {
+      var node = PB.link(t.href, {
         class: 'res-tab' + (extraCls ? ' ' + extraCls : '') + (active ? ' active' : ''),
         'data-mod': t.key,
         role: 'tab',
         'aria-selected': active ? 'true' : 'false',
         title: t.desc
       }, h('span', { class: 'res-tab-dot is-' + t.key, 'aria-hidden': 'true' }), t.label);
+      if (active) activeNode = node;
+      return node;
     }
 
     var nav = h('div', { class: 'res-tabs-list', role: 'tablist', 'aria-label': '钱包研究模块' },
@@ -151,19 +158,31 @@
       makeTab(review, '')
     );
 
+    // 异常盈利榜页面下方已有醒目的「报警阈值配置…」按钮，避免同一屏出现两个重复入口
+    var showAdvBtn = activeKey !== 'anomalies' && (!PB.meta || !PB.meta.snapshot) && !!PB.openAnomalySettingsModal;
     var rightOps = h('div', { class: 'res-tabs-right' },
       activeDesc ? h('span', { class: 'res-tabs-desc muted small' }, activeDesc) : null,
-      (!PB.meta || !PB.meta.snapshot) && PB.openAnomalySettingsModal
+      showAdvBtn
         ? h('button', {
             type: 'button',
             class: 'btn small ghost res-adv-cfg-btn',
+            'aria-label': '高级设置',
             title: '打开全站异常与阈值高级设置（所有异常均仅看板存档，不发 TG 私信）',
             onclick: function () { PB.openAnomalySettingsModal(); }
-          }, '⚙ 高级设置')
+          }, '⚙', h('span', { class: 'res-adv-cfg-lbl' }, ' 高级设置'))
         : null
     );
 
-    return h('div', { class: 'res-tabs', 'data-active': activeKey }, nav, rightOps);
+    var bar = h('div', { class: 'res-tabs', 'data-active': activeKey }, nav, rightOps);
+    // 手机窄屏横向滚动子导航时，自动把当前激活 Tab 滚入可视区居中（仅水平滚动 nav，不跳动页面纵向位置）
+    if (activeNode && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(function () {
+        if (!nav.isConnected || nav.scrollWidth <= nav.clientWidth + 2) return;
+        var targetLeft = activeNode.offsetLeft - Math.max(0, (nav.clientWidth - activeNode.offsetWidth) / 2);
+        nav.scrollLeft = Math.max(0, Math.min(nav.scrollWidth - nav.clientWidth, Math.round(targetLeft)));
+      });
+    }
+    return bar;
   };
 
   var knownNameMap = {};
@@ -633,7 +652,7 @@
       return rows;
     }
 
-    function drawResult(data) {
+    function drawResult(data, scrollToDetail) {
       PB.clear(bodySlot);
       if (data && data.rows) seedKnownNames(data.rows);
       if (!data || !data.configured) {
@@ -891,9 +910,10 @@
               return h('button', {
                 type: 'button',
                 class: 'btn small ' + (isOpen ? 'primary' : 'res-act-btn'),
-                onclick: function () {
+                onclick: function (ev) {
+                  if (ev) ev.stopPropagation();
                   state.selectedPeer = isOpen ? '' : r.address;
-                  drawResult(data);
+                  drawResult(data, !isOpen);
                 }
               }, isOpen ? '收起' : '详情');
             }
@@ -908,11 +928,12 @@
           onSort: function (k) {
             if (state.sort === k) state.dir = state.dir === 'desc' ? 'asc' : 'desc';
             else { state.sort = k; state.dir = 'desc'; }
-            drawResult(data);
+            drawResult(data, false);
           },
           onRow: function (r) {
-            state.selectedPeer = (state.selectedPeer && state.selectedPeer.toLowerCase() === r.address.toLowerCase()) ? '' : r.address;
-            drawResult(data);
+            var opening = !(state.selectedPeer && state.selectedPeer.toLowerCase() === r.address.toLowerCase());
+            state.selectedPeer = opening ? r.address : '';
+            drawResult(data, opening);
           },
           rowClass: function (r) {
             return (state.selectedPeer && state.selectedPeer.toLowerCase() === r.address.toLowerCase()) ? 'res-row-active' : '';
@@ -924,7 +945,13 @@
       if (state.selectedPeer) {
         var found = (data.rows || []).filter(function (r) { return r.address.toLowerCase() === state.selectedPeer.toLowerCase(); })[0];
         if (found) {
-          bodySlot.appendChild(renderDetailPanel(data, found, function () { state.selectedPeer = ''; drawResult(data); }));
+          var detailNode = renderDetailPanel(data, found, function () { state.selectedPeer = ''; drawResult(data, false); });
+          bodySlot.appendChild(detailNode);
+          if (scrollToDetail && typeof detailNode.scrollIntoView === 'function') {
+            window.requestAnimationFrame(function () {
+              detailNode.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            });
+          }
         }
       }
 
@@ -1630,7 +1657,25 @@
           }
         }
       ];
-      wrap.appendChild(ui.table({ columns: effCols, rows: ruleStats }));
+      // 默认优先展示已复核规则 + 最多 5 条高频命中规则，避免 12 行规则表把下方的逐条报警收益与台账挤出首屏
+      var sortedRules = ruleStats.slice().sort(function (a, b) {
+        var ra = (a.watching || 0) + (a.dismissed || 0);
+        var rb = (b.watching || 0) + (b.dismissed || 0);
+        return (rb - ra) || ((b.total || 0) - (a.total || 0));
+      });
+      var defaultCount = Math.max(5, sortedRules.filter(function (r) { return ((r.watching || 0) + (r.dismissed || 0)) > 0; }).length);
+      var canFold = sortedRules.length > defaultCount;
+      var shownRules = (canFold && !state.pa.showAllRules) ? sortedRules.slice(0, defaultCount) : sortedRules;
+      wrap.appendChild(ui.table({ columns: effCols, rows: shownRules }));
+      if (canFold) {
+        wrap.appendChild(h('div', { style: { padding: '8px 12px', 'text-align': 'center', 'border-top': '1px solid var(--border)' } },
+          h('button', {
+            type: 'button',
+            class: 'btn small ghost',
+            onclick: function () { state.pa.showAllRules = !state.pa.showAllRules; drawResult(lastData, lastSusp); }
+          }, state.pa.showAllRules ? '收起未复核规则 ▴' : ('展开全部 ' + sortedRules.length + ' 条检测规则 ▾'))
+        ));
+      }
       return wrap;
     }
 
@@ -1931,7 +1976,7 @@
       series: c.series || PB.meta.series || '',
       end: c.end || PB.today(),
       days: c.days || 14,
-      seed: c.seed || 'top',
+      seed: c.seed || 'auto',
       fetchFunding: !!(c.fetchFunding && PB.meta && PB.meta.online)
     };
     if (c.seed === 'custom' && c.customAddresses && c.customAddresses.length) {
@@ -2056,23 +2101,26 @@
       var members = clu.members || [];
       var pairs = clu.pairs || [];
       var memberAddrs = members.map(function (m) { return m.address; });
+      var isPureFunding = (clu.behaviorScore || 0) === 0;
       var confCls = clu.priority === 'high' || clu.confidence === 'very_high'
         ? 'conf-very-high'
         : (clu.priority === 'needs_data' || clu.confidence === 'high' ? 'conf-high' : 'conf-medium');
 
+      var memberStatTxt = clu.memberCount + ' 钱包'
+        + (isPureFunding
+            ? '（仅资金关联）'
+            : (clu.coreCount != null ? '（核心 ' + clu.coreCount + (clu.peripheralCount ? ' / 外围 ' + clu.peripheralCount : '') + '）' : ''))
+        + ' · ' + clu.edgeCount + ' 条关联';
+
       var head = h('div', { class: 'res-clu-head' },
         h('div', { class: 'res-clu-title' },
           h('strong', { class: 'res-clu-id' }, '集群 ' + clu.id),
-          clu.priority ? priorityBadge(clu.priority, clu.priorityLabel) : null,
-          confBadge(clu.confidence, clu.confidenceLabel + ' · ' + clu.maxScore + '分'),
+          clu.priority ? priorityBadge(clu.priority, clu.priorityLabel) : confBadge(clu.confidence, clu.confidenceLabel + ' · ' + clu.maxScore + '分'),
           clu.behaviorScore != null
             ? h('span', { class: 'res-stat-chip num', title: '三维正交评分：异常交易行为 / 关联程度 / 证据完整度' },
                 '行为 ' + clu.behaviorScore + ' · 关联 ' + (clu.linkScore || 0) + ' · 完整度 ' + (clu.evidenceScore || 0))
             : null,
-          h('span', { class: 'res-stat-chip num' },
-            clu.memberCount + ' 钱包'
-            + (clu.coreCount != null ? '（核心 ' + clu.coreCount + (clu.peripheralCount ? ' / 外围 ' + clu.peripheralCount : '') + '）' : '')
-            + ' · ' + clu.edgeCount + ' 条关联'),
+          h('span', { class: 'res-stat-chip num' }, memberStatTxt),
           h('span', { class: 'res-clu-pnl num ' + (clu.combinedPnl >= 0 ? 'gain' : 'loss') }, '净盈亏 ' + fmt.signed(clu.combinedPnl)),
           h('span', { class: 'muted small num' }, '成交额 ' + fmt.usd(clu.combinedVolume, 0))
         ),
@@ -2099,13 +2147,13 @@
           )
         : null;
 
-      // 成员简表(清晰区分核心成员 vs 外围成员)
+      // 成员简表(清晰区分核心成员 vs 外围成员 / 纯资金关联成员)
       var mCols = [
         {
           key: 'address', title: '成员钱包', align: 'left',
           cell: function (m) {
             return h('div', { class: 'res-peer-main' },
-              roleBadge(m),
+              roleBadge(m, isPureFunding),
               marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name' }, displayName(m)),
               h('span', { class: 'mono muted small' }, shortAddr(m.address)),
               (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
@@ -2568,12 +2616,13 @@
         )
       : null;
 
+    var isPureFunding = (sc.behaviorScore || 0) === 0;
     var memberNodes = members.map(function (m) {
       var mEvs = (m.memberEvidence || []).slice(0, 4);
       return h('div', { class: 'res-drawer-member' + (m.role === 'peripheral' ? ' is-periph' : '') },
         h('div', { class: 'res-dm-top' },
           h('div', { class: 'res-peer-main' },
-            roleBadge(m),
+            roleBadge(m, isPureFunding),
             marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name', onclick: closeEvidenceDrawer }, displayName(m)),
             h('span', { class: 'mono muted small' }, shortAddr(m.address)),
             (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
@@ -2612,8 +2661,8 @@
         h('div', { class: 'res-drawer-pairs' }, pairs.slice(0, 8).map(function (p) {
           var dt = p.directTrade || {};
           var chips = [];
-          if (dt.rounds > 0) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '直接互成交 ' + dt.rounds + ' 轮 · ' + fmt.usd(dt.usd || 0, 0)));
-          if (dt.netEdgeA && Math.abs(dt.netEdgeA) >= 200000000) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '单向净转 ' + fmt.usd(Math.abs(dt.netEdgeA), 0)));
+          if (dt.rounds > 0) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '直接互成交 ' + dt.rounds + ' 轮 · ' + fmt.usd(dt.usd || 0, 0) + ' U'));
+          if (dt.netEdgeA && Math.abs(dt.netEdgeA) >= 200000000) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '单向净转 ' + fmt.usd(Math.abs(dt.netEdgeA), 0) + ' U'));
           if (p.sync15Opp > 0 && p.oppSide >= 3) chips.push(h('span', { class: 'res-ev-chip warn-chip num' }, '反向同步 ' + p.sync15Opp + '/' + p.oppSide));
           if (p.overlap > 0) chips.push(h('span', { class: 'res-ev-chip beh num' }, '重合 ' + p.overlap + ' 轮 (J=' + Math.round((p.jaccard || 0) * 100) + '%)'));
           if (p.adjacentSwitches >= 4) chips.push(h('span', { class: 'res-ev-chip beh num' }, '轮换 ' + p.adjacentSwitches + ' 次'));
@@ -2679,15 +2728,16 @@
         h('h3', null, '异常轮次样本（点击直接复盘与回放该秒盘口）'),
         h('div', { class: 'res-sample-rounds' }, sampleRounds.slice(0, 10).map(function (sr) {
           var sec = sr.offsetSec != null ? sr.offsetSec : (sr.tFirst != null ? sr.tFirst : (sr.tA != null ? sr.tA : 0));
+          var pairPrefix = sr.pairLabel ? (sr.pairLabel + ' · ') : '';
           var detailTxt = '';
           if (sr.dropPct != null) {
-            detailTxt = (sr.side || '') + ' 前5档 ' + sr.beforeShares + ' → ' + sr.afterShares + ' 份 (-' + sr.dropPct + '%)';
+            detailTxt = pairPrefix + (sr.side || '') + ' 前5档 ' + sr.beforeShares + ' → ' + sr.afterShares + ' 份 (-' + sr.dropPct + '%)';
           } else if (sr.directFills > 0) {
-            detailTxt = kindLbl(sr.kind) + ' · 直接互成交 ' + sr.directFills + ' 笔 ' + fmt.usd(sr.directUsd || 0, 0);
+            detailTxt = pairPrefix + kindLbl(sr.kind) + ' · 直接互成交 ' + sr.directFills + ' 笔 ' + fmt.usd(sr.directUsd || 0, 0) + ' U';
           } else if (sr.tA != null && sr.tB != null) {
-            detailTxt = kindLbl(sr.kind) + ' · ' + offsetLabel(sr.tA) + ' vs ' + offsetLabel(sr.tB) + ' (差 ' + (sr.gapSec || 0) + 's)';
+            detailTxt = pairPrefix + kindLbl(sr.kind) + ' · ' + offsetLabel(sr.tA) + ' vs ' + offsetLabel(sr.tB) + ' (差 ' + (sr.gapSec || 0) + 's)';
           } else if (sr.buyUsd != null) {
-            detailTxt = '尾盘 ' + offsetLabel(sec) + ' · 买入 ' + fmt.usd(sr.buyUsd, 0) + ' · 盈亏 ' + fmt.signed(sr.pnl || 0);
+            detailTxt = '尾盘 ' + offsetLabel(sec) + ' · 买入 ' + fmt.usd(sr.buyUsd, 0) + ' U · 盈亏 ' + fmt.signed(sr.pnl || 0);
           } else if (sr.gainFromMe != null) {
             detailTxt = offsetLabel(sec) + ' · 从我赚走 ' + fmt.signed(sr.gainFromMe);
           }
@@ -2897,13 +2947,19 @@
       );
       daySel.addEventListener('change', function () { state.tr.days = Number(daySel.value) || 7; loadTriage(); });
 
-      var sigSel = h('select', { 'aria-label': '按异常类型筛选', class: 'res-triage-sel' },
-        SIGNAL_FILTERS.map(function (sf) {
-          return h('option', { value: sf.key, selected: state.tr.signal === sf.key ? true : null }, sf.label);
-        })
-      );
+      var sigKnown = SIGNAL_FILTERS.some(function (sf) { return sf.key === state.tr.signal; });
+      var sigOpts = SIGNAL_FILTERS.map(function (sf) {
+        return h('option', { value: sf.key, selected: state.tr.signal === sf.key ? true : null }, sf.label);
+      });
+      if (!sigKnown && state.tr.signal) {
+        var matchedRule = ((data && data.ruleStats) || []).filter(function (rs) { return rs.code === state.tr.signal; })[0];
+        var ruleLabel = (matchedRule && matchedRule.label) || state.tr.signal;
+        sigOpts.push(h('option', { value: state.tr.signal, selected: true }, '指定规则：' + ruleLabel));
+      }
+      var sigSel = h('select', { 'aria-label': '按异常类型筛选', class: 'res-triage-sel' }, sigOpts);
       sigSel.addEventListener('change', function () {
         state.tr.signal = sigSel.value;
+        drawTop(lastData);
         drawList(lastData);
       });
 
@@ -3220,6 +3276,7 @@
   PB.views.research = {
     title: '钱包研究',
     usesRange: false,
+    ownsRefresh: true,
     load: function (ctx) {
       closeEvidenceDrawer();
       var tab = (ctx && ctx.params && ctx.params.tab) || 'triage';

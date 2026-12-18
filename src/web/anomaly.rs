@@ -1546,6 +1546,7 @@ struct EvalSnapshot {
     tier2: usize,
     tier3: usize,
     special: usize,
+    active: usize,
     assets: Vec<String>,
     total_wallets: usize,
     indexed_rounds: usize,
@@ -2007,6 +2008,7 @@ impl AnomalyEngine {
         let mut tier2 = 0usize;
         let mut tier3 = 0usize;
         let mut special = 0usize;
+        let mut active = 0usize;
         for (addr, rounds) in &st.by_wallet {
             let ft = st.first_trades.get(addr).copied();
             let eval = evaluate_wallet_sorted(rounds, ft, now, cfg);
@@ -2019,6 +2021,9 @@ impl AnomalyEngine {
             }
             if eval.rules.iter().any(|r| r.tier == 0) {
                 special += 1;
+            }
+            if eval.triggered() {
+                active += 1;
             }
             evals.insert(addr.clone(), eval);
         }
@@ -2037,6 +2042,7 @@ impl AnomalyEngine {
             tier2,
             tier3,
             special,
+            active,
             assets,
             total_wallets: st.by_wallet.len(),
             indexed_rounds: st.rounds.len(),
@@ -2366,6 +2372,7 @@ impl AnomalyEngine {
                     "tier2": snap.tier2,
                     "tier3": snap.tier3,
                     "special": snap.special,
+                    "active": snap.active,
                     "tracked": st.watch.values().filter(|w| w.status == "auto" || w.status == "pinned").count(),
                     "pinned": st.watch.values().filter(|w| w.status == "pinned").count(),
                     "ignored": st.watch.values().filter(|w| w.status == "ignored").count(),

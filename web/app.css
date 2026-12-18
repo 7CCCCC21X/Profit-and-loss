@@ -2307,6 +2307,11 @@ html.flow-max .back-top { display: none; }
   background: color-mix(in srgb, var(--text) 8%, transparent);
   border-color: var(--border-strong);
 }
+.res-role-pill.is-link {
+  color: var(--vol);
+  background: color-mix(in srgb, var(--vol) 12%, transparent);
+  border-color: color-mix(in srgb, var(--vol) 34%, transparent);
+}
 
 .res-reopen-pill {
   display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
@@ -2522,19 +2527,27 @@ html.flow-max .back-top { display: none; }
 }
 .res-log-filters { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 
+@media (max-width: 1360px) {
+  .res-tabs-desc { display: none; }
+}
 @media (max-width: 960px) {
-  .res-tabs-desc { flex-basis: 100%; padding-left: 4px; }
+  .res-tabs-desc { display: none; }
   .res-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .res-timing-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .res-mk-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .res-tabs { padding: 4px 6px; margin-bottom: 6px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 5px; }
-  .res-tabs::-webkit-scrollbar { display: none; }
-  .res-tabs-list { flex-wrap: nowrap; flex: none; }
-  .res-tabs-right { flex-wrap: nowrap; flex: none; }
-  .res-tabs-sep, .res-tabs-group-lbl, .res-tabs-desc, .res-triage-guard { display: none; }
-  .res-tab { padding: 4px 9px; font-size: 12px; white-space: nowrap; }
+  .res-tabs { padding: 4px 6px; margin-bottom: 6px; flex-wrap: nowrap; overflow: hidden; gap: 6px; }
+  .res-tabs-list {
+    display: flex; flex-wrap: nowrap; flex: 1 1 auto; min-width: 0;
+    overflow-x: auto; scrollbar-width: none; scroll-behavior: smooth;
+    -webkit-overflow-scrolling: touch; padding-right: 6px;
+  }
+  .res-tabs-list::-webkit-scrollbar { display: none; }
+  .res-tabs-right { flex-wrap: nowrap; flex: none; padding-left: 4px; border-left: 1px solid var(--border); }
+  .res-tabs-sep, .res-tabs-group-lbl, .res-tabs-desc, .res-triage-guard, .res-adv-cfg-lbl { display: none; }
+  .res-adv-cfg-btn { padding: 4px 8px; min-width: 30px; justify-content: center; }
+  .res-tab { padding: 4px 9px; font-size: 12px; white-space: nowrap; flex: none; }
   .res-triage-ctrl { padding: 7px 9px; gap: 6px; margin-bottom: 6px; }
   .res-triage-queues { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
   .res-queue-tab { padding: 5px 4px; font-size: 12.5px; gap: 4px; }

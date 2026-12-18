@@ -979,6 +979,13 @@ fn research_assets_embedded_and_safe() {
     assert!(!js.contains("innerHTML"), "js/research.js 不得使用 innerHTML");
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");
+    assert!(js.contains("ownsRefresh: true"), "PB.views.research 应声明 ownsRefresh 防止后台刷新关闭证据抽屉或覆盖筛选");
+    assert!(js.contains("seed: 'auto'"), "钱包集群榜默认应使用智能扩展 auto(含亏损配合号)");
+    assert!(js.contains("资金关联成员"), "纯资金关联成员应显示中性角色标签");
+    assert!(js.contains("nav.scrollLeft"), "手机端横向滚动子导航应自动将激活 Tab 居中");
+    let anom_js = assets.read("js/anomalies.js").expect("js/anomalies.js 应当嵌入静态资源");
+    assert!(anom_js.contains("ownsRefresh: true"), "PB.views.anomalies 应声明 ownsRefresh");
+    assert!(anom_js.contains("summary.active"), "异常盈利榜 KPI 应使用后端去重后的 summary.active");
     let ui_js = assets.read("js/ui.js").expect("js/ui.js 应当嵌入静态资源");
     assert!(ui_js.contains("options.anomaly !== true"), "地址列表默认不应内联显示 1级/2级/3级 异常徽章");
     assert!(ui_js.contains("data-show-anom=\"1\""), "anomalybadges 刷新不应向默认地址行注入级别徽章");
@@ -1578,5 +1585,141 @@ fn phase_c_cluster_expansion_new_member_rollup_and_rule_stats_conversion() {
     assert_eq!(ffs["extOutUsd"], json!(1200.0), "{ffs}");
     assert_eq!(ffs["netExtFlowUsd"], json!(1800.0), "{ffs}");
 }
+
+#[test]
+fn my_address_excluded_from_wash_cluster_and_reasons_deduped_and_link_only_roles() {
+    // 1) 配置 myAddresses = [ME] 后: 即使 SNIPER/SNIPER_TWIN 连续 5 轮主动吃 ME 挂单并造成 ME 大亏,
+    //    自动集群与可疑发现也不得把 ME 自己聚进对敲操控集群或生成 ME 独立线索;
+    //    SNIPER <-> SNIPER_TWIN 应保持独立毒流集群并合并 predator_toxic 证据。
+    // 2) 多对对敲集群的 topReasons 必须按类别去重(不出现多行重复「反向同步且直接互成交」), sampleRounds 必须含 pairLabel。
+    // 3) 纯资金关联集群的 fundingHighlights 与 topReasons 必须把「钱包间直接转账」排首位, 成员 role 必须是 link_only(资金关联成员)。
+    let board = Kit::new("research-myaddr-dedup-linkonly").open();
+    let now_s = (board.bench.clock.clock())() as i64;
+    let wash_a = "0xcc01000000000000000000000000000000000001";
+    let wash_b = "0xcc02000000000000000000000000000000000002";
+    let wash_c = "0xcc03000000000000000000000000000000000003";
+    let fund_a = "0xdd01000000000000000000000000000000000001";
+    let fund_b = "0xdd02000000000000000000000000000000000002";
+    let funder = "0xf888000000000000000000000000000000000001";
+    let funder2 = "0xf888000000000000000000000000000000000002";
+    let mm = "0x9191919191919191919191919191919191919191";
+
+    // 先保存 ME 为「我的地址」
+    let cfg_body = serde_json::to_vec(&json!({ "myAddresses": [ME] })).unwrap();
+    board.ask("POST", "/api/researchconfig").header("Content-Type", "application/json").body(&cfg_body).expect(200);
+
+    let mut tx = 9500usize;
+    for r in 0..5i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let mut evs = Vec::new();
+        // SNIPER & SNIPER_TWIN 在盘前 -45s / -44s 连续吃 ME 挂单
+        tx += 1;
+        evs.push(fill_event(tx, st, -45, SNIPER, ME, "Up", "Up", 500, 50));
+        tx += 1;
+        evs.push(fill_event(tx, st, -44, SNIPER_TWIN, ME, "Up", "Up", 100, 50));
+        // wash_a 分别与 wash_b、wash_c 直接对敲(构造同一集群内 2 对对敲, 检验 topReasons 去重聚合)
+        tx += 1;
+        evs.push(fill_event(tx, st, 25, wash_a, wash_b, "Up", "Up", 300, 50));
+        tx += 1;
+        evs.push(fill_event(tx, st, 25, wash_a, wash_c, "Up", "Up", 200, 50));
+        // fund_a / fund_b 各自独立交易(无重合)
+        if r < 3 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 110, fund_a, mm, "Up", "Up", 100, 50));
+        } else {
+            tx += 1;
+            evs.push(fill_event(tx, st, 180, fund_b, mm, "Up", "Up", 100, 50));
+        }
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+
+        let loaded = board.bench.cache.load_rounds(SERIES, &[st]).unwrap();
+        let me_rec = loaded[&st].stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(ME)).unwrap().1.clone();
+        let mut me_pairs = Stats::new();
+        me_pairs.insert(SNIPER.to_string(), vec![1, 0, 250_000_000, 250_000_000, 500_000_000, -250_000_000, -45, -45]);
+        me_pairs.insert(SNIPER_TWIN.to_string(), vec![1, 0, 50_000_000, 50_000_000, 100_000_000, -50_000_000, -44, -44]);
+        board.bench.cache.save_pairs(SERIES, ME, st, &me_pairs, true, 2, (st + 325) as f64, &record_basis(&me_rec)).unwrap();
+
+        let wa_rec = loaded[&st].stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(wash_a)).unwrap().1.clone();
+        let mut wa_pairs = Stats::new();
+        wa_pairs.insert(wash_b.to_string(), vec![1, 150_000_000, 0, 150_000_000, 300_000_000, 150_000_000, 25, 25]);
+        wa_pairs.insert(wash_c.to_string(), vec![1, 100_000_000, 0, 100_000_000, 200_000_000, 100_000_000, 25, 25]);
+        board.bench.cache.save_pairs(SERIES, wash_a, st, &wa_pairs, true, 2, (st + 325) as f64, &record_basis(&wa_rec)).unwrap();
+    }
+
+    let t_f = MIDNIGHT + 1200;
+    let save_f = |addr: &str, flows: Value| {
+        board
+            .bench
+            .cache
+            .save_wallet_funding(&crate::cache::WalletFundingRecord {
+                address: addr.to_string(),
+                fetched_at: now_s,
+                status: "ok".into(),
+                error: String::new(),
+                scanned: 50,
+                filtered: 0,
+                flows,
+            })
+            .unwrap();
+    };
+    save_f(SNIPER, json!([{ "direction": "in", "counterparty": funder, "amountUsdt": 5000.0, "timestamp": t_f, "isExchangeHot": false }]));
+    save_f(SNIPER_TWIN, json!([{ "direction": "in", "counterparty": funder, "amountUsdt": 2000.0, "timestamp": t_f + 45, "isExchangeHot": false }]));
+    save_f(
+        fund_a,
+        json!([
+            { "direction": "out", "counterparty": fund_b,  "amountUsdt": 900.0,  "timestamp": t_f + 500, "isExchangeHot": false },
+            { "direction": "in",  "counterparty": funder2, "amountUsdt": 2000.0, "timestamp": t_f,       "isExchangeHot": false }
+        ]),
+    );
+    save_f(
+        fund_b,
+        json!([
+            { "direction": "in", "counterparty": fund_a,  "amountUsdt": 900.0,  "timestamp": t_f + 500, "isExchangeHot": false },
+            { "direction": "in", "counterparty": funder2, "amountUsdt": 2000.0, "timestamp": t_f + 150, "isExchangeHot": false }
+        ]),
+    );
+
+    let rep = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    let items = rep["items"].as_array().unwrap();
+    // 1) ME 绝不能出现在任何集群或独立可疑线索中
+    for it in items {
+        let addrs: Vec<String> = it["addresses"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_ascii_lowercase()).collect();
+        assert!(!addrs.contains(&ME.to_string()), "已配置的自身地址 ME 不得被当作操控线索或同伙: {it}");
+    }
+    // SNIPER & SNIPER_TWIN 仍构成独立毒流集群且携带 predator_toxic
+    let sniper_item = items
+        .iter()
+        .find(|it| it["addresses"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().eq_ignore_ascii_case(SNIPER)))
+        .expect("SNIPER 集群应仍被检出");
+    assert!(sniper_item["signalCodes"].as_array().unwrap().iter().any(|c| c == "predator_toxic"), "{sniper_item}");
+
+    // 2) 多对对敲集群: topReasons 不得出现多行重复「反向同步且直接互成交」, sampleRounds 必带 pairLabel
+    let wash_item = items
+        .iter()
+        .find(|it| it["addresses"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().eq_ignore_ascii_case(wash_a)))
+        .expect("wash_a 对敲集群应被检出");
+    let wash_reasons: Vec<&str> = wash_item["topReasons"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let wash_dup_cnt = wash_reasons.iter().filter(|r| r.contains("反向同步且直接互成交")).count();
+    assert_eq!(wash_dup_cnt, 1, "同类对敲原因必须聚合去重为 1 条，不得重复刷屏: {wash_reasons:?}");
+    assert!(wash_reasons.iter().any(|r| r.contains("2 对")), "多对对敲应聚合展示对数: {wash_reasons:?}");
+    let srs = wash_item["evidence"]["sampleRounds"].as_array().unwrap();
+    assert!(!srs.is_empty(), "{wash_item}");
+    assert!(srs[0]["pairLabel"].as_str().is_some_and(|s| s.contains('↔')), "sampleRounds 应携带 pairLabel: {}", srs[0]);
+
+    // 3) 纯资金关联集群: 钱包间直接转账排第一位, 成员 role 为 link_only(资金关联成员)
+    let fund_item = items
+        .iter()
+        .find(|it| it["addresses"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().eq_ignore_ascii_case(fund_a)))
+        .expect("fund_a 纯资金关联集群应被检出");
+    assert_eq!(fund_item["priority"], json!("low"), "{fund_item}");
+    let f_reasons: Vec<&str> = fund_item["topReasons"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(f_reasons.first().is_some_and(|r| r.contains("钱包间直接转账")), "钱包间直接转账权重最高应排首位: {f_reasons:?}");
+    for m in fund_item["members"].as_array().unwrap() {
+        assert_eq!(m["role"], json!("link_only"), "0 行为分纯资金关联成员不得标为核心成员: {m}");
+        assert_eq!(m["roleLabel"], json!("资金关联成员"), "{m}");
+    }
+}
+
 
 

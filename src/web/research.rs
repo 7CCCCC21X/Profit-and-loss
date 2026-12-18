@@ -2587,6 +2587,14 @@ pub(crate) fn clusters_for_market(
         seed.to_string()
     };
 
+    // 自动扫描模式(auto/top/predators/anomalies)排除用户已配置的自身地址，
+    // 防止自身被动预挂钱包与持续吃单的毒流因同秒互成交被误聚为同一对敲操控集群
+    if seed_used != "custom" && seed_used != "watchlist" {
+        for my in &app.research.config().my_addresses {
+            seen_keys.insert(my.to_ascii_lowercase());
+        }
+    }
+
     if target_list.is_empty() {
         match seed_used.as_str() {
             "custom" => {}
@@ -3407,11 +3415,37 @@ pub(crate) fn clusters_for_market(
         let wb = &wallets[e.b_idx];
         let ka = &keys[e.a_idx];
         let kb = &keys[e.b_idx];
+        let a_name = remarks_map.get(ka).or_else(|| names_map.get(ka)).cloned();
+        let b_name = remarks_map.get(kb).or_else(|| names_map.get(kb)).cloned();
+        let short_disp = |name: &Option<String>, addr: &str| -> String {
+            if let Some(n) = name {
+                if !n.is_empty() {
+                    return n.clone();
+                }
+            }
+            if addr.len() > 12 {
+                format!("{}…{}", &addr[..6], &addr[addr.len() - 4..])
+            } else {
+                addr.to_string()
+            }
+        };
+        let pair_label = format!("{} ↔ {}", short_disp(&a_name, &wa.spelling), short_disp(&b_name, &wb.spelling));
+        let enriched_samples: Vec<Value> = e
+            .sample_rounds
+            .iter()
+            .map(|sr| {
+                let mut cloned = sr.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert("pairLabel".to_string(), Value::String(pair_label.clone()));
+                }
+                cloned
+            })
+            .collect();
         json!({
             "a": wa.spelling,
-            "aName": remarks_map.get(ka).or_else(|| names_map.get(ka)).cloned(),
+            "aName": a_name,
             "b": wb.spelling,
-            "bName": remarks_map.get(kb).or_else(|| names_map.get(kb)).cloned(),
+            "bName": b_name,
             "score": e.score,
             "linkScore": e.link_score,
             "behaviorScore": e.behavior_score,
@@ -3447,7 +3481,7 @@ pub(crate) fn clusters_for_market(
                 "aWins": e.direct_a_wins,
                 "bWins": e.direct_b_wins,
             },
-            "sampleRounds": e.sample_rounds,
+            "sampleRounds": enriched_samples,
             "funding": {
                 "directTransfers": e.direct_transfers,
                 "sharedInPeers": e.shared_in_peers,
@@ -3604,19 +3638,28 @@ pub(crate) fn clusters_for_market(
             if w.last_active > last_active {
                 last_active = w.last_active;
             }
-            let is_core = core_nodes.contains(&m_idx);
+            let is_core = has_behavior_edge && core_nodes.contains(&m_idx);
             if is_core {
                 core_count += 1;
-            } else {
+            } else if has_behavior_edge {
                 peripheral_count += 1;
             }
             let hop = hops.get(&m_idx).copied().unwrap_or(1);
-            let link_type = if is_core {
+            let link_type = if !has_behavior_edge {
+                "link_only"
+            } else if is_core {
                 "core"
             } else if hop <= 1 {
                 "direct_to_core"
             } else {
                 "indirect"
+            };
+            let (role_str, role_lbl) = if !has_behavior_edge {
+                ("link_only", "资金关联成员")
+            } else if is_core {
+                ("core", "核心成员")
+            } else {
+                ("peripheral", "外围成员")
             };
             let (ms, ml, mb, mtags) = member_best
                 .get(&m_idx)
@@ -3627,8 +3670,8 @@ pub(crate) fn clusters_for_market(
                 "name": names_map.get(k).cloned(),
                 "remark": remarks_map.get(k).cloned(),
                 "watched": watch_set.contains(k),
-                "role": if is_core { "core" } else { "peripheral" },
-                "roleLabel": if is_core { "核心成员" } else { "外围成员" },
+                "role": role_str,
+                "roleLabel": role_lbl,
                 "linkType": link_type,
                 "hopsFromCore": hop,
                 "maxPairScore": ms,
@@ -3646,12 +3689,12 @@ pub(crate) fn clusters_for_market(
             }));
         }
 
-        // 去重汇总证据标签与信号代码
+        // 去重汇总证据标签与信号代码，按证据强度优先排序资金高亮（直转 > 共入金 > 共归集 > 充提同步）
         let mut tag_set: HashSet<&'static str> = HashSet::new();
         let mut evidence_tags: Vec<&'static str> = Vec::new();
         let mut code_set: HashSet<&'static str> = HashSet::new();
         let mut signal_codes: Vec<&'static str> = Vec::new();
-        let mut funding_highlights: Vec<String> = Vec::new();
+        let mut funding_highlights_weighted: Vec<(u8, String)> = Vec::new();
         for e in &comp_edges {
             for &t in &e.tags {
                 if tag_set.insert(t) {
@@ -3664,21 +3707,35 @@ pub(crate) fn clusters_for_market(
                 }
             }
             if !e.direct_transfers.is_empty() {
-                funding_highlights.push(format!("钱包间直接转账 {} 笔", e.direct_transfers.len()));
+                let total_usd: f64 = e
+                    .direct_transfers
+                    .iter()
+                    .filter_map(|v| v.get("amountUsd").and_then(Value::as_f64))
+                    .sum();
+                let txt = if total_usd >= 1.0 {
+                    format!("钱包间直接转账 {} 笔（${:.0}）", e.direct_transfers.len(), total_usd)
+                } else {
+                    format!("钱包间直接转账 {} 笔", e.direct_transfers.len())
+                };
+                funding_highlights_weighted.push((0, txt));
             }
             if !e.shared_in_peers.is_empty() {
-                funding_highlights.push(format!("共用 {} 个私人入金来源", e.shared_in_peers.len()));
+                funding_highlights_weighted.push((1, format!("共用 {} 个私人入金来源", e.shared_in_peers.len())));
             }
             if !e.shared_out_peers.is_empty() {
-                funding_highlights.push(format!("共用 {} 个私人归集地址", e.shared_out_peers.len()));
+                funding_highlights_weighted.push((2, format!("共用 {} 个私人归集地址", e.shared_out_peers.len())));
             }
             if !e.synced_funding_gaps.is_empty() {
                 let gaps_txt: Vec<String> = e.synced_funding_gaps.iter().take(6).map(|g| format!("{g}s")).collect();
-                funding_highlights.push(format!("充提时间同步 {} 次（间隔 {}）", e.synced_funding_gaps.len(), gaps_txt.join(" / ")));
+                funding_highlights_weighted.push((
+                    3,
+                    format!("充提时间同步 {} 次（间隔 {}）", e.synced_funding_gaps.len(), gaps_txt.join(" / ")),
+                ));
             }
         }
-        funding_highlights.sort();
-        funding_highlights.dedup();
+        funding_highlights_weighted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        funding_highlights_weighted.dedup_by(|a, b| a.1 == b.1);
+        let funding_highlights: Vec<String> = funding_highlights_weighted.into_iter().map(|(_, s)| s).collect();
 
         let member_addrs: Vec<String> = members.iter().map(|&idx| wallets[idx].spelling.clone()).collect();
         let canon_id = canonical_review_id("cluster", &member_addrs);
