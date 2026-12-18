@@ -596,7 +596,8 @@ fn anomaly_frontend_assets_are_embedded_and_safe() {
     let index = assets.read("index.html").unwrap();
     assert!(index.contains("<script src=\"js/anomalies.js\"></script>"));
     let app = assets.read("js/app.js").unwrap();
-    assert!(app.contains("{ view: 'anomalies', label: '异常监控' }"));
+    assert!(app.contains("{ view: 'research', label: '钱包研究' }"));
+    assert!(index.contains("<script src=\"js/research.js\"></script>"));
 }
 
 #[test]

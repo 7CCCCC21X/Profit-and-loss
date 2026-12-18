@@ -46,6 +46,7 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/all.js", include_str!("../../web/js/all.js")),
     ("js/anomalies.js", include_str!("../../web/js/anomalies.js")),
     ("js/topn.js", include_str!("../../web/js/topn.js")),
+    ("js/research.js", include_str!("../../web/js/research.js")),
     ("js/watch.js", include_str!("../../web/js/watch.js")),
     // 登录页(设了访问密码才用得上): 不在 index.html 里引用, 没登录时由服务直接给
     ("login.html", include_str!("../../web/login.html")),

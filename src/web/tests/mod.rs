@@ -37,6 +37,7 @@ mod page_trust;
 mod page_ux;
 mod patterns;
 mod remarks;
+mod research;
 mod site;
 mod snapshot;
 mod support;

@@ -705,6 +705,29 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             app.anomaly.profile(address, &app.markets, app.engine.now() as i64)?
         }
         "anomalysettings" => app.anomaly.status_summary(),
+        "researchconfig" => app.research.config_json(),
+        "predators" => {
+            let market = market()?;
+            let address_raw = given(query, "address");
+            let address_opt = (!address_raw.is_empty()).then_some(address_raw);
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let days = match given(query, "days") {
+                "" => 14,
+                text => py::parse_int(text).filter(|n| (1..=30).contains(n)).ok_or_else(|| Fail::bad("days 应当在 1 到 30 之间"))? as usize,
+            };
+            let trigger_fetch = matches!(given(query, "fetch"), "1" | "true");
+            let limit = match given(query, "limit") {
+                "" => 80,
+                text => py::parse_int(text).filter(|n| (1..=200).contains(n)).unwrap_or(80) as usize,
+            };
+            super::research::predators(app, market, address_opt, end, days, trigger_fetch, limit)?
+        }
         "recorder" => market()?.lab.status(),
         "snapshot" => {
             let market = market()?;
@@ -751,7 +774,10 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
-    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch")
+    if !matches!(
+        name,
+        "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch" | "researchconfig"
+    )
         && !(name == "logout" && site.gate.locked())
     {
         return Err(Fail::not_found("没有这个接口"));
@@ -790,7 +816,7 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
                 // 页面是在旧的版本上改的: 不存, 把现在的那份交回去(409), 页面在它上面重新改了再存
                 Saved::Stale(items, revision) => {
                     let body = json!({"error": "观察列表刚被别的页面改过", "items": items, "revision": revision});
-                    return Ok(Reply::new(409, dumps(&body, Json::COMPACT).into_bytes(), JSON_TYPE));
+                    return Ok(Reply { ..Reply::new(409, dumps(&body, Json::COMPACT).into_bytes(), JSON_TYPE) });
                 }
             }
         }
@@ -829,6 +855,8 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         }
         // 异常盈利报警配置修改并持久化(anomaly.json)
         "anomalysettings" => app.anomaly.update_settings(&body)?,
+        // 钱包研究配置修改并持久化(research.json, 如"我的地址")
+        "researchconfig" => app.research.update_config(&body)?,
         // 异常重点追踪状态修改(pin / ignore / auto / remove) 或 发送异常测试推送(action: "test")
         "anomalywatch" => {
             let action = field("action").as_str().unwrap_or("");

@@ -381,6 +381,7 @@
       });
     });
 
+    if (PB.researchTabs) root.appendChild(PB.researchTabs('anomalies'));
     root.appendChild(h('div', { class: 'page-head' },
       h('div', null,
         h('h1', null, '全站异常盈利监控'),

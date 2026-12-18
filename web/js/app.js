@@ -7,7 +7,7 @@
   var NAV = [
     { view: 'board', label: '排行榜' },
     { view: 'all', label: '全部市场' },
-    { view: 'anomalies', label: '异常监控' },
+    { view: 'research', label: '钱包研究' },
     { view: 'watch', label: '观察列表' },
     { view: 'rounds', label: '轮次复盘' },
     { view: 'versus', label: '对手方' },
@@ -286,7 +286,7 @@
   function marketUrl(series, first) {
     var target = (PB.meta.markets || []).filter(function (item) { return item.series === series; })[0] || {};
     var view = route.view, arg = view === 'address' || view === 'versus' ? route.arg : '', end = span.end, days = span.days;
-    if (view === 'anomalies') arg = route.arg;
+    if (view === 'anomalies' || view === 'research') arg = route.arg;
     // 在"全部市场"点顶栏切换具体市场: 进了某地址就去那个市场看该地址, 否则去该市场的排行榜
     if (view === 'all') {
       if (PB.isAddress(route.arg)) { view = 'address'; arg = route.arg; }
@@ -344,7 +344,7 @@
       if (item.view === 'live' && !PB.meta.online) return;
       // 全部市场的汇总: 看板只管一个市场、离线快照(只带一个市场)里不要
       if (item.view === 'all' && (PB.meta.snapshot || (PB.meta.markets || []).length < 2)) return;
-      if ((item.view === 'versus' || item.view === 'strategy' || item.view === 'anomalies') && PB.meta.snapshot) return;
+      if ((item.view === 'versus' || item.view === 'strategy' || item.view === 'anomalies' || item.view === 'research') && PB.meta.snapshot) return;
       out.push(item);
     });
     return out;
@@ -352,7 +352,10 @@
   function drawNav() {
     PB.clear(nodes.nav);
     visibleNav().forEach(function (item) {
-      var active = route.view === item.view || (item.view === 'rounds' && route.view === 'round') || (item.view === 'board' && route.view === 'address');
+      var active = route.view === item.view
+        || (item.view === 'rounds' && route.view === 'round')
+        || (item.view === 'board' && route.view === 'address')
+        || (item.view === 'research' && route.view === 'anomalies');
       var query = paramsQuery(lastParams[item.view]);
       nodes.nav.appendChild(PB.link('/' + item.view + (query.length ? '?' + query.join('&') : ''), { class: active ? 'active' : '', 'aria-current': active ? 'page' : null },
         item.view === 'live' ? h('span', { class: 'dot' }) : null, item.label));

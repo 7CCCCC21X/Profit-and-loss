@@ -103,6 +103,14 @@
       saveAnomalySettings: function (patch) { return post('/api/anomalysettings', patch); },
       updateAnomalyWatch: function (payload) { return post('/api/anomalywatch', payload); },
       testAnomalyAlert: function () { return post('/api/anomalywatch', { action: 'test' }); },
+      // 钱包研究: 配置持久化(我的地址)与我的亏损对手反查/毒流检测
+      researchConfig: function () { return request('/api/researchconfig'); },
+      saveResearchConfig: function (payload) { return post('/api/researchconfig', payload); },
+      predators: function (params) {
+        var qs = Object.keys(params || {}).filter(function (k) { return params[k] != null && params[k] !== ''; })
+          .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
+        return request('/api/predators' + (qs ? '?' + qs : ''));
+      },
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -428,6 +436,9 @@
       saveAnomalySettings: function () { return Promise.reject(new Error('快照是离线文件, 不能修改异常盈利配置')); },
       updateAnomalyWatch: function () { return Promise.reject(new Error('快照是离线文件, 不能修改异常追踪状态')); },
       testAnomalyAlert: function () { return Promise.reject(new Error('快照是离线文件, 不能发送异常测试消息')); },
+      researchConfig: function () { return ok({ myAddresses: [], defaultSeries: null, defaultDays: 14, persisted: false }); },
+      saveResearchConfig: function () { return Promise.reject(new Error('快照是离线文件, 不能保存钱包研究配置')); },
+      predators: function () { return Promise.reject(new Error('快照是离线文件, 里面没有对手方反查数据。请运行 predict web 查看。')); },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },

@@ -500,6 +500,8 @@ pub struct App {
     pub telegram: Arc<TelegramNotifier>,
     /// 全站异常盈利钱包检测、策略分析与持续追踪引擎
     pub anomaly: Arc<AnomalyEngine>,
+    /// 钱包研究配置持久化与阶段 2–4 研究引擎存储
+    pub research: Arc<super::research::ResearchStore>,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -523,6 +525,7 @@ impl App {
         ));
         let accounts = Arc::new(Accounts::new(engine.clone(), api.clone()));
         let anomaly_path = watchlist.path().map(|p| p.with_file_name("anomaly.json"));
+        let research_path = watchlist.path().map(|p| p.with_file_name("research.json"));
         let anomaly = Arc::new(AnomalyEngine::new(
             engine.cache.clone(),
             api.clone(),
@@ -532,6 +535,7 @@ impl App {
             anomaly_path,
             log.clone(),
         ));
+        let research = Arc::new(super::research::ResearchStore::open(research_path, log.clone()));
         let mut markets = Vec::with_capacity(market_count);
         for (index, parts) in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more).enumerate() {
             // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
@@ -565,6 +569,7 @@ impl App {
             ties,
             telegram,
             anomaly,
+            research,
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }

@@ -26,6 +26,7 @@ pub mod lab;
 pub mod live;
 pub mod orderbook;
 pub mod remarks;
+pub mod research;
 pub mod routes;
 pub mod run;
 pub mod snapshot;
