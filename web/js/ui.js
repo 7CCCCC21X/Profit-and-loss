@@ -182,9 +182,9 @@
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
     if (options.card !== false) cardFor(link, address);
-    return h('span', { class: 'addr-row', 'data-addr': options.tag === false ? null : address.toLowerCase(), 'data-no-anom': options.anomaly === false ? '1' : null }, options.star === false ? null : ui.star(address), link,
+    return h('span', { class: 'addr-row', 'data-addr': options.tag === false ? null : address.toLowerCase(), 'data-show-anom': options.anomaly === true ? '1' : null }, options.star === false ? null : ui.star(address), link,
       options.tag === false ? null : ui.apiTag(address),
-      options.tag === false || options.anomaly === false ? null : ui.anomalyBadge(address));
+      options.tag === false || options.anomaly !== true ? null : ui.anomalyBadge(address));
   };
   ui.anomalyBadge = function (address) {
     var badges = PB.anomalyBadges;
@@ -215,8 +215,7 @@
     });
   });
   PB.on('anomalybadges', function () {
-    Array.prototype.forEach.call(document.querySelectorAll('.addr-row[data-addr]'), function (row) {
-      if (row.getAttribute('data-no-anom') === '1') return;
+    Array.prototype.forEach.call(document.querySelectorAll('.addr-row[data-addr][data-show-anom="1"]'), function (row) {
       var key = row.getAttribute('data-addr');
       var existing = row.querySelector('.anom-pill');
       var next = ui.anomalyBadge(key);

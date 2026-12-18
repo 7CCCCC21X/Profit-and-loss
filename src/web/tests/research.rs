@@ -979,6 +979,9 @@ fn research_assets_embedded_and_safe() {
     assert!(!js.contains("innerHTML"), "js/research.js 不得使用 innerHTML");
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");
+    let ui_js = assets.read("js/ui.js").expect("js/ui.js 应当嵌入静态资源");
+    assert!(ui_js.contains("options.anomaly !== true"), "地址列表默认不应内联显示 1级/2级/3级 异常徽章");
+    assert!(ui_js.contains("data-show-anom=\"1\""), "anomalybadges 刷新不应向默认地址行注入级别徽章");
 }
 
 #[test]
