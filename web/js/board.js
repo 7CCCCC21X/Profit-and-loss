@@ -903,8 +903,18 @@
         filtersOpen = !filtersOpen;
         if (live()) paintFold();
       });
+      var topNButton = h('button', {
+        class: 'btn', type: 'button',
+        title: '按任意市场和自定义时间范围提取每天前 N 名或区间前 N 名，支持一键导入观察列表或导出按日 CSV'
+      }, 'Top N 提取/导出…');
+      topNButton.addEventListener('click', function () {
+        if (!PB.openTopExtractor) return;
+        var end = range.dates && range.dates.length ? range.dates[range.dates.length - 1] : PB.today();
+        var days = range.dates && range.dates.length > 1 ? range.dates.length : 10;
+        PB.openTopExtractor({ scope: (PB.meta && PB.meta.series) || '', end: end, days: days });
+      });
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
-      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, foldButton, h('span', { class: 'spacer' }), columnMenu, everyoneButton, exportButton);
+      var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, foldButton, h('span', { class: 'spacer' }), topNButton, columnMenu, everyoneButton, exportButton);
       var filters = h('div', { class: 'toolbar filters', id: 'board-filters', role: 'group', 'aria-label': '筛选条件' },
         controls.quick, controls.rounds, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
       controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));

@@ -67,6 +67,12 @@
       allAddresses: function (end, days, series) {
         return request('/api/addresses?days=' + days + (end ? '&end=' + end : '') + (series ? '&series=' + encodeURIComponent(series) : ''));
       },
+      // 按日/区间 Top N 批量提取与导出(支持单市场、按标的、按大类或全部市场)
+      dailyTop: function (params) {
+        var qs = Object.keys(params || {}).filter(function (k) { return params[k] != null && params[k] !== ''; })
+          .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
+        return request('/api/dailytop' + (qs ? '?' + qs : ''));
+      },
       names: function () { return request('/api/names').then(function (data) { return data.names; }); },
       lookupNames: function (list) { return post('/api/names', { addresses: list }).then(function (data) { return data.names; }); },
       // 观察列表: { items, revision }。存的时候带上是在哪个版本上改的(base), 别的页面在这之间存过的话回答 409
@@ -75,7 +81,9 @@
       // 备注名: { names: {小写地址: 名字} }。存的时候只发改了的那几个({地址: 名字}, 空的名字 = 不要了), 看板交回整份
       remarks: function () { return request('/api/remarks'); },
       saveRemarks: function (changes) { return post('/api/remarks', { set: changes }); },
-      sync: function (date) { return post('/api/sync', { date: date }).then(function (data) { return data.job; }); },
+      sync: function (date, series) {
+        return post('/api/sync' + (series ? '?series=' + encodeURIComponent(series) : ''), { date: date }).then(function (data) { return data.job; });
+      },
       live: function () { return request('/api/live'); },
       // 平局提醒: 看板管的各个市场到今天为止 days 天判了平局的轮次, 每天结算了几轮、平了几轮(和看的是哪个市场无关)
       ties: function (days) { return request('/api/ties?days=' + days); },
@@ -239,6 +247,171 @@
               return { date: date, utcOffset: day.utcOffset, interval: day.interval, slots: day.slots, settled: day.settled, complete: day.complete,
                 rounds: (day.rounds || []).map(function (line) { return fields.map(function (name) { return at[name] == null ? null : line[at[name]]; }); }) };
             })
+          };
+        });
+      },
+      // 离线快照里按日/区间提取 Top N: 只针对快照携带的这一个市场与已嵌日期计算
+      dailyTop: function (params) {
+        return attempt(function () {
+          params = params || {};
+          var R = PB.R, mode = params.mode === 'range' ? 'range' : 'daily', metric = params.metric || 'pnl';
+          var top = Math.max(1, Math.min(200, +(params.top || 10)));
+          var onlyProfit = params.onlyProfit != null ? (params.onlyProfit === 1 || params.onlyProfit === '1' || params.onlyProfit === true)
+            : (metric === 'pnl' || metric === 'loss');
+          var minRounds = Math.max(0, +(params.minRounds || 0));
+          var minVol = Math.max(0, +(params.minVolume || 0)) * PB.MICRO;
+          var apiF = params.api || 'all', roleF = params.role || 'all';
+          var end = params.end || (blob.status && blob.status.today) || Object.keys(blob.days || {}).sort().pop() || '';
+          var start = params.start || PB.dates.add(end, -(Math.max(1, +(params.days || 10)) - 1));
+          if (!PB.dates.valid(start) || !PB.dates.valid(end) || start > end) throw new Error('日期范围无效');
+          var dates = [], cur = start;
+          while (cur <= end && dates.length < 60) { dates.push(cur); cur = PB.dates.add(cur, 1); }
+          var flags = blob.flags || {}, names = blob.names || {};
+          var rangeMap = Object.create(null), dayStats = [], emptyDays = [], incompleteDays = [], countedDays = 0;
+          var dailyPicks = [], sumMeta = Object.create(null);
+          function toAcc(row) {
+            var ba = row[R.buy_a] || 0, sa = row[R.sell_a] || 0, bb = row[R.buy_b] || 0, sb = row[R.sell_b] || 0;
+            var bsa = row[R.buy_shares_a] || 0, ssa = row[R.sell_shares_a] || 0, bsb = row[R.buy_shares_b] || 0, ssb = row[R.sell_shares_b] || 0;
+            var minted = Math.max(ssa - bsa, ssb - bsb, 0);
+            return {
+              address: row[0], pnl: row[R.pnl] || 0, invested: ba + bb + minted, volume: ba + sa + bb + sb,
+              rounds: row[R.rounds] || 0, wins: row[R.wins] || 0, losses: row[R.losses] || 0,
+              fees: row[R.fees] || 0, rebates: row[R.rebates] || 0, fills: row[R.fills] || 0,
+              makerVolume: row[R.maker_volume] || 0, dirRounds: row[R.dir_rounds] || 0, dirWins: row[R.dir_wins] || 0,
+              last: row[R.last] || 0, activeDays: 1
+            };
+          }
+          function pass(acc, key) {
+            if (acc.rounds < minRounds || acc.volume < minVol) return false;
+            if (metric === 'pnl' && onlyProfit && acc.pnl <= 0) return false;
+            if (metric === 'loss' && onlyProfit && acc.pnl >= 0) return false;
+            if (metric === 'roi' && (acc.invested <= 0 || (onlyProfit && acc.pnl <= 0))) return false;
+            if (metric === 'volume' && (acc.volume <= 0 || (onlyProfit && acc.pnl <= 0))) return false;
+            if (metric === 'winRate' && (acc.rounds <= 0 || (onlyProfit && acc.pnl <= 0))) return false;
+            var fl = Object.prototype.hasOwnProperty.call(flags, key) ? flags[key] : null;
+            if (apiF === 'api' && fl !== 1) return false;
+            if (apiF === 'human' && fl !== 0) return false;
+            if (apiF === 'no_api' && fl === 1) return false;
+            if (roleF === 'taker' && !(acc.volume > 0 && acc.makerVolume * 2 < acc.volume)) return false;
+            if (roleF === 'maker' && !(acc.volume > 0 && acc.makerVolume * 2 >= acc.volume)) return false;
+            if (roleF === 'pure' && !(acc.volume > 0 && acc.volume - acc.makerVolume <= 10000)) return false;
+            return true;
+          }
+          function cmp(a, b) {
+            if (metric === 'loss') return (a.acc.pnl - b.acc.pnl) || (b.acc.volume - a.acc.volume) || (a.key < b.key ? -1 : 1);
+            if (metric === 'roi') return ((b.acc.pnl / b.acc.invested) - (a.acc.pnl / a.acc.invested)) || (b.acc.pnl - a.acc.pnl) || (a.key < b.key ? -1 : 1);
+            if (metric === 'volume') return (b.acc.volume - a.acc.volume) || (b.acc.pnl - a.acc.pnl) || (a.key < b.key ? -1 : 1);
+            if (metric === 'winRate') return ((b.acc.wins / b.acc.rounds) - (a.acc.wins / a.acc.rounds)) || (b.acc.rounds - a.acc.rounds) || (b.acc.pnl - a.acc.pnl);
+            return (b.acc.pnl - a.acc.pnl) || (b.acc.volume - a.acc.volume) || (a.key < b.key ? -1 : 1);
+          }
+          var byDateAccs = {};
+          dates.forEach(function (date) {
+            if (!Object.prototype.hasOwnProperty.call(blob.days, date)) {
+              emptyDays.push(date);
+              dayStats.push({ date: date, settled: 0, total: 0, complete: false, traders: 0, picked: 0 });
+              return;
+            }
+            var day = getDay(date), rows = day.rows || [];
+            if (!day.settled || !rows.length) {
+              emptyDays.push(date);
+              dayStats.push({ date: date, settled: day.settled || 0, total: day.slots || 0, complete: !!day.complete, traders: 0, picked: 0 });
+              return;
+            }
+            countedDays++;
+            if (!day.complete) incompleteDays.push(date);
+            var list = rows.map(function (row) { return { key: row[0].toLowerCase(), acc: toAcc(row) }; });
+            byDateAccs[date] = list;
+            list.forEach(function (item) {
+              var curAcc = rangeMap[item.key];
+              if (!curAcc) rangeMap[item.key] = Object.assign({}, item.acc);
+              else {
+                curAcc.pnl += item.acc.pnl; curAcc.invested += item.acc.invested; curAcc.volume += item.acc.volume;
+                curAcc.rounds += item.acc.rounds; curAcc.wins += item.acc.wins; curAcc.losses += item.acc.losses;
+                curAcc.fees += item.acc.fees; curAcc.rebates += item.acc.rebates; curAcc.fills += item.acc.fills;
+                curAcc.makerVolume += item.acc.makerVolume; curAcc.dirRounds += item.acc.dirRounds; curAcc.dirWins += item.acc.dirWins;
+                if (item.acc.last > curAcc.last) curAcc.last = item.acc.last;
+                curAcc.activeDays++;
+              }
+            });
+            var pickedToday = 0;
+            if (mode === 'daily') {
+              var ranked = list.filter(function (it) { return pass(it.acc, it.key); }).sort(cmp).slice(0, top);
+              pickedToday = ranked.length;
+              ranked.forEach(function (it, idx) {
+                var r = idx + 1;
+                dailyPicks.push({ date: date, rank: r, key: it.key, acc: it.acc });
+                var m = sumMeta[it.key];
+                if (!m) sumMeta[it.key] = { appearances: 1, bestRank: r, rankSum: r, topDaysPnl: it.acc.pnl, dates: [{ date: date, rank: r, pnl: it.acc.pnl }] };
+                else { m.appearances++; m.bestRank = Math.min(m.bestRank, r); m.rankSum += r; m.topDaysPnl += it.acc.pnl; m.dates.push({ date: date, rank: r, pnl: it.acc.pnl }); }
+              });
+            }
+            dayStats.push({ date: date, settled: day.settled, total: day.slots, complete: !!day.complete, traders: list.length, picked: pickedToday });
+          });
+          var order;
+          if (mode === 'daily') {
+            order = Object.keys(sumMeta).sort(function (a, b) {
+              return (sumMeta[b].appearances - sumMeta[a].appearances) || cmp({ key: a, acc: rangeMap[a] }, { key: b, acc: rangeMap[b] });
+            });
+          } else {
+            order = Object.keys(rangeMap).map(function (k) { return { key: k, acc: rangeMap[k] }; })
+              .filter(function (it) { return pass(it.acc, it.key); }).sort(cmp).slice(0, top).map(function (it) { return it.key; });
+            var set = new Set(order);
+            dates.forEach(function (date, dIdx) {
+              var list = byDateAccs[date];
+              if (!list) return;
+              var sorted = list.slice().sort(cmp), pickedCount = 0;
+              sorted.forEach(function (it, idx) {
+                if (!set.has(it.key)) return;
+                pickedCount++;
+                var r = idx + 1;
+                dailyPicks.push({ date: date, rank: r, key: it.key, acc: it.acc });
+                var m = sumMeta[it.key];
+                if (!m) sumMeta[it.key] = { appearances: 1, bestRank: r, rankSum: r, topDaysPnl: it.acc.pnl, dates: [{ date: date, rank: r, pnl: it.acc.pnl }] };
+                else { m.appearances++; m.bestRank = Math.min(m.bestRank, r); m.rankSum += r; m.topDaysPnl += it.acc.pnl; m.dates.push({ date: date, rank: r, pnl: it.acc.pnl }); }
+              });
+              if (dayStats[dIdx]) dayStats[dIdx].picked = pickedCount;
+            });
+          }
+          var overallRank = Object.create(null);
+          order.forEach(function (k, i) { overallRank[k] = i + 1; });
+          var summary = order.map(function (k, i) {
+            var t = rangeMap[k], m = sumMeta[k] || { appearances: t.activeDays, bestRank: 0, rankSum: 0, topDaysPnl: t.pnl, dates: [] };
+            return {
+              overallRank: i + 1, address: t.address, name: names[k] || '', apiFlag: Object.prototype.hasOwnProperty.call(flags, k) ? flags[k] : null,
+              appearances: m.appearances, activeDays: t.activeDays, bestRank: m.bestRank,
+              avgRank: m.appearances && m.rankSum ? Math.round(m.rankSum / m.appearances * 100) / 100 : null,
+              topDaysPnl: m.topDaysPnl, totalRangePnl: t.pnl, invested: t.invested,
+              roi: t.invested > 0 ? t.pnl / t.invested : null, volume: t.volume, rounds: t.rounds, wins: t.wins, losses: t.losses,
+              winRate: t.rounds > 0 ? t.wins / t.rounds : null, dirRounds: t.dirRounds, dirWins: t.dirWins,
+              dirRate: t.dirRounds > 0 ? t.dirWins / t.dirRounds : null,
+              makerShare: t.volume > 0 ? Math.min(1, Math.max(0, t.makerVolume / t.volume)) : null,
+              fees: t.fees, rebates: t.rebates, lastTrade: t.last,
+              dates: m.dates.slice().sort(function (a, b) { return a.date < b.date ? 1 : -1; })
+            };
+          });
+          dailyPicks.sort(function (a, b) { return (a.date < b.date ? 1 : a.date > b.date ? -1 : 0) || (a.rank - b.rank); });
+          var daily = dailyPicks.map(function (item) {
+            var a = item.acc, t = rangeMap[item.key] || a, m = sumMeta[item.key];
+            return {
+              date: item.date, rank: item.rank, overallRank: overallRank[item.key] || 0,
+              address: a.address, name: names[item.key] || '', apiFlag: Object.prototype.hasOwnProperty.call(flags, item.key) ? flags[item.key] : null,
+              appearances: m ? m.appearances : 1, pnl: a.pnl, invested: a.invested,
+              roi: a.invested > 0 ? a.pnl / a.invested : null, volume: a.volume, rounds: a.rounds, wins: a.wins, losses: a.losses,
+              winRate: a.rounds > 0 ? a.wins / a.rounds : null, dirRounds: a.dirRounds, dirWins: a.dirWins,
+              dirRate: a.dirRounds > 0 ? a.dirWins / a.dirRounds : null,
+              makerShare: a.volume > 0 ? Math.min(1, Math.max(0, a.makerVolume / a.volume)) : null,
+              fees: a.fees, rebates: a.rebates, lastTrade: a.last, totalRangePnl: t.pnl
+            };
+          });
+          return {
+            meta: {
+              scope: blob.meta.series, scopeLabel: (blob.meta.market && blob.meta.market.label) || blob.meta.series, scopeKind: 'market',
+              markets: blob.meta.market ? [blob.meta.market] : [], start: start, end: end, days: dates.length, countedDays: countedDays,
+              emptyDays: emptyDays, incompleteDays: incompleteDays, failedDays: [], mode: mode, metric: metric, top: top,
+              onlyProfit: onlyProfit, minRounds: minRounds, minVolume: minVol, api: apiF, role: roleF,
+              utcOffset: blob.meta.utcOffset || 0, timezone: blob.meta.timezone || '', uniqueCount: summary.length, dailyRowCount: daily.length
+            },
+            dayStats: dayStats, summary: summary, daily: daily
           };
         });
       },

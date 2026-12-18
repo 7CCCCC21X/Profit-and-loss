@@ -32,6 +32,7 @@ pub mod snapshot;
 pub mod sync;
 pub mod telegram;
 pub mod ties;
+pub mod topn;
 pub mod versus;
 pub mod watch;
 

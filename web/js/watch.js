@@ -38,6 +38,14 @@
     state.compare.push({ key: key, slot: slot });
     return true;
   }
+  PB.watchCompare = function (addresses) {
+    var list = (addresses || []).filter(function (a) { return PB.isAddress(a); }).slice(0, SLOTS.length);
+    if (!list.length) return;
+    state.tab = 'watch';
+    state.touched = true;
+    state.compare = list.map(function (a, i) { return { key: a.toLowerCase(), slot: i }; });
+    PB.go('/watch');
+  };
 
   // ---------- 导入 / 导出 ----------
   function parseImport(text) {
@@ -986,9 +994,19 @@
         [input, label].forEach(function (node) { node.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); }); });
         var importButton = h('button', { class: 'btn', type: 'button' }, '批量导入');
         importButton.addEventListener('click', openImport);
+        var fromTopButton = h('button', {
+          class: 'btn', type: 'button',
+          title: '按任意市场(如 BTC 5m / 全部 BTC)和自定义时间范围批量提取盈利前 N 名并导入观察列表或导出 CSV'
+        }, '从榜单导入 Top N…');
+        fromTopButton.addEventListener('click', function () {
+          if (!PB.openTopExtractor) return;
+          var end = range.dates && range.dates.length ? range.dates[range.dates.length - 1] : PB.today();
+          var days = range.dates && range.dates.length > 1 ? range.dates.length : 10;
+          PB.openTopExtractor({ scope: (PB.meta && PB.meta.series) || '', end: end, days: days });
+        });
         var exportButton = h('button', { class: 'btn', type: 'button', title: '导出成 JSON, 可以再导入, 也可以直接放到启动看板的目录里当 watchlist.json' }, '导出');
         exportButton.addEventListener('click', exportList);
-        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, importButton, PB.watch.items.length ? exportButton : null);
+        rightControls = h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, input, label, add, fromTopButton, importButton, PB.watch.items.length ? exportButton : null);
       }
 
       var subText = state.tab === 'remarks'
@@ -1036,8 +1054,16 @@
 
       if (!PB.watch.items.length) {
         var actions = [];
+        if (PB.openTopExtractor) {
+          var openTop = h('button', { class: 'btn primary', type: 'button' }, '按市场/日期提取 Top N 导入…');
+          openTop.addEventListener('click', function () {
+            var end = range.dates && range.dates.length ? range.dates[range.dates.length - 1] : PB.today();
+            PB.openTopExtractor({ scope: (PB.meta && PB.meta.series) || '', end: end, days: 10 });
+          });
+          actions.push(openTop);
+        }
         if (range.rows.length) {
-          var quick = h('button', { class: 'btn', type: 'button' }, '把盈利榜前 10 名加进来');
+          var quick = h('button', { class: 'btn', type: 'button' }, '把当前盈利榜前 10 名加进来');
           quick.addEventListener('click', function () {
             addMany(range.rows.slice(0, 10).map(function (row) { return { address: row[0], label: '', note: '' }; }),
               function (done) { return '已添加 ' + done.added + ' 个地址'; });
@@ -1045,7 +1071,7 @@
           actions.push(quick);
         }
         if (remarkEntries.length) {
-          var viewRemarks = h('button', { class: 'btn primary', type: 'button' }, '查看已备注的 ' + fmt.int(remarkEntries.length) + ' 个地址 →');
+          var viewRemarks = h('button', { class: 'btn', type: 'button' }, '查看已备注的 ' + fmt.int(remarkEntries.length) + ' 个地址 →');
           viewRemarks.addEventListener('click', function () { switchTab('remarks'); });
           actions.push(viewRemarks);
         }

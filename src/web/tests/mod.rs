@@ -43,6 +43,7 @@ mod support;
 mod sync;
 mod telegram;
 mod ties;
+mod topn;
 mod totals;
 mod versus;
 mod watch;

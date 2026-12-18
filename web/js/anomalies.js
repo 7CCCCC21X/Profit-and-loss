@@ -320,14 +320,72 @@
     var assets = reply.assets || [];
     var reqSeq = 0;
 
+    var latestRows = [];
+    var exportBtn = h('button', { class: 'btn', type: 'button', disabled: true, title: '导出当前筛选结果到 CSV 文件' }, '导出 CSV');
+    var watchTopBtn = h('button', { class: 'btn', type: 'button', disabled: true, title: '将当前排名前 10 个异常/高盈利地址批量加入观察列表' }, '前 10 加观察');
     var refreshBtn = h('button', { class: 'btn', type: 'button', title: '重新扫描最新已结算轮次并刷新排行' }, '刷新');
     var settingsBtn = h('button', { class: 'btn primary', type: 'button', title: '调整三级预警与 6 条特殊策略阈值、冷却和 Telegram 报警开关' }, '报警阈值配置…');
+
+    exportBtn.addEventListener('click', function () {
+      if (!latestRows.length) return;
+      var usd = function (v) { return v == null ? '' : (v / PB.MICRO).toFixed(6); };
+      var ratio = function (v) { return v == null || !isFinite(v) ? '' : v.toFixed(6); };
+      var header = ['序号', '预警等级', '追踪状态', '疑似策略', '地址', '名称', '净利润', '剔除最高开盘净利', '投入', 'ROI',
+        '胜率', '盈利场次', '总场次', '独立开盘组', '最长连胜', '同标的连胜', '吃单占比', '账龄(小时)', '交易量', '主要盈利来源', '触发原因', '最近活跃'];
+      var body = latestRows.map(function (r, i) {
+        var mkts = (r.topMarkets || []).map(function (m) { return m.label + ' ' + fmt.signed(m.pnl, 0); }).join(' / ');
+        var rules = (r.rules || []).map(function (x) { return x.label; }).join(' ; ');
+        return [
+          i + 1, r.level >= 3 ? '三级' : r.level === 2 ? '二级' : r.level === 1 ? '一级' : '正常',
+          STATUS_LABEL[r.status] || '', r.strategy || '', r.address, PB.nameOf(r.address) || r.name || '',
+          usd(r.pnl), usd(r.exTopOpenPnl), usd(r.invested), ratio(r.roi), ratio(r.winRate),
+          r.wins, r.rounds, r.openTimes, r.maxStreak, r.sameSeriesStreak, ratio(r.takerShare),
+          r.ageHours != null && isFinite(r.ageHours) ? r.ageHours.toFixed(1) : '', usd(r.volume), mkts, rules,
+          r.lastTrade > 0 ? fmt.dateTimeSeconds(r.lastTrade, tzOffset()) : ''
+        ];
+      });
+      var notes = [
+        ['统计窗口', state.window],
+        ['筛选条件', [
+          state.asset ? '标的:' + state.asset : null,
+          state.interval ? '周期:' + state.interval + 's' : null,
+          state.role !== 'all' ? '角色:' + state.role : null,
+          state.age !== 'all' ? '账龄:' + state.age : null,
+          state.minPnl ? '最低盈利≥' + state.minPnl + 'U' : null,
+          state.status !== 'all' ? '状态:' + state.status : null
+        ].filter(Boolean).join('; ') || '默认'],
+        ['钱包数', latestRows.length + ' 个'],
+        ['导出时间', fmt.dateTime(PB.now(), tzOffset())]
+      ];
+      PB.csv('predict-anomalies-' + state.window + '-' + PB.today() + '.csv', header, body, notes);
+      PB.toast('已导出异常监控 CSV（' + fmt.int(latestRows.length) + ' 个钱包）');
+    });
+
+    watchTopBtn.addEventListener('click', function () {
+      var pick = latestRows.slice(0, 10);
+      if (!pick.length) return;
+      if (PB.watch.pending) { PB.toast('正在读取观察列表，请稍候再试', 'bad'); return; }
+      if (PB.watch.failed) { PB.toast('观察列表未读出，暂不能批量导入', 'bad'); return; }
+      var entries = pick.map(function (r, idx) {
+        var existing = PB.watch.get(r.address);
+        var note = existing && existing.note ? '' : ('异常监控(' + state.window + ') #' + (idx + 1) + (r.strategy ? ' · ' + r.strategy : '')).slice(0, 200);
+        return { address: r.address, label: '', note: note };
+      });
+      var res = PB.watch.merge(entries);
+      if (!res) return;
+      res.saved.then(function (ok) {
+        if (!ok && (res.added || res.updated)) return;
+        PB.toast(res.added ? '已将 ' + res.added + ' 个新异常钱包加入观察列表' : '前 ' + pick.length + ' 个钱包都已在观察列表中');
+      }, function (err) {
+        PB.toast('导入失败: ' + ((err && err.message) || String(err)), 'bad');
+      });
+    });
 
     root.appendChild(h('div', { class: 'page-head' },
       h('div', null,
         h('h1', null, '全站异常盈利监控'),
         h('div', { class: 'sub' }, '跨全站短周期涨跌市场实时滚动扫描 · 按完整地址去重归一 · 3 级预警 + 6 条特殊策略 + 15 维因果诊断')),
-      h('div', { class: 'addr-row' }, settingsBtn, refreshBtn)));
+      h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, watchTopBtn, exportBtn, settingsBtn, refreshBtn)));
 
     var stack = h('div', { class: 'stack' });
     root.appendChild(stack);
@@ -342,6 +400,10 @@
 
     function paintData(rep) {
       var summary = (rep && rep.summary) || {}, rows = (rep && rep.rows) || [], alerts = (rep && rep.alerts) || [];
+      latestRows = rows;
+      exportBtn.disabled = !rows.length;
+      watchTopBtn.disabled = !rows.length;
+      watchTopBtn.textContent = rows.length ? '前 ' + Math.min(10, rows.length) + ' 加观察' : '前 10 加观察';
       var cfgWrap = (rep && rep.config) || {};
       PB.meta.anomaly = cfgWrap;
 

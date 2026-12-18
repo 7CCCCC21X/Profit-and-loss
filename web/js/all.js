@@ -623,9 +623,23 @@
       if (key === 'last') return (up ? '最早活跃的' : '最近刚交易的') + tag;
       return '地址排行' + tag;
     }
+    var topNBtn = h('button', {
+      class: 'btn', type: 'button',
+      title: '按指定市场/标的与自定义日期批量提取每天前 N 名，支持导出多日 Top N CSV 或导入观察列表'
+    }, '按日 Top N 提取…');
+    topNBtn.addEventListener('click', function () {
+      if (!PB.openTopExtractor) return;
+      var dates = reply.dates || [];
+      var end = dates.length ? dates[dates.length - 1] : PB.today();
+      var days = dates.length > 1 ? dates.length : 10;
+      var pickedScope = 'all';
+      if (state.market !== '' && markets[+state.market]) pickedScope = markets[+state.market].series;
+      else if (marketFilter.group) pickedScope = 'group:' + marketFilter.group;
+      PB.openTopExtractor({ scope: pickedScope, end: end, days: days });
+    });
     var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
     card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
-      h('div', { class: 'toolbar' }, order, search, scope, only, least, h('span', { class: 'spacer' }), exportBtn), box);
+      h('div', { class: 'toolbar' }, order, search, scope, only, least, h('span', { class: 'spacer' }), topNBtn, exportBtn), box);
     paint();
     return card;
   }

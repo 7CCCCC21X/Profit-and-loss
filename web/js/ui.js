@@ -632,7 +632,7 @@
           if (again) again.focus();
         });
         th.appendChild(button);
-      } else th.appendChild(document.createTextNode(column.title));
+      } else th.appendChild(column.title instanceof Node ? column.title : document.createTextNode(column.title));
       head.appendChild(th);
     });
     var body = h('tbody');

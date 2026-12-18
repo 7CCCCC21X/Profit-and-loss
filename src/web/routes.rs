@@ -509,6 +509,72 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_ADDRESS_DAYS} 天")))?;
             return Ok(Reply::new(200, app.address_list(market, end, count as usize)?, JSON_TYPE));
         }
+        // 榜单 Top N 批量提取与按日导出(支持单市场/按标的/全市场、自定义起止日期、每天前 N 名或区间总榜前 N 名)
+        "dailytop" => {
+            let scope = match given(query, "scope") {
+                "" => given(query, "series").to_string(),
+                text => text.to_string(),
+            };
+            let today = app.engine.today();
+            let end = match given(query, "end") {
+                "" => today,
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let start = match given(query, "start") {
+                "" => {
+                    let count = match given(query, "days") {
+                        "" => 10,
+                        text => py::parse_int(text)
+                            .filter(|c| (1..=super::topn::MAX_TOPN_DAYS as i64).contains(c))
+                            .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {} 天", super::topn::MAX_TOPN_DAYS)))?,
+                    };
+                    shift_date(end, -(count - 1)).ok_or_else(|| Fail::bad("日期超出了能表示的范围"))?
+                }
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, start) {
+                return Err(Fail::bad("开始日期还没到"));
+            }
+            let top = match given(query, "top") {
+                "" => 10,
+                text => py::parse_int(text)
+                    .filter(|n| (1..=super::topn::MAX_TOPN as i64).contains(n))
+                    .ok_or_else(|| Fail::bad(format!("top 应当是 1 ~ {}", super::topn::MAX_TOPN)))? as usize,
+            };
+            let mode = super::topn::TopMode::parse(given(query, "mode"))?;
+            let metric = super::topn::TopMetric::parse(given(query, "metric"))?;
+            let only_profit = match given(query, "onlyProfit") {
+                "" => matches!(metric, super::topn::TopMetric::Pnl | super::topn::TopMetric::Loss),
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(Fail::bad("onlyProfit 应当是 0 或 1")),
+            };
+            let min_rounds = match given(query, "minRounds") {
+                "" => 0,
+                text => py::parse_int(text)
+                    .filter(|n| (0..=100_000).contains(n))
+                    .ok_or_else(|| Fail::bad("minRounds 应当是 0 ~ 100000 的整数"))?,
+            };
+            let min_volume = match given(query, "minVolume") {
+                "" => 0,
+                text => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1_000_000_000.0).contains(v))
+                    .map(|v| (v * 1_000_000.0).round() as i64)
+                    .ok_or_else(|| Fail::bad("minVolume 应当是非负数字(USDT)"))?,
+            };
+            let api = super::topn::ApiFilter::parse(given(query, "api"))?;
+            let role = super::topn::RoleFilter::parse(given(query, "role"))?;
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("提取请求较多, 请稍后再试"));
+            };
+            let req = super::topn::TopRequest { scope, start, end, top, mode, metric, only_profit, min_rounds, min_volume, api, role };
+            super::topn::daily_top(app, &req)?
+        }
         // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似): 缓存里没有的当场去查
         "account" => {
             let address = given(query, "address");
