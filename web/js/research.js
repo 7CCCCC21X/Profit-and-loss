@@ -1,6 +1,7 @@
-// 钱包研究统一中心:
-// - 共享子标签挂载于「钱包研究」(#/research) 与「异常盈利榜」(#/anomalies) 顶部
-// - 阶段 2: 我的亏损对手反查 / 疑似毒流与盘口异动检测 (#/research?tab=predators)
+// 钱包研究统一中心（疑似操控钱包发现中心 + 专项研究工具 + 效果复盘）:
+// - 默认首页: 疑似操控发现队列 (#/research 或 #/research?tab=triage)
+// - 研究工具: 钱包集群榜 / 我的亏损对手 / 聪明钱榜 / 异常盈利榜
+// - 效果复盘: 报警后收益追踪与规则复核转化 (#/research?tab=postalert)
 (function () {
   'use strict';
   var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
@@ -8,7 +9,7 @@
 
   var WATCH_LIMIT = 300;
   var state = {
-    tab: 'smartmoney',
+    tab: 'triage',
     address: '',
     series: '',
     days: 14,
@@ -19,6 +20,18 @@
     dir: 'desc',
     selectedPeer: '',
     checked: {},
+    // 阶段 B: 疑似操控钱包统一发现队列状态
+    tr: {
+      status: 'pending',
+      signal: 'all',
+      series: '',
+      days: 7,
+      end: '',
+      fetchFunding: false,
+      showAdv: false,
+      selectedId: '',
+      syncWatch: true
+    },
     // 阶段 3A: 聪明钱 4 类分榜状态
     sm: {
       type: 'steady',
@@ -79,33 +92,78 @@
     if (n === 0) return '开盘 0s';
     return '盘中 +' + n + 's';
   }
+  function relativeTimeLabel(tsSec, refSec) {
+    if (!tsSec || !isFinite(tsSec) || tsSec <= 0) return '–';
+    var base = (refSec && isFinite(refSec) && refSec > 0) ? refSec : Math.floor(Date.now() / 1000);
+    var diff = base - tsSec;
+    if (diff < 0) return fmt.dateTime(tsSec, tzOffset());
+    if (diff < 90) return '刚刚';
+    if (diff < 3600) return Math.round(diff / 60) + '分钟前';
+    if (diff < 86400) return Math.round(diff / 3600) + '小时前';
+    if (diff < 172800) return '昨天';
+    if (diff < 7 * 86400) return Math.floor(diff / 86400) + '天前';
+    return fmt.dateTime(tsSec, tzOffset());
+  }
+  function priorityBadge(priority, label) {
+    if (priority === 'high') return h('span', { class: 'res-prio-pill is-high' }, '🔴 ' + (label || '重点复核'));
+    if (priority === 'needs_data') return h('span', { class: 'res-prio-pill is-needs-data' }, '🟠 ' + (label || '待补数据'));
+    return h('span', { class: 'res-prio-pill is-low' }, '🔵 ' + (label || '低优先'));
+  }
+  function roleBadge(m) {
+    if (!m) return null;
+    if (m.role === 'peripheral') {
+      var hopTxt = m.linkType === 'indirect' ? '外围·间接' + (m.hopsFromCore || 2) + '跳' : '外围·直连';
+      return h('span', { class: 'res-role-pill is-periph', title: '仅通过资金或弱关联接入集群，并非核心异常行为方' }, hopTxt);
+    }
+    return h('span', { class: 'res-role-pill is-core', title: '直接参与核心异常交易行为的成员' }, m.roleLabel || '核心成员');
+  }
 
-  // 共享 5 模块子导航: 挂在「钱包研究」(#/research) 与「异常盈利榜」(#/anomalies) 顶部
+  // 共享分层子导航: 主入口「疑似操控发现」| 研究工具（集群/对手/聪明钱/异常盈利）| 效果复盘 | 高级设置
   PB.researchTabs = function (activeKey) {
-    var tabs = [
+    var primary = { key: 'triage', label: '疑似操控发现', desc: '按异常交易行为与复核优先级排序的统一可疑清单（仅看板存档，不发 TG 私信）', href: '/research?tab=triage' };
+    var tools = [
+      { key: 'clusters', label: '钱包集群榜', desc: '≤50 钱包行为同步 + 对敲/单向利益转移 + 链上资金聚类', href: '/research?tab=clusters' },
+      { key: 'predators', label: '我的亏损对手', desc: '反查持续吃我挂单的毒流、档位与盘口三段骤降', href: '/research?tab=predators' },
       { key: 'smartmoney', label: '聪明钱榜', desc: '稳定盈利 / 方向预测 / 低价反转 / 新号爆发 4 类筛选', href: '/research?tab=smartmoney' },
-      { key: 'anomalies', label: '异常盈利榜', desc: '全站 10 窗口异动与 6 条特殊策略（仅看板存档）', href: '/anomalies' },
-      { key: 'predators', label: '我的亏损对手', desc: '反查持续吃我挂单的毒流、档位与盘口异动', href: '/research?tab=predators' },
-      { key: 'clusters', label: '钱包集群榜', desc: '≤50 钱包行为同步 + 链上资金共源 / 同步充提聚类', href: '/research?tab=clusters' },
-      { key: 'postalert', label: '报警后追踪', desc: '检验异常报警后 +1h / +6h / +24h / +7d 真实延续收益', href: '/research?tab=postalert' }
+      { key: 'anomalies', label: '异常盈利榜', desc: '全站 10 窗口异动与 6 条特殊策略（仅看板存档）', href: '/anomalies' }
     ];
-    var nav = h('div', { class: 'res-tabs-list', role: 'tablist', 'aria-label': '钱包研究模块' });
+    var review = { key: 'postalert', label: '效果复盘', desc: '检验报警后 +1h / +6h / +24h / +7d 延续收益与规则复核转化', href: '/research?tab=postalert' };
     var activeDesc = '';
-    tabs.forEach(function (t) {
+
+    function makeTab(t, extraCls) {
       var active = t.key === activeKey;
       if (active) activeDesc = t.desc;
-      nav.appendChild(PB.link(t.href, {
-        class: 'res-tab' + (active ? ' active' : ''),
+      return PB.link(t.href, {
+        class: 'res-tab' + (extraCls ? ' ' + extraCls : '') + (active ? ' active' : ''),
         'data-mod': t.key,
         role: 'tab',
         'aria-selected': active ? 'true' : 'false',
         title: t.desc
-      }, h('span', { class: 'res-tab-dot is-' + t.key, 'aria-hidden': 'true' }), t.label));
-    });
-    return h('div', { class: 'res-tabs', 'data-active': activeKey },
-      nav,
-      activeDesc ? h('span', { class: 'res-tabs-desc muted small' }, activeDesc) : null
+      }, h('span', { class: 'res-tab-dot is-' + t.key, 'aria-hidden': 'true' }), t.label);
+    }
+
+    var nav = h('div', { class: 'res-tabs-list', role: 'tablist', 'aria-label': '钱包研究模块' },
+      makeTab(primary, 'is-primary-tab'),
+      h('span', { class: 'res-tabs-sep', 'aria-hidden': 'true' }),
+      h('span', { class: 'res-tabs-group-lbl' }, '研究工具'),
+      tools.map(function (t) { return makeTab(t, ''); }),
+      h('span', { class: 'res-tabs-sep', 'aria-hidden': 'true' }),
+      makeTab(review, '')
     );
+
+    var rightOps = h('div', { class: 'res-tabs-right' },
+      activeDesc ? h('span', { class: 'res-tabs-desc muted small' }, activeDesc) : null,
+      (!PB.meta || !PB.meta.snapshot) && PB.openAnomalySettingsModal
+        ? h('button', {
+            type: 'button',
+            class: 'btn small ghost res-adv-cfg-btn',
+            title: '打开全站异常与阈值高级设置（所有异常均仅看板存档，不发 TG 私信）',
+            onclick: function () { PB.openAnomalySettingsModal(); }
+          }, '⚙ 高级设置')
+        : null
+    );
+
+    return h('div', { class: 'res-tabs', 'data-active': activeKey }, nav, rightOps);
   };
 
   var knownNameMap = {};
@@ -304,23 +362,33 @@
     );
 
     var bookSec = h('div', { class: 'res-detail-sec' },
-      h('h3', null, '吃单后行情漂移（Markout）与盘口大额深度骤降紧随'),
-      mk && (mk.samples > 0 || mk.depthDropEvents > 0)
+      h('h3', null, '吃单后行情漂移（Markout）与盘口三段深度骤降分析'),
+      mk && (mk.samples > 0 || mk.depthDropEvents > 0 || mk.bookCoveredRounds > 0)
         ? h('div', null,
             h('div', { class: 'res-mk-strip' },
               h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '+1s 均漂移'), h('strong', { class: 'num ' + ((mk.drift1s || 0) > 0.25 ? 'loss' : '') }, signedCents(mk.drift1s))),
               h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '+3s 均漂移 / 同向率'), h('strong', { class: 'num ' + ((mk.drift3s || 0) > 0.5 ? 'loss' : '') }, signedCents(mk.drift3s) + ' · ' + pctStr(mk.fav3sRate, 0))),
               h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '+5s 均漂移 / 同向率'), h('strong', { class: 'num ' + ((mk.drift5s || 0) > 0.8 ? 'loss' : '') }, signedCents(mk.drift5s) + ' · ' + pctStr(mk.fav5sRate, 0))),
               h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '+10s 均漂移 / 同向率'), h('strong', { class: 'num ' + ((mk.drift10s || 0) > 1.0 ? 'loss' : '') }, signedCents(mk.drift10s) + ' · ' + pctStr(mk.fav10sRate, 0))),
-              h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '深度骤降紧随吃单'), h('strong', { class: 'num ' + (mk.depthDropEvents > 0 ? 'loss' : '') }, (mk.depthDropEvents || 0) + ' 次（盘口样本 ' + (mk.samples || 0) + ' 轮）'))
+              h('div', { class: 'res-mk-item' }, h('span', { class: 'muted' }, '吃单前 ≤t0 骤降 / 覆盖'), h('strong', { class: 'num ' + ((mk.preDropEvents || mk.depthDropEvents || 0) > 0 ? 'loss' : '') },
+                (mk.preDropEvents != null ? mk.preDropEvents : (mk.depthDropEvents || 0)) + '/' + (mk.bookCoveredRounds || mk.samples || 0) + ' 轮'
+                + (mk.bookCoverageRate != null ? ' (' + pctStr(mk.bookCoverageRate, 0) + ')' : '')))
             ),
+            (mk.baselineSamples > 0 || mk.duringDropEvents > 0)
+              ? h('div', { class: 'muted small res-book-baseline num' },
+                  '同轮普通钱包自然基线：' + pctStr(mk.baselinePreDropRate || 0, 1) + '（' + (mk.baselineSamples || 0) + ' 样本）'
+                  + (mk.liftRatio != null ? ' · 相对基线 ' + mk.liftRatio.toFixed(1) + '×' : '')
+                  + (mk.duringDropEvents > 0 ? ' · 成交瞬间(0~800ms)消耗 ' + mk.duringDropEvents + ' 次（已单独剔除，不计入吃单前骤降）' : '')
+                )
+              : null,
             mk.depthDropSamples && mk.depthDropSamples.length
               ? h('div', { class: 'res-drop-list' },
-                  h('div', { class: 'muted small' }, '大额深度骤降样本（吃单前 5s 内前 5 档挂单量骤降 ≥40% 且 ≥500 份）：'),
+                  h('div', { class: 'muted small' }, '吃单前 5s 严格 ≤t0 深度骤降样本（前 5 档挂单量骤降 ≥40% 且 ≥500 份；快照无法直接识别挂单主人，仅供参考）：'),
                   mk.depthDropSamples.map(function (ev) {
                     return h('div', { class: 'res-drop-row num' },
                       marketLink(data.series, '/round/' + ev.start, { class: 'mono' }, fmt.dateTime(ev.start, tzOffset())),
-                      ' · ' + offsetLabel(ev.offsetSec) + ' · ' + ev.side + ' ' + ev.beforeShares + ' → ' + ev.afterShares + ' 份 (-' + ev.dropPct + '%)'
+                      ' · ' + offsetLabel(ev.offsetSec) + ' · ' + ev.side + ' ' + ev.beforeShares + ' → ' + ev.afterShares + ' 份 (-' + ev.dropPct + '%) ',
+                      marketLink(data.series, '/strategy/' + ev.start + '?at=' + Math.round(ev.offsetSec || 0), { class: 'link small' }, '回放该秒盘口 →')
                     );
                   })
                 )
@@ -328,7 +396,7 @@
           )
         : h('p', { class: 'muted small' }, data.book && data.book.available
             ? '该对手相遇轮次暂无命中的录制订单簿帧，或本轮无明确净方向。'
-            : '当前市场尚未开启订单簿录制（启动时启用 --record 后即可自动核算吃单后 +1/+3/+5/+10s 漂移与深度骤降）。')
+            : '当前市场尚未开启订单簿录制（启动时启用 --record 后即可自动核算吃单后 +1/+3/+5/+10s 漂移与三段深度骤降）。')
     );
 
     var assocSec = h('div', { class: 'res-detail-sec' },
@@ -1642,6 +1710,7 @@
   // 阶段 4: 批量钱包集群榜 (最多 50 钱包 N×N + 链上资金共源/归集/同步充提)
   // =========================================================================
   var CLU_SEEDS = [
+    { key: 'auto', label: '智能扩展 50 (含亏损号)' },
     { key: 'top', label: '近区间盈利前 30' },
     { key: 'watchlist', label: '观察列表 (≤50)' },
     { key: 'predators', label: '我的亏损对手前 30' },
@@ -1653,6 +1722,7 @@
   function confBadge(conf, label) {
     if (conf === 'very_high') return h('span', { class: 'anom-pill lvl-3' }, label || '极高置信度');
     if (conf === 'high') return h('span', { class: 'anom-pill lvl-2' }, label || '高置信度');
+    if (conf === 'link_only') return h('span', { class: 'anom-pill lvl-none' }, label || '仅资金关联');
     return h('span', { class: 'anom-pill lvl-1' }, label || '中置信度');
   }
 
@@ -1832,14 +1902,24 @@
       var members = clu.members || [];
       var pairs = clu.pairs || [];
       var memberAddrs = members.map(function (m) { return m.address; });
-      var confCls = clu.confidence === 'very_high' ? 'conf-very-high' : clu.confidence === 'high' ? 'conf-high' : 'conf-medium';
+      var confCls = clu.priority === 'high' || clu.confidence === 'very_high'
+        ? 'conf-very-high'
+        : (clu.priority === 'needs_data' || clu.confidence === 'high' ? 'conf-high' : 'conf-medium');
 
       var head = h('div', { class: 'res-clu-head' },
         h('div', { class: 'res-clu-title' },
           h('strong', { class: 'res-clu-id' }, '集群 ' + clu.id),
+          clu.priority ? priorityBadge(clu.priority, clu.priorityLabel) : null,
           confBadge(clu.confidence, clu.confidenceLabel + ' · ' + clu.maxScore + '分'),
-          h('span', { class: 'res-stat-chip num' }, clu.memberCount + ' 钱包 · ' + clu.edgeCount + ' 条强关联'),
-          h('span', { class: 'res-clu-pnl num ' + (clu.combinedPnl >= 0 ? 'gain' : 'loss') }, '合计盈亏 ' + fmt.signed(clu.combinedPnl)),
+          clu.behaviorScore != null
+            ? h('span', { class: 'res-stat-chip num', title: '三维正交评分：异常交易行为 / 关联程度 / 证据完整度' },
+                '行为 ' + clu.behaviorScore + ' · 关联 ' + (clu.linkScore || 0) + ' · 完整度 ' + (clu.evidenceScore || 0))
+            : null,
+          h('span', { class: 'res-stat-chip num' },
+            clu.memberCount + ' 钱包'
+            + (clu.coreCount != null ? '（核心 ' + clu.coreCount + (clu.peripheralCount ? ' / 外围 ' + clu.peripheralCount : '') + '）' : '')
+            + ' · ' + clu.edgeCount + ' 条关联'),
+          h('span', { class: 'res-clu-pnl num ' + (clu.combinedPnl >= 0 ? 'gain' : 'loss') }, '净盈亏 ' + fmt.signed(clu.combinedPnl)),
           h('span', { class: 'muted small num' }, '成交额 ' + fmt.usd(clu.combinedVolume, 0))
         ),
         h('div', { class: 'res-detail-ops' },
@@ -1865,15 +1945,26 @@
           )
         : null;
 
-      // 成员简表
+      // 成员简表(清晰区分核心成员 vs 外围成员)
       var mCols = [
         {
           key: 'address', title: '成员钱包', align: 'left',
           cell: function (m) {
             return h('div', { class: 'res-peer-main' },
+              roleBadge(m),
               marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name' }, displayName(m)),
               h('span', { class: 'mono muted small' }, shortAddr(m.address)),
               (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
+            );
+          }
+        },
+        {
+          key: 'maxBehaviorScore', title: '行为 / 关联', align: 'right',
+          cell: function (m) {
+            if (m.maxBehaviorScore == null && m.maxLinkScore == null) return h('span', { class: 'muted small' }, '–');
+            return h('span', { class: 'num small' },
+              h('strong', { class: (m.maxBehaviorScore || 0) >= 36 ? 'loss' : 'muted' }, String(m.maxBehaviorScore || 0)),
+              h('span', { class: 'muted' }, ' / ' + (m.maxLinkScore || 0))
             );
           }
         },
@@ -1900,7 +1991,7 @@
         }
       ];
 
-      // 两两关联证据表(行为证据用蓝色微胶囊, 链上资金证据用紫/红色微胶囊, 一眼区分证据来源)
+      // 两两关联证据表(行为证据用蓝色微胶囊, 链上资金证据用红/紫色微胶囊, 对敲/利益转移高亮警示)
       var pCols = [
         {
           key: 'pair', title: '钱包对 (A ↔ B)', align: 'left',
@@ -1912,11 +2003,21 @@
             );
           }
         },
-        { key: 'score', title: '评分', align: 'right', cell: function (p) { return confBadge(p.confidence, String(p.score)); } },
         {
-          key: 'behavior', title: '行为同步 / 轮换', align: 'right',
+          key: 'score', title: '行为 / 关联', align: 'right',
+          cell: function (p) {
+            var lbl = p.behaviorScore != null ? ('行' + p.behaviorScore + '·关' + (p.linkScore || 0)) : String(p.score);
+            return confBadge(p.confidence, lbl);
+          }
+        },
+        {
+          key: 'behavior', title: '对敲 / 行为同步 / 轮换', align: 'right',
           cell: function (p) {
             var chips = [];
+            var dt = p.directTrade || {};
+            if (dt.rounds > 0) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '直接互成交 ' + dt.rounds + ' 轮 · ' + fmt.usd(dt.usd || 0, 0)));
+            if (dt.netEdgeA && Math.abs(dt.netEdgeA) >= 200000000) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '净转 ' + fmt.usd(Math.abs(dt.netEdgeA), 0)));
+            if (p.sync15Opp > 0 && p.oppSide >= 3) chips.push(h('span', { class: 'res-ev-chip warn-chip num' }, '反向同步 ' + p.sync15Opp + '/' + p.oppSide));
             if (p.overlap > 0) chips.push(h('span', { class: 'res-ev-chip beh num' }, '重合 ' + p.overlap + ' 轮 · J=' + Math.round(p.jaccard * 100) + '%'));
             if (p.sync15 > 0) chips.push(h('span', { class: 'res-ev-chip beh num' }, '首同步 ' + p.sync15 + (p.syncBoth15 > 0 ? '/双 ' + p.syncBoth15 : '')));
             if (p.medianSizeRatio != null && p.iqrSizeRatio != null && p.iqrSizeRatio <= 0.22) chips.push(h('span', { class: 'res-ev-chip beh num' }, p.medianSizeRatio.toFixed(2) + 'x 仓位'));
@@ -1973,7 +2074,8 @@
           + ' · 已扫描 ', h('strong', { class: 'num' }, String(data.scannedWallets || 0)), ' 个钱包 · 发现 ',
           h('strong', { class: 'num' }, String(clusters.length)), ' 个关联集群（', String(pairs.length), ' 对强关联） · 链上充提缓存 ',
           h('strong', { class: 'num' }, (fc.ok || 0) + ' / ' + (data.scannedWallets || 0)),
-          fc.refreshed > 0 ? '（本次新刷新 ' + fc.refreshed + ' 个）' : ''
+          fc.refreshed > 0 ? '（本次新刷新 ' + fc.refreshed + ' 个）' : '',
+          fc.excludedFuture > 0 ? ' · 已过滤 ' + fc.excludedFuture + ' 条截止日后未来转账' : ''
         ),
         h('div', { class: 'res-table-ops' },
           h('button', {
@@ -1987,8 +2089,8 @@
       if (!clusters.length) {
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'empty' }, (data.scannedWallets || 0) < 2
-            ? '当前候选钱包不足 2 个，无法进行 N×N 集群对比。可切换到「近区间盈利前 30」或手动粘贴钱包地址。'
-            : '在这 ' + data.scannedWallets + ' 个钱包中未发现达到阈值的关联集群（行为同步、轮换或链上资金关联）。可尝试延长天数、切换种子或勾选刷新链上充提。')
+            ? '当前候选钱包不足 2 个，无法进行 N×N 集群对比。可切换到「智能扩展 50」或手动粘贴钱包地址。'
+            : '在这 ' + data.scannedWallets + ' 个钱包中未发现达到阈值的关联集群（行为同步、对敲、轮换或链上资金关联）。可尝试延长天数、切换种子或勾选刷新链上充提。')
         ));
       } else {
         clusters.forEach(function (clu) {
@@ -2022,11 +2124,893 @@
     else loadClu();
   }
 
+  // =========================================================================
+  // 阶段 B: 疑似操控钱包统一发现中心 (默认首页 #/research & #/research?tab=triage)
+  // =========================================================================
+  var SIGNAL_FILTERS = [
+    { key: 'all', label: '全部线索' },
+    { key: 'high', label: '仅重点复核' },
+    { key: 'wash', label: '对敲 / 利益单向转移' },
+    { key: 'coord', label: '多钱包协同 / 轮换' },
+    { key: 'book', label: '盘口骤降 / 吃我挂单' },
+    { key: 'late', label: '尾盘集中大额' },
+    { key: 'funding', label: '链上资金关联' },
+    { key: 'anomaly', label: '全站异常盈利' }
+  ];
+
+  var DISMISS_PRESETS = ['正常做市商', '个人多钱包无异常', '偶发同向重合'];
+
+  var activeDrawerCleanup = null;
+  function closeEvidenceDrawer() {
+    if (activeDrawerCleanup) {
+      var fn = activeDrawerCleanup;
+      activeDrawerCleanup = null;
+      fn();
+    }
+    var stale = document.querySelectorAll('.res-drawer-backdrop');
+    for (var i = 0; i < stale.length; i++) {
+      if (stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
+    }
+  }
+
+  function itemMatchesSignal(item, filterKey) {
+    if (!filterKey || filterKey === 'all') return true;
+    if (filterKey === 'high') return item.priority === 'high';
+    var codes = item.signalCodes || [];
+    var has = function (list) {
+      for (var i = 0; i < codes.length; i++) {
+        if (list.indexOf(codes[i]) >= 0) return true;
+      }
+      return false;
+    };
+    if (filterKey === 'wash') return has(['wash_direct', 'one_way_transfer', 'opp_sync_pending']);
+    if (filterKey === 'coord') return has(['coord_sync', 'coord_overlap', 'coord_size', 'rotation', 'new_cluster_member']);
+    if (filterKey === 'book') return has(['book_pre_drop', 'predator_toxic']);
+    if (filterKey === 'late') return has(['late_round']);
+    if (filterKey === 'funding') return has(['funding_direct', 'funding_shared_in', 'funding_shared_out', 'funding_sync']);
+    if (filterKey === 'anomaly') return has(['anomaly_t1', 'anomaly_t2', 'anomaly_t3']);
+    return codes.indexOf(filterKey) >= 0;
+  }
+
+  function exportTriageCsv(data, items) {
+    var headers = [
+      '复核状态', '新证据重提', '复核优先级', '类型', '钱包/集群', '地址列表', '核心异常',
+      '异常行为分', '关联程度分', '证据完整度', '命中轮次', '总轮次', '最近活跃时间',
+      '合计盈利(U)', '合计亏损(U)', '净盈亏(U)', '成交额(U)', '复核备注'
+    ];
+    var statusCn = { pending: '待复核', watching: '观察中', dismissed: '已排除' };
+    var notes = [
+      ['报表', '钱包研究 - 疑似操控钱包发现队列'],
+      ['范围', (data.marketLabel || data.series) + ' | ' + (data.start || '') + ' ~ ' + (data.end || '') + ' (' + data.days + '天) | 截断时间戳 ' + (data.asOf || '')]
+    ];
+    var body = items.map(function (it) {
+      var sc = it.scores || {};
+      return [
+        statusCn[it.status] || it.status,
+        it.reopened ? '是' : '否',
+        it.priorityLabel || it.priority,
+        it.kind === 'cluster' ? '集群' : '单钱包',
+        it.title || '',
+        (it.addresses || []).join(' '),
+        (it.topReasons || []).join(' ; '),
+        sc.behaviorScore || 0,
+        sc.linkScore || 0,
+        sc.evidenceScore || 0,
+        it.hitRounds || 0,
+        it.totalRounds || 0,
+        it.lastActive ? fmt.dateTime(it.lastActive, tzOffset()) : '',
+        ((it.combinedGain || 0) / 1e6).toFixed(2),
+        ((it.combinedLoss || 0) / 1e6).toFixed(2),
+        ((it.combinedPnl || 0) / 1e6).toFixed(2),
+        ((it.combinedVolume || 0) / 1e6).toFixed(2),
+        it.reviewReason || ''
+      ];
+    });
+    PB.csv('suspicious-triage-' + (data.end || PB.today()) + '-' + (data.days || 7) + 'd.csv', headers, body, notes);
+    PB.toast('已导出可疑线索队列 CSV（' + items.length + ' 条）');
+  }
+
+  function scoreMeterNode(label, val, toneCls, hint) {
+    var v = Math.max(0, Math.min(100, Math.round(val || 0)));
+    return h('div', { class: 'res-meter-box', title: hint || '' },
+      h('div', { class: 'res-meter-head' },
+        h('span', { class: 'res-meter-lbl' }, label),
+        h('strong', { class: 'num res-meter-val ' + toneCls }, v + ' / 100')
+      ),
+      h('div', { class: 'res-meter-track' },
+        h('div', { class: 'res-meter-fill ' + toneCls, style: { width: v + '%' } })
+      ),
+      hint ? h('div', { class: 'muted small res-meter-hint' }, hint) : null
+    );
+  }
+
+  function submitReviewAction(data, item, nextStatus, reasonText, syncWatch, onSuccess) {
+    var sc = item.scores || {};
+    var payload = {
+      id: item.id,
+      kind: item.kind,
+      addresses: item.addresses || [],
+      status: nextStatus,
+      reason: String(reasonText || '').trim(),
+      snapshotBehaviorScore: sc.behaviorScore || 0,
+      snapshotEvidenceCodes: item.signalCodes || []
+    };
+    return PB.source.saveResearchReview(payload).then(function () {
+      var stLabel = nextStatus === 'watching' ? '观察中' : nextStatus === 'dismissed' ? '已排除' : '待复核';
+      PB.toast('已将「' + (item.title || item.id) + '」标记为' + stLabel);
+      if (nextStatus === 'watching' && syncWatch && item.addresses && item.addresses.length) {
+        var note = '疑似操控·' + ((item.topReasons && item.topReasons[0]) || (data.marketLabel || data.series));
+        batchWatchSelected(item.addresses, note.slice(0, 60), '可疑钱包');
+      }
+      if (onSuccess) onSuccess();
+    }, function (err) {
+      PB.toast('保存复核状态失败：' + ((err && err.message) || String(err)), 'bad');
+    });
+  }
+
+  function openEvidenceDrawer(data, item, triggerEl, onReviewed) {
+    closeEvidenceDrawer();
+    var sc = item.scores || {};
+    var ev = item.evidence || {};
+    var members = item.members || [];
+    var pairs = ev.pairs || [];
+    var sampleRounds = ev.sampleRounds || [];
+    var fundingHighlights = ev.fundingHighlights || [];
+    var preds = ev.predators || [];
+    var anoms = ev.anomalies || [];
+    var lateList = ev.lateRound || [];
+    var history = item.reviewHistory || [];
+
+    var statusCn = item.status === 'watching' ? '观察中' : item.status === 'dismissed' ? '已排除' : '待复核';
+    var statusCls = item.status === 'watching' ? 'is-watching' : item.status === 'dismissed' ? 'is-dismissed' : 'is-pending';
+
+    var dismissOpen = false;
+    var dismissBox = h('div', { class: 'res-dismiss-box', style: { display: 'none' } });
+    var dismissInput = h('input', {
+      type: 'text',
+      class: 'res-dismiss-in',
+      placeholder: '填写排除原因（可选，如：正常做市商 / 个人多钱包）…',
+      value: item.reviewReason || ''
+    });
+    dismissInput.value = item.reviewReason || '';
+
+    var syncCb = h('input', { type: 'checkbox', checked: state.tr.syncWatch ? true : null });
+    syncCb.addEventListener('change', function () { state.tr.syncWatch = syncCb.checked; });
+
+    function doReview(nextStatus, reason) {
+      submitReviewAction(data, item, nextStatus, reason, state.tr.syncWatch, function () {
+        closeEvidenceDrawer();
+        state.tr.selectedId = '';
+        if (onReviewed) onReviewed();
+      });
+    }
+
+    dismissBox.appendChild(h('div', { class: 'res-dismiss-presets' },
+      h('span', { class: 'muted small' }, '快捷原因：'),
+      DISMISS_PRESETS.map(function (txt) {
+        return h('button', {
+          type: 'button',
+          class: 'btn small ghost',
+          onclick: function () { dismissInput.value = txt; dismissInput.focus(); }
+        }, txt);
+      })
+    ));
+    dismissBox.appendChild(h('div', { class: 'res-dismiss-row' },
+      dismissInput,
+      h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('dismissed', dismissInput.value); } }, '确认排除'),
+      h('button', { type: 'button', class: 'btn small ghost', onclick: function () { dismissOpen = false; dismissBox.style.display = 'none'; } }, '取消')
+    ));
+    dismissInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') doReview('dismissed', dismissInput.value);
+    });
+
+    // 1. 头部
+    var closeBtn = h('button', {
+      type: 'button',
+      class: 'btn small ghost res-drawer-close',
+      'aria-label': '关闭证据面板',
+      onclick: function () { closeEvidenceDrawer(); state.tr.selectedId = ''; }
+    }, '✕ 关闭');
+
+    var header = h('div', { class: 'res-drawer-head' },
+      h('div', { class: 'res-drawer-title-wrap' },
+        h('div', { class: 'res-drawer-badges' },
+          priorityBadge(item.priority, item.priorityLabel),
+          h('span', { class: 'res-status-pill ' + statusCls }, statusCn),
+          item.reopened ? h('span', { class: 'res-reopen-pill' }, '新证据重提') : null,
+          h('span', { class: 'muted small num' }, '最近活跃 ' + relativeTimeLabel(item.lastActive, data.asOf))
+        ),
+        h('h2', { class: 'res-drawer-title' }, item.title || item.id)
+      ),
+      closeBtn
+    );
+
+    // 2. 新证据重提横幅(如有)
+    var reopenBanner = (item.reopened || (item.newEvidence && item.newEvidence.length))
+      ? h('div', { class: 'res-reopen-banner' },
+          h('strong', null, '⚡ 已排除线索因新关键证据自动重回待复核：'),
+          h('span', null, (item.newEvidence || []).join('；') || '检测到新增异常交易行为')
+        )
+      : null;
+
+    // 3. 三维正交评分面板
+    var scorePanel = h('div', { class: 'res-score-3d' },
+      scoreMeterNode('异常交易行为分', sc.behaviorScore || 0, (sc.behaviorScore || 0) >= 45 ? 'is-red' : 'is-amber', '对敲、利益转移、盘口骤降、强协同、尾盘大额'),
+      scoreMeterNode('钱包关联程度分', sc.linkScore || 0, 'is-purple', '链上直转、共用私人出入金、充提同步、建号接近'),
+      scoreMeterNode('证据完整度', sc.evidenceScore || 0, 'is-green', '对手缓存、录制盘口、链上资金与样本轮数覆盖')
+    );
+
+    var pureFundingWarn = ((sc.behaviorScore || 0) === 0 && (sc.linkScore || 0) >= 38)
+      ? h('div', { class: 'res-pure-fund-note small' },
+          '说明：当前仅检测到链上资金关联，未发现异常交易行为重合，已自动降为低优先；同一控制人的多个正常钱包也可能存在资金往来，切勿直接等同于操控。')
+      : null;
+
+    // 4. 一键复核操作栏
+    var actionBar = h('div', { class: 'res-triage-actions' },
+      h('div', { class: 'res-triage-btn-row' },
+        item.status !== 'watching'
+          ? h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('watching', item.reviewReason || '重点跟踪'); } }, '★ 加入观察中')
+          : null,
+        item.status !== 'dismissed'
+          ? h('button', {
+              type: 'button',
+              class: 'btn small',
+              onclick: function () {
+                dismissOpen = !dismissOpen;
+                dismissBox.style.display = dismissOpen ? '' : 'none';
+                if (dismissOpen) dismissInput.focus();
+              }
+            }, '✕ 标记已排除')
+          : null,
+        item.status !== 'pending'
+          ? h('button', { type: 'button', class: 'btn small ghost', onclick: function () { doReview('pending', ''); } }, '↺ 恢复待复核')
+          : null,
+        item.status !== 'watching'
+          ? h('label', { class: 'res-check-lbl small' }, syncCb, '同步加入全局观察列表')
+          : null
+      ),
+      item.reviewReason
+        ? h('div', { class: 'muted small' }, '当前复核备注：' + item.reviewReason + (item.reviewedAt ? '（' + fmt.dateTime(item.reviewedAt, tzOffset()) + '）' : ''))
+        : null,
+      dismissBox
+    );
+
+    // 5. 核心异常原因摘要
+    var reasonsSec = h('div', { class: 'res-drawer-sec' },
+      h('h3', null, '入选核心原因（' + (item.topReasons || []).length + ' 条）'),
+      h('ul', { class: 'res-reason-list' }, (item.topReasons || []).map(function (r) {
+        return h('li', null, r);
+      }))
+    );
+
+    // 6. 成员与盈亏汇总（区分核心成员 vs 外围成员）
+    var finStrip = h('div', { class: 'res-fin-strip num' },
+      h('span', { class: 'res-fin-chip gain' }, '合计盈利 ' + fmt.signed(item.combinedGain || 0)),
+      h('span', { class: 'res-fin-chip loss' }, '合计亏损 ' + fmt.signed(item.combinedLoss || 0)),
+      h('span', { class: 'res-fin-chip ' + ((item.combinedPnl || 0) >= 0 ? 'gain' : 'loss') }, '净盈亏 ' + fmt.signed(item.combinedPnl || 0)),
+      h('span', { class: 'res-fin-chip muted' }, '成交额 ' + fmt.usd(item.combinedVolume || 0, 0)),
+      ev.coreCount != null
+        ? h('span', { class: 'res-fin-chip muted' }, '核心 ' + ev.coreCount + ' / 外围 ' + (ev.peripheralCount || 0))
+        : null
+    );
+
+    var memberNodes = members.map(function (m) {
+      var mEvs = (m.memberEvidence || []).slice(0, 4);
+      return h('div', { class: 'res-drawer-member' + (m.role === 'peripheral' ? ' is-periph' : '') },
+        h('div', { class: 'res-dm-top' },
+          h('div', { class: 'res-peer-main' },
+            roleBadge(m),
+            marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name', onclick: closeEvidenceDrawer }, displayName(m)),
+            h('span', { class: 'mono muted small' }, shortAddr(m.address)),
+            (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
+          ),
+          h('div', { class: 'res-row-links' },
+            marketLink(data.series, '/address/' + m.address, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '画像'),
+            PB.link('/anomalies/' + m.address, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '15维诊断')
+          )
+        ),
+        h('div', { class: 'res-dm-meta num small' },
+          h('span', { class: (m.pnl || 0) >= 0 ? 'gain' : 'loss' }, '盈亏 ' + fmt.signed(m.pnl || 0)),
+          h('span', { class: 'muted' }, (m.rounds || 0) + ' 轮 · 额 ' + fmt.usd(m.volume || 0, 0)),
+          m.maxBehaviorScore != null ? h('span', { class: 'muted' }, '行为 ' + m.maxBehaviorScore + ' / 关联 ' + (m.maxLinkScore || 0)) : null,
+          m.fundingStatus === 'ok' ? h('span', { class: 'res-ev-chip fund-ok' }, (m.fundingCount || 0) + ' 笔链上流水') : null
+        ),
+        mEvs.length
+          ? h('div', { class: 'res-dm-tags' }, mEvs.map(function (t) {
+              return h('span', { class: FUNDING_TAGS[t] ? 'res-ev-chip fund' : 'res-ev-chip beh' }, t);
+            }))
+          : null
+      );
+    });
+
+    var membersSec = h('div', { class: 'res-drawer-sec' },
+      h('h3', null, item.kind === 'cluster' ? ('集群成员与角色分级（' + members.length + ' 个钱包）') : '主体钱包概览'),
+      finStrip,
+      h('div', { class: 'res-drawer-members' }, memberNodes)
+    );
+
+    // 7. 钱包对关系与双钱包深度对比入口(集群)
+    var pairsSec = null;
+    if (pairs.length) {
+      pairsSec = h('div', { class: 'res-drawer-sec' },
+        h('h3', null, '钱包对异常关系（' + pairs.length + ' 对）'),
+        h('div', { class: 'res-drawer-pairs' }, pairs.slice(0, 8).map(function (p) {
+          var dt = p.directTrade || {};
+          var chips = [];
+          if (dt.rounds > 0) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '直接互成交 ' + dt.rounds + ' 轮 · ' + fmt.usd(dt.usd || 0, 0)));
+          if (dt.netEdgeA && Math.abs(dt.netEdgeA) >= 200000000) chips.push(h('span', { class: 'res-ev-chip err-chip num' }, '单向净转 ' + fmt.usd(Math.abs(dt.netEdgeA), 0)));
+          if (p.sync15Opp > 0 && p.oppSide >= 3) chips.push(h('span', { class: 'res-ev-chip warn-chip num' }, '反向同步 ' + p.sync15Opp + '/' + p.oppSide));
+          if (p.overlap > 0) chips.push(h('span', { class: 'res-ev-chip beh num' }, '重合 ' + p.overlap + ' 轮 (J=' + Math.round((p.jaccard || 0) * 100) + '%)'));
+          if (p.adjacentSwitches >= 4) chips.push(h('span', { class: 'res-ev-chip beh num' }, '轮换 ' + p.adjacentSwitches + ' 次'));
+          var f = p.funding || {};
+          if (f.directTransfers && f.directTransfers.length) chips.push(h('span', { class: 'res-ev-chip fund num' }, '直转 ' + f.directTransfers.length + ' 笔'));
+          if (f.sharedInPeers && f.sharedInPeers.length) chips.push(h('span', { class: 'res-ev-chip fund num' }, '共入金 ' + f.sharedInPeers.length));
+          if (f.sharedOutPeers && f.sharedOutPeers.length) chips.push(h('span', { class: 'res-ev-chip fund num' }, '共归集 ' + f.sharedOutPeers.length));
+          if (f.syncedGapsSec && f.syncedGapsSec.length) chips.push(h('span', { class: 'res-ev-chip fund num' }, '同步充提 ' + f.syncedGapsSec.slice(0, 3).map(function (g) { return g + 's'; }).join('/')));
+          return h('div', { class: 'res-drawer-pair-row' },
+            h('div', { class: 'res-dp-top' },
+              h('span', null, h('strong', null, p.aName || shortAddr(p.a)), h('span', { class: 'muted' }, ' ↔ '), h('strong', null, p.bName || shortAddr(p.b))),
+              h('div', { class: 'res-row-links' },
+                h('span', { class: 'muted small num' }, '行' + (p.behaviorScore || 0) + ' · 关' + (p.linkScore || 0)),
+                marketLink(data.series, '/versus?mode=pair&a=' + encodeURIComponent(p.a) + '&b=' + encodeURIComponent(p.b) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days,
+                  { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '双钱包对比 →')
+              )
+            ),
+            chips.length ? h('div', { class: 'res-dm-tags' }, chips) : null
+          );
+        }))
+      );
+    }
+
+    // 8. 盘口三段骤降 + 基线对比(如有)
+    var bookSec = null;
+    var bookSummaryNodes = [];
+    preds.forEach(function (pr) {
+      var mk = pr.markout || {};
+      if (mk.bookCoveredRounds > 0 || mk.preDropEvents > 0 || mk.samples > 0) {
+        bookSummaryNodes.push(h('div', { class: 'res-book-box num small' },
+          h('div', null,
+            h('strong', null, displayName(pr) + '：'),
+            '吃单前 ≤t0 骤降 ', h('strong', { class: (mk.preDropEvents || 0) > 0 ? 'loss' : '' }, (mk.preDropEvents || 0) + '/' + (mk.bookCoveredRounds || mk.samples || 0) + ' 轮'),
+            mk.bookCoverageRate != null ? '（盘口覆盖率 ' + pctStr(mk.bookCoverageRate, 0) + '）' : '',
+            mk.baselineSamples > 0 ? ' · 同轮普通钱包基线 ' + pctStr(mk.baselinePreDropRate || 0, 1) + (mk.liftRatio != null ? '（' + mk.liftRatio.toFixed(1) + '×）' : '') : ''
+          ),
+          h('div', { class: 'muted' },
+            '吃单后 +3s/' + signedCents(mk.drift3s) + ' · +5s/' + signedCents(mk.drift5s) + ' · +10s/' + signedCents(mk.drift10s)
+            + (mk.duringDropEvents > 0 ? ' · 成交瞬间消耗 ' + mk.duringDropEvents + ' 次（已剔除）' : '')
+          )
+        ));
+      }
+    });
+    if (bookSummaryNodes.length) {
+      bookSec = h('div', { class: 'res-drawer-sec' },
+        h('h3', null, '盘口异常与同轮自然基线对比'),
+        bookSummaryNodes,
+        h('p', { class: 'muted small' }, '注：录制快照仅含各档位聚合深度，无法识别未成交挂单所属钱包，仅作异常线索核验参考。')
+      );
+    }
+
+    // 9. 异常轮次样本(一键跳轮次明细 + 精准秒盘口回放!)
+    var roundsSec = null;
+    if (sampleRounds.length) {
+      var kindLbl = function (k) {
+        if (k === 'opp_sync') return '反向同步';
+        if (k === 'same_sync') return '同向同步';
+        if (k === 'direct_trade') return '直接互成交';
+        if (k === 'sync') return '同步交易';
+        return k || '异常轮次';
+      };
+      roundsSec = h('div', { class: 'res-drawer-sec' },
+        h('h3', null, '异常轮次样本（点击直接复盘与回放该秒盘口）'),
+        h('div', { class: 'res-sample-rounds' }, sampleRounds.slice(0, 10).map(function (sr) {
+          var sec = sr.offsetSec != null ? sr.offsetSec : (sr.tFirst != null ? sr.tFirst : (sr.tA != null ? sr.tA : 0));
+          var detailTxt = '';
+          if (sr.dropPct != null) {
+            detailTxt = (sr.side || '') + ' 前5档 ' + sr.beforeShares + ' → ' + sr.afterShares + ' 份 (-' + sr.dropPct + '%)';
+          } else if (sr.directFills > 0) {
+            detailTxt = kindLbl(sr.kind) + ' · 直接互成交 ' + sr.directFills + ' 笔 ' + fmt.usd(sr.directUsd || 0, 0);
+          } else if (sr.tA != null && sr.tB != null) {
+            detailTxt = kindLbl(sr.kind) + ' · ' + offsetLabel(sr.tA) + ' vs ' + offsetLabel(sr.tB) + ' (差 ' + (sr.gapSec || 0) + 's)';
+          } else if (sr.buyUsd != null) {
+            detailTxt = '尾盘 ' + offsetLabel(sec) + ' · 买入 ' + fmt.usd(sr.buyUsd, 0) + ' · 盈亏 ' + fmt.signed(sr.pnl || 0);
+          } else if (sr.gainFromMe != null) {
+            detailTxt = offsetLabel(sec) + ' · 从我赚走 ' + fmt.signed(sr.gainFromMe);
+          }
+          return h('div', { class: 'res-sr-row num' },
+            h('div', { class: 'res-sr-info' },
+              h('span', { class: 'mono' }, fmt.dateTime(sr.start, tzOffset())),
+              h('span', { class: 'muted small' }, detailTxt)
+            ),
+            h('div', { class: 'res-row-links' },
+              marketLink(data.series, '/round/' + sr.start, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '轮次明细'),
+              marketLink(data.series, '/strategy/' + sr.start + '?at=' + Math.round(sec || 0), { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '盘口回放')
+            )
+          );
+        }))
+      );
+    }
+
+    // 10. 链上资金往来(严格 Point-in-Time < asOf)
+    var directTransfers = [];
+    pairs.forEach(function (p) {
+      var f = p.funding || {};
+      (f.directTransfers || []).forEach(function (dt) { directTransfers.push(dt); });
+    });
+    var fundSec = (fundingHighlights.length || directTransfers.length)
+      ? h('div', { class: 'res-drawer-sec' },
+          h('h3', null, '链上资金往来（严格截断于 ' + (data.end || '') + ' 日终前）'),
+          fundingHighlights.length
+            ? h('div', { class: 'res-clu-fundbox' }, fundingHighlights.map(function (txt) { return h('span', { class: 'res-clu-funditem num' }, txt); }))
+            : null,
+          directTransfers.length
+            ? h('div', { class: 'res-sample-rounds' }, directTransfers.slice(0, 8).map(function (dt) {
+                return h('div', { class: 'res-sr-row num small' },
+                  h('span', { class: 'mono' }, shortAddr(dt.from) + ' → ' + shortAddr(dt.to)),
+                  h('strong', null, '$' + Number(dt.amountUsd || 0).toFixed(2)),
+                  h('span', { class: 'muted' }, dt.time ? fmt.dateTime(dt.time, tzOffset()) : '')
+                );
+              }))
+            : null
+        )
+      : null;
+
+    // 11. 历史异常盈利 / 尾盘统计
+    var extraSec = (anoms.length || lateList.length)
+      ? h('div', { class: 'res-drawer-sec' },
+          h('h3', null, '全站异常预警与尾盘大额明细'),
+          anoms.map(function (a) {
+            return h('div', { class: 'res-sr-row num small' },
+              h('span', null, 'L' + (a.level || 1) + ' · ' + (a.reasons || a.strategy || '异常盈利')),
+              h('span', { class: 'gain' }, fmt.signed(a.pnl || 0)),
+              h('span', { class: 'muted' }, a.triggeredAt ? fmt.dateTime(a.triggeredAt, tzOffset()) : '')
+            );
+          }),
+          lateList.map(function (lw) {
+            return h('div', { class: 'res-sr-row num small' },
+              h('span', null, '尾盘大额 ' + (lw.lateRounds || 0) + '/' + (lw.totalRounds || 0) + ' 轮'),
+              h('span', null, '尾盘买入 ' + fmt.usd(lw.lateBuyUsd || 0, 0)),
+              h('span', { class: 'muted' }, '尾盘胜 ' + (lw.lateWins || 0) + ' 轮')
+            );
+          })
+        )
+      : null;
+
+    // 12. 复核操作记录
+    var histSec = history.length
+      ? h('div', { class: 'res-drawer-sec' },
+          h('h3', null, '复核操作历史（已持久化至 research.json）'),
+          h('div', { class: 'res-hist-list small' }, history.slice().reverse().map(function (hi) {
+            var stTxt = hi.status === 'watching' ? '加入观察中' : hi.status === 'dismissed' ? '标记已排除' : '恢复待复核';
+            return h('div', { class: 'res-hist-row num' },
+              h('span', { class: 'muted' }, hi.at ? fmt.dateTime(hi.at, tzOffset()) : ''),
+              h('strong', null, stTxt),
+              hi.reason ? h('span', { class: 'muted' }, '· ' + hi.reason) : null
+            );
+          }))
+        )
+      : null;
+
+    var drawer = h('aside', {
+      class: 'res-drawer',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': '可疑线索证据面板'
+    },
+      header,
+      h('div', { class: 'res-drawer-body' },
+        reopenBanner,
+        scorePanel,
+        pureFundingWarn,
+        actionBar,
+        reasonsSec,
+        membersSec,
+        pairsSec,
+        bookSec,
+        roundsSec,
+        fundSec,
+        extraSec,
+        histSec
+      )
+    );
+
+    var backdrop = h('div', { class: 'res-drawer-backdrop' }, drawer);
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop) { closeEvidenceDrawer(); state.tr.selectedId = ''; }
+    });
+    function onKey(e) {
+      if (e.key === 'Escape') { closeEvidenceDrawer(); state.tr.selectedId = ''; }
+    }
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(backdrop);
+    closeBtn.focus();
+
+    activeDrawerCleanup = function () {
+      document.removeEventListener('keydown', onKey);
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      if (triggerEl && typeof triggerEl.focus === 'function' && document.body.contains(triggerEl)) {
+        triggerEl.focus();
+      }
+    };
+  }
+
+  function triageQueryParams() {
+    var t = state.tr;
+    return {
+      series: t.series || (PB.meta && PB.meta.series) || '',
+      end: t.end || PB.today(),
+      days: t.days || 7,
+      status: 'all',
+      signal: 'all',
+      fetchFunding: (t.fetchFunding && PB.meta && PB.meta.online) ? 1 : 0
+    };
+  }
+
+  function drawTriage(root, initial, ctx) {
+    closeEvidenceDrawer();
+    PB.clear(root);
+    root.appendChild(PB.researchTabs('triage'));
+
+    var markets = (PB.meta && PB.meta.markets) || [{ series: PB.meta.series, label: PB.meta.label || PB.meta.series }];
+    var lastData = (initial && initial.data) || null;
+    if (ctx && ctx.params) {
+      if (ctx.params.series) state.tr.series = ctx.params.series;
+      if (ctx.params.status && ['pending', 'watching', 'dismissed'].indexOf(ctx.params.status) >= 0) {
+        state.tr.status = ctx.params.status;
+      }
+      if (ctx.params.signal) state.tr.signal = ctx.params.signal;
+      if (ctx.params.days && Number(ctx.params.days) >= 1) state.tr.days = Math.min(30, Number(ctx.params.days));
+    }
+    if (!state.tr.series) state.tr.series = (lastData && lastData.series) || PB.meta.series || (markets[0] && markets[0].series) || '';
+    if (!state.tr.end) state.tr.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+
+    var topSlot = h('div', { class: 'res-triage-head' });
+    var bodySlot = h('div', { class: 'res-body' });
+    root.appendChild(topSlot);
+    root.appendChild(bodySlot);
+    var reqSeq = 0;
+
+    function filteredItems(data) {
+      var all = (data && data.items) || [];
+      return all.filter(function (it) {
+        return it.status === state.tr.status && itemMatchesSignal(it, state.tr.signal);
+      });
+    }
+
+    function drawTop(data) {
+      PB.clear(topSlot);
+      var cnt = (data && data.counts) || { pending: 0, watching: 0, dismissed: 0, reopened: 0 };
+
+      // 1. 三状态复核队列标签: 待复核 / 观察中 / 已排除
+      var queues = [
+        { key: 'pending', label: '待复核', count: cnt.pending || 0, reopened: cnt.reopened || 0 },
+        { key: 'watching', label: '观察中', count: cnt.watching || 0, reopened: 0 },
+        { key: 'dismissed', label: '已排除', count: cnt.dismissed || 0, reopened: 0 }
+      ];
+      var queueBar = h('div', { class: 'res-triage-queues', role: 'tablist', 'aria-label': '线索复核队列' },
+        queues.map(function (q) {
+          var active = state.tr.status === q.key;
+          return h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': active ? 'true' : 'false',
+            class: 'res-queue-tab is-' + q.key + (active ? ' active' : ''),
+            'data-queue': q.key,
+            onclick: function () {
+              state.tr.status = q.key;
+              drawTop(lastData);
+              drawList(lastData);
+            }
+          },
+            h('span', { class: 'res-queue-lbl' }, q.label),
+            h('span', { class: 'res-queue-cnt num' }, String(q.count)),
+            q.reopened > 0 ? h('span', { class: 'res-reopen-mini num', title: '有 ' + q.reopened + ' 条曾排除的线索出现新关键证据并自动重提' }, '+' + q.reopened + ' 重提') : null
+          );
+        })
+      );
+
+      // 2. 单行极简筛选条: 市场 ▾ | 近N天 ▾ | 全部线索 ▾ | 高级选项 ▾
+      var marketSel = h('select', { 'aria-label': '选择市场', class: 'res-triage-sel' });
+      markets.forEach(function (m) {
+        marketSel.appendChild(h('option', { value: m.series, selected: m.series === state.tr.series ? true : null }, m.label || m.series));
+      });
+      marketSel.addEventListener('change', function () { state.tr.series = marketSel.value; loadTriage(); });
+
+      var daySel = h('select', { 'aria-label': '统计天数', class: 'res-triage-sel' },
+        [1, 7, 14, 30].map(function (d) {
+          return h('option', { value: String(d), selected: state.tr.days === d ? true : null }, d === 1 ? '仅截止日 (1天)' : ('近 ' + d + ' 天'));
+        })
+      );
+      daySel.addEventListener('change', function () { state.tr.days = Number(daySel.value) || 7; loadTriage(); });
+
+      var sigSel = h('select', { 'aria-label': '按异常类型筛选', class: 'res-triage-sel' },
+        SIGNAL_FILTERS.map(function (sf) {
+          return h('option', { value: sf.key, selected: state.tr.signal === sf.key ? true : null }, sf.label);
+        })
+      );
+      sigSel.addEventListener('change', function () {
+        state.tr.signal = sigSel.value;
+        drawList(lastData);
+      });
+
+      var advBtn = h('button', {
+        type: 'button',
+        class: 'btn small ghost res-adv-toggle',
+        'aria-expanded': state.tr.showAdv ? 'true' : 'false',
+        onclick: function () { state.tr.showAdv = !state.tr.showAdv; drawTop(lastData); }
+      }, state.tr.showAdv ? '收起高级选项 ▴' : '高级选项 ▾');
+
+      var filterBar = h('div', { class: 'res-triage-bar' },
+        marketSel,
+        daySel,
+        sigSel,
+        advBtn
+      );
+
+      // 3. 默认折叠的高级参数区（截止日期回看 / 链上充提刷新 / CSV 导出 / 刷新）
+      var advPanel = null;
+      if (state.tr.showAdv) {
+        var endIn = h('input', { type: 'date', value: state.tr.end, 'aria-label': '历史回看截止日期' });
+        endIn.addEventListener('change', function () { if (endIn.value) { state.tr.end = endIn.value; loadTriage(); } });
+
+        var online = !!(PB.meta && PB.meta.online);
+        var fundCb = h('input', {
+          type: 'checkbox',
+          checked: (state.tr.fetchFunding && online) ? true : null,
+          disabled: online ? null : true
+        });
+        fundCb.addEventListener('change', function () { state.tr.fetchFunding = fundCb.checked; });
+
+        var visibleItems = filteredItems(data);
+        var cov = (data && data.coverage) || {};
+        advPanel = h('div', { class: 'res-triage-adv' },
+          h('label', { class: 'res-inline-lbl' }, '历史截止日', endIn),
+          h('label', { class: 'res-check-lbl' + (online ? '' : ' muted') }, fundCb, online ? '刷新链上充提 (每次≤12个)' : '链上充提刷新 (离线禁用)'),
+          h('button', { type: 'button', class: 'btn small primary', onclick: loadTriage }, '重新扫描'),
+          h('button', {
+            type: 'button',
+            class: 'btn small',
+            disabled: visibleItems.length === 0 ? true : null,
+            onclick: function () { if (lastData) exportTriageCsv(lastData, filteredItems(lastData)); }
+          }, '导出当前队列 CSV'),
+          !cov.myAddressConfigured
+            ? PB.link('/research?tab=predators', { class: 'btn small ghost' }, '去配置我的地址（开启吃单毒流与盘口骤降）')
+            : null
+        );
+      }
+
+      topSlot.appendChild(h('div', { class: 'card res-triage-ctrl' }, queueBar, filterBar, advPanel));
+    }
+
+    function openItem(data, item, triggerEl) {
+      state.tr.selectedId = item.id;
+      openEvidenceDrawer(data, item, triggerEl, function () { loadTriage(); });
+    }
+
+    function drawList(data) {
+      PB.clear(bodySlot);
+      if (!data) return;
+      (data.items || []).forEach(function (it) { seedKnownNames(it.members || []); });
+
+      var items = filteredItems(data);
+      var cov = data.coverage || {};
+      var fc = cov.funding || {};
+
+      // 精简一行覆盖与防未来泄露提示条
+      bodySlot.appendChild(h('div', { class: 'res-triage-meta muted small num' },
+        h('span', null,
+          (data.marketLabel || data.series) + ' · ' + (data.start || '') + ' ~ ' + (data.end || '')
+          + ' · 已扫描 ' + (cov.scannedWallets || 0) + ' 钱包'
+          + (cov.bookAvailable ? (' · 已录盘口 ' + (cov.bookMatchedRounds || 0) + ' 轮') : '')
+          + (fc.excludedFuture > 0 ? (' · 已滤除 ' + fc.excludedFuture + ' 条截止日后未来转账') : '')
+        ),
+        h('span', { class: 'res-triage-guard' }, '仅看板复核存档 · 不发 TG 私信')
+      ));
+
+      if (!items.length) {
+        var emptyMsg = state.tr.status === 'pending'
+          ? '当前筛选条件下没有待复核的可疑线索。可尝试延长天数、切换市场，或在「我的亏损对手」中配置自己的地址以开启盘口骤降检测。'
+          : state.tr.status === 'watching'
+            ? '「观察中」队列暂无线索。点击任意待复核线索进入证据面板，即可一键加入观察中。'
+            : '「已排除」队列暂无记录。';
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'empty' }, emptyMsg),
+          state.tr.signal !== 'all'
+            ? h('div', { style: { 'text-align': 'center', 'padding-bottom': '10px' } },
+                h('button', { type: 'button', class: 'btn small', onclick: function () { state.tr.signal = 'all'; drawTop(data); drawList(data); } }, '重置线索筛选'))
+            : null
+        ));
+        return;
+      }
+
+      // 1) 桌面端 6 列极简核心表 (优先级 / 钱包或集群 / 核心异常 / 命中轮次 / 最近出现 / 查看证据)
+      var cols = [
+        {
+          key: 'priority',
+          title: '优先级',
+          align: 'left',
+          cls: 'nowrap',
+          cell: function (it) {
+            return h('div', { class: 'res-triage-prio-cell' },
+              priorityBadge(it.priority, it.priorityLabel),
+              it.reopened ? h('span', { class: 'res-reopen-pill' }, '新证据') : null
+            );
+          }
+        },
+        {
+          key: 'title',
+          title: '钱包 / 集群',
+          align: 'left',
+          cell: function (it) {
+            var ev = it.evidence || {};
+            var sc = it.scores || {};
+            var sub = it.kind === 'cluster'
+              ? ((sc.behaviorScore || 0) === 0
+                  ? ('纯资金关联 ' + (it.addresses || []).length + ' 人')
+                  : ('集群 ' + (it.addresses || []).length + ' 人' + (ev.coreCount != null ? '（核心 ' + ev.coreCount + (ev.peripheralCount ? ' / 外围 ' + ev.peripheralCount : '') + '）' : '')))
+              : shortAddr((it.addresses && it.addresses[0]) || '');
+            return h('div', { class: 'res-triage-who' },
+              h('div', { class: 'res-triage-who-title' },
+                h('strong', null, it.title || it.id),
+                it.kind === 'wallet' && PB.watch && PB.watch.has(it.addresses && it.addresses[0])
+                  ? h('span', { class: 'topn-watched-tag' }, '已观察')
+                  : null
+              ),
+              h('div', { class: 'muted small num' }, sub + ' · 行为 ' + (sc.behaviorScore || 0) + ' / 关联 ' + (sc.linkScore || 0))
+            );
+          }
+        },
+        {
+          key: 'topReasons',
+          title: '核心异常',
+          align: 'left',
+          cell: function (it) {
+            return h('div', { class: 'res-triage-reasons' },
+              (it.topReasons || []).slice(0, 3).map(function (r, idx) {
+                return h('div', { class: 'res-triage-reason-line' + (idx === 0 ? ' is-lead' : '') }, r);
+              }),
+              it.reviewReason && state.tr.status !== 'pending'
+                ? h('div', { class: 'muted small' }, '备注：' + it.reviewReason)
+                : null
+            );
+          }
+        },
+        {
+          key: 'hitRounds',
+          title: '命中轮次',
+          align: 'right',
+          cls: 'nowrap',
+          cell: function (it) {
+            if (!it.totalRounds && !it.hitRounds) return h('span', { class: 'muted num' }, '—');
+            return h('strong', { class: 'num' }, (it.hitRounds || 0) + '/' + (it.totalRounds || it.hitRounds || 0));
+          }
+        },
+        {
+          key: 'lastActive',
+          title: '最近出现',
+          align: 'right',
+          cls: 'nowrap',
+          cell: function (it) {
+            return h('span', {
+              class: 'num muted small',
+              title: it.lastActive ? fmt.dateTime(it.lastActive, tzOffset()) : ''
+            }, relativeTimeLabel(it.lastActive, data.asOf));
+          }
+        },
+        {
+          key: '_op',
+          title: '操作',
+          align: 'right',
+          cls: 'nowrap',
+          cell: function (it) {
+            var btn = h('button', {
+              type: 'button',
+              class: 'btn small primary res-ev-open-btn',
+              onclick: function (e) {
+                e.stopPropagation();
+                openItem(data, it, btn);
+              }
+            }, '查看证据');
+            return btn;
+          }
+        }
+      ];
+
+      bodySlot.appendChild(h('div', { class: 'card res-table-card res-triage-desktop' },
+        ui.table({
+          columns: cols,
+          rows: items,
+          stickyHead: true,
+          onRow: function (it, e) { openItem(data, it, e && e.currentTarget); },
+          rowClass: function (it) { return it.reopened ? 'res-row-reopened' : ''; }
+        })
+      ));
+
+      // 2) 手机端原生卡片流 (<=640px 自动替代宽表，首张卡片在首屏立即可见可点!)
+      var cards = h('div', { class: 'res-triage-cards' }, items.map(function (it) {
+        var sc = it.scores || {};
+        var hitTxt = (!it.totalRounds && !it.hitRounds) ? '仅资金关联' : ('命中 ' + (it.hitRounds || 0) + '/' + (it.totalRounds || it.hitRounds || 0) + ' 轮');
+        var evBtn = h('button', {
+          type: 'button',
+          class: 'btn small primary',
+          onclick: function () { openItem(data, it, evBtn); }
+        }, '查看证据');
+        return h('article', { class: 'card res-triage-card is-' + (it.priority || 'low') + (it.reopened ? ' is-reopened' : '') },
+          h('div', { class: 'res-tc-top' },
+            h('div', { class: 'res-tc-badges' },
+              priorityBadge(it.priority, it.priorityLabel),
+              it.reopened ? h('span', { class: 'res-reopen-pill' }, '新证据') : null
+            ),
+            h('span', { class: 'muted small num' }, relativeTimeLabel(it.lastActive, data.asOf))
+          ),
+          h('div', { class: 'res-tc-title' }, it.title || it.id),
+          h('div', { class: 'res-tc-sub muted small num' }, hitTxt + ' · 行为 ' + (sc.behaviorScore || 0) + ' / 关联 ' + (sc.linkScore || 0)),
+          h('div', { class: 'res-tc-reasons' }, (it.topReasons || []).slice(0, 3).map(function (r) {
+            return h('div', { class: 'res-triage-reason-line' }, r);
+          })),
+          h('div', { class: 'res-tc-ops' },
+            evBtn,
+            it.status !== 'watching'
+              ? h('button', {
+                  type: 'button',
+                  class: 'btn small',
+                  onclick: function () { submitReviewAction(data, it, 'watching', '重点跟踪', true, loadTriage); }
+                }, '观察')
+              : null,
+            it.status !== 'dismissed'
+              ? h('button', {
+                  type: 'button',
+                  class: 'btn small ghost',
+                  onclick: function () { submitReviewAction(data, it, 'dismissed', '', false, loadTriage); }
+                }, '排除')
+              : h('button', {
+                  type: 'button',
+                  class: 'btn small ghost',
+                  onclick: function () { submitReviewAction(data, it, 'pending', '', false, loadTriage); }
+                }, '恢复待复核')
+          )
+        );
+      }));
+      bodySlot.appendChild(cards);
+
+      // 若此前打开的抽屉仍在当前数据里，保持刷新连贯
+      if (state.tr.selectedId) {
+        var found = (data.items || []).filter(function (x) { return x.id === state.tr.selectedId; })[0];
+        if (!found) state.tr.selectedId = '';
+      }
+    }
+
+    function loadTriage() {
+      var seq = ++reqSeq;
+      if (!lastData) {
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('p', { class: 'empty' }, '正在扫描全市场可疑钱包、对敲与集群线索…'));
+      }
+      PB.source.suspicious(triageQueryParams()).then(function (res) {
+        if (seq !== reqSeq) return;
+        lastData = res;
+        drawTop(res);
+        drawList(res);
+      }, function (err) {
+        if (seq !== reqSeq) return;
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'loss' }, '加载可疑钱包发现队列失败：' + ((err && err.message) || String(err))),
+          h('button', { type: 'button', class: 'btn small', onclick: loadTriage }, '重试')
+        ));
+      });
+    }
+
+    drawTop(lastData);
+    if (lastData) drawList(lastData);
+    else loadTriage();
+  }
+
   PB.views.research = {
     title: '钱包研究',
     usesRange: false,
     load: function (ctx) {
-      var tab = (ctx && ctx.params && ctx.params.tab) || state.tab || 'smartmoney';
+      closeEvidenceDrawer();
+      var tab = (ctx && ctx.params && ctx.params.tab) || 'triage';
       state.tab = tab;
       if (tab === 'anomalies') return Promise.resolve({ tab: 'anomalies' });
       if (tab === 'postalert') {
@@ -2055,21 +3039,39 @@
           });
         });
       }
-      if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
-        if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
+      if (tab === 'smartmoney') {
+        if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
+          if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
+        }
+        if (!state.sm.end) state.sm.end = (ctx && ctx.end) || PB.today();
+        return PB.source.smartMoney(smQueryParams()).then(function (data) {
+          return { tab: 'smartmoney', data: data };
+        });
       }
-      if (!state.sm.end) state.sm.end = (ctx && ctx.end) || PB.today();
-      return PB.source.smartMoney(smQueryParams()).then(function (data) {
-        return { tab: 'smartmoney', data: data };
+      // 默认首页: 疑似操控钱包发现中心 (triage)
+      if (ctx && ctx.params) {
+        if (ctx.params.series) state.tr.series = ctx.params.series;
+        if (ctx.params.status && ['pending', 'watching', 'dismissed'].indexOf(ctx.params.status) >= 0) {
+          state.tr.status = ctx.params.status;
+        }
+        if (ctx.params.signal) state.tr.signal = ctx.params.signal;
+        if (ctx.params.days && Number(ctx.params.days) >= 1) state.tr.days = Math.min(30, Number(ctx.params.days));
+      }
+      if (!state.tr.series) state.tr.series = PB.meta.series || '';
+      if (!state.tr.end) state.tr.end = (ctx && ctx.end) || PB.today();
+      return PB.source.suspicious(triageQueryParams()).then(function (data) {
+        return { tab: 'triage', data: data };
       });
     },
     draw: function (root, loaded, ctx) {
-      var tab = (loaded && loaded.tab) || 'smartmoney';
+      closeEvidenceDrawer();
+      var tab = (loaded && loaded.tab) || 'triage';
       if (tab === 'anomalies') { PB.go('/anomalies'); return; }
       if (tab === 'predators') { drawPredators(root, loaded, ctx); return; }
       if (tab === 'clusters') { drawClusters(root, loaded, ctx); return; }
       if (tab === 'postalert') { drawPostAlert(root, loaded); return; }
-      drawSmartMoney(root, loaded, ctx);
+      if (tab === 'smartmoney') { drawSmartMoney(root, loaded, ctx); return; }
+      drawTriage(root, loaded, ctx);
     }
   };
 })();

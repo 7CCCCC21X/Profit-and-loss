@@ -961,6 +961,11 @@ fn research_assets_embedded_and_safe() {
     let js = assets.read("js/research.js").expect("js/research.js 应当嵌入静态资源");
     assert!(js.contains("PB.views.research"));
     assert!(js.contains("PB.researchTabs"));
+    assert!(js.contains("drawTriage"));
+    assert!(js.contains("openEvidenceDrawer"));
+    assert!(js.contains("saveResearchReview"));
+    assert!(js.contains("res-triage-cards"));
+    assert!(js.contains("疑似操控发现"));
     assert!(js.contains("drawSmartMoney"));
     assert!(js.contains("drawPostAlert"));
     assert!(js.contains("drawClusters"));
