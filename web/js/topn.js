@@ -211,10 +211,10 @@
     var body = list.map(function (r, idx) {
       var name = PB.nameOf(r.address) || r.name || '';
       var trace = (r.dates || []).map(function (d) { return d.date + '(# ' + d.rank + ' ' + fmt.signed(d.pnl, 0) + ')'; }).join(' ; ');
-      var nonTop = r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (r.totalRangePnl - r.topDaysPnl);
+      var nonTop = r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (meta.mode === 'daily' ? (r.totalRangePnl - r.topDaysPnl) : null);
       return [
         idx + 1, r.address, name, r.appearances, r.activeDays, r.bestRank || '', r.avgRank != null ? r.avgRank : '',
-        usd(r.totalRangePnl), usd(r.topDaysPnl), usd(nonTop), r.exTop3RoundsPnl != null ? usd(r.exTop3RoundsPnl) : '',
+        usd(r.totalRangePnl), usd(r.topDaysPnl), nonTop != null ? usd(nonTop) : '', r.exTop3RoundsPnl != null ? usd(r.exTop3RoundsPnl) : '',
         usd(r.invested), ratio(r.roi), usd(r.volume),
         r.rounds, r.wins, ratio(r.winRate), ratio(r.dirRate), ratio(r.makerShare),
         flagText(r.apiFlag), PB.watch.has(r.address) ? '是' : '否',

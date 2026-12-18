@@ -1336,7 +1336,9 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         }
         if has_direct_wash {
             ("sync_wash", "高度疑似反向对冲 / 直接对敲集群", "high")
-        } else if direct_cached_rounds >= 3 && direct_rounds == 0 {
+        } else if direct_rounds > 0 {
+            ("sync_opp", "反向同步（偶见直接互成交，样本偏少暂不判定对敲）", "warn")
+        } else if direct_cached_rounds >= 3 {
             ("sync_opp", "反向同步（已核查无直接互成交，更像相反策略）", "low")
         } else {
             ("sync_opp", "反向同步（未见直接互成交，暂不判定对敲）", "warn")

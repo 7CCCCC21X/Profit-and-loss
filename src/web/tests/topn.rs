@@ -217,6 +217,7 @@ fn dailytop_multi_day_daily_and_summary_dedup_exact() {
     assert_eq!(range["meta"]["mode"], json!("range"));
     let rsum = range["summary"].as_array().unwrap();
     assert_eq!(rsum[0]["address"], json!(W_STEADY));
+    assert!(rsum[0]["nonTopDaysPnl"].is_null(), "mode=range 不存在日榜未上榜口径, nonTopDaysPnl 必须为 null: {}", rsum[0]);
     assert!(!rsum.iter().any(|x| x["address"] == W_BOOMBUST), "区间总亏地址不应进区间盈利榜: {rsum:?}");
     // 区间模式下也返回入围地址的逐日分解行
     assert_eq!(range["daily"].as_array().unwrap().iter().filter(|x| x["address"] == W_STEADY).count(), 3);

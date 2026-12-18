@@ -856,6 +856,9 @@
       paintFunding();
       fundingBox = h('div', { style: { 'margin-top': '6px' } },
         h('strong', { class: 'muted' }, '链上外部 USDT 充提 (' + fmt.int(funding.length) + ' 条 · 已过滤合约 ' + fmt.int((onchain && onchain.fundingFiltered) || 0) + ' 条)'),
+        fundingStatus === 'partial'
+          ? h('p', { class: 'note warn', style: { 'margin': '4px 0' } }, '部分分页中断（仅展示已拉回前段样本）：' + (fundingError || '请稍后重试'))
+          : null,
         fundRowsHost,
         fundToggle);
     }

@@ -93,7 +93,8 @@ impl ResearchStore {
         let Some(obj) = body.as_object() else {
             return Err(Fail::bad("请求体应当是一个 JSON 对象"));
         };
-        let mut next = self.config();
+        let mut guard = self.config.write().unwrap_or_else(|p| p.into_inner());
+        let mut next = guard.clone();
         if let Some(raw_addrs) = obj.get("myAddresses") {
             let Some(arr) = raw_addrs.as_array() else {
                 return Err(Fail::bad("myAddresses 应当是钱包地址数组"));
@@ -148,8 +149,14 @@ impl ResearchStore {
                 return Err(Fail::internal(format!("保存研究配置失败: {err}")));
             }
         }
-        *self.config.write().unwrap_or_else(|p| p.into_inner()) = next;
-        Ok(self.config_json())
+        *guard = next.clone();
+        drop(guard);
+        Ok(json!({
+            "myAddresses": next.my_addresses,
+            "defaultSeries": next.default_series,
+            "defaultDays": next.default_days,
+            "persisted": self.path.is_some(),
+        }))
     }
 }
 
@@ -272,9 +279,35 @@ fn mid_price_for(book: &Book, outcome: Outcome, scale: u16) -> Option<f64> {
     }
 }
 
+/// 统计一轮录制快照里的最小时钟偏移 `min(recv_ms - upd_ms)`（仅计 `upd_ms > 0`），用于抵消本机与交易所时钟差。
+fn round_min_lag(snaps: &[Snapshot]) -> Option<i64> {
+    snaps.iter().filter(|s| s.upd_ms > 0).map(|s| s.recv_ms - s.upd_ms).min()
+}
+
+/// 与 `analyze.rs` 一致的盘口新鲜度判定:
+/// - `upd_ms == 0`(交易所未提供源时间戳)视为可用；
+/// - 盘前帧(`recv_ms < round_start_ms`)安静挂单可能 10s+ 不变动，视为可用；
+/// - 盘中帧在扣除本轮 `min_lag` 时钟偏差后，源延迟 <= 10s 视为新鲜。
+fn snap_is_fresh(snap: &Snapshot, round_start_ms: i64, min_lag: Option<i64>) -> bool {
+    if snap.upd_ms <= 0 || snap.recv_ms < round_start_ms {
+        return true;
+    }
+    match min_lag {
+        Some(base) => (snap.recv_ms - snap.upd_ms) - base <= 10_000,
+        None => true,
+    }
+}
+
 /// 在已排序快照列表里找距离 `target_ms` 最近、处于 `[target_ms - max_before_ms, target_ms + max_after_ms]`
-/// 且交易所时间戳新鲜(`recv_ms - upd_ms <= 5000`)的一帧。
-fn find_snap_near(snaps: &[Snapshot], target_ms: i64, max_before_ms: i64, max_after_ms: i64) -> Option<&Snapshot> {
+/// 且满足新鲜度判定的帧。
+fn find_snap_near(
+    snaps: &[Snapshot],
+    target_ms: i64,
+    max_before_ms: i64,
+    max_after_ms: i64,
+    round_start_ms: i64,
+    min_lag: Option<i64>,
+) -> Option<&Snapshot> {
     let lo = target_ms - max_before_ms;
     let hi = target_ms + max_after_ms;
     let idx = snaps.partition_point(|s| s.recv_ms < lo);
@@ -283,7 +316,7 @@ fn find_snap_near(snaps: &[Snapshot], target_ms: i64, max_before_ms: i64, max_af
         if snap.recv_ms > hi {
             break;
         }
-        if snap.recv_ms - snap.upd_ms > 5_000 {
+        if !snap_is_fresh(snap, round_start_ms, min_lag) {
             continue;
         }
         let dist = (snap.recv_ms - target_ms).abs();
@@ -295,7 +328,12 @@ fn find_snap_near(snaps: &[Snapshot], target_ms: i64, max_before_ms: i64, max_af
 }
 
 /// 检查在 `t0_ms` 之前的 5 秒窗口内, 订单簿任意一侧前 5 档挂单总量是否在 <=3 秒内骤降 >=40% 且 >=500 份。
-fn detect_depth_drop_before(snaps: &[Snapshot], t0_ms: i64) -> Option<(f64, f64, f64, &'static str)> {
+fn detect_depth_drop_before(
+    snaps: &[Snapshot],
+    t0_ms: i64,
+    round_start_ms: i64,
+    min_lag: Option<i64>,
+) -> Option<(f64, f64, f64, &'static str)> {
     let start_ms = t0_ms - 5_000;
     let idx = snaps.partition_point(|s| s.recv_ms < start_ms);
     let mut window: Vec<&Snapshot> = Vec::new();
@@ -303,7 +341,7 @@ fn detect_depth_drop_before(snaps: &[Snapshot], t0_ms: i64) -> Option<(f64, f64,
         if snap.recv_ms > t0_ms + 500 {
             break;
         }
-        if snap.recv_ms - snap.upd_ms <= 5_000 {
+        if snap_is_fresh(snap, round_start_ms, min_lag) {
             window.push(snap);
         }
     }
@@ -442,20 +480,54 @@ pub fn predators(
     };
 
     // 2. 读取本地已缓存的 pairs 与 pair_levels (严格校验 basis, 过滤过期旧缓存)
-    let mut valid_starts: Vec<i64> = Vec::new();
-    let mut missing_starts: Vec<i64> = Vec::new();
-    let mut missing_days_set: BTreeMap<Date, usize> = BTreeMap::new();
-    let pairs_map = if all_starts.is_empty() {
+    // 若用户点击"补拉缺失对手方缓存"(trigger_fetch=true), 先检查缺失日期并同步触发最新 2 天拉取，然后重读新鲜缓存!
+    let mut pairs_map = if all_starts.is_empty() {
         IndexMap::new()
     } else {
         market.engine.cache.get_pairs(market.series(), &me_key, &all_starts)?
     };
+    let mut triggered_days: Vec<String> = Vec::new();
+    let mut fetching = false;
+    if trigger_fetch && app.api.is_some() && !all_starts.is_empty() {
+        let mut pre_missing_days: BTreeMap<Date, usize> = BTreeMap::new();
+        for &start in &all_starts {
+            let Some(my_rec) = my_rounds.get(&start) else { continue };
+            let valid = match pairs_map.get(&start) {
+                Some((ok, peer_stats, basis)) if *ok => match basis {
+                    Some(b) => *b == record_basis(my_rec),
+                    None => legacy_matches(peer_stats, my_rec),
+                },
+                _ => false,
+            };
+            if !valid {
+                if let Some(&d) = round_day.get(&start) {
+                    *pre_missing_days.entry(d).or_insert(0) += 1;
+                }
+            }
+        }
+        if !pre_missing_days.is_empty() {
+            for &day in pre_missing_days.keys().rev().take(2) {
+                if let Ok(reply) = market.versus.day(day, &addr_raw, None, true, Want { levels: true, levels_only: false, peek: false }) {
+                    triggered_days.push(day.to_string());
+                    if reply["done"].as_bool() == Some(false) {
+                        fetching = true;
+                    }
+                }
+            }
+            if !triggered_days.is_empty() {
+                pairs_map = market.engine.cache.get_pairs(market.series(), &me_key, &all_starts)?;
+            }
+        }
+    }
     let levels_map = if all_starts.is_empty() {
         IndexMap::new()
     } else {
         market.engine.cache.get_levels(market.series(), &me_key, &all_starts)?
     };
 
+    let mut valid_starts: Vec<i64> = Vec::new();
+    let mut missing_starts: Vec<i64> = Vec::new();
+    let mut missing_days_set: BTreeMap<Date, usize> = BTreeMap::new();
     let mut peers: HashMap<String, PeerAgg> = HashMap::new();
     let mut total_loss_to_predators: i64 = 0;
     let mut total_maker_usd_cached: i64 = 0;
@@ -551,20 +623,6 @@ pub fn predators(
                 my_price,
                 win,
             });
-        }
-    }
-
-    // 若用户点击"补拉缺失对手方缓存", 仅触发最新 2 个缺失日(非阻塞批量拉取)
-    let mut triggered_days: Vec<String> = Vec::new();
-    let mut fetching = false;
-    if trigger_fetch && !missing_days_set.is_empty() && app.api.is_some() {
-        for &day in missing_days_set.keys().rev().take(2) {
-            if let Ok(reply) = market.versus.day(day, &addr_raw, None, true, Want { levels: true, levels_only: false, peek: false }) {
-                triggered_days.push(day.to_string());
-                if reply["done"].as_bool() == Some(false) {
-                    fetching = true;
-                }
-            }
         }
     }
 
@@ -710,10 +768,13 @@ pub fn predators(
                 links.push((b.clone(), "同向同步", sync15));
                 continue;
             }
-            // 检测相邻场次轮换(重合极低但紧邻轮交替出场且作息一致)
+            // 检测相邻场次轮换(重合极低但紧邻轮交替出场且作息一致, 仅统计双方互斥轮次)
             if overlap <= 1 {
                 let mut adj_switches = 0usize;
                 for &st in ma.keys() {
+                    if mb.contains_key(&st) {
+                        continue;
+                    }
                     if mb.contains_key(&(st + interval)) && !ma.contains_key(&(st + interval)) {
                         adj_switches += 1;
                     }
@@ -759,32 +820,36 @@ pub fn predators(
                         }
                         book_matched_rounds += 1;
                         let scale = scale_of(sr.precision);
+                        let round_start_ms = start.saturating_mul(1000);
+                        let min_lag = round_min_lag(&snaps);
                         for (pkey, t_first, my_maker_usd) in entries {
                             let t0_ms = (start + *t_first) * 1000;
                             let ms = markouts.entry(pkey.clone()).or_default();
-                            // 1) Markout: 需要知道对手本轮的净押注方向
+                            // 1) Markout: s0 限定在 [t0-2.0s, t0+0.3s]，与 +1s [t0+0.6s, t0+2.2s] 严格互斥，避免重复命中同一帧产生虚假 0 漂移
                             if let Some(side) = peer_round_map.get(pkey).and_then(|m| m.get(&start)).and_then(|r| r.side) {
                                 let outcome = if side == 0 { Outcome::Up } else { Outcome::Down };
-                                if let Some(s0) = find_snap_near(&snaps, t0_ms, 1_500, 1_500) {
+                                if let Some(s0) = find_snap_near(&snaps, t0_ms, 2_000, 300, round_start_ms, min_lag) {
                                     if let Some(m0) = mid_price_for(&s0.book, outcome, scale) {
                                         let mut any = false;
-                                        for (dt_ms, sum, cnt, fav_opt) in [
-                                            (1_000i64, &mut ms.sum_1s, &mut ms.cnt_1s, None),
-                                            (3_000i64, &mut ms.sum_3s, &mut ms.cnt_3s, Some(&mut ms.fav_3s)),
-                                            (5_000i64, &mut ms.sum_5s, &mut ms.cnt_5s, Some(&mut ms.fav_5s)),
-                                            (10_000i64, &mut ms.sum_10s, &mut ms.cnt_10s, Some(&mut ms.fav_10s)),
+                                        for (dt_ms, before_ms, after_ms, sum, cnt, fav_opt) in [
+                                            (1_000i64, 400i64, 1_200i64, &mut ms.sum_1s, &mut ms.cnt_1s, None),
+                                            (3_000i64, 800i64, 1_500i64, &mut ms.sum_3s, &mut ms.cnt_3s, Some(&mut ms.fav_3s)),
+                                            (5_000i64, 1_000i64, 1_500i64, &mut ms.sum_5s, &mut ms.cnt_5s, Some(&mut ms.fav_5s)),
+                                            (10_000i64, 1_500i64, 2_000i64, &mut ms.sum_10s, &mut ms.cnt_10s, Some(&mut ms.fav_10s)),
                                         ] {
-                                            if let Some(s1) = find_snap_near(&snaps, t0_ms + dt_ms, 800, 1_500) {
-                                                if let Some(m1) = mid_price_for(&s1.book, outcome, scale) {
-                                                    let drift_c = (m1 - m0) * 100.0;
-                                                    *sum += drift_c;
-                                                    *cnt += 1;
-                                                    if let Some(fav) = fav_opt {
-                                                        if drift_c > 0.25 {
-                                                            *fav += 1;
+                                            if let Some(s1) = find_snap_near(&snaps, t0_ms + dt_ms, before_ms, after_ms, round_start_ms, min_lag) {
+                                                if s1.recv_ms > s0.recv_ms {
+                                                    if let Some(m1) = mid_price_for(&s1.book, outcome, scale) {
+                                                        let drift_c = (m1 - m0) * 100.0;
+                                                        *sum += drift_c;
+                                                        *cnt += 1;
+                                                        if let Some(fav) = fav_opt {
+                                                            if drift_c > 0.25 {
+                                                                *fav += 1;
+                                                            }
                                                         }
+                                                        any = true;
                                                     }
-                                                    any = true;
                                                 }
                                             }
                                         }
@@ -796,7 +861,9 @@ pub fn predators(
                             }
                             // 2) 盘口大额深度骤降紧随对方主动吃单
                             if *my_maker_usd > 0 {
-                                if let Some((before_sh, after_sh, ratio, side_name)) = detect_depth_drop_before(&snaps, t0_ms) {
+                                if let Some((before_sh, after_sh, ratio, side_name)) =
+                                    detect_depth_drop_before(&snaps, t0_ms, round_start_ms, min_lag)
+                                {
                                     ms.depth_drop_events += 1;
                                     if ms.depth_drop_samples.len() < 5 {
                                         ms.depth_drop_samples.push(json!({
@@ -1163,24 +1230,32 @@ impl SmAcc {
     }
 }
 
+type SmTop3Scan = (HashMap<String, (i64, usize)>, HashSet<String>);
+
 /// 扫描候选地址在区间内的最高 3 轮单轮盈利之和(用于核算剔除最赚 3 轮后盈亏, 控制扫描上限与时间预算)。
-fn collect_sm_top3_gains(markets: &[&Market], dates: &[Date], keys: &[String]) -> HashMap<String, (i64, usize)> {
+/// 超过时间预算(1800ms)或读取异常时返回 `None`，绝不返回残缺数据假冒精确值；同时返回实际扫描集合 `scanned_set`。
+fn collect_sm_top3_gains(
+    markets: &[&Market],
+    dates: &[Date],
+    keys: &[String],
+) -> Option<SmTop3Scan> {
     if keys.is_empty() || markets.is_empty() || dates.is_empty() {
-        return HashMap::new();
+        return Some((HashMap::new(), HashSet::new()));
     }
     let capped: Vec<String> = keys.iter().take(200).cloned().collect();
+    let scanned_set: HashSet<String> = capped.iter().cloned().collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
     let mut top3: HashMap<String, Vec<i64>> = HashMap::with_capacity(capped.len());
-    'outer: for market in markets {
+    for market in markets {
         for &day in dates {
             if std::time::Instant::now() >= deadline {
-                break 'outer;
+                return None;
             }
-            let Ok(info) = market.engine.day_info(day) else { continue };
+            let info = market.engine.day_info(day).ok()?;
             if info.settled == 0 {
                 continue;
             }
-            let Ok(found) = market.engine.address_days(day, &capped) else { continue };
+            let found = market.engine.address_days(day, &capped).ok()?;
             for (addr, rows) in found {
                 let k = addr.to_ascii_lowercase();
                 let list = top3.entry(k).or_default();
@@ -1203,7 +1278,8 @@ fn collect_sm_top3_gains(markets: &[&Market], dates: &[Date], keys: &[String]) -
             }
         }
     }
-    top3.into_iter().map(|(k, v)| (k, (v.iter().sum(), v.len()))).collect()
+    let out = top3.into_iter().map(|(k, v)| (k, (v.iter().sum(), v.len()))).collect();
+    Some((out, scanned_set))
 }
 
 pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
@@ -1389,14 +1465,20 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         pb.cmp(&pa).then_with(|| a.cmp(b))
     });
 
-    // 为当前榜单的前 200 名核算"剔除最赚 3 轮后盈亏"
-    let top3_map = collect_sm_top3_gains(&resolved.markets, &dates, &active_keys);
+    // 为当前榜单的前 200 名核算"剔除最赚 3 轮后盈亏"（超时返回 None，绝不伪造 top3=0）
+    let top3_res = collect_sm_top3_gains(&resolved.markets, &dates, &active_keys);
+    let ex_top3_timed_out = top3_res.is_none();
     if req.kind == SmartMoneyKind::Steady && req.require_ex_top3 {
-        active_keys.retain(|k| {
-            let pnl = accs.get(k).map(|a| a.pnl).unwrap_or(0);
-            let t3 = top3_map.get(k).map(|x| x.0).unwrap_or(0);
-            pnl - t3 > 0
-        });
+        if let Some((ref map, ref scanned)) = top3_res {
+            active_keys.retain(|k| {
+                if !scanned.contains(k) {
+                    return false;
+                }
+                let pnl = accs.get(k).map(|a| a.pnl).unwrap_or(0);
+                let t3 = map.get(k).map(|x| x.0).unwrap_or(0);
+                pnl - t3 > 0
+            });
+        }
     }
     let matched_total = active_keys.len();
     active_keys.truncate(req.limit.clamp(1, 200));
@@ -1410,8 +1492,13 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
     let mut rows: Vec<Value> = Vec::with_capacity(active_keys.len());
     for k in &active_keys {
         let Some(a) = accs.get(k) else { continue };
-        let (top3_pnl, top3_cnt) = top3_map.get(k).copied().unwrap_or((0, 0));
-        let ex_top3 = a.pnl - top3_pnl;
+        let (top3_pnl, top3_cnt, ex_top3) = match top3_res.as_ref() {
+            Some((map, scanned)) if scanned.contains(k) => {
+                let (t3, cnt) = map.get(k).copied().unwrap_or((0, 0));
+                (Some(t3), Some(cnt), Some(a.pnl - t3))
+            }
+            _ => (None, None, None),
+        };
         let non_top_days_pnl = a.pnl - a.top10_days_pnl;
         let age_hours = first_trades_all.get(k).map(|&ms| ((now_ms - ms) as f64 / 3_600_000.0).max(0.0));
         let api_flag = flags_map.get(k).map(|(flag, _, _)| if *flag == 1 { "api" } else { "human" });
@@ -1464,6 +1551,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         "validDays": valid_days,
         "totalWalletsScanned": accs.len(),
         "matchedTotal": matched_total,
+        "exTop3TimedOut": ex_top3_timed_out,
         "counts": {
             "steady": if req.kind == SmartMoneyKind::Steady { matched_total } else { steady_pre.len() },
             "direction": dir_cands.len(),
@@ -1562,7 +1650,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
     let now = app.engine.now() as i64;
     let days = days.clamp(1, 60);
     let since = now - (days as i64) * 86_400;
-    let raw_alerts = app.engine.cache.list_anomaly_alerts(None, 300)?;
+    let raw_alerts = app.engine.cache.list_anomaly_alerts(None, 500)?;
     let rule_q = rule_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
 
     let mut alerts = Vec::new();
@@ -1583,7 +1671,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         alerts.push(a);
     }
     let total_alerts = alerts.len();
-    alerts.truncate(limit.clamp(1, 300));
+    let row_limit = limit.clamp(1, 300);
 
     if alerts.is_empty() {
         let empty_h = HorizonRollup::default().to_json();
@@ -1591,12 +1679,13 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
             "days": days,
             "now": now,
             "totalAlerts": 0,
+            "shownAlerts": 0,
             "uniqueWallets": 0,
             "summary": { "1h": empty_h, "6h": empty_h, "24h": empty_h, "7d": empty_h },
             "byLevel": [],
             "byRule": [],
             "rows": [],
-            "note": "只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，未走完的观察窗口标为进行中且不计入胜率分母。",
+            "note": "只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，未走完且尚未结算完毕的观察窗口标为进行中且不计入胜率分母。",
         }));
     }
 
@@ -1662,12 +1751,23 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
 
+    // 预留最后一轮的结算缓冲时长(按当前市场最大周期，限制在 5~15 分钟 + 60s 结算入库余量)，
+    // 防止在 cutoff 刚过 10 秒、最后一轮尚未结算时就提前标为 completed。
+    let settle_grace = app
+        .markets
+        .iter()
+        .map(|m| m.engine.interval)
+        .max()
+        .unwrap_or(300)
+        .clamp(300, 900)
+        + 60;
+
     let mut overall: [HorizonRollup; 4] = Default::default();
     let mut by_level: BTreeMap<i64, (usize, [HorizonRollup; 4])> = BTreeMap::new();
     let mut by_rule: BTreeMap<String, (usize, [HorizonRollup; 4])> = BTreeMap::new();
-    let mut rows: Vec<Value> = Vec::with_capacity(alerts.len());
+    let mut rows: Vec<Value> = Vec::with_capacity(alerts.len().min(row_limit));
 
-    for a in &alerts {
+    for (idx, a) in alerts.iter().enumerate() {
         let k = a.address.to_ascii_lowercase();
         let rounds = wallet_rounds.get(&k).map(Vec::as_slice).unwrap_or(&[]);
         let start_idx = rounds.partition_point(|r| r.start < a.triggered_at);
@@ -1682,7 +1782,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
 
         for (h_idx, &(h_label, h_secs)) in HORIZONS.iter().enumerate() {
             let cutoff = a.triggered_at + h_secs;
-            let pending = now < cutoff;
+            let pending = now < cutoff + settle_grace;
             let (mut r_cnt, mut w_cnt, mut pnl_sum, mut inv_sum) = (0usize, 0usize, 0i64, 0i64);
             for fr in forward {
                 if fr.start >= cutoff {
@@ -1701,34 +1801,38 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
             for rule_name in &rule_list {
                 by_rule.entry(rule_name.clone()).or_default().1[h_idx].record(pending, r_cnt, pnl_sum);
             }
-            h_map.insert(
-                h_label.to_string(),
-                json!({
-                    "pending": pending,
-                    "rounds": r_cnt,
-                    "wins": w_cnt,
-                    "pnl": pnl_sum,
-                    "invested": inv_sum,
-                    "roi": roi,
-                }),
-            );
+            if idx < row_limit {
+                h_map.insert(
+                    h_label.to_string(),
+                    json!({
+                        "pending": pending,
+                        "rounds": r_cnt,
+                        "wins": w_cnt,
+                        "pnl": pnl_sum,
+                        "invested": inv_sum,
+                        "roi": roi,
+                    }),
+                );
+            }
         }
 
-        rows.push(json!({
-            "id": a.id,
-            "address": a.address,
-            "name": names_map.get(&k).cloned(),
-            "remark": remarks_map.get(&k).cloned(),
-            "watched": watch_set.contains(&k),
-            "level": a.level,
-            "rules": a.rules,
-            "strategy": a.strategy,
-            "triggeredAt": a.triggered_at,
-            "windowPnl": a.window_pnl,
-            "windowRoi": a.roi,
-            "tgSent": a.tg_sent,
-            "horizons": Value::Object(h_map),
-        }));
+        if idx < row_limit {
+            rows.push(json!({
+                "id": a.id,
+                "address": a.address,
+                "name": names_map.get(&k).cloned(),
+                "remark": remarks_map.get(&k).cloned(),
+                "watched": watch_set.contains(&k),
+                "level": a.level,
+                "rules": a.rules,
+                "strategy": a.strategy,
+                "triggeredAt": a.triggered_at,
+                "windowPnl": a.window_pnl,
+                "windowRoi": a.roi,
+                "tgSent": a.tg_sent,
+                "horizons": Value::Object(h_map),
+            }));
+        }
     }
 
     let level_rows: Vec<Value> = by_level
@@ -1767,6 +1871,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         "days": days,
         "now": now,
         "totalAlerts": total_alerts,
+        "shownAlerts": rows.len(),
         "uniqueWallets": unique_addrs.len(),
         "summary": {
             "1h": overall[0].to_json(),
@@ -1777,7 +1882,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         "byLevel": level_rows,
         "byRule": rule_rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
         "rows": rows,
-        "note": "严格前向口径：只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，绝不与触发前窗口重叠；未走完的窗口标为进行中且不计入胜率分母。",
+        "note": "严格前向口径：只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，并预留最后一轮结算缓冲期；未走完的窗口标为进行中且不计入胜率分母。",
     }))
 }
 
@@ -1855,13 +1960,28 @@ fn parse_funding_events(rec: &crate::cache::WalletFundingRecord) -> Vec<FundingE
     let Some(arr) = rec.flows.as_array() else { return out };
     for item in arr {
         let Some(dir) = item.get("direction").and_then(Value::as_str) else { continue };
-        let Some(peer) = item.get("peer").and_then(Value::as_str) else { continue };
+        // 主口径为 anomaly.rs(Etherscan V2) 写入的 counterparty / amountUsdt / timestamp，同时兼容旧字段名
+        let Some(peer) = item
+            .get("counterparty")
+            .or_else(|| item.get("peer"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
         let peer_low = peer.trim().to_ascii_lowercase();
         if peer_low.is_empty() {
             continue;
         }
-        let amount_usd = item.get("amountUsd").and_then(Value::as_f64).unwrap_or(0.0);
-        let time = item.get("time").and_then(Value::as_i64).unwrap_or(0);
+        let amount_usd = item
+            .get("amountUsdt")
+            .or_else(|| item.get("amountUsd"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let time = item
+            .get("timestamp")
+            .or_else(|| item.get("time"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let is_cex = item.get("isExchangeHot").and_then(Value::as_bool).unwrap_or(false)
             || super::anomaly::known_cex_hot_wallet(&peer_low).is_some();
         out.push(FundingEvent {
@@ -1951,26 +2071,32 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
     }
 
     let seed_used: String;
-    if let Some(arr) = obj.get("addresses").and_then(Value::as_array) {
-        if !arr.is_empty() {
-            if arr.len() > MAX_CLUSTER_WALLETS {
-                return Err(Fail::bad(format!("单次集群分析最多支持 {MAX_CLUSTER_WALLETS} 个钱包")));
-            }
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return Err(Fail::bad("addresses 里的每一项都应当是字符串"));
-                };
-                if !s.trim().is_empty() && !is_address(s.trim()) {
-                    return Err(Fail::bad(format!("无效的钱包地址: {}", s.trim())));
-                }
-                push_addr(&mut target_list, &mut seen_keys, s, MAX_CLUSTER_WALLETS);
-            }
-            seed_used = "custom".to_string();
-        } else {
+    match obj.get("addresses") {
+        None | Some(Value::Null) => {
             seed_used = seed.clone();
         }
-    } else {
-        seed_used = seed.clone();
+        Some(Value::Array(arr)) => {
+            if !arr.is_empty() {
+                if arr.len() > MAX_CLUSTER_WALLETS {
+                    return Err(Fail::bad(format!("单次集群分析最多支持 {MAX_CLUSTER_WALLETS} 个钱包")));
+                }
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(Fail::bad("addresses 里的每一项都应当是字符串"));
+                    };
+                    if !s.trim().is_empty() && !is_address(s.trim()) {
+                        return Err(Fail::bad(format!("无效的钱包地址: {}", s.trim())));
+                    }
+                    push_addr(&mut target_list, &mut seen_keys, s, MAX_CLUSTER_WALLETS);
+                }
+                seed_used = "custom".to_string();
+            } else {
+                seed_used = seed.clone();
+            }
+        }
+        Some(_) => {
+            return Err(Fail::bad("addresses 应当是钱包地址数组"));
+        }
     }
 
     if target_list.is_empty() {
@@ -2050,7 +2176,7 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
             "scannedWallets": keys.len(),
             "clusters": [],
             "pairs": [],
-            "fundingCoverage": { "cached": 0, "ok": 0, "error": 0, "refreshed": 0 },
+            "fundingCoverage": { "cached": 0, "ok": 0, "error": 0, "refreshed": 0, "hasApiKey": app.anomaly.has_etherscan_key() },
             "note": "至少需要 2 个钱包才能进行 N×N 集群关联扫描。",
         }));
     }
@@ -2120,21 +2246,17 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
         wallets[idx].first_trade_ms = first_trades.get(k).copied();
     }
 
-    // 读取链上外部充提记录(Phase 1 wallet_funding 表)
+    // 读取链上外部充提记录(Phase 1 wallet_funding 表); 仅在线模式且配置了 Etherscan Key 时按需刷新，不浪费配额于冷却内失败缓存
     let now_s = app.engine.now() as i64;
     let mut funding_map = app.engine.cache.load_wallet_funding_batch(&keys).unwrap_or_default();
     let mut refreshed_funding = 0usize;
-    if fetch_funding {
+    if fetch_funding && app.api.is_some() && app.anomaly.has_etherscan_key() {
         for k in &keys {
             if refreshed_funding >= MAX_FUNDING_REFRESH_PER_CALL {
                 break;
             }
-            let needs_refresh = match funding_map.get(k) {
-                None => true,
-                Some(rec) => rec.status != "ok" || now_s - rec.fetched_at > 1800,
-            };
-            if needs_refresh {
-                let rec = app.anomaly.fetch_funding_cached(k, &[], now_s);
+            let (rec, did_net) = app.anomaly.fetch_funding_if_needed(k, &[], now_s);
+            if did_net {
                 funding_map.insert(k.clone(), rec);
                 refreshed_funding += 1;
             }
@@ -2149,7 +2271,7 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
         if let Some(rec) = funding_map.get(k) {
             wallets[idx].funding_status = rec.status.clone();
             wallets[idx].funding_error = rec.error.clone();
-            if rec.status == "ok" {
+            if rec.status == "ok" || rec.status == "partial" {
                 funding_ok += 1;
             } else if rec.status == "error" {
                 funding_err += 1;
@@ -2180,6 +2302,7 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
             // --- A. 行为维度 ---
             let (mut overlap, mut dir_overlap, mut same_side, mut sync15, mut sync_last15, mut sync_both15) = (0, 0, 0, 0, 0, 0);
             let mut size_ratios: Vec<f64> = Vec::new();
+            let mut log_ratios: Vec<f64> = Vec::new();
             for (&st, ra) in &wa.rounds {
                 if let Some(rb) = wb.rounds.get(&st) {
                     overlap += 1;
@@ -2201,7 +2324,9 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
                         sync_both15 += 1;
                     }
                     if ra.buy_usd > 0 && rb.buy_usd > 0 {
-                        size_ratios.push(rb.buy_usd as f64 / ra.buy_usd as f64);
+                        let ratio = rb.buy_usd as f64 / ra.buy_usd as f64;
+                        size_ratios.push(ratio);
+                        log_ratios.push(ratio.ln());
                     }
                 }
             }
@@ -2210,14 +2335,17 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
             let same_rate = if dir_overlap > 0 { same_side as f64 / dir_overlap as f64 } else { 0.0 };
             let sync15_rate = if overlap > 0 { sync15 as f64 / overlap as f64 } else { 0.0 };
             let sync_both_rate = if overlap > 0 { sync_both15 as f64 / overlap as f64 } else { 0.0 };
-            let (med_ratio, iqr_ratio) = match quantiles_f64(size_ratios) {
-                Some((m, iqr)) => (Some((m * 100.0).round() / 100.0), Some((iqr * 100.0).round() / 100.0)),
-                None => (None, None),
-            };
+            let size_ratio_samples = size_ratios.len();
+            // 尺度无关且顺序对称的对数 IQR（iqr(ln(rb/ra)) == iqr(ln(ra/rb)) <= 0.22 约等于 ±11% 稳定比例）
+            let med_ratio = quantiles_f64(size_ratios).map(|(m, _)| (m * 100.0).round() / 100.0);
+            let rel_iqr = quantiles_f64(log_ratios).map(|(_, liqr)| (liqr * 1000.0).round() / 1000.0);
 
             let mut adj_switches = 0usize;
             if overlap <= 2 && wa.rounds.len() >= 3 && wb.rounds.len() >= 3 {
                 for &st in wa.rounds.keys() {
+                    if wb.rounds.contains_key(&st) {
+                        continue;
+                    }
                     if wb.rounds.contains_key(&(st + interval)) && !wa.rounds.contains_key(&(st + interval)) {
                         adj_switches += 1;
                     }
@@ -2343,14 +2471,15 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
                 score += 16;
                 tags.push("场次高度重合");
             }
-            if overlap >= 4
+            if size_ratio_samples >= 4
                 && med_ratio.is_some_and(|m| m > 0.0)
-                && iqr_ratio.is_some_and(|iqr| iqr <= 0.15)
+                && rel_iqr.is_some_and(|liqr| liqr <= 0.22)
                 && (dir_overlap == 0 || same_rate >= 0.70)
             {
                 score += 14;
                 tags.push("固定仓位倍数");
             }
+            let iqr_ratio = rel_iqr;
             if adj_switches >= 4 && h_cos >= 0.72 {
                 score += 38;
                 tags.push("相邻场次轮换");
@@ -2585,10 +2714,7 @@ pub fn clusters(app: &App, body: &Value) -> Out<Value> {
             "ok": funding_ok,
             "error": funding_err,
             "refreshed": refreshed_funding,
-            "hasApiKey": std::env::var(super::anomaly::ETHERSCAN_KEY_ENV)
-                .ok()
-                .or_else(|| std::env::var("PREDICT_BSCSCAN_API_KEY").ok())
-                .is_some_and(|k| !k.trim().is_empty()),
+            "hasApiKey": app.anomaly.has_etherscan_key(),
         },
         "clusters": final_clusters,
         "pairs": all_pairs_json,

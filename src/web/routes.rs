@@ -726,6 +726,9 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 "" => 80,
                 text => py::parse_int(text).filter(|n| (1..=200).contains(n)).unwrap_or(80) as usize,
             };
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
             super::research::predators(app, market, address_opt, end, days, trigger_fetch, limit)?
         }
         "smartmoney" => {
@@ -782,6 +785,9 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 min_roi_pct: parse_f("minRoiPct", 25.0, 0.0, 10_000.0)?,
                 limit: parse_i("limit", 100, 1, 200)? as usize,
             };
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
             super::research::smart_money(app, &req)?
         }
         "postalert" => {
@@ -800,6 +806,9 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let limit = match given(query, "limit") {
                 "" => 150,
                 text => py::parse_int(text).filter(|n| (1..=300).contains(n)).unwrap_or(150) as usize,
+            };
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
             };
             super::research::post_alert_tracking(app, days, level, rule, limit)?
         }
@@ -933,7 +942,18 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         // 钱包研究配置修改并持久化(research.json, 如"我的地址")
         "researchconfig" => app.research.update_config(&body)?,
         // 阶段 4: 批量钱包集群发现(最多 50 钱包 N×N + 链上资金共源/归集/同步充提关联)
-        "clusters" => super::research::clusters(app, &body)?,
+        "clusters" => {
+            if let Some(end_str) = field("end").as_str().filter(|s| !s.trim().is_empty()) {
+                let parsed_end = parse_iso_day(end_str)?;
+                if too_late(site, parsed_end) {
+                    return Err(Fail::bad("这一天还没到"));
+                }
+            }
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
+            super::research::clusters(app, &body)?
+        }
         // 异常重点追踪状态修改(pin / ignore / auto / remove) 或 发送异常测试推送(action: "test")
         "anomalywatch" => {
             let action = field("action").as_str().unwrap_or("");

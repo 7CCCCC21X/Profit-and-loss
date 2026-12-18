@@ -773,7 +773,7 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
                 .filter(|m| m.appearances > 0 && m.rank_sum > 0)
                 .map(|m| (m.rank_sum as f64 / m.appearances as f64 * 100.0).round() / 100.0);
             let top_days_pnl = meta.map(|m| m.top_days_pnl).unwrap_or(total.pnl);
-            let non_top_days_pnl = total.pnl.saturating_sub(top_days_pnl);
+            let non_top_days_pnl = (req.mode == TopMode::Daily).then(|| total.pnl.saturating_sub(top_days_pnl));
             let (top3_rounds_pnl, ex_top3_rounds_pnl, top3_rounds_count) = match top3_gains.as_ref() {
                 Some(map) => {
                     let (sum3, cnt3) = map.get(key).copied().unwrap_or((0, 0));
@@ -912,9 +912,9 @@ fn collect_top3_round_gains(markets: &[&Market], dates: &[Date], keys: &[String]
         let engine = &market.engine;
         let mut all_starts: Vec<i64> = Vec::new();
         for &day in dates {
-            let Ok(slots) = engine.slots(day) else { continue };
+            let slots = engine.slots(day).ok()?;
             let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else { continue };
-            let Ok(stamps) = engine.cache.round_stamps(&engine.series, first, last) else { continue };
+            let stamps = engine.cache.round_stamps(&engine.series, first, last).ok()?;
             for (start, (_, state, _)) in stamps {
                 if state == State::Settled.as_str() {
                     all_starts.push(start);
@@ -922,17 +922,18 @@ fn collect_top3_round_gains(markets: &[&Market], dates: &[Date], keys: &[String]
             }
         }
         all_starts.sort_unstable();
+        all_starts.dedup();
         for chunk in all_starts.chunks(100) {
             if began.elapsed().as_secs_f64() > 1.5 {
                 return None;
             }
-            let Ok(rows) = engine.cache.raw_rounds(&engine.series, chunk, true) else { continue };
+            let rows = engine.cache.raw_rounds(&engine.series, chunk, true).ok()?;
             for row in rows {
                 if row.state != State::Settled.as_str() {
                     continue;
                 }
                 let Some(blob) = row.data.as_deref().filter(|b| !b.is_empty()) else { continue };
-                let Ok(found) = find_records(blob, &key_refs) else { continue };
+                let found = find_records(blob, &key_refs).ok()?;
                 for (k, vals) in found {
                     let pnl = vals.get(f::PNL).copied().unwrap_or(0);
                     if pnl <= 0 {

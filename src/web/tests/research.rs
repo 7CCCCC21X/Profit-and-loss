@@ -466,14 +466,36 @@ fn post_alert_strict_forward_tracking_and_pending_horizons() {
         board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
     }
 
-    let rep = board.get_json("/api/postalert?days=14");
-    assert_eq!(rep["totalAlerts"], json!(2), "{rep}");
-    assert_eq!(rep["uniqueWallets"], json!(2), "{rep}");
+    // Alert C 触发于 3630 秒前(刚过 1h 30s, 但仍在 5m 结算缓冲 360s 内) -> 1h 必须仍标记 pending=true!
+    let w_c = "0x8585858585858585858585858585858585858585";
+    let trig_c = now_s - 3630;
+    board
+        .bench
+        .cache
+        .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0,
+            address: w_c.to_string(),
+            level: 1,
+            rules: "一级预警".into(),
+            strategy: "盘中动量".into(),
+            triggered_at: trig_c,
+            window_pnl: 550_000_000,
+            roi: Some(0.21),
+            tg_sent: false,
+            snapshot: "{}".into(),
+        })
+        .unwrap();
 
-    // 找 Alert A 与 Alert B
+    let rep = board.get_json("/api/postalert?days=14");
+    assert_eq!(rep["totalAlerts"], json!(3), "{rep}");
+    assert_eq!(rep["shownAlerts"], json!(3), "{rep}");
+    assert_eq!(rep["uniqueWallets"], json!(3), "{rep}");
+
+    // 找 Alert A, B, C
     let rows = rep["rows"].as_array().unwrap();
     let row_a = rows.iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_a)).unwrap();
     let row_b = rows.iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_b)).unwrap();
+    let row_c = rows.iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_c)).unwrap();
 
     // Alert A 严格前向收益: +1h=+100U, +6h=+300U, +24h=+250U (绝不含触发前 +999U!), 且 +7d 必须 pending=true
     assert_eq!(row_a["horizons"]["1h"]["pending"], json!(false), "{row_a}");
@@ -488,13 +510,23 @@ fn post_alert_strict_forward_tracking_and_pending_horizons() {
     for k in ["1h", "6h", "24h", "7d"] {
         assert_eq!(row_b["horizons"][k]["pending"], json!(true), "Alert B {k} 应 pending: {row_b}");
     }
+    // Alert C 刚过 1h 30s(未过结算缓冲 settle_grace), 1h 仍应 pending=true 防止过早记为 0 收益!
+    assert_eq!(row_c["horizons"]["1h"]["pending"], json!(true), "Alert C 在结算缓冲期内应仍为 pending: {row_c}");
 
-    // 汇总与按规则拆解: summary.24h completed=1, pending=1, profitableRate=1.0; summary.7d completed=0, pending=2
+    // 汇总与按规则拆解: summary.24h completed=1, pending=2, profitableRate=1.0; summary.7d completed=0, pending=3
     assert_eq!(rep["summary"]["24h"]["completed"], json!(1), "{rep}");
-    assert_eq!(rep["summary"]["24h"]["pending"], json!(1), "{rep}");
+    assert_eq!(rep["summary"]["24h"]["pending"], json!(2), "{rep}");
     assert_eq!(rep["summary"]["24h"]["totalPnl"], json!(250_000_000), "{rep}");
     assert_eq!(rep["summary"]["7d"]["completed"], json!(0), "{rep}");
-    assert_eq!(rep["summary"]["7d"]["pending"], json!(2), "{rep}");
+    assert_eq!(rep["summary"]["7d"]["pending"], json!(3), "{rep}");
+
+    // limit=1 时仅截断 rows(shownAlerts=1), summary / totalAlerts 仍基于全部 3 条报警统计!
+    let rep_lim = board.get_json("/api/postalert?days=14&limit=1");
+    assert_eq!(rep_lim["totalAlerts"], json!(3), "{rep_lim}");
+    assert_eq!(rep_lim["shownAlerts"], json!(1), "{rep_lim}");
+    assert_eq!(rep_lim["rows"].as_array().unwrap().len(), 1, "{rep_lim}");
+    assert_eq!(rep_lim["summary"]["24h"]["completed"], json!(1), "limit 截断不得丢弃完整样本汇总: {rep_lim}");
+    assert_eq!(rep_lim["summary"]["24h"]["pending"], json!(2), "{rep_lim}");
 
     let by_rule = rep["byRule"].as_array().unwrap();
     let rev_rule = by_rule.iter().find(|r| r["rule"] == json!("低价反转异常盈利")).expect("应拆出 低价反转异常盈利 规则统计");
@@ -583,40 +615,40 @@ fn clusters_detects_behavioral_sync_rotation_private_funding_synced_withdrawals_
     save_fund(
         c1_a,
         json!([
-            { "direction": "in",  "peer": private_funder, "amountUsd": 9800.0, "time": base_t, "isExchangeHot": false },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 2000.0, "time": base_t + 1000, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1500.0, "time": base_t + 5000, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1800.0, "time": base_t + 9000, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 2200.0, "time": base_t + 13000, "isExchangeHot": true }
+            { "direction": "in",  "counterparty": private_funder, "amountUsdt": 9800.0, "timestamp": base_t, "isExchangeHot": false },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 2000.0, "timestamp": base_t + 1000, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1500.0, "timestamp": base_t + 5000, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1800.0, "timestamp": base_t + 9000, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 2200.0, "timestamp": base_t + 13000, "isExchangeHot": true }
         ]),
     );
     save_fund(
         c1_b,
         json!([
-            { "direction": "in",  "peer": private_funder, "amountUsd": 5000.0, "time": base_t + 400, "isExchangeHot": false },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 1000 + 69, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 5000 + 98, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 9000 + 48, "isExchangeHot": true },
-            { "direction": "out", "peer": binance_hot,    "amountUsd": 1000.0, "time": base_t + 13000 + 13, "isExchangeHot": true },
-            { "direction": "out", "peer": c1_c,           "amountUsd": 600.0,  "time": base_t + 20000, "isExchangeHot": false }
+            { "direction": "in",  "counterparty": private_funder, "amountUsdt": 5000.0, "timestamp": base_t + 400, "isExchangeHot": false },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1000.0, "timestamp": base_t + 1000 + 69, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1000.0, "timestamp": base_t + 5000 + 98, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1000.0, "timestamp": base_t + 9000 + 48, "isExchangeHot": true },
+            { "direction": "out", "counterparty": binance_hot,    "amountUsdt": 1000.0, "timestamp": base_t + 13000 + 13, "isExchangeHot": true },
+            { "direction": "out", "counterparty": c1_c,           "amountUsdt": 600.0,  "timestamp": base_t + 20000, "isExchangeHot": false }
         ]),
     );
     save_fund(
         c1_c,
         json!([
-            { "direction": "in", "peer": c1_b, "amountUsd": 600.0, "time": base_t + 20000, "isExchangeHot": false }
+            { "direction": "in", "counterparty": c1_b, "amountUsdt": 600.0, "timestamp": base_t + 20000, "isExchangeHot": false }
         ]),
     );
     save_fund(
         noise_a,
         json!([
-            { "direction": "in", "peer": binance_hot, "amountUsd": 3000.0, "time": base_t, "isExchangeHot": true }
+            { "direction": "in", "counterparty": binance_hot, "amountUsdt": 3000.0, "timestamp": base_t, "isExchangeHot": true }
         ]),
     );
     save_fund(
         noise_b,
         json!([
-            { "direction": "in", "peer": binance_hot, "amountUsd": 3000.0, "time": base_t + 36000, "isExchangeHot": true }
+            { "direction": "in", "counterparty": binance_hot, "amountUsdt": 3000.0, "timestamp": base_t + 36000, "isExchangeHot": true }
         ]),
     );
 
@@ -679,7 +711,7 @@ fn clusters_detects_behavioral_sync_rotation_private_funding_synced_withdrawals_
         }
     }
 
-    // 2) 参数校验: >50 地址 400、非法地址 400、空 custom 不回退 top
+    // 2) 参数校验: >50 地址 400、非法地址 400、非数组 addresses 400、未来日期 end 400、空 custom 不回退 top
     let too_many: Vec<String> = (1..=51).map(|i| format!("0x{i:040x}")).collect();
     assert_eq!(
         board
@@ -695,6 +727,24 @@ fn clusters_detects_behavioral_sync_rotation_private_funding_synced_withdrawals_
             .ask("POST", "/api/clusters")
             .header("Content-Type", "application/json")
             .body(br#"{"addresses":["bad-addr"]}"#)
+            .send()
+            .status,
+        400
+    );
+    assert_eq!(
+        board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(br#"{"addresses":"0x1111111111111111111111111111111111111111"}"#)
+            .send()
+            .status,
+        400
+    );
+    assert_eq!(
+        board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(br#"{"end":"2099-01-01","days":1,"seed":"top"}"#)
             .send()
             .status,
         400
@@ -730,6 +780,182 @@ fn clusters_detects_behavioral_sync_rotation_private_funding_synced_withdrawals_
 }
 
 #[test]
+fn predators_preopen_quiet_book_and_disjoint_s0_s1_markout() {
+    let board = Kit::new("research-predators-preopen-quiet").open();
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+
+    // 构造 2 轮开盘前安静盘口:
+    // - 轮 0: pre-open 帧 upd_ms=0 (盘口从未变动), 且只有 t0+250ms 的基准帧(无 +1s 帧) + t0+3000ms 的 +3s 帧
+    //   -> 必须保留 pre-open 有效样本, 且 drift1s 必须为 null (严禁把 s0 重复拿来做 s1 伪造 0¢ 漂移!)
+    // - 轮 1: pre-open 帧 recv_ms - upd_ms = 25_000ms (开盘前 25 秒无挂单变更的真实静态盘口) + t0+1200ms 的真实 +1s 帧(+3¢)
+    //   -> 不得被误判为冻结断档帧, drift1s 应只统计轮 1 的 +3¢
+    for i in 0..2i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        let evs = vec![fill_event((i * 10 + 1) as usize, st, -60, SNIPER, ME, "Down", "Down", 200, 52)];
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+
+        let loaded = board.bench.cache.load_rounds(SERIES, &[st]).unwrap();
+        let me_rec = loaded[&st].stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(ME)).unwrap().1.clone();
+        let basis = record_basis(&me_rec);
+        let mut pairs = Stats::new();
+        pairs.insert(SNIPER.to_string(), vec![1, 0, 96_000_000, 96_000_000, 200_000_000, -96_000_000, -60, -60]);
+        board.bench.cache.save_pairs(SERIES, ME, st, &pairs, true, 1, (st + 325) as f64, &basis).unwrap();
+
+        let mid = 9600 + i;
+        store
+            .save_round(
+                SERIES,
+                &RoundInfo {
+                    slug: format!("btc-updown-5m-{st}"),
+                    start: st,
+                    end: st + 300,
+                    market_id: mid,
+                    title: "Preopen Quiet".into(),
+                    precision: 2,
+                    fee_bps: Some(200),
+                    status: "RESOLVED".into(),
+                    trading_status: "CLOSED".into(),
+                    start_price: Some(98000.0),
+                    end_price: Some(97900.0),
+                    result: Some(RoundResult::Down),
+                },
+            )
+            .unwrap();
+        let t0_ms = (st - 60) * 1000;
+        let f_base = encode_frame(None, &make_book(&[(47, 100_000)], &[(49, 100_000)])); // Up mid 48¢ => Down 52¢
+        let f_p1 = encode_frame(None, &make_book(&[(44, 100_000)], &[(46, 100_000)])); // Up mid 45¢ => Down 55¢ (+3¢)
+        let f_p3 = encode_frame(None, &make_book(&[(43, 100_000)], &[(45, 100_000)])); // Up mid 44¢ => Down 56¢ (+4¢)
+        if i == 0 {
+            // upd_ms = 0 且只有 t0+250ms 与 t0+3000ms (没有 +1s 帧)
+            store.add_frame(mid, t0_ms + 250, 0, &f_base).unwrap();
+            store.add_frame(mid, t0_ms + 3_000, 0, &f_p3).unwrap();
+        } else {
+            // 开盘前静默 25 秒 (recv_ms - upd_ms = 25_000) + 真实 +1s 帧 (+3¢)
+            store.add_frame(mid, t0_ms - 100, t0_ms - 25_100, &f_base).unwrap();
+            store.add_frame(mid, t0_ms + 1_200, t0_ms - 23_800, &f_p1).unwrap();
+            store.add_frame(mid, t0_ms + 3_000, t0_ms - 22_000, &f_p3).unwrap();
+        }
+        store.finish_round(SERIES, st).unwrap();
+    }
+    drop(store);
+
+    let rep = board.get_json(&format!("/api/predators?address={ME}&end={}&days=1", day()));
+    assert_eq!(rep["book"]["matchedRounds"], json!(2), "盘前安静盘口两轮都应成功匹配: {rep}");
+    let mk = &rep["rows"][0]["markout"];
+    assert_eq!(mk["samples"], json!(2), "两轮盘前安静帧都应产出 Markout 样本: {mk}");
+    // 只有轮 1 有真实 +1s 帧 (+3¢); 若轮 0 把 t0+250 错当成 s1 会把均值拉成 (0+3)/2 = 1.5¢!
+    assert!(
+        (mk["drift1s"].as_f64().unwrap() - 3.0).abs() < 0.2,
+        "s0 与 s1(+1s) 窗口必须严格不相交, drift1s 应为 +3.0¢ 而非被 0 稀释: {mk}"
+    );
+    assert!((mk["drift3s"].as_f64().unwrap() - 4.0).abs() < 0.2, "{mk}");
+}
+
+#[test]
+fn clusters_size_ratio_scale_invariance_and_exclusive_rotation_regression() {
+    let board = Kit::new("research-clusters-invariance").open();
+    let whale = "0x1000000000000000000000000000000000000001";
+    let erratic_small = "0x2000000000000000000000000000000000000002";
+    let true_twin = "0x3000000000000000000000000000000000000003";
+    let ov_a = "0x4000000000000000000000000000000000000004";
+    let ov_b = "0x5000000000000000000000000000000000000005";
+    let mm = "0x9595959595959595959595959595959595959595";
+
+    // 1) whale 每轮恒买 20000 份 @ 50¢ (= 10000 U)
+    //    erratic_small 同 6 轮、同向、但时间差 25s(不同步), 金额在 50U..1000U 剧烈波动 20 倍!
+    //    旧逻辑用绝对 IQR(rb/ra = 0.005..0.10 => IQR=0.09 <= 0.25) 会误报"固定仓位倍数", 新 log-IQR 绝不能误报!
+    //    true_twin 同 6 轮、同向、时间差 2s(同步), 金额恒为 1000U ±2% (精确 0.1x 缩放) -> 无论 [whale, true_twin] 还是 [true_twin, whale] 顺序都必须命中"固定仓位倍数"!
+    // 2) ov_a 打轮 {0,2,4}, ov_b 打轮 {0,1,2,3,5}: 虽然两人在 0 与 2 重合, 旧逻辑不检查互斥也会把 (0->1,1->2,2->3,4->5) 算作 4 次"相邻场次轮换"!
+    let erratic_shares = [100i64, 2000, 120, 1800, 140, 1600]; // 50U..1000U 20倍剧烈波动
+    let twin_shares = [1960i64, 2020, 2000, 1980, 2040, 2000]; // ~1000U (±2%), 稳定 0.1x
+    let mut tx = 5000usize;
+    for r in 0..6i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let mut evs = Vec::new();
+        tx += 1;
+        evs.push(fill_event(tx, st, 10, whale, mm, "Up", "Up", 20_000, 50));
+        tx += 1;
+        evs.push(fill_event(tx, st, 40, erratic_small, mm, "Up", "Up", erratic_shares[r as usize], 50));
+        tx += 1;
+        evs.push(fill_event(tx, st, 12, true_twin, mm, "Up", "Up", twin_shares[r as usize], 50));
+        if r == 0 || r == 2 || r == 4 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 25, ov_a, mm, "Up", "Up", 100, 50));
+        }
+        if r == 0 || r == 1 || r == 2 || r == 3 || r == 5 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 90, ov_b, mm, "Down", "Up", 100, 50));
+        }
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+
+    // 校验 1: whale + erratic_small 绝不能命中固定仓位倍数或被聚成集群
+    let rep_err = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::to_string(&json!({
+                "series": SERIES,
+                "end": day().to_string(),
+                "days": 1,
+                "addresses": [whale, erratic_small],
+                "fetchFunding": false
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .expect(200);
+    assert_eq!(rep_err["clusterCount"], json!(0), "20倍剧烈波动小号不得触发固定仓位倍数误聚类: {rep_err}");
+
+    // 校验 2: whale + true_twin 在两种地址传参顺序下均必须稳定识别"固定仓位倍数" (对数 IQR 缩放/顺序不变性)
+    for pair in [[whale, true_twin], [true_twin, whale]] {
+        let rep_twin = board
+            .ask("POST", "/api/clusters")
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::to_string(&json!({
+                    "series": SERIES,
+                    "end": day().to_string(),
+                    "days": 1,
+                    "addresses": pair,
+                    "fetchFunding": false
+                }))
+                .unwrap()
+                .as_bytes(),
+            )
+            .expect(200);
+        assert_eq!(rep_twin["clusterCount"], json!(1), "顺序 {pair:?} 均应聚为 1 个集群: {rep_twin}");
+        let tags: Vec<&str> = rep_twin["clusters"][0]["evidenceTags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(tags.contains(&"固定仓位倍数"), "顺序 {pair:?} 均应命中固定仓位倍数: {rep_twin}");
+    }
+
+    // 校验 3: ov_a 与 ov_b 在轮 0, 2 重合, 不得误判"相邻场次轮换"
+    let rep_ov = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::to_string(&json!({
+                "series": SERIES,
+                "end": day().to_string(),
+                "days": 1,
+                "addresses": [ov_a, ov_b],
+                "fetchFunding": false
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .expect(200);
+    assert_eq!(rep_ov["clusterCount"], json!(0), "存在重合轮次的两个钱包不得误判相邻轮换: {rep_ov}");
+}
+
+#[test]
 fn research_assets_embedded_and_safe() {
     let assets = Assets::Embedded;
     let js = assets.read("js/research.js").expect("js/research.js 应当嵌入静态资源");
@@ -739,6 +965,9 @@ fn research_assets_embedded_and_safe() {
     assert!(js.contains("drawPostAlert"));
     assert!(js.contains("drawClusters"));
     assert!(js.contains("钱包集群榜"));
+    assert!(js.contains("PB.csv("), "所有研究 CSV 导出应走防公式注入的 PB.csv");
+    assert!(js.contains("marketLink"), "跨市场跳转链接应使用 marketLink 保留所选 series");
+    assert!(js.contains("PB.names"), "地址输入解析应兼容平台昵称 PB.names");
     assert!(!js.contains("innerHTML"), "js/research.js 不得使用 innerHTML");
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");

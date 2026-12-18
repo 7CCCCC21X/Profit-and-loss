@@ -1666,15 +1666,13 @@ impl AnomalyEngine {
         let ignored_count = watch.values().filter(|w| w.status == "ignored").count();
         let accts_ver = cache.accounts_version();
         let first_trades = cache.all_first_trades().unwrap_or_default();
-        let bsc_rpc_url = std::env::var(BSC_RPC_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let bscscan_key = std::env::var(ETHERSCAN_KEY_ENV)
-            .ok()
-            .or_else(|| std::env::var(BSCSCAN_KEY_ENV).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let etherscan_v2_url = std::env::var(ETHERSCAN_V2_URL_ENV)
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
+        let env_non_empty = |name: &str| {
+            std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let bsc_rpc_url = env_non_empty(BSC_RPC_ENV);
+        let bscscan_key = env_non_empty(ETHERSCAN_KEY_ENV).or_else(|| env_non_empty(BSCSCAN_KEY_ENV));
+        let etherscan_v2_url = env_non_empty(ETHERSCAN_V2_URL_ENV)
+            .map(|s| s.trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_ETHERSCAN_V2_URL.to_string());
         let mut protocol_contracts: HashSet<String> = HashSet::from([
@@ -3465,37 +3463,79 @@ impl AnomalyEngine {
         )
     }
 
+    /// 是否已配置 Etherscan V2 / BscScan API Key。
+    pub fn has_etherscan_key(&self) -> bool {
+        self.bscscan_key.is_some()
+    }
+
     /// 查询并缓存单个钱包的 BSC 外部 USDT 充提与转账流水(Etherscan V2 `chainid=56`, 自动过滤 Predict 合约交互)。
-    pub fn fetch_funding_cached(&self, addr_lower: &str, fills: &[Value], now: i64) -> WalletFundingRecord {
-        if let Ok(Some(cached)) = self.cache.load_wallet_funding(addr_lower) {
-            let ttl = if cached.status == "ok" { FUNDING_CACHE_OK_TTL } else { FUNDING_CACHE_ERR_TTL };
-            if now.saturating_sub(cached.fetched_at) <= ttl {
-                return cached;
+    /// 返回 `(记录, 本次是否实际发起外网请求)`；离线模式(`api.is_none()`)绝不发外网请求。
+    pub fn fetch_funding_if_needed(&self, addr_lower: &str, fills: &[Value], now: i64) -> (WalletFundingRecord, bool) {
+        let cached = self.cache.load_wallet_funding(addr_lower).ok().flatten();
+        if let Some(ref c) = cached {
+            let ttl = if c.status == "ok" { FUNDING_CACHE_OK_TTL } else { FUNDING_CACHE_ERR_TTL };
+            if now.saturating_sub(c.fetched_at) <= ttl {
+                return (c.clone(), false);
             }
         }
+        if self.api.is_none() {
+            if let Some(c) = cached {
+                return (c, false);
+            }
+            return (
+                WalletFundingRecord {
+                    address: addr_lower.to_string(),
+                    fetched_at: now,
+                    status: "offline".into(),
+                    error: "离线模式不请求外部链上接口".into(),
+                    scanned: 0,
+                    filtered: 0,
+                    flows: Value::Array(Vec::new()),
+                },
+                false,
+            );
+        }
         let Some(key) = &self.bscscan_key else {
-            return WalletFundingRecord {
-                address: addr_lower.to_string(),
-                fetched_at: now,
-                status: "unconfigured".into(),
-                error: String::new(),
-                scanned: 0,
-                filtered: 0,
-                flows: Value::Array(Vec::new()),
-            };
+            return (
+                WalletFundingRecord {
+                    address: addr_lower.to_string(),
+                    fetched_at: now,
+                    status: "unconfigured".into(),
+                    error: String::new(),
+                    scanned: 0,
+                    filtered: 0,
+                    flows: Value::Array(Vec::new()),
+                },
+                false,
+            );
         };
         let Some(agent) = self.shared_agent() else {
-            return WalletFundingRecord {
-                address: addr_lower.to_string(),
-                fetched_at: now,
-                status: "error".into(),
-                error: "HTTP 客户端未初始化".into(),
-                scanned: 0,
-                filtered: 0,
-                flows: Value::Array(Vec::new()),
-            };
+            return (
+                WalletFundingRecord {
+                    address: addr_lower.to_string(),
+                    fetched_at: now,
+                    status: "error".into(),
+                    error: "HTTP 客户端未初始化".into(),
+                    scanned: 0,
+                    filtered: 0,
+                    flows: Value::Array(Vec::new()),
+                },
+                false,
+            );
         };
-        let fill_txs: HashSet<String> = fills
+        // 若调用方(如批量集群扫描)未传 fills，自动从本地 SQLite wallet_fills 补读已缓存成交 txHash，确保协议结算合约过滤不失效
+        let owned_fills: Vec<Value> = if fills.is_empty() {
+            self.cache
+                .load_wallet_fills(addr_lower)
+                .ok()
+                .flatten()
+                .and_then(|(_, _, v)| v.as_array().cloned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let use_fills = if fills.is_empty() { owned_fills.as_slice() } else { fills };
+        let fill_txs: HashSet<String> = use_fills
             .iter()
             .filter_map(|f| f["txHash"].as_str())
             .map(|s| s.to_ascii_lowercase())
@@ -3503,7 +3543,12 @@ impl AnomalyEngine {
             .collect();
         let rec = fetch_etherscan_v2_funding(&agent, &self.etherscan_v2_url, key, addr_lower, &fill_txs, &self.protocol_contracts, now);
         let _ = self.cache.save_wallet_funding(&rec);
-        rec
+        (rec, true)
+    }
+
+    /// 兼容包装: 直接返回资金流水缓存记录。
+    pub fn fetch_funding_cached(&self, addr_lower: &str, fills: &[Value], now: i64) -> WalletFundingRecord {
+        self.fetch_funding_if_needed(addr_lower, fills, now).0
     }
 
     /// 可选链上余额、区块确认时间(对比撮合时间)与外部资金来源去向查询(Etherscan V2 `chainid=56`)。
@@ -3512,20 +3557,22 @@ impl AnomalyEngine {
         let mut bnb_balance: Option<f64> = None;
         let mut tx_confirm_samples: Vec<Value> = Vec::new();
 
-        if let Some(rpc) = &self.bsc_rpc_url {
-            if let Some(agent) = self.shared_agent() {
-                usdt_balance = rpc_usdt_balance(&agent, rpc, addr_lower);
-                bnb_balance = rpc_bnb_balance(&agent, rpc, addr_lower);
-                for fill in fills.iter().take(5) {
-                    if let Some(tx) = fill["txHash"].as_str().filter(|t| t.starts_with("0x") && t.len() == 66) {
-                        if let Some(block_ts) = rpc_tx_block_time(&agent, rpc, tx) {
-                            let match_ts = fill["executedAt"].as_i64().unwrap_or(0);
-                            tx_confirm_samples.push(json!({
-                                "txHash": tx,
-                                "matchedAt": match_ts,
-                                "confirmedAt": block_ts,
-                                "lagSecs": block_ts.saturating_sub(match_ts),
-                            }));
+        if self.api.is_some() {
+            if let Some(rpc) = &self.bsc_rpc_url {
+                if let Some(agent) = self.shared_agent() {
+                    usdt_balance = rpc_usdt_balance(&agent, rpc, addr_lower);
+                    bnb_balance = rpc_bnb_balance(&agent, rpc, addr_lower);
+                    for fill in fills.iter().take(5) {
+                        if let Some(tx) = fill["txHash"].as_str().filter(|t| t.starts_with("0x") && t.len() == 66) {
+                            if let Some(block_ts) = rpc_tx_block_time(&agent, rpc, tx) {
+                                let match_ts = fill["executedAt"].as_i64().unwrap_or(0);
+                                tx_confirm_samples.push(json!({
+                                    "txHash": tx,
+                                    "matchedAt": match_ts,
+                                    "confirmedAt": block_ts,
+                                    "lagSecs": block_ts.saturating_sub(match_ts),
+                                }));
+                            }
                         }
                     }
                 }
@@ -3533,11 +3580,19 @@ impl AnomalyEngine {
         }
         let funding = self.fetch_funding_cached(addr_lower, fills, now);
         let funding_arr = funding.flows.as_array().cloned().unwrap_or_default();
-        let note = if self.bsc_rpc_url.is_none() && self.bscscan_key.is_none() {
+        let note = if self.api.is_none() && funding.status == "offline" {
+            "离线模式：仅展示本地已缓存的链上资金与同频/对手方关联，不发起外部网络查询".to_string()
+        } else if self.bsc_rpc_url.is_none() && self.bscscan_key.is_none() && funding.status == "unconfigured" {
             "未配置 PREDICT_BSC_RPC_URL / PREDICT_ETHERSCAN_API_KEY (或 PREDICT_BSCSCAN_API_KEY), 当前仅展示撮合时间与同频/对手方关联".to_string()
         } else if funding.status == "error" {
             format!("链上外部资金查询失败(Etherscan V2 BSC): {}", funding.error)
-        } else if self.bscscan_key.is_some() {
+        } else if funding.status == "partial" {
+            format!(
+                "链上外部资金仅拿到前段样本(已提 {} 条，后续分页中断: {})，3 分钟后自动重试",
+                funding_arr.len(),
+                funding.error
+            )
+        } else if funding.status == "ok" {
             format!(
                 "已启用 Etherscan V2 (BSC chainid=56) 链上核验：扫描 {} 条 USDT 转账，过滤 {} 条协议/合约交互，提取 {} 条外部充提",
                 funding.scanned,
@@ -3770,7 +3825,11 @@ pub(crate) fn fetch_etherscan_v2_funding(
     let mut seen_keys: HashSet<(String, String, i64)> = HashSet::new();
     let mut err_msg: Option<String> = None;
 
+    let is_loopback = base_url.contains("127.0.0.1") || base_url.contains("localhost");
     for page in 1..=FUNDING_MAX_PAGES {
+        if page > 1 && !is_loopback {
+            std::thread::sleep(Duration::from_millis(220));
+        }
         let sep = if base_url.contains('?') { '&' } else { '?' };
         let url = format!(
             "{base_url}{sep}chainid=56&module=account&action=tokentx&contractaddress={BSC_USDT_CONTRACT}&address={addr_lower}&page={page}&offset={FUNDING_PAGE_SIZE}&sort=desc&apikey={api_key}"
@@ -3867,7 +3926,7 @@ pub(crate) fn fetch_etherscan_v2_funding(
 
     // 自动识别 Predict 内部结算合约:
     // 1) 与该钱包已知成交 txHash 相同的 USDT 转账对手方必为协议结算合约;
-    // 2) 非已知交易所热钱包且在扫描样本内双向高频往来(总次数 >= 20 且转入 >= 5、转出 >= 5)的地址视为协议/路由合约。
+    // 2) 非已知交易所热钱包且在单次扫描样本内超高频双向往来(总次数 >= 50 且转入 >= 15、转出 >= 15)的地址视为协议/路由合约，避免误删高频私库/冷钱包。
     let mut contracts: HashSet<String> = base_contracts.clone();
     let mut cp_counts: HashMap<String, (usize, usize)> = HashMap::new();
     for tx in &raw_txs {
@@ -3878,7 +3937,7 @@ pub(crate) fn fetch_etherscan_v2_funding(
         if tx.direction == "in" { slot.0 += 1; } else { slot.1 += 1; }
     }
     for (cp, (in_c, out_c)) in cp_counts {
-        if in_c + out_c >= 20 && in_c >= 5 && out_c >= 5 && known_cex_hot_wallet(&cp).is_none() {
+        if in_c + out_c >= 50 && in_c >= 15 && out_c >= 15 && known_cex_hot_wallet(&cp).is_none() {
             contracts.insert(cp);
         }
     }
@@ -3905,10 +3964,15 @@ pub(crate) fn fetch_etherscan_v2_funding(
         }
     }
 
+    let status = match (&err_msg, external.is_empty()) {
+        (Some(_), true) => "error",
+        (Some(_), false) => "partial",
+        (None, _) => "ok",
+    };
     WalletFundingRecord {
         address: addr_lower.to_string(),
         fetched_at: now,
-        status: if err_msg.is_some() && external.is_empty() { "error".into() } else { "ok".into() },
+        status: status.into(),
         error: err_msg.unwrap_or_default(),
         scanned,
         filtered,

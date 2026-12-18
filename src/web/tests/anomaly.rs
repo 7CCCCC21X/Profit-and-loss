@@ -787,4 +787,116 @@ fn cohort_sync_ui_and_etherscan_v2_funding_regression() {
     assert_eq!(batch.len(), 1);
 }
 
+#[test]
+fn etherscan_v2_partial_pagination_and_end_to_end_clusters_schema() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wallet_a = "0x4773a2b7fe85fc05e9c7d8459d8d59651eac1f36";
+    let wallet_b = "0x2fcd0336cd40f029ad3d438da82de3b21d4b2592";
+    let private_funder = "0xf00df00df00df00df00df00df00df00df00df00d";
+    let protocol_contract = "0x9999000000000000000000000000000000009999";
+
+    // Page 1 returns 200 rows (199 protocol + 1 real external inflow from private_funder),
+    // Page 2 returns rate-limit NOTOK -> must produce status="partial" (NOT "ok"!) while retaining Page 1 flows.
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+            let body = if path.contains("page=1") {
+                let mut rows: Vec<Value> = (0..199usize)
+                    .map(|i| {
+                        let is_in = i % 2 == 0;
+                        json!({
+                            "hash": format!("0x{:064x}", 70000 + i),
+                            "from": if is_in { protocol_contract } else { wallet_a },
+                            "to": if is_in { wallet_a } else { protocol_contract },
+                            "value": "50000000000000000000",
+                            "tokenDecimal": "18",
+                            "timeStamp": format!("{}", MIDNIGHT - 3600 - i as i64 * 10),
+                        })
+                    })
+                    .collect();
+                rows.push(json!({
+                    "hash": format!("0x{:064x}", 88001u64),
+                    "from": private_funder,
+                    "to": wallet_a,
+                    "value": "5000000000000000000000",
+                    "tokenDecimal": "18",
+                    "timeStamp": format!("{}", MIDNIGHT - 1200),
+                }));
+                json!({"status": "1", "message": "OK", "result": rows}).to_string()
+            } else {
+                json!({"status": "0", "message": "NOTOK", "result": "Max rate limit reached"}).to_string()
+            };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let agent = ureq::Agent::new_with_defaults();
+    let base = format!("http://127.0.0.1:{port}/v2/api");
+    let rec_a = crate::web::anomaly::fetch_etherscan_v2_funding(
+        &agent,
+        &base,
+        "GOODKEY",
+        wallet_a,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+        MIDNIGHT + 3600,
+    );
+    server.join().unwrap();
+    assert_eq!(rec_a.status, "partial", "中途翻页限流应返回 partial 而非 ok: {rec_a:?}");
+    assert!(rec_a.error.contains("Max rate limit reached"), "{rec_a:?}");
+    assert_eq!(rec_a.flows.as_array().unwrap().len(), 1, "已拿到的第 1 页外部转账应保留: {rec_a:?}");
+
+    // 端到端验证: 将 fetch_etherscan_v2_funding 产出的真实 schema 写入 SQLite, 再调 POST /api/clusters 必须识别共用私人入金源!
+    let board = anomaly_board("anom-e2e-clusters-schema", None);
+    board.bench.cache.save_wallet_funding(&rec_a).unwrap();
+    let rec_b = crate::cache::WalletFundingRecord {
+        address: wallet_b.to_string(),
+        fetched_at: MIDNIGHT + 3600,
+        status: "ok".into(),
+        error: String::new(),
+        scanned: 1,
+        filtered: 0,
+        flows: json!([{
+            "direction": "in",
+            "counterparty": private_funder,
+            "amountUsdt": 4800.0,
+            "timestamp": MIDNIGHT - 1150,
+            "txHash": format!("0x{:064x}", 88002u64),
+            "isExchangeHot": false,
+            "exchangeName": Value::Null,
+        }]),
+    };
+    board.bench.cache.save_wallet_funding(&rec_b).unwrap();
+
+    let rep = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::to_string(&json!({
+                "series": SERIES,
+                "end": day().to_string(),
+                "days": 1,
+                "addresses": [wallet_a, wallet_b],
+                "fetchFunding": false
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .expect(200);
+    assert_eq!(rep["clusterCount"], json!(1), "真实 anomaly.rs funding schema 必须被 clusters 正确解析聚类: {rep}");
+    assert_eq!(rep["fundingCoverage"]["ok"], json!(2), "ok 与 partial 均应计入有效资金覆盖: {rep}");
+    let tags: Vec<&str> = rep["clusters"][0]["evidenceTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(tags.contains(&"共用私人入金源"), "端到端真实 schema 应检出共用私人入金源: {rep}");
+}
+
+
 

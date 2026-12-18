@@ -1853,6 +1853,7 @@ html.flow-max .back-top { display: none; }
   font-size: 12px; padding: 2px 8px; border-radius: 999px;
   background: var(--surface); border: 1px solid var(--border);
 }
+.warn { color: var(--tie-text); }
 
 
 

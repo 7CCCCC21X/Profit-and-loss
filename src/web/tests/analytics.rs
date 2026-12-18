@@ -1158,8 +1158,54 @@ fn pair_reverse_sync_requires_direct_fills_for_wash_verdict() {
         "{no_direct}"
     );
 
-    // 2) 现在为其中 3 轮写入 ALICE 与 peer_direct 的直接对手成交记录 -> 应升级为 sync_wash (high)
-    for (st, rec) in alice_recs.iter().take(3) {
+    // 2) 构造低重合度(jaccard < 0.50)且仅有 1 轮直接互成交的 peer_one_low_j:
+    //    绝不可矛盾输出 "未见直接互成交", 应提示 "偶见直接互成交" 且不误升为 sync_wash
+    let peer_one_low_j = "0x6666666666666666666666666666666666666666";
+    for i in 0..5i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        // 复用前 5 轮给 peer_one_low_j 也加一笔反向同步成交
+        let evs = vec![
+            fill_event((i * 10 + 1) as usize, st, 20, ALICE, maker, "Up", "Up", 200, 50),
+            fill_event((i * 10 + 2) as usize, st, 21, peer_no_direct, maker, "Down", "Up", 200, 50),
+            fill_event((i * 10 + 3) as usize, st, 21, peer_direct, maker, "Down", "Up", 200, 50),
+            fill_event((i * 10 + 4) as usize, st, 21, peer_one_low_j, maker, "Down", "Up", 200, 50),
+        ];
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+    // 给 peer_one_low_j 增加 6 轮 ALICE 未参与的轮次 -> jaccard = 5 / 11 < 0.50
+    for i in 5..11i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        settle_custom(
+            &board.bench.cache,
+            SERIES,
+            300,
+            st,
+            vec![fill_event((i * 10 + 9) as usize, st, 21, peer_one_low_j, maker, "Down", "Up", 200, 50)],
+        );
+    }
+    let loaded2 = board.bench.cache.load_rounds(SERIES, &starts).unwrap();
+    let alice_recs2: Vec<(i64, Vec<i64>)> = loaded2
+        .iter()
+        .filter_map(|(&st, round)| round.stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(ALICE)).map(|(_, v)| (st, v.clone())))
+        .collect();
+    for (idx, (st, rec)) in alice_recs2.iter().enumerate() {
+        let basis = crate::web::versus::record_basis(rec);
+        let mut peers = crate::rounds::Stats::new();
+        peers.insert(maker.to_string(), vec![0, 0, 200_000_000, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        if idx == 0 {
+            peers.insert(peer_one_low_j.to_string(), vec![0, 0, 200_000_000, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        }
+        board.bench.cache.save_pairs(SERIES, ALICE, *st, &peers, true, 1, 1_700_000_000.0, &basis).unwrap();
+    }
+    let one_direct = board.get_json(&format!("/api/pair?a={ALICE}&b={peer_one_low_j}&end={}&days=1", day()));
+    assert_eq!(one_direct["summary"]["directPairs"]["rounds"], json!(1), "{one_direct}");
+    assert_eq!(one_direct["verdict"]["code"], json!("sync_opp"), "{one_direct}");
+    let one_label = one_direct["verdict"]["label"].as_str().unwrap();
+    assert!(!one_label.contains("未见直接互成交"), "已有 1 轮直接互成交绝不可输出'未见直接互成交': {one_direct}");
+    assert!(one_label.contains("偶见直接互成交"), "{one_direct}");
+
+    // 3) 为其中 3 轮写入 ALICE 与 peer_direct 的直接对手成交记录 -> 应升级为 sync_wash (high)
+    for (st, rec) in alice_recs2.iter().take(3) {
         let basis = crate::web::versus::record_basis(rec);
         let mut peers = crate::rounds::Stats::new();
         peers.insert(peer_direct.to_string(), vec![0, 0, 200_000_000, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
