@@ -1044,6 +1044,134 @@ fn settled_wins_handles_legacy_nan_meta_and_watchlist_accepts_full_300_utf8_payl
     assert_eq!(reply["items"].as_array().unwrap().len(), 300, "{reply}");
 }
 
+#[test]
+fn copycheck_strict_causal_skips_flipped_two_sided_and_sold_rounds() {
+    let board = Kit::new("analytics-copycheck-strict-causal").open();
+    let st_flip = MIDNIGHT + 300;
+    let st_sold = MIDNIGHT + 600;
+    let st_pure = MIDNIGHT + 900;
+
+    // st_flip: 先买 200 Down @ 40¢ (t=10s), 后买 300 Up @ 50¢ (t=240s) -> 最终净方向为 Up,
+    // 旧逻辑会倒推在 t=10s 就买 Up (前视偏差); 新逻辑必须跳过此双边轮次!
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st_flip,
+        vec![
+            fill_event(1, st_flip, 10, ALICE, BOB, "Down", "Up", 200, 40),
+            fill_event(2, st_flip, 240, ALICE, BOB, "Up", "Up", 300, 50),
+        ],
+    );
+    // st_sold: 先买 300 Up @ 50¢ (t=20s), 后加一小笔反方向 20 Down -> 双边调仓必须跳过
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st_sold,
+        vec![
+            fill_event(3, st_sold, 20, ALICE, BOB, "Up", "Up", 300, 50),
+            fill_event(5, st_sold, 180, ALICE, BOB, "Down", "Up", 20, 45),
+        ],
+    );
+    // st_pure: 纯单边买入 200 Up @ 50¢ (t=30s), 无反方向买单、无卖出
+    settle_custom(
+        &board.bench.cache,
+        SERIES,
+        300,
+        st_pure,
+        vec![fill_event(6, st_pure, 30, ALICE, BOB, "Up", "Up", 200, 50)],
+    );
+
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+    for (mid, st) in [(9101, st_flip), (9102, st_sold), (9103, st_pure)] {
+        store
+            .save_round(
+                SERIES,
+                &RoundInfo {
+                    slug: slug_of(st),
+                    start: st,
+                    end: st + 300,
+                    market_id: mid,
+                    title: "Strict Causal".into(),
+                    precision: 2,
+                    fee_bps: Some(200),
+                    status: "RESOLVED".into(),
+                    trading_status: "CLOSED".into(),
+                    start_price: Some(98000.0),
+                    end_price: Some(98200.0),
+                    result: Some(RoundResult::Up),
+                },
+            )
+            .unwrap();
+        let frame = encode_frame(None, &book(&[(52, 100_000)], &[(55, 100_000)]));
+        store.add_frame(mid, (st + 31) * 1000, (st + 31) * 1000 - 50, &frame).unwrap();
+        store.finish_round(SERIES, st).unwrap();
+    }
+    drop(store);
+
+    let reply = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
+    assert_eq!(reply["causalStrict"], json!(true), "{reply}");
+    assert_eq!(reply["totalDirectional"], json!(1), "仅纯单边买入的 st_pure 允许参与严格因果回测: {reply}");
+    assert_eq!(reply["skippedAmbiguousRounds"], json!(2), "双边翻转与调仓轮必须跳过防前视偏差: {reply}");
+    assert_eq!(reply["recordedMatched"], json!(1), "{reply}");
+}
+
+#[test]
+fn pair_reverse_sync_requires_direct_fills_for_wash_verdict() {
+    let board = Kit::new("analytics-pair-wash-strict").open();
+    let maker = "0x9999999999999999999999999999999999999999";
+    let peer_no_direct = "0x4444444444444444444444444444444444444444";
+    let peer_direct = "0x5555555555555555555555555555555555555555";
+
+    let mut starts = Vec::new();
+    for i in 0..5i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        starts.push(st);
+        let evs = vec![
+            fill_event((i * 10 + 1) as usize, st, 20, ALICE, maker, "Up", "Up", 200, 50),
+            fill_event((i * 10 + 2) as usize, st, 21, peer_no_direct, maker, "Down", "Up", 200, 50),
+            fill_event((i * 10 + 3) as usize, st, 21, peer_direct, maker, "Down", "Up", 200, 50),
+        ];
+        settle_custom(&board.bench.cache, SERIES, 300, st, evs);
+    }
+
+    // 1) 为 ALICE 写入对手方缓存: 对手全是 maker (无 peer_no_direct 直接成交)
+    let loaded = board.bench.cache.load_rounds(SERIES, &starts).unwrap();
+    let alice_recs: Vec<(i64, Vec<i64>)> = loaded
+        .iter()
+        .filter_map(|(&st, round)| round.stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(ALICE)).map(|(_, v)| (st, v.clone())))
+        .collect();
+    assert_eq!(alice_recs.len(), 5);
+    for (st, rec) in &alice_recs {
+        let basis = crate::web::versus::record_basis(rec);
+        let mut peers = crate::rounds::Stats::new();
+        peers.insert(maker.to_string(), vec![0, 0, 200_000_000, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        board.bench.cache.save_pairs(SERIES, ALICE, *st, &peers, true, 1, 1_700_000_000.0, &basis).unwrap();
+    }
+
+    let no_direct = board.get_json(&format!("/api/pair?a={ALICE}&b={peer_no_direct}&end={}&days=1", day()));
+    assert_eq!(no_direct["verdict"]["code"], json!("sync_opp"), "{no_direct}");
+    assert_eq!(no_direct["verdict"]["tone"], json!("low"), "已核查>=3轮且0次直接互成交, 不得判为高危对敲: {no_direct}");
+    assert!(
+        no_direct["verdict"]["label"].as_str().unwrap().contains("已核查无直接互成交"),
+        "{no_direct}"
+    );
+
+    // 2) 现在为其中 3 轮写入 ALICE 与 peer_direct 的直接对手成交记录 -> 应升级为 sync_wash (high)
+    for (st, rec) in alice_recs.iter().take(3) {
+        let basis = crate::web::versus::record_basis(rec);
+        let mut peers = crate::rounds::Stats::new();
+        peers.insert(peer_direct.to_string(), vec![0, 0, 200_000_000, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        board.bench.cache.save_pairs(SERIES, ALICE, *st, &peers, true, 1, 1_700_000_000.0, &basis).unwrap();
+    }
+
+    let with_direct = board.get_json(&format!("/api/pair?a={ALICE}&b={peer_direct}&end={}&days=1", day()));
+    assert_eq!(with_direct["verdict"]["code"], json!("sync_wash"), "确有直接互成交>=2轮才允许升级 sync_wash: {with_direct}");
+    assert_eq!(with_direct["verdict"]["tone"], json!("high"), "{with_direct}");
+    assert_eq!(with_direct["summary"]["directPairs"]["rounds"], json!(3), "{with_direct}");
+}
+
 
 
 

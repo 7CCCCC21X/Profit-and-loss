@@ -204,16 +204,18 @@
     var ratio = function (v) { return v == null || !isFinite(v) ? '' : v.toFixed(6); };
     var offset = meta.utcOffset || 0;
     var header = [
-      '序号', '地址', '名称', '上榜天数', '活跃天数', '最佳名次', '平均名次', '区间总盈亏', '上榜日盈亏合计',
+      '序号', '地址', '名称', '上榜天数', '活跃天数', '最佳名次', '平均名次', '区间总盈亏', '上榜日盈亏合计', '未上榜日盈亏', '剔除最赚3轮后盈亏',
       '区间投入', '区间ROI', '区间成交额', '区间轮数', '盈利轮数', '胜率', '方向胜率', '挂单占比',
       'API标记', '已在观察列表', '最后交易', '上榜日期与名次'
     ];
     var body = list.map(function (r, idx) {
       var name = PB.nameOf(r.address) || r.name || '';
       var trace = (r.dates || []).map(function (d) { return d.date + '(# ' + d.rank + ' ' + fmt.signed(d.pnl, 0) + ')'; }).join(' ; ');
+      var nonTop = r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (r.totalRangePnl - r.topDaysPnl);
       return [
         idx + 1, r.address, name, r.appearances, r.activeDays, r.bestRank || '', r.avgRank != null ? r.avgRank : '',
-        usd(r.totalRangePnl), usd(r.topDaysPnl), usd(r.invested), ratio(r.roi), usd(r.volume),
+        usd(r.totalRangePnl), usd(r.topDaysPnl), usd(nonTop), r.exTop3RoundsPnl != null ? usd(r.exTop3RoundsPnl) : '',
+        usd(r.invested), ratio(r.roi), usd(r.volume),
         r.rounds, r.wins, ratio(r.winRate), ratio(r.dirRate), ratio(r.makerShare),
         flagText(r.apiFlag), PB.watch.has(r.address) ? '是' : '否',
         r.lastTrade > 0 ? fmt.dateTimeSeconds(r.lastTrade, offset) : '', trace
@@ -265,6 +267,7 @@
       tab: opts.tab === 'daily' ? 'daily' : 'summary',
       minAppear: opts.minAppear || 1,
       onlyPosRange: !!opts.onlyPosRange,
+      onlyPosExTop3: !!opts.onlyPosExTop3,
       hideWatched: false,
       dayFilter: '',
       sumSort: { key: 'appearances', dir: 'desc' },
@@ -497,6 +500,7 @@
       var list = latest.summary.filter(function (r) {
         if (view.minAppear > 1 && r.appearances < view.minAppear) return false;
         if (view.onlyPosRange && !(r.totalRangePnl > 0)) return false;
+        if (view.onlyPosExTop3 && !(r.exTop3RoundsPnl != null && r.exTop3RoundsPnl > 0)) return false;
         if (view.hideWatched && PB.watch.has(r.address)) return false;
         return true;
       });
@@ -506,6 +510,8 @@
         if (key === 'bestRank') return r.bestRank || 999999;
         if (key === 'totalRangePnl') return r.totalRangePnl;
         if (key === 'topDaysPnl') return r.topDaysPnl;
+        if (key === 'nonTopDaysPnl') return r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (r.totalRangePnl - r.topDaysPnl);
+        if (key === 'exTop3RoundsPnl') return r.exTop3RoundsPnl == null ? -1e18 : r.exTop3RoundsPnl;
         if (key === 'roi') return r.roi == null ? -1e18 : r.roi;
         if (key === 'winRate') return r.winRate == null ? -1 : r.winRate;
         if (key === 'volume') return r.volume;
@@ -753,6 +759,14 @@
           tabSlot.appendChild(h('label', { class: 'topn-check', title: '排除单日偶然暴利但整个区间总盈亏为负的钱包' }, posBox, '仅区间总盈利 > 0'));
         }
 
+        var hasExTop3 = (latest.summary || []).some(function (r) { return r.exTop3RoundsPnl != null; });
+        if (hasExTop3) {
+          var ex3Box = h('input', { type: 'checkbox' });
+          ex3Box.checked = view.onlyPosExTop3;
+          ex3Box.addEventListener('change', function () { view.onlyPosExTop3 = ex3Box.checked; paintResults(); });
+          tabSlot.appendChild(h('label', { class: 'topn-check', title: '剔除该区间最赚钱的 3 轮后，剩余总盈亏仍为正(排除纯靠 1~3 轮大额碰运气的账号)' }, ex3Box, '剔除最赚3轮仍盈利'));
+        }
+
         var hideBox = h('input', { type: 'checkbox' });
         hideBox.checked = view.hideWatched;
         hideBox.addEventListener('change', function () { view.hideWatched = hideBox.checked; paintResults(); });
@@ -783,7 +797,7 @@
         if (!sumList.length) {
           tableSlot.appendChild(ui.empty('当前条件下没有匹配的地址',
             latest.summary && latest.summary.length
-              ? '可以放宽上方的二次筛选(如最少上榜天数或仅区间总盈利)。'
+              ? '可以放宽上方的二次筛选(如最少上榜天数、仅区间总盈利或剔除最赚3轮仍盈利)。'
               : '所选日期内暂无符合门槛的已结算成交记录。'));
         } else {
           var allChecked = sumList.length > 0 && sumList.every(function (r) { return view.selected.has(r.address.toLowerCase()); });
@@ -834,6 +848,18 @@
             (m.mode === 'daily' && m.days > 1) ? { key: 'topDaysPnl', title: '上榜日盈亏', sort: true,
               tip: '仅统计其进入每日 Top ' + m.top + ' 那几天的净盈亏之和',
               cell: function (r) { return ui.pnl(r.topDaysPnl); } } : null,
+            (m.mode === 'daily' && m.days > 1) ? { key: 'nonTopDaysPnl', title: '未上榜日盈亏', sort: true,
+              tip: '区间总盈亏 − 上榜日盈亏：衡量没进前 ' + m.top + ' 的日子里是稳健小赚还是大亏回吐',
+              cell: function (r) {
+                var v = r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (r.totalRangePnl - r.topDaysPnl);
+                return ui.pnl(v);
+              } } : null,
+            hasExTop3 ? { key: 'exTop3RoundsPnl', title: '剔除最赚3轮', sort: true,
+              tip: '剔除该区间最赚钱的 3 轮后剩余总盈亏：验证盈利是否分散稳健，而非靠 1~3 轮碰运气',
+              cell: function (r) {
+                if (r.exTop3RoundsPnl == null) return h('span', { class: 'muted' }, '–');
+                return ui.pnl(r.exTop3RoundsPnl);
+              } } : null,
             { key: 'roi', title: 'ROI', sort: true, cell: function (r) {
               return h('span', { class: 'num ' + (r.roi != null ? ui.tone(r.roi) : 'muted') }, r.roi != null ? fmt.signedPct(r.roi, 1) : '–');
             } },
@@ -1003,6 +1029,7 @@
       var extras = [];
       if (view.minAppear > 1) extras.push('上榜 ≥ ' + view.minAppear + ' 天');
       if (view.onlyPosRange) extras.push('仅区间总盈利 > 0');
+      if (view.onlyPosExTop3) extras.push('剔除最赚3轮仍盈利');
       if (view.hideWatched) extras.push('隐藏已在观察列表');
       exportSummaryCsv(latest, visibleSummary(), extras.join('; '));
     });

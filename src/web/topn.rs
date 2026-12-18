@@ -6,11 +6,14 @@
 use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
+use crate::cache::find_records;
 use crate::clock::shift_date;
+use crate::rounds::{f, State};
 
 use super::app::{market_asset, market_symbol, App, Market};
 use super::engine::PersonDay;
@@ -756,6 +759,8 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
         }
     };
 
+    let top3_gains = collect_top3_round_gains(&resolved.markets, &dates, &summary_order);
+
     let summary_json: Vec<Value> = summary_order
         .iter()
         .enumerate()
@@ -768,6 +773,14 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
                 .filter(|m| m.appearances > 0 && m.rank_sum > 0)
                 .map(|m| (m.rank_sum as f64 / m.appearances as f64 * 100.0).round() / 100.0);
             let top_days_pnl = meta.map(|m| m.top_days_pnl).unwrap_or(total.pnl);
+            let non_top_days_pnl = total.pnl.saturating_sub(top_days_pnl);
+            let (top3_rounds_pnl, ex_top3_rounds_pnl, top3_rounds_count) = match top3_gains.as_ref() {
+                Some(map) => {
+                    let (sum3, cnt3) = map.get(key).copied().unwrap_or((0, 0));
+                    (Some(sum3), Some(total.pnl.saturating_sub(sum3)), Some(cnt3))
+                }
+                None => (None, None, None),
+            };
             let mut dates_list: Vec<(Date, usize, i64)> = meta.map(|m| m.dates.clone()).unwrap_or_default();
             dates_list.sort_unstable_by_key(|a| Reverse(a.0));
             let dates_json: Vec<Value> = dates_list
@@ -784,7 +797,11 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
                 "bestRank": best_rank,
                 "avgRank": avg_rank,
                 "topDaysPnl": top_days_pnl,
+                "nonTopDaysPnl": non_top_days_pnl,
                 "totalRangePnl": total.pnl,
+                "top3RoundsPnl": top3_rounds_pnl,
+                "exTop3RoundsPnl": ex_top3_rounds_pnl,
+                "top3RoundsCount": top3_rounds_count,
                 "invested": total.invested,
                 "roi": total.roi(),
                 "volume": total.volume,
@@ -879,3 +896,68 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
         "daily": daily_json,
     }))
 }
+
+/// 快速统计入围钱包在选定日期内「最赚的 3 轮盈利合计」(用于计算剔除最赚 3 轮后是否仍盈利)。
+/// 仅对匹配到的钱包键做增量扫描(`find_records`), 不反序列化其余地址; 超过时间预算(1.5s)或跨全站超长区间时优雅降级返回 None。
+fn collect_top3_round_gains(markets: &[&Market], dates: &[Date], keys: &[String]) -> Option<HashMap<String, (i64, usize)>> {
+    if keys.is_empty() || keys.len() > 250 || markets.len().saturating_mul(dates.len()) > 60 {
+        return None;
+    }
+    let began = Instant::now();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    // 每个钱包保留最高 3 个单轮正盈利(降序)及命中正盈利轮数
+    let mut best: HashMap<String, ([i64; 3], usize)> = HashMap::with_capacity(keys.len());
+
+    for market in markets {
+        let engine = &market.engine;
+        let mut all_starts: Vec<i64> = Vec::new();
+        for &day in dates {
+            let Ok(slots) = engine.slots(day) else { continue };
+            let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else { continue };
+            let Ok(stamps) = engine.cache.round_stamps(&engine.series, first, last) else { continue };
+            for (start, (_, state, _)) in stamps {
+                if state == State::Settled.as_str() {
+                    all_starts.push(start);
+                }
+            }
+        }
+        all_starts.sort_unstable();
+        for chunk in all_starts.chunks(100) {
+            if began.elapsed().as_secs_f64() > 1.5 {
+                return None;
+            }
+            let Ok(rows) = engine.cache.raw_rounds(&engine.series, chunk, true) else { continue };
+            for row in rows {
+                if row.state != State::Settled.as_str() {
+                    continue;
+                }
+                let Some(blob) = row.data.as_deref().filter(|b| !b.is_empty()) else { continue };
+                let Ok(found) = find_records(blob, &key_refs) else { continue };
+                for (k, vals) in found {
+                    let pnl = vals.get(f::PNL).copied().unwrap_or(0);
+                    if pnl <= 0 {
+                        continue;
+                    }
+                    let slot = best.entry(k).or_insert(([0; 3], 0));
+                    slot.1 = slot.1.saturating_add(1).min(3);
+                    if pnl > slot.0[2] {
+                        slot.0[2] = pnl;
+                        if slot.0[2] > slot.0[1] {
+                            slot.0.swap(1, 2);
+                        }
+                        if slot.0[1] > slot.0[0] {
+                            slot.0.swap(0, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = HashMap::with_capacity(best.len());
+    for (k, (top3, cnt)) in best {
+        out.insert(k, (top3[0].saturating_add(top3[1]).saturating_add(top3[2]), cnt));
+    }
+    Some(out)
+}
+

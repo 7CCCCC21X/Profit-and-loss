@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::cache::{decode_stats, parse_meta, AnomalyAlertRecord, AnomalyWatchRecord, Cache};
+use crate::cache::{decode_stats, parse_meta, AnomalyAlertRecord, AnomalyWatchRecord, Cache, WalletFundingRecord};
 use crate::client::{Query, PAGE_SIZE};
 use crate::clock::Zone;
 use crate::dec::Dec;
@@ -65,10 +65,41 @@ const BINANCE_TIMEOUT_MS: u64 = 1200;
 const BINANCE_COOLDOWN_SECS: i64 = 300;
 const BINANCE_MAX_SAMPLES: usize = 3;
 const BSC_USDT_CONTRACT: &str = "0x55d398326f99059fF775485246999027B3197955";
+const DEFAULT_ETHERSCAN_V2_URL: &str = "https://api.etherscan.io/v2/api";
+const FUNDING_CACHE_OK_TTL: i64 = 1800;
+const FUNDING_CACHE_ERR_TTL: i64 = 180;
+const FUNDING_PAGE_SIZE: usize = 200;
+const FUNDING_MAX_PAGES: usize = 5;
+const FUNDING_MAX_KEEP: usize = 100;
 
 pub const BSC_RPC_ENV: &str = "PREDICT_BSC_RPC_URL";
 pub const BSCSCAN_KEY_ENV: &str = "PREDICT_BSCSCAN_API_KEY";
+pub const ETHERSCAN_KEY_ENV: &str = "PREDICT_ETHERSCAN_API_KEY";
+pub const ETHERSCAN_V2_URL_ENV: &str = "PREDICT_ETHERSCAN_V2_URL";
+pub const PROTOCOL_CONTRACTS_ENV: &str = "PREDICT_PROTOCOL_CONTRACTS";
 pub const BINANCE_KLINE_ENV: &str = "PREDICT_BINANCE_KLINE";
+
+/// 常见 BSC 主流交易所热钱包/公开资金池地址(用于外部充提打标与集群降噪, 同交易所热钱包出金不作为强关联证据)。
+pub fn known_cex_hot_wallet(addr_lower: &str) -> Option<&'static str> {
+    match addr_lower {
+        "0x8894e0a0c962cb723c1976a4421c95949be2d4e3"
+        | "0xe2fc31f816a9b94326492132018c3aecc4a93ae1"
+        | "0xf977814e90da44bfa03b6295a0616a897441acec"
+        | "0x28c6c06298d514db089934071355e5743bf21d60"
+        | "0xa180fe01b906a1be37be6c534a3300785b20d947"
+        | "0x5a52e96bacdabb82fd05763e25335261b270efcb"
+        | "0x3c783c21a0383057d128bae431894a5c19f9cf06" => Some("Binance"),
+        "0x6cc5f688a315f3dc28a7781717a9a798a59fda7b"
+        | "0x98ec059dc3adfbdd63429454aeb0c990fba4a128"
+        | "0x236f9f97e0e62388479bf9e5ba4889e46b0273c3" => Some("OKX"),
+        "0xf89d7b9c864f589bbf53a82105107622b35eaa40" => Some("Bybit"),
+        "0x0d0707963952f2fba59dd06f2b425ace40b492fe" => Some("Gate"),
+        "0x1ab4973a48dc892cd9971ece8e01dcc7688f8f23" => Some("Bitget"),
+        "0x1692e170361cefd1eb7240ec13d048fd9af6d667" => Some("KuCoin"),
+        "0x75e89d5979e4f6fba9f97c104c2f0afb3f1dcb88" => Some("MEXC"),
+        _ => None,
+    }
+}
 
 /// 市场系列名/标的名/显示标签的轻量驻留池(全站几十个市场共享同一份 `Arc<str>`, 省去几十万次重复 String 分配)。
 static STR_INTERN: LazyLock<Mutex<HashMap<String, Arc<str>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1603,6 +1634,8 @@ pub struct AnomalyEngine {
     cohorts_cache: Mutex<CohortsCache>,
     bsc_rpc_url: Option<String>,
     bscscan_key: Option<String>,
+    etherscan_v2_url: String,
+    protocol_contracts: HashSet<String>,
     binance_enabled: bool,
     signal: Arc<Signal>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -1634,7 +1667,28 @@ impl AnomalyEngine {
         let accts_ver = cache.accounts_version();
         let first_trades = cache.all_first_trades().unwrap_or_default();
         let bsc_rpc_url = std::env::var(BSC_RPC_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let bscscan_key = std::env::var(BSCSCAN_KEY_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let bscscan_key = std::env::var(ETHERSCAN_KEY_ENV)
+            .ok()
+            .or_else(|| std::env::var(BSCSCAN_KEY_ENV).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let etherscan_v2_url = std::env::var(ETHERSCAN_V2_URL_ENV)
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_ETHERSCAN_V2_URL.to_string());
+        let mut protocol_contracts: HashSet<String> = HashSet::from([
+            "0x0000000000000000000000000000000000000000".to_string(),
+            "0x000000000000000000000000000000000000dead".to_string(),
+        ]);
+        if let Ok(extra) = std::env::var(PROTOCOL_CONTRACTS_ENV) {
+            for item in extra.split(|c: char| c == ',' || c.is_whitespace()) {
+                let addr = item.trim().to_ascii_lowercase();
+                if addr.starts_with("0x") && addr.len() == 42 {
+                    protocol_contracts.insert(addr);
+                }
+            }
+        }
         let binance_enabled = std::env::var(BINANCE_KLINE_ENV)
             .ok()
             .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
@@ -1675,6 +1729,8 @@ impl AnomalyEngine {
             cohorts_cache: Mutex::new(HashMap::new()),
             bsc_rpc_url,
             bscscan_key,
+            etherscan_v2_url,
+            protocol_contracts,
             binance_enabled,
             signal: Arc::new(Signal::new()),
             thread: Mutex::new(None),
@@ -2832,7 +2888,7 @@ impl AnomalyEngine {
             }
         }
         let (open_positions, integrity) = self.fetch_positions_and_integrity(addr_lower);
-        let onchain = self.fetch_onchain_info(addr_lower, fills);
+        let onchain = self.fetch_onchain_info(addr_lower, fills, now);
         let mut cache = locked(&self.profile_ext_cache);
         if cache.len() >= PROFILE_EXT_CACHE_CAP {
             cache.retain(|_, (at, _, _, _)| now.saturating_sub(*at) <= PROFILE_EXT_CACHE_TTL);
@@ -3409,12 +3465,52 @@ impl AnomalyEngine {
         )
     }
 
-    /// 可选链上余额、区块确认时间(对比撮合时间)与资金来源去向查询。
-    fn fetch_onchain_info(&self, addr_lower: &str, fills: &[Value]) -> Value {
+    /// 查询并缓存单个钱包的 BSC 外部 USDT 充提与转账流水(Etherscan V2 `chainid=56`, 自动过滤 Predict 合约交互)。
+    pub fn fetch_funding_cached(&self, addr_lower: &str, fills: &[Value], now: i64) -> WalletFundingRecord {
+        if let Ok(Some(cached)) = self.cache.load_wallet_funding(addr_lower) {
+            let ttl = if cached.status == "ok" { FUNDING_CACHE_OK_TTL } else { FUNDING_CACHE_ERR_TTL };
+            if now.saturating_sub(cached.fetched_at) <= ttl {
+                return cached;
+            }
+        }
+        let Some(key) = &self.bscscan_key else {
+            return WalletFundingRecord {
+                address: addr_lower.to_string(),
+                fetched_at: now,
+                status: "unconfigured".into(),
+                error: String::new(),
+                scanned: 0,
+                filtered: 0,
+                flows: Value::Array(Vec::new()),
+            };
+        };
+        let Some(agent) = self.shared_agent() else {
+            return WalletFundingRecord {
+                address: addr_lower.to_string(),
+                fetched_at: now,
+                status: "error".into(),
+                error: "HTTP 客户端未初始化".into(),
+                scanned: 0,
+                filtered: 0,
+                flows: Value::Array(Vec::new()),
+            };
+        };
+        let fill_txs: HashSet<String> = fills
+            .iter()
+            .filter_map(|f| f["txHash"].as_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s.starts_with("0x") && s.len() == 66)
+            .collect();
+        let rec = fetch_etherscan_v2_funding(&agent, &self.etherscan_v2_url, key, addr_lower, &fill_txs, &self.protocol_contracts, now);
+        let _ = self.cache.save_wallet_funding(&rec);
+        rec
+    }
+
+    /// 可选链上余额、区块确认时间(对比撮合时间)与外部资金来源去向查询(Etherscan V2 `chainid=56`)。
+    fn fetch_onchain_info(&self, addr_lower: &str, fills: &[Value], now: i64) -> Value {
         let mut usdt_balance: Option<f64> = None;
         let mut bnb_balance: Option<f64> = None;
         let mut tx_confirm_samples: Vec<Value> = Vec::new();
-        let mut funding: Vec<Value> = Vec::new();
 
         if let Some(rpc) = &self.bsc_rpc_url {
             if let Some(agent) = self.shared_agent() {
@@ -3435,23 +3531,36 @@ impl AnomalyEngine {
                 }
             }
         }
-        if let Some(key) = &self.bscscan_key {
-            if let Some(agent) = self.shared_agent() {
-                funding = fetch_bscscan_funding(&agent, key, addr_lower);
-            }
-        }
+        let funding = self.fetch_funding_cached(addr_lower, fills, now);
+        let funding_arr = funding.flows.as_array().cloned().unwrap_or_default();
+        let note = if self.bsc_rpc_url.is_none() && self.bscscan_key.is_none() {
+            "未配置 PREDICT_BSC_RPC_URL / PREDICT_ETHERSCAN_API_KEY (或 PREDICT_BSCSCAN_API_KEY), 当前仅展示撮合时间与同频/对手方关联".to_string()
+        } else if funding.status == "error" {
+            format!("链上外部资金查询失败(Etherscan V2 BSC): {}", funding.error)
+        } else if self.bscscan_key.is_some() {
+            format!(
+                "已启用 Etherscan V2 (BSC chainid=56) 链上核验：扫描 {} 条 USDT 转账，过滤 {} 条协议/合约交互，提取 {} 条外部充提",
+                funding.scanned,
+                funding.filtered,
+                funding_arr.len()
+            )
+        } else {
+            "已启用 BSC RPC 余额与区块确认时间核验(未配置 Etherscan V2 API Key, 暂不查外部充提)".to_string()
+        };
         json!({
             "rpcConfigured": self.bsc_rpc_url.is_some(),
             "bscscanConfigured": self.bscscan_key.is_some(),
+            "apiVersion": "etherscan-v2-bsc56",
             "usdtBalance": usdt_balance.map(round2),
             "bnbBalance": bnb_balance.map(round4),
             "txConfirmSamples": tx_confirm_samples,
-            "fundingFlows": funding,
-            "note": if self.bsc_rpc_url.is_none() && self.bscscan_key.is_none() {
-                "未配置 PREDICT_BSC_RPC_URL / PREDICT_BSCSCAN_API_KEY, 当前仅展示撮合时间(executedAt)与同频/对手方关联"
-            } else {
-                "已启用链上只读核验(区分撮合时间与 BSC 区块确认时间)"
-            }
+            "fundingStatus": funding.status,
+            "fundingError": if funding.error.is_empty() { Value::Null } else { Value::String(funding.error) },
+            "fundingScanned": funding.scanned,
+            "fundingFiltered": funding.filtered,
+            "fundingFetchedAt": funding.fetched_at,
+            "fundingFlows": funding_arr,
+            "note": note,
         })
     }
 }
@@ -3635,43 +3744,176 @@ fn rpc_tx_block_time(agent: &ureq::Agent, rpc: &str, tx_hash: &str) -> Option<i6
     Some(parse_hex_u128(ts_hex)? as i64)
 }
 
-fn fetch_bscscan_funding(agent: &ureq::Agent, api_key: &str, addr_lower: &str) -> Vec<Value> {
-    let url = format!(
-        "https://api.bscscan.com/api?module=account&action=tokentx&contractaddress={BSC_USDT_CONTRACT}&address={addr_lower}&page=1&offset=15&sort=desc&apikey={api_key}"
-    );
-    let Ok(mut resp) = agent.get(&url).config().timeout_global(Some(Duration::from_millis(3000))).build().call() else {
-        return Vec::new();
-    };
-    if resp.status().as_u16() != 200 {
-        return Vec::new();
+struct RawTokenTx {
+    direction: &'static str,
+    counterparty: String,
+    amount_usdt: f64,
+    timestamp: i64,
+    tx_hash: String,
+}
+
+/// 通过 Etherscan Multichain API V2 (`chainid=56`, BSC) 分页抓取钱包的 USDT 转账流水:
+/// 1) 绝不静默吞错: HTTP 非 200、超时、JSON 异常或 API 返回 `status == "0"` 错误消息时显式返回 `status = "error"` 与原因;
+/// 2) 最多翻页 5 页 × 200 条 (= 1,000 条) 以穿透高频合约结算日志, 拿到真正靠后的外部充提与私下转账;
+/// 3) 自动识别并过滤 Predict 协议结算合约(命中已知成交 txHash 的对手方 + 高频双向结算合约 + 零/黑洞地址 + 粉尘 <0.01U);
+/// 4) 标记主流交易所热钱包(`isExchangeHot` / `exchangeName`), 供外部充提展示与后续集群降噪复用。
+pub(crate) fn fetch_etherscan_v2_funding(
+    agent: &ureq::Agent,
+    base_url: &str,
+    api_key: &str,
+    addr_lower: &str,
+    fill_txs: &HashSet<String>,
+    base_contracts: &HashSet<String>,
+    now: i64,
+) -> WalletFundingRecord {
+    let mut raw_txs: Vec<RawTokenTx> = Vec::new();
+    let mut seen_keys: HashSet<(String, String, i64)> = HashSet::new();
+    let mut err_msg: Option<String> = None;
+
+    for page in 1..=FUNDING_MAX_PAGES {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!(
+            "{base_url}{sep}chainid=56&module=account&action=tokentx&contractaddress={BSC_USDT_CONTRACT}&address={addr_lower}&page={page}&offset={FUNDING_PAGE_SIZE}&sort=desc&apikey={api_key}"
+        );
+        let mut resp = match agent.get(&url).config().timeout_global(Some(Duration::from_millis(4500))).build().call() {
+            Ok(r) => r,
+            Err(err) => {
+                err_msg = Some(format!("网络请求失败(第 {page} 页): {err}"));
+                break;
+            }
+        };
+        let status_code = resp.status().as_u16();
+        if status_code != 200 {
+            err_msg = Some(format!("HTTP {status_code} (第 {page} 页)"));
+            break;
+        }
+        let text = match resp.body_mut().read_to_string() {
+            Ok(t) => t,
+            Err(err) => {
+                err_msg = Some(format!("读取响应失败: {err}"));
+                break;
+            }
+        };
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(err) => {
+                err_msg = Some(format!("响应 JSON 无效: {err}"));
+                break;
+            }
+        };
+        let api_status = parsed["status"].as_str().unwrap_or("");
+        let api_message = parsed["message"].as_str().unwrap_or("");
+        if let Some(arr) = parsed["result"].as_array() {
+            if arr.is_empty() {
+                break;
+            }
+            let page_count = arr.len();
+            for tx in arr {
+                let Some(from) = tx["from"].as_str().map(str::to_ascii_lowercase) else { continue };
+                let Some(to) = tx["to"].as_str().map(str::to_ascii_lowercase) else { continue };
+                let decimals = tx["tokenDecimal"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .or_else(|| tx["tokenDecimal"].as_u64().map(|n| n as u32))
+                    .unwrap_or(18)
+                    .min(30);
+                let Some(val_raw) = tx["value"].as_str().and_then(|s| s.parse::<u128>().ok()) else { continue };
+                let Some(ts) = tx["timeStamp"].as_str().and_then(|s| s.parse::<i64>().ok()) else { continue };
+                let tx_hash = tx["hash"].as_str().unwrap_or("").to_ascii_lowercase();
+                let direction = if to == addr_lower { "in" } else { "out" };
+                let counterparty = if to == addr_lower { from } else { to };
+                let denom = 10f64.powi(decimals as i32);
+                let amount_usdt = val_raw as f64 / denom;
+                let dedup = (tx_hash.clone(), counterparty.clone(), (amount_usdt * 100.0).round() as i64);
+                if seen_keys.insert(dedup) {
+                    raw_txs.push(RawTokenTx { direction, counterparty, amount_usdt, timestamp: ts, tx_hash });
+                }
+            }
+            if page_count < FUNDING_PAGE_SIZE {
+                break;
+            }
+        } else {
+            let result_str = parsed["result"].as_str().unwrap_or("");
+            let no_tx = api_message.eq_ignore_ascii_case("No transactions found")
+                || result_str.eq_ignore_ascii_case("No transactions found");
+            if no_tx || (api_status == "0" && result_str.is_empty() && api_message.contains("No transactions")) {
+                break;
+            }
+            let detail = if !result_str.is_empty() {
+                result_str
+            } else if !api_message.is_empty() {
+                api_message
+            } else {
+                "未知错误(result 非数组)"
+            };
+            err_msg = Some(detail.chars().take(160).collect());
+            break;
+        }
     }
-    let Ok(text) = resp.body_mut().read_to_string() else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    parsed["result"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .take(10)
-                .filter_map(|tx| {
-                    let from = tx["from"].as_str()?.to_ascii_lowercase();
-                    let to = tx["to"].as_str()?.to_ascii_lowercase();
-                    let val = tx["value"].as_str()?.parse::<u128>().ok()? as f64 / 1e18;
-                    let ts = tx["timeStamp"].as_str()?.parse::<i64>().ok()?;
-                    Some(json!({
-                        "direction": if to == addr_lower { "in" } else { "out" },
-                        "counterparty": if to == addr_lower { from } else { to },
-                        "amountUsdt": round2(val),
-                        "timestamp": ts,
-                        "txHash": tx["hash"],
-                    }))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+
+    if raw_txs.is_empty() {
+        if let Some(error) = err_msg {
+            return WalletFundingRecord {
+                address: addr_lower.to_string(),
+                fetched_at: now,
+                status: "error".into(),
+                error,
+                scanned: 0,
+                filtered: 0,
+                flows: Value::Array(Vec::new()),
+            };
+        }
+    }
+
+    // 自动识别 Predict 内部结算合约:
+    // 1) 与该钱包已知成交 txHash 相同的 USDT 转账对手方必为协议结算合约;
+    // 2) 非已知交易所热钱包且在扫描样本内双向高频往来(总次数 >= 20 且转入 >= 5、转出 >= 5)的地址视为协议/路由合约。
+    let mut contracts: HashSet<String> = base_contracts.clone();
+    let mut cp_counts: HashMap<String, (usize, usize)> = HashMap::new();
+    for tx in &raw_txs {
+        if fill_txs.contains(&tx.tx_hash) && known_cex_hot_wallet(&tx.counterparty).is_none() {
+            contracts.insert(tx.counterparty.clone());
+        }
+        let slot = cp_counts.entry(tx.counterparty.clone()).or_insert((0, 0));
+        if tx.direction == "in" { slot.0 += 1; } else { slot.1 += 1; }
+    }
+    for (cp, (in_c, out_c)) in cp_counts {
+        if in_c + out_c >= 20 && in_c >= 5 && out_c >= 5 && known_cex_hot_wallet(&cp).is_none() {
+            contracts.insert(cp);
+        }
+    }
+
+    let scanned = raw_txs.len() as i64;
+    let mut filtered = 0i64;
+    let mut external: Vec<Value> = Vec::new();
+    for tx in raw_txs {
+        if contracts.contains(&tx.counterparty) || tx.counterparty == addr_lower || tx.amount_usdt < 0.01 {
+            filtered += 1;
+            continue;
+        }
+        if external.len() < FUNDING_MAX_KEEP {
+            let cex = known_cex_hot_wallet(&tx.counterparty);
+            external.push(json!({
+                "direction": tx.direction,
+                "counterparty": tx.counterparty,
+                "amountUsdt": round2(tx.amount_usdt),
+                "timestamp": tx.timestamp,
+                "txHash": tx.tx_hash,
+                "isExchangeHot": cex.is_some(),
+                "exchangeName": cex,
+            }));
+        }
+    }
+
+    WalletFundingRecord {
+        address: addr_lower.to_string(),
+        fetched_at: now,
+        status: if err_msg.is_some() && external.is_empty() { "error".into() } else { "ok".into() },
+        error: err_msg.unwrap_or_default(),
+        scanned,
+        filtered,
+        flows: Value::Array(external),
+    }
 }
 
 fn fmt_u_plain(micro_val: i64) -> String {

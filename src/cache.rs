@@ -179,6 +179,16 @@ const SCHEMA: &str = "
         from_ts INTEGER NOT NULL,
         data BLOB NOT NULL
     );
+    -- 按需缓存的 BSC 链上外部 USDT 充提与转账流水(Etherscan V2, 已过滤交易所合约交互)
+    CREATE TABLE IF NOT EXISTS wallet_funding (
+        address TEXT PRIMARY KEY,
+        fetched_at INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        scanned INTEGER NOT NULL DEFAULT 0,
+        filtered INTEGER NOT NULL DEFAULT 0,
+        data BLOB NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_state_start
         ON rounds(series, version, state, start);
     CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_start_stats
@@ -1960,6 +1970,104 @@ impl Cache {
         );
         Ok(())
     }
+
+    /// 读出缓存的单钱包链上外部充提记录。
+    pub fn load_wallet_funding(&self, address: &str) -> Res<Option<WalletFundingRecord>> {
+        let key = address.to_ascii_lowercase();
+        let found: Option<(i64, String, String, i64, i64, Vec<u8>)> = self.with_reader(|db| {
+            db.prepare_cached("SELECT fetched_at, status, error, scanned, filtered, data FROM wallet_funding WHERE address = ?")
+                .map_err(db_error)?
+                .query_row(params![key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+                .optional()
+                .map_err(db_error)
+        })?;
+        let Some((fetched_at, status, error, scanned, filtered, blob)) = found else {
+            return Ok(None);
+        };
+        let bytes = decompress(&blob)?;
+        let flows: Value = serde_json::from_slice(&bytes).map_err(|err| data_error("链上资金缓存", err))?;
+        Ok(Some(WalletFundingRecord {
+            address: address.to_ascii_lowercase(),
+            fetched_at,
+            status,
+            error,
+            scanned,
+            filtered,
+            flows,
+        }))
+    }
+
+    /// 批量读出已缓存的多个钱包链上外部充提记录(供钱包集群资金关联分析复用, 零外网请求)。
+    #[allow(dead_code)]
+    pub fn load_wallet_funding_batch<A: AsRef<str>>(&self, addresses: &[A]) -> Res<HashMap<String, WalletFundingRecord>> {
+        let mut out = HashMap::new();
+        if addresses.is_empty() {
+            return Ok(out);
+        }
+        let keys: Vec<String> = addresses.iter().map(|a| a.as_ref().to_ascii_lowercase()).collect();
+        self.with_reader(|db| {
+            for chunk in keys.chunks(400) {
+                let sql = format!(
+                    "SELECT address, fetched_at, status, error, scanned, filtered, data FROM wallet_funding WHERE address IN ({})",
+                    vec!["?"; chunk.len()].join(",")
+                );
+                let mut stmt = db.prepare(&sql).map_err(db_error)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter())).map_err(db_error)?;
+                while let Some(row) = rows.next().map_err(db_error)? {
+                    let addr: String = row.get(0).map_err(db_error)?;
+                    let blob: Vec<u8> = row.get(6).map_err(db_error)?;
+                    if let Ok(bytes) = decompress(&blob) {
+                        if let Ok(flows) = serde_json::from_slice::<Value>(&bytes) {
+                            out.insert(
+                                addr.clone(),
+                                WalletFundingRecord {
+                                    address: addr,
+                                    fetched_at: row.get(1).map_err(db_error)?,
+                                    status: row.get(2).map_err(db_error)?,
+                                    error: row.get(3).map_err(db_error)?,
+                                    scanned: row.get(4).map_err(db_error)?,
+                                    filtered: row.get(5).map_err(db_error)?,
+                                    flows,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// 写入单钱包链上外部充提缓存(上限 500 个钱包, 供异常详情页和集群分析复用)。
+    pub fn save_wallet_funding(&self, rec: &WalletFundingRecord) -> Res<()> {
+        let blob = compress(&dumps(&rec.flows, Json::COMPACT));
+        let db = self.db();
+        db.execute(
+            "INSERT OR REPLACE INTO wallet_funding (address, fetched_at, status, error, scanned, filtered, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![rec.address.to_ascii_lowercase(), rec.fetched_at, rec.status, rec.error, rec.scanned, rec.filtered, blob],
+        )
+        .map_err(db_error)?;
+        let _ = db.execute(
+            "DELETE FROM wallet_funding WHERE address NOT IN (SELECT address FROM wallet_funding ORDER BY fetched_at DESC LIMIT 500)",
+            [],
+        );
+        Ok(())
+    }
+}
+
+/// 缓存的单钱包 BSC 链上外部 USDT 充提与转账流水。
+#[derive(Clone, Debug)]
+pub struct WalletFundingRecord {
+    pub address: String,
+    pub fetched_at: i64,
+    /// `ok` / `error`
+    pub status: String,
+    pub error: String,
+    pub scanned: i64,
+    pub filtered: i64,
+    /// JSON 数组: `[{"direction","counterparty","amountUsdt","timestamp","txHash","isExchangeHot","exchangeName"}]`
+    pub flows: Value,
 }
 
 /// 一条已落库的异常盈利报警记录。

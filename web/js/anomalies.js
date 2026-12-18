@@ -820,27 +820,58 @@
           h('span', { class: 'num muted' }, bits.join(' · ') || '无前序价差'));
       })) : h('p', { class: 'note' }, '暂无可用于因果对照的样本'));
 
-    // 15. 关联钱包 + 链上资金流向 + 撮合 vs 确认延迟
+    // 15. 关联钱包 + 链上资金流向(Etherscan V2) + 撮合 vs 确认延迟
     var cohorts = aw.cohorts || [];
     var funding = (onchain && onchain.fundingFlows) || [];
+    var fundingStatus = (onchain && onchain.fundingStatus) || '';
+    var fundingError = (onchain && onchain.fundingError) || '';
     var confirmSamples = (onchain && onchain.txConfirmSamples) || [];
+    var fundingBox = null;
+    if (fundingStatus === 'error') {
+      fundingBox = h('p', { class: 'note loss', style: { 'margin-top': '6px' } },
+        '链上外部资金查询失败: ' + (fundingError || '未知错误'));
+    } else if (funding.length) {
+      var showAllFunding = false;
+      var fundRowsHost = h('div', { class: 'anom-mini-list' });
+      var fundToggle = funding.length > 8
+        ? h('button', { class: 'btn small ghost', type: 'button', style: { 'margin-top': '4px' } }, '展开全部 ' + fmt.int(funding.length) + ' 条')
+        : null;
+      function paintFunding() {
+        PB.clear(fundRowsHost);
+        var slice = showAllFunding ? funding : funding.slice(0, 8);
+        slice.forEach(function (f) {
+          var badge = f.isExchangeHot ? h('span', { class: 'tag', title: '主流交易所热钱包(不作为强关联证据)' }, f.exchangeName || 'CEX') : null;
+          var tsText = f.timestamp ? fmt.dateTime(f.timestamp, tzOffset()) : '';
+          fundRowsHost.appendChild(h('div', { class: 'anom-kv', title: (f.counterparty || '') + (tsText ? ' · ' + tsText : '') },
+            h('span', { class: 'addr-row' },
+              (f.direction === 'in' ? '转入 ← ' : '转出 → ') + fmt.short(f.counterparty || ''),
+              badge,
+              tsText ? h('small', { class: 'muted' }, tsText) : null),
+            h('b', { class: 'num ' + (f.direction === 'in' ? 'gain' : 'loss') }, fmt.num(f.amountUsdt, 2) + ' U')));
+        });
+        if (fundToggle) fundToggle.textContent = showAllFunding ? '收起' : '展开全部 ' + fmt.int(funding.length) + ' 条';
+      }
+      if (fundToggle) fundToggle.addEventListener('click', function () { showAllFunding = !showAllFunding; paintFunding(); });
+      paintFunding();
+      fundingBox = h('div', { style: { 'margin-top': '6px' } },
+        h('strong', { class: 'muted' }, '链上外部 USDT 充提 (' + fmt.int(funding.length) + ' 条 · 已过滤合约 ' + fmt.int((onchain && onchain.fundingFiltered) || 0) + ' 条)'),
+        fundRowsHost,
+        fundToggle);
+    }
     var assocNode = h('div', null,
       cohorts.length
         ? h('div', { class: 'anom-mini-list' }, cohorts.slice(0, 5).map(function (c) {
-            return h('div', { class: 'anom-kv' },
+            var sync1 = c.close15s != null ? c.close15s : 0;
+            var syncL = c.closeLast15s != null ? c.closeLast15s : 0;
+            var same = c.sameSide != null ? c.sameSide : 0;
+            var ov = c.overlap != null ? c.overlap : 0;
+            var tip = '重合 ' + ov + ' 轮 · 同向 ' + same + ' 轮 · 首笔 ≤15s 同步 ' + sync1 + ' 轮 · 末笔 ≤15s 同步 ' + syncL + ' 轮 · 双同步 ' + (c.closeBoth15s || 0) + ' 轮';
+            return h('div', { class: 'anom-kv', title: tip },
               ui.address(c.address, { star: false, tag: false, anomaly: false }),
-              h('span', { class: 'num muted' }, '同向同步 ' + fmt.int(c.same || c.overlap || 0) + ' 次'));
+              h('span', { class: 'num muted' }, '同步 ' + fmt.int(sync1) + ' / 同向 ' + fmt.int(same) + ' / 重合 ' + fmt.int(ov)));
           }))
         : h('p', { class: 'note' }, '主市场(' + (aw.primarySeries || '–') + ')近 3 天未发现高频同向同步集群地址。'),
-      funding.length
-        ? h('div', { class: 'anom-mini-list', style: { 'margin-top': '6px' } },
-            h('strong', { class: 'muted' }, '链上 USDT 资金往来'),
-            funding.slice(0, 4).map(function (f) {
-              return h('div', { class: 'anom-kv' },
-                h('span', null, (f.direction === 'in' ? '转入 ← ' : '转出 → ') + fmt.short(f.counterparty)),
-                h('b', { class: 'num' }, fmt.num(f.amountUsdt, 2) + ' U'));
-            }))
-        : null,
+      fundingBox,
       confirmSamples.length
         ? h('div', { class: 'anom-mini-list', style: { 'margin-top': '6px' } },
             h('strong', { class: 'muted' }, '撮合时间 vs BSC 链上确认延迟'),

@@ -667,3 +667,123 @@ fn cache_invalidation_recheck_and_concurrent_sync_coalescing() {
     assert_eq!(prof_gamma["windows"]["1h"]["rounds"], 1, "重拉后 W_GAMMA 应准确新增 1 轮");
 }
 
+#[test]
+fn cohort_sync_ui_and_etherscan_v2_funding_regression() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    // 1. Bug 1 回归: anomalies.js 必须使用真实 close15s / sameSide / overlap, 不得再写 c.same || c.overlap
+    let src = Assets::Embedded.read("js/anomalies.js").unwrap();
+    assert!(!src.contains("c.same || c.overlap"), "anomalies.js 不应回退把重合轮数当同步次数");
+    assert!(src.contains("c.close15s") && src.contains("c.sameSide"), "anomalies.js 应展示真实同步与同向轮数");
+
+    // 2. Bug 3 回归: 模拟本地 Etherscan V2 服务, 验证:
+    //    - 请求包含 chainid=56 与翻页 page=1 / page=2
+    //    - 协议合约(命中成交 txHash + 高频双向交互)被自动过滤, 埋在第 2 页(第 205 条)的真实外部转账能被精准捞出
+    //    - Binance 热钱包被正确标记 isExchangeHot=true, 私人转账标记 isExchangeHot=false
+    //    - 错误响应("Invalid API Key")显式返回 status="error" 与错误原因, 不再静默返回空数组
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_urls);
+
+    let wallet = "0x4773a2b7fe85fc05e9c7d8459d8d59651eac1f36";
+    let protocol_contract = "0x9999000000000000000000000000000000009999";
+    let binance_hot = "0x8894e0a0c962cb723c1976a4421c95949be2d4e3";
+    let private_peer = "0x2fcd0336cd40f029ad3d438da82de3b21d4b2592";
+    let fill_hash = format!("0x{:064x}", 12345u64);
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+            seen_clone.lock().unwrap().push(path.clone());
+
+            let body = if path.contains("apikey=BADKEY") {
+                json!({"status": "0", "message": "NOTOK", "result": "Invalid API Key"}).to_string()
+            } else if path.contains("page=1") {
+                // 第 1 页: 200 条全部是 Predict 协议结算合约往来(含 1 条命中 fill_hash)
+                let rows: Vec<Value> = (0..200usize)
+                    .map(|i| {
+                        let is_in = i % 2 == 0;
+                        json!({
+                            "hash": if i == 0 { fill_hash.clone() } else { format!("0x{:064x}", 50000 + i) },
+                            "from": if is_in { protocol_contract } else { wallet },
+                            "to": if is_in { wallet } else { protocol_contract },
+                            "value": "50000000000000000000",
+                            "tokenDecimal": "18",
+                            "timeStamp": format!("{}", 1_766_000_000 - i as i64 * 10),
+                        })
+                    })
+                    .collect();
+                json!({"status": "1", "message": "OK", "result": rows}).to_string()
+            } else {
+                // 第 2 页: 真正埋在 200 条之后的外部充值(Binance 热钱包)与私人转账(private_peer)
+                let rows = vec![
+                    json!({
+                        "hash": format!("0x{:064x}", 90001u64),
+                        "from": binance_hot,
+                        "to": wallet,
+                        "value": "9799990000000000000000",
+                        "tokenDecimal": "18",
+                        "timeStamp": "1765900000",
+                    }),
+                    json!({
+                        "hash": format!("0x{:064x}", 90002u64),
+                        "from": wallet,
+                        "to": private_peer,
+                        "value": "600000000000000000000",
+                        "tokenDecimal": "18",
+                        "timeStamp": "1765800000",
+                    }),
+                ];
+                json!({"status": "1", "message": "OK", "result": rows}).to_string()
+            };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let agent = ureq::Agent::new_with_defaults();
+    let base = format!("http://127.0.0.1:{port}/v2/api");
+    let fill_set = std::collections::HashSet::from([format!("0x{:064x}", 12345u64)]);
+    let base_contracts = std::collections::HashSet::new();
+
+    let ok_rec = crate::web::anomaly::fetch_etherscan_v2_funding(&agent, &base, "GOODKEY", wallet, &fill_set, &base_contracts, 1_766_010_000);
+    assert_eq!(ok_rec.status, "ok", "{ok_rec:?}");
+    assert_eq!(ok_rec.scanned, 202);
+    assert_eq!(ok_rec.filtered, 200, "200 条协议合约转账应全部被过滤");
+    let flows = ok_rec.flows.as_array().unwrap();
+    assert_eq!(flows.len(), 2, "埋在第 2 页的 2 条真实外部转账必须捞出: {flows:?}");
+    assert_eq!(flows[0]["counterparty"], json!(binance_hot));
+    assert_eq!(flows[0]["isExchangeHot"], json!(true));
+    assert_eq!(flows[0]["exchangeName"], json!("Binance"));
+    assert!((flows[0]["amountUsdt"].as_f64().unwrap() - 9799.99).abs() < 0.01);
+    assert_eq!(flows[1]["counterparty"], json!(private_peer));
+    assert_eq!(flows[1]["isExchangeHot"], json!(false));
+    assert!((flows[1]["amountUsdt"].as_f64().unwrap() - 600.0).abs() < 0.01);
+
+    let err_rec = crate::web::anomaly::fetch_etherscan_v2_funding(&agent, &base, "BADKEY", wallet, &fill_set, &base_contracts, 1_766_010_000);
+    assert_eq!(err_rec.status, "error", "API 失败不得静默伪装成空记录: {err_rec:?}");
+    assert!(err_rec.error.contains("Invalid API Key"), "{err_rec:?}");
+
+    server.join().unwrap();
+    let urls = seen_urls.lock().unwrap();
+    assert!(urls.iter().all(|u| u.contains("chainid=56")), "必须使用 Etherscan V2 chainid=56: {urls:?}");
+    assert!(urls.iter().any(|u| u.contains("page=2")), "应翻页拉取第 2 页: {urls:?}");
+
+    // 3. 验证 SQLite wallet_funding 读写与批量读取
+    let dir = TempDir::new("wallet-funding-cache");
+    let cache = Cache::open(&dir.0.join("cache.sqlite3")).unwrap();
+    cache.save_wallet_funding(&ok_rec).unwrap();
+    let loaded = cache.load_wallet_funding(wallet).unwrap().expect("应命中 SQLite 缓存");
+    assert_eq!(loaded.scanned, 202);
+    assert_eq!(loaded.flows.as_array().unwrap().len(), 2);
+    let batch = cache.load_wallet_funding_batch(&[wallet]).unwrap();
+    assert_eq!(batch.len(), 1);
+}
+
+

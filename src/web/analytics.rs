@@ -498,6 +498,7 @@ pub fn copy_check(
         avg_price: f64,
     }
     let mut entries: Vec<Entry> = Vec::new();
+    let mut skipped_ambiguous = 0usize;
     for &day in &dates {
         if market.engine.day_info(day)?.settled == 0 {
             continue;
@@ -518,10 +519,21 @@ pub fn copy_check(
                 let Some(side) = net_exposure_side(values) else {
                     continue;
                 };
+                // 严格因果约束(消除前视偏差): 本地轮次汇总只存首笔时间 T_FIRST 和整轮净敞口,
+                // 若该轮存在双边买入或中途卖出调仓, 无法证明 T_FIRST 时刻的首笔方向与最终净方向一致,
+                // 因此只对纯单边只买轮次(无对立面买入、无卖出)执行首笔延迟跟单回测, 并显式汇报跳过的轮数。
+                let buy_a = values[f::BUY_A];
+                let buy_b = values[f::BUY_B];
+                let sell_any = values[f::SELL_A] > 0 || values[f::SELL_B] > 0;
+                let strictly_single_side = !sell_any && ((side == 0 && buy_a > 0 && buy_b == 0) || (side == 1 && buy_b > 0 && buy_a == 0));
+                if !strictly_single_side {
+                    skipped_ambiguous += 1;
+                    continue;
+                }
                 let (buy, shares) = if side == 0 {
-                    (values[f::BUY_A], values[f::BUY_SHARES_A])
+                    (buy_a, values[f::BUY_SHARES_A])
                 } else {
-                    (values[f::BUY_B], values[f::BUY_SHARES_B])
+                    (buy_b, values[f::BUY_SHARES_B])
                 };
                 if buy <= 0 || shares <= 0 {
                     continue;
@@ -535,8 +547,10 @@ pub fn copy_check(
     if entries.is_empty() {
         return Ok(json!({
             "available": true,
+            "causalStrict": true,
             "budget": budget,
             "totalDirectional": 0,
+            "skippedAmbiguousRounds": skipped_ambiguous,
             "scannedRounds": 0,
             "recordedMatched": 0,
             "delays": [],
@@ -693,8 +707,10 @@ pub fn copy_check(
 
     Ok(json!({
         "available": true,
+        "causalStrict": true,
         "budget": budget,
         "totalDirectional": total_directional,
+        "skippedAmbiguousRounds": skipped_ambiguous,
         "totalRecorded": total_recorded,
         "scannedRounds": scanned_rounds,
         "recordedMatched": matched,
@@ -1305,13 +1321,26 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
                 }
             }
         }
+        let has_direct_wash = direct_rounds >= 2 || (direct_rounds >= 1 && jaccard.is_some_and(|j| j >= 0.50));
         if direct_rounds > 0 {
             reasons.push(format!(
                 "已缓存对手方记录中两者直接互成交 {direct_rounds} 轮（{direct_fills} 笔，{:.2} USDT）",
                 direct_usd as f64 / 1_000_000.0
             ));
+        } else if direct_cached_rounds >= 3 {
+            reasons.push(format!(
+                "已核查 {direct_cached_rounds} 轮对手方缓存，双方 0 次直接互成交，更可能是对同一行情采取相反策略（如追涨 vs 抄底）而非对敲"
+            ));
+        } else {
+            reasons.push("尚未拉取足够的对手方缓存证实直接互成交，暂不能仅凭反向同步判定对敲".into());
         }
-        ("sync_opp", "高度疑似反向对冲 / 对敲集群", "warn")
+        if has_direct_wash {
+            ("sync_wash", "高度疑似反向对冲 / 直接对敲集群", "high")
+        } else if direct_cached_rounds >= 3 && direct_rounds == 0 {
+            ("sync_opp", "反向同步（已核查无直接互成交，更像相反策略）", "low")
+        } else {
+            ("sync_opp", "反向同步（未见直接互成交，暂不判定对敲）", "warn")
+        }
     } else if overlap_rounds <= 2
         && rounds_a >= 5
         && rounds_b >= 5

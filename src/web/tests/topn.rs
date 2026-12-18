@@ -180,13 +180,23 @@ fn dailytop_multi_day_daily_and_summary_dedup_exact() {
     assert_eq!(summary[0]["apiFlag"], json!(0));
     assert!(summary[0]["totalRangePnl"].as_i64().unwrap() > 0);
     assert_eq!(summary[0]["totalRangePnl"], summary[0]["topDaysPnl"]);
+    assert_eq!(summary[0]["nonTopDaysPnl"], json!(0));
+    // W_STEADY 一共只有 3 轮盈利: 剔除最赚 3 轮后净利恰好为 0
+    assert_eq!(summary[0]["top3RoundsCount"], json!(3));
+    assert_eq!(summary[0]["exTop3RoundsPnl"], json!(0));
 
     let boom = summary.iter().find(|x| x["address"] == W_BOOMBUST).expect("W_BOOMBUST 应出现在去重汇总中");
     assert_eq!(boom["appearances"], json!(1));
     assert_eq!(boom["activeDays"], json!(2));
     assert_eq!(boom["bestRank"], json!(1));
     assert!(boom["topDaysPnl"].as_i64().unwrap() > 0, "上榜日(Day1)盈利应为正");
+    assert!(boom["nonTopDaysPnl"].as_i64().unwrap() < 0, "未上榜日(Day2大亏)盈亏应为负: {boom}");
+    assert_eq!(
+        boom["topDaysPnl"].as_i64().unwrap() + boom["nonTopDaysPnl"].as_i64().unwrap(),
+        boom["totalRangePnl"].as_i64().unwrap()
+    );
     assert!(boom["totalRangePnl"].as_i64().unwrap() < 0, "包含 Day2 大亏后完整区间总盈亏应为负: {boom}");
+    assert!(boom["exTop3RoundsPnl"].as_i64().unwrap() < boom["totalRangePnl"].as_i64().unwrap());
 
     // 2. 按标的聚合 asset:BTC (合并 BTC 5m + BTC 15m, 不含 ETH 5m)
     let btc = board.get_json("/api/dailytop?scope=asset:BTC&start=2026-12-03&end=2026-12-05&mode=daily&top=5");

@@ -508,16 +508,18 @@
             wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 尚未启用订单簿录制（启动时加 --record 可按真实逐档盘口测算 +0s/+2s/+5s/+10s 延迟跟单滑点与收益）。'));
             return;
           }
+          var skipped = reply.skippedAmbiguousRounds || 0;
+          var skipNote = skipped ? ' · 已跳过 ' + fmt.int(skipped) + ' 轮双边/卖出调仓轮次(防前视偏差)' : '';
           if (!reply.recordedMatched) {
-            wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 所选区间内它的 ' + fmt.int(reply.totalDirectional || 0) + ' 轮定向交易与本地已录订单簿暂无重叠轮次。'));
+            wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 所选区间内它的 ' + fmt.int(reply.totalDirectional || 0) + ' 轮纯单边定向交易与本地已录订单簿暂无重叠轮次' + skipNote + '。'));
             return;
           }
           var rows = reply.delays || [];
-          var hitLabel = reply.totalRecorded > reply.recordedMatched
-            ? '回放最近 ' + fmt.int(reply.recordedMatched) + ' 轮（共命中 ' + fmt.int(reply.totalRecorded) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮定向交易）'
-            : '命中 ' + fmt.int(reply.recordedMatched) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮定向交易';
+          var hitLabel = (reply.totalRecorded > reply.recordedMatched
+            ? '回放最近 ' + fmt.int(reply.recordedMatched) + ' 轮（共命中 ' + fmt.int(reply.totalRecorded) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮纯单边交易）'
+            : '命中 ' + fmt.int(reply.recordedMatched) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮纯单边交易') + skipNote;
           wrap.appendChild(h('div', { class: 'copycheck-head' },
-            h('b', null, '已录盘口延迟实测（每轮 ' + fmt.num(reply.budget || 100, 0) + ' USDT 真实逐档吃单）'),
+            h('b', null, '已录盘口延迟实测（每轮 ' + fmt.num(reply.budget || 100, 0) + ' USDT 真实逐档吃单 · 严格因果口径）'),
             h('span', { class: 'note' }, hitLabel)));
           wrap.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
             h('thead', null, h('tr', null,
