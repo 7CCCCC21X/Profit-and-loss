@@ -27,7 +27,7 @@ use crate::rounds::{exposure, f, micro, record_buy, record_sell, record_volume, 
 
 use super::account::Accounts;
 use super::app::{market_asset, market_label, market_symbol, Market};
-use super::telegram::{escape_html, TelegramNotifier};
+use super::telegram::TelegramNotifier;
 use super::watch::write_json;
 use super::{guarded, locked, Fail, Log, Out, SharedApi, Signal};
 
@@ -48,7 +48,6 @@ pub const WINDOWS: [(&str, &str, i64); 10] = [
 /// 内存保留 8 天轮次: 7 天主窗口 + 对比过去 7 天基线所需的 24h 前置窗口
 pub const KEEP_WINDOW_SECS: i64 = 8 * 86400;
 const MICRO: f64 = 1_000_000.0;
-const MICRO_I64: i64 = 1_000_000;
 const DEBOUNCE_SECS: f64 = 3.0;
 const SWEEP_SECS: f64 = 60.0;
 const FILL_CACHE_TTL: i64 = 300;
@@ -215,7 +214,7 @@ impl Default for AnomalySettings {
     fn default() -> Self {
         AnomalySettings {
             enabled: true,
-            tg_enabled: true,
+            tg_enabled: false,
             tier1: TierRule { window_secs: 3600, min_rounds: 6, min_open_times: 4, min_pnl_u: 500.0, min_roi_pct: 20.0 },
             tier2: TierRule { window_secs: 6 * 3600, min_rounds: 12, min_open_times: 6, min_pnl_u: 1500.0, min_roi_pct: 15.0 },
             tier3: TierRule { window_secs: 24 * 3600, min_rounds: 20, min_open_times: 10, min_pnl_u: 3000.0, min_roi_pct: 10.0 },
@@ -339,7 +338,9 @@ impl AnomalySettings {
             self.enabled = v.as_bool().ok_or_else(|| Fail::bad("enabled 应当是布尔值"))?;
         }
         if let Some(v) = obj.get("tgEnabled") {
-            self.tg_enabled = v.as_bool().ok_or_else(|| Fail::bad("tgEnabled 应当是布尔值"))?;
+            let _ = v.as_bool().ok_or_else(|| Fail::bad("tgEnabled 应当是布尔值"))?;
+            // 异常盈利报警已固定为仅看板存档追踪、不发 Telegram 私信
+            self.tg_enabled = false;
         }
         if let Some(v) = obj.get("requireExTopOpen") {
             self.require_ex_top_open = v.as_bool().ok_or_else(|| Fail::bad("requireExTopOpen 应当是布尔值"))?;
@@ -644,9 +645,6 @@ pub struct WindowMetrics {
     pub early_rev_rounds: usize,
     pub early_rev_wins: usize,
     pub early_rev_pnl: i64,
-    pub early_rev_top_label: String,
-    pub early_rev_top_wins: usize,
-    pub early_rev_top_losses: usize,
     pub ultra_low_rounds: usize,
     pub ultra_low_wins: usize,
     pub ultra_low_pnl: i64,
@@ -713,7 +711,6 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
     let mut early_rev_rounds = 0usize;
     let mut early_rev_wins = 0usize;
     let mut early_rev_pnl = 0i64;
-    let mut early_rev_by_label: HashMap<&str, (usize, usize, i64)> = HashMap::new();
 
     let mut ultra_low_rounds = 0usize;
     let mut ultra_low_wins = 0usize;
@@ -827,9 +824,6 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
                 early_rev_wins += 1;
             }
             early_rev_pnl += epnl;
-            let e = early_rev_by_label.entry(r.label.as_ref()).or_insert((0, 0, 0));
-            if won { e.0 += 1; } else { e.1 += 1; }
-            e.2 += epnl;
         }
         if let Some((won, upnl)) = r.ultra_low(settings.ultra_low.max_price) {
             ultra_low_rounds += 1;
@@ -851,12 +845,6 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
     if by_market.len() > 1 {
         by_market.sort_by(|a, b| b.pnl.cmp(&a.pnl).then_with(|| a.series.cmp(&b.series)));
     }
-
-    let (early_rev_top_label, early_rev_top_wins, early_rev_top_losses) = early_rev_by_label
-        .into_iter()
-        .max_by_key(|(_, (w, l, p))| (*w + *l, *p))
-        .map(|(lbl, (w, l, _))| (lbl.to_string(), w, l))
-        .unwrap_or_default();
 
     WindowMetrics {
         fills,
@@ -897,9 +885,6 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
         early_rev_rounds,
         early_rev_wins,
         early_rev_pnl,
-        early_rev_top_label,
-        early_rev_top_wins,
-        early_rev_top_losses,
         ultra_low_rounds,
         ultra_low_wins,
         ultra_low_pnl,
@@ -2149,7 +2134,6 @@ impl AnomalyEngine {
             if first_trade_ms.is_none() && self.api.is_some() {
                 let _ = self.accounts.lookup(&addr);
             }
-            let recent_fills = self.recent_fills_for_alert(&addr, now);
             let name = names.get(&addr).cloned().unwrap_or_default();
             let snapshot = json!({
                 "address": spelling,
@@ -2171,18 +2155,7 @@ impl AnomalyEngine {
                 "byMarket": metrics.by_market.iter().take(6).map(|m| json!({"series": m.series, "label": m.label, "pnl": m.pnl, "rounds": m.rounds})).collect::<Vec<_>>(),
             });
 
-            let mut tg_sent = false;
-            if cfg.tg_enabled && self.telegram.is_configured() {
-                let (text, buttons) = self.format_tg_alert(&spelling, &name, &eval, &metrics, &recent_fills);
-                if self.telegram.send_custom("异常盈利预警", &text, &buttons, now as f64).is_ok() {
-                    tg_sent = true;
-                    pushed += 1;
-                    let mut meta = locked(&self.status_meta);
-                    meta.alerts_sent += 1;
-                    meta.last_alert_at = Some(now);
-                }
-            }
-
+            // 异常盈利报警仅写入看板存档与持续追踪，不发送 Telegram 私信（平局提醒仍正常推送）
             let alert_rec = AnomalyAlertRecord {
                 id: 0,
                 address: addr.clone(),
@@ -2192,10 +2165,15 @@ impl AnomalyEngine {
                 triggered_at: now,
                 window_pnl: metrics.pnl,
                 roi: metrics.roi,
-                tg_sent,
+                tg_sent: false,
                 snapshot: dumps(&snapshot, Json::COMPACT),
             };
-            let _ = self.cache.save_anomaly_alert(&alert_rec);
+            if self.cache.save_anomaly_alert(&alert_rec).is_ok() {
+                pushed += 1;
+                let mut meta = locked(&self.status_meta);
+                meta.alerts_sent += 1;
+                meta.last_alert_at = Some(now);
+            }
         }
         if seed_only {
             locked(&self.state).seeded = true;
@@ -2203,167 +2181,8 @@ impl AnomalyEngine {
         Ok(pushed)
     }
 
-    fn format_tg_alert(
-        &self,
-        address: &str,
-        name: &str,
-        eval: &WalletEvaluation,
-        m: &WindowMetrics,
-        recent_fills: &[Value],
-    ) -> (String, Vec<Vec<(String, String)>>) {
-        let icon = match eval.effective_level() {
-            3 => "🔴",
-            2 => "🟠",
-            _ => "🟡",
-        };
-        let period_label = WINDOWS
-            .iter()
-            .find(|(code, _, _)| *code == eval.primary_window)
-            .map(|(_, cn, _)| *cn)
-            .unwrap_or("24 小时");
-        let display_name = if !name.is_empty() { name } else { address };
-        let profile_slug = if !name.is_empty() { name } else { address };
-        let predict_url = format!("https://predict.fun/zh-cn/portfolio/{profile_slug}");
-        let mut lines = Vec::new();
-        lines.push(format!("{icon} <b>Predict 异常盈利账户</b>"));
-        lines.push(String::new());
-        lines.push(format!("账户：<b>{}</b>", escape_html(display_name)));
-        lines.push(format!("主页：<a href=\"{}\">点击打开 Predict 主页</a>", escape_html(&predict_url)));
-        lines.push(format!("钱包地址：<code>{}</code>", escape_html(address)));
-        lines.push(String::new());
-        lines.push(format!("统计周期：{period_label}"));
-        lines.push(format!("累计投入：{} U", fmt_u_plain(m.invested)));
-        lines.push(format!("净利润：<b>{} U</b>", fmt_u_signed(m.pnl)));
-        lines.push(format!("ROI：{:.2}%", m.roi.unwrap_or(0.0) * 100.0));
-        lines.push(format!("盈利场次：{}/{}", m.wins, m.rounds));
-        lines.push(format!("胜率：{:.2}%", m.win_rate.unwrap_or(0.0) * 100.0));
-
-        if !m.by_market.is_empty() {
-            lines.push(String::new());
-            lines.push("<b>主要盈利来源：</b>".into());
-            for item in m.by_market.iter().take(4) {
-                lines.push(format!("{}：{} U", escape_html(&item.label), fmt_u_signed(item.pnl)));
-            }
-        }
-
-        lines.push(String::new());
-        lines.push("<b>交易特征：</b>".into());
-        lines.push(format!("主动吃单：{:.0}%", m.taker_share.unwrap_or(0.0) * 100.0));
-        if let Some(avg_u) = m.avg_fill_usd {
-            lines.push(format!("平均单笔金额：{:.0} U", avg_u));
-        }
-        if m.early_rev_rounds > 0 && !m.early_rev_top_label.is_empty() {
-            lines.push(format!(
-                "{} 首分钟低价反转：{}胜{}负",
-                escape_html(&m.early_rev_top_label),
-                m.early_rev_top_wins,
-                m.early_rev_top_losses
-            ));
-        }
-        lines.push(format!("疑似策略：{}", escape_html(&eval.strategy)));
-
-        lines.push(String::new());
-        lines.push("<b>触发原因：</b>".into());
-        for rule in &eval.rules {
-            lines.push(format!("• {}", escape_html(&rule.label)));
-        }
-
-        if !recent_fills.is_empty() {
-            lines.push(String::new());
-            lines.push(format!("<b>最近 {} 笔成交：</b>", recent_fills.len().min(10)));
-            for fill in recent_fills.iter().take(10) {
-                let side = fill["sideLabel"].as_str().unwrap_or("");
-                let price = fill["price"].as_f64().unwrap_or(0.0) * 100.0;
-                let usd = fill["usd"].as_f64().unwrap_or(0.0);
-                let title = fill["marketTitle"].as_str().or_else(|| fill["series"].as_str()).unwrap_or("市场");
-                let tx = fill["txHash"].as_str().unwrap_or("");
-                let tx_short = if tx.len() > 10 { format!("{}…{}", &tx[..6], &tx[tx.len() - 4..]) } else { tx.to_string() };
-                let tx_part = if tx.starts_with("0x") {
-                    format!(" · <a href=\"https://bscscan.com/tx/{}\">{}</a>", escape_html(tx), escape_html(&tx_short))
-                } else {
-                    String::new()
-                };
-                lines.push(format!("• {} {} @{:.0}¢ {:.0}U{}", escape_html(py::head(title, 28)), escape_html(side), price, usd, tx_part));
-            }
-        }
-
-        let mut buttons = Vec::new();
-        let mut row = Vec::new();
-        if let Some(base) = self.telegram.board_url() {
-            let board_link = format!("{}/#/anomalies/{}", base.trim_end_matches('/'), address);
-            row.push(("打开策略分析".to_string(), board_link));
-        }
-        row.push(("Predict 主页".to_string(), predict_url));
-        buttons.push(row);
-        (lines.join("\n"), buttons)
-    }
-
-    pub fn send_test_alert(&self, now: i64) -> Out<Value> {
-        let sample_eval = WalletEvaluation {
-            level: 2,
-            rules: vec![
-                RuleHit { code: "tier2".into(), label: "6小时异常盈利(测试)".into(), detail: String::new(), tier: 2 },
-                RuleHit { code: "low_price_reversal".into(), label: "低价反转异常盈利(测试)".into(), detail: String::new(), tier: 0 },
-            ],
-            strategy: "盘中方向交易".into(),
-            score: 82,
-            shift_metrics: Vec::new(),
-            shift_insufficient_history: false,
-            primary_window: "6h".into(),
-        };
-        let sample_metrics = WindowMetrics {
-            fills: 42,
-            taker_fills: 40,
-            rounds: 16,
-            open_times: 9,
-            wins: 12,
-            losses: 4,
-            flats: 0,
-            win_rate: Some(0.75),
-            invested: 9_600 * MICRO_I64,
-            volume: 10_200 * MICRO_I64,
-            maker_volume: 400 * MICRO_I64,
-            pnl: 2_180 * MICRO_I64,
-            roi: Some(2180.0 / 9600.0),
-            ex_top_open_pnl: 1_520 * MICRO_I64,
-            top_open_pnl: 660 * MICRO_I64,
-            max_win: 660 * MICRO_I64,
-            max_loss: -240 * MICRO_I64,
-            max_drawdown: 310 * MICRO_I64,
-            max_streak: 6,
-            best_same_series_streak: 6,
-            best_same_series_pnl: 980 * MICRO_I64,
-            best_same_series_avg_price: Some(0.46),
-            best_same_series_label: "BTC 5m".into(),
-            maker_share: Some(0.04),
-            taker_share: Some(0.96),
-            up_share: Some(0.62),
-            down_share: Some(0.38),
-            avg_price: Some(0.47),
-            avg_fill_usd: Some(242.0),
-            last_trade: now,
-            buy_pre: 0,
-            buy_total: 9_600 * MICRO_I64,
-            sold_rounds: 0,
-            both_rounds: 1,
-            pair_low_rounds: 0,
-            early_rev_rounds: 5,
-            early_rev_wins: 4,
-            early_rev_pnl: 1_120 * MICRO_I64,
-            early_rev_top_label: "BTC 5m".into(),
-            early_rev_top_wins: 4,
-            early_rev_top_losses: 1,
-            ultra_low_rounds: 0,
-            ultra_low_wins: 0,
-            ultra_low_pnl: 0,
-            by_market: vec![
-                MarketBreakdown { series: "btc-updown-5m".into(), asset: "BTC".into(), label: "BTC 5m".into(), interval: 300, pnl: 1_240 * MICRO_I64, invested: 5_200 * MICRO_I64, volume: 5_400 * MICRO_I64, rounds: 10, wins: 8, losses: 2 },
-                MarketBreakdown { series: "eth-updown-5m".into(), asset: "ETH".into(), label: "ETH 5m".into(), interval: 300, pnl: 940 * MICRO_I64, invested: 4_400 * MICRO_I64, volume: 4_800 * MICRO_I64, rounds: 6, wins: 4, losses: 2 },
-            ],
-        };
-        let (text, buttons) = self.format_tg_alert("0x000000000000000000000000000000000000test", "测试提醒样本", &sample_eval, &sample_metrics, &[]);
-        let sent = self.telegram.send_custom("异常盈利测试消息", &text, &buttons, now as f64)?;
-        Ok(json!({ "ok": true, "sent": sent, "status": self.status_summary() }))
+    pub fn send_test_alert(&self, _now: i64) -> Out<Value> {
+        Err(Fail::bad("异常盈利监控已改为仅在看板存档展示，不再发送 Telegram 私信（平局提醒不受影响）"))
     }
 
     /// 供现有排行榜/汇总页/地址页使用的轻量异常摘要表(小写地址 -> {level, score, strategy, rules})。
@@ -2896,10 +2715,6 @@ impl AnomalyEngine {
         }
         cache.insert(addr_lower.to_string(), (now, open_positions.clone(), integrity.clone(), onchain.clone()));
         (open_positions, integrity, onchain)
-    }
-
-    fn recent_fills_for_alert(&self, addr_lower: &str, now: i64) -> Vec<Value> {
-        self.load_or_fetch_fills(addr_lower, now).into_iter().take(10).collect()
     }
 
     /// 读取或按需拉取单钱包近 24h 逐笔成交(带 5 分钟缓存, 限制最多 6 页防占限流)。
@@ -3978,16 +3793,6 @@ pub(crate) fn fetch_etherscan_v2_funding(
         filtered,
         flows: Value::Array(external),
     }
-}
-
-fn fmt_u_plain(micro_val: i64) -> String {
-    let val = (micro_val as f64 / MICRO).round() as i64;
-    py::group_int(val)
-}
-
-fn fmt_u_signed(micro_val: i64) -> String {
-    let val = (micro_val as f64 / MICRO).round() as i64;
-    if val > 0 { format!("+{}", py::group_int(val)) } else { py::group_int(val) }
 }
 
 fn round2(x: f64) -> f64 {

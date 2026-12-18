@@ -126,8 +126,7 @@
     var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭');
     closeBtn.addEventListener('click', ui.closeModal);
     var saveBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '保存配置');
-    var testBtn = h('button', { class: 'btn', type: 'button', disabled: true, title: '立刻向已配置的 Telegram 机器人发送一条异常盈利测试提醒' }, '发测试报警');
-    var dialog = ui.modal('异常盈利检测与报警阈值配置', body, [testBtn, closeBtn, saveBtn], 'table');
+    var dialog = ui.modal('异常盈利检测与报警阈值配置', body, [closeBtn, saveBtn], 'table');
 
     function numInput(val, step, min, max) {
       return h('input', { class: 'input num anom-num', type: 'number', value: val, step: step || '1', min: min != null ? min : null, max: max != null ? max : null });
@@ -143,7 +142,6 @@
       var nw = s.newWallet || {}, lr = s.lowReversal || {}, ul = s.ultraLow || {}, st = s.streak || {}, sb = s.shortBurst || {}, os = s.oldShift || {};
 
       var enabled = h('input', { type: 'checkbox' }); enabled.checked = s.enabled !== false;
-      var tgEnabled = h('input', { type: 'checkbox' }); tgEnabled.checked = s.tgEnabled !== false;
       var exTop = h('input', { type: 'checkbox' }); exTop.checked = s.requireExTopOpen !== false;
       var stratChg = h('input', { type: 'checkbox' }); stratChg.checked = s.alertOnStrategyChange !== false;
       var cooldown = numInput(s.cooldownMins != null ? s.cooldownMins : 60, '5', 0, 1440);
@@ -202,23 +200,22 @@
       PB.clear(body);
       var statusChips = h('div', { class: 'anom-status-row' },
         h('span', { class: 'chip ' + (reply.persisted ? 'ok' : '') }, reply.persisted ? '持久化文件已启用 (anomaly.json)' : '仅内存(未持久化)'),
-        h('span', { class: 'chip ' + (reply.tgConfigured ? 'ok' : '') }, reply.tgConfigured ? 'Telegram 已配置' : 'Telegram 未配置'),
+        h('span', { class: 'chip' }, '通知方式: 仅看板存档追踪 (不发 TG 私信)'),
         h('span', { class: 'chip ' + (reply.bscRpcConfigured ? 'ok' : '') }, reply.bscRpcConfigured ? 'BSC RPC 已接入' : 'BSC RPC 未配置(可选)'),
-        h('span', { class: 'chip' }, '已追踪 ' + fmt.int(reply.trackedCount || 0) + ' · 已推送 ' + fmt.int(reply.alertsSent || 0) + ' 次')
+        h('span', { class: 'chip' }, '已追踪 ' + fmt.int(reply.trackedCount || 0) + ' · 已存档 ' + fmt.int(reply.alertsSent || 0) + ' 次')
       );
       body.appendChild(statusChips);
       if (reply.lastError) body.appendChild(h('p', { class: 'note loss' }, '最近后台错误: ' + reply.lastError));
 
       body.appendChild(h('h3', { class: 'anom-sec-title' }, '全局开关与持续追踪'));
       body.appendChild(h('div', { class: 'anom-checks' },
-        h('label', null, enabled, '启用全站异常盈利检测引擎'),
-        h('label', null, tgEnabled, '触发异常盈利时自动发 Telegram 报警'),
+        h('label', null, enabled, '启用全站异常盈利检测引擎（仅看板存档，不发 Telegram 私信）'),
         h('label', null, exTop, '三级预警要求剔除利润最高开盘时间组后净利仍 > 0'),
-        h('label', null, stratChg, '策略类型发生明显变化时立即追加推送')
+        h('label', null, stratChg, '策略类型发生明显变化时立即追加记录')
       ));
       body.appendChild(h('div', { class: 'anom-fields-row' },
         field('同等级冷却', cooldown, '分钟'),
-        field('新增盈利立即推', deltaPnl, 'U'),
+        field('新增盈利追加记', deltaPnl, 'U'),
         field('报警角色筛选', roleFilter, '')
       ));
 
@@ -245,14 +242,13 @@
       body.appendChild(h('div', { class: 'anom-tier-row' }, h('label', null, osOn, '6. 老账户异动'), field('当日净利 ≥', osPnl, 'U'), field('盈速 ≥', osSpd, '×'), field('单笔 ≥', osSz, '×'), field('频次 ≥', osFreq, '×')));
 
       saveBtn.disabled = false;
-      testBtn.disabled = !reply.tgConfigured;
 
       saveBtn.addEventListener('click', function () {
         saveBtn.disabled = true;
         saveBtn.textContent = '保存中…';
         var patch = {
           enabled: enabled.checked,
-          tgEnabled: tgEnabled.checked,
+          tgEnabled: false,
           requireExTopOpen: exTop.checked,
           alertOnStrategyChange: stratChg.checked,
           cooldownMins: +cooldown.value,
@@ -278,21 +274,6 @@
           saveBtn.disabled = false;
           saveBtn.textContent = '保存配置';
           PB.toast('保存失败: ' + ((err && err.message) || String(err)), 'bad', 8000);
-        });
-      });
-
-      testBtn.addEventListener('click', function () {
-        testBtn.disabled = true;
-        testBtn.textContent = '发送中…';
-        PB.source.testAnomalyAlert().then(function (res) {
-          testBtn.disabled = false;
-          testBtn.textContent = '发测试报警';
-          if (res && res.status) PB.meta.anomaly = res.status;
-          PB.toast('异常盈利测试报警已发送到 Telegram');
-        }, function (err) {
-          testBtn.disabled = false;
-          testBtn.textContent = '发测试报警';
-          PB.toast('发送失败: ' + ((err && err.message) || String(err)), 'bad', 8000);
         });
       });
     }, function (err) {
@@ -419,9 +400,9 @@
         ui.kpi('重点追踪 / 永久关注',
           fmt.int(summary.tracked || 0) + ' 个',
           '永久关注 ' + fmt.int(summary.pinned || 0) + ' · 已忽略 ' + fmt.int(summary.ignored || 0)),
-        ui.kpi('Telegram 报警状态',
-          cfgWrap.tgConfigured ? ((cfgWrap.settings && cfgWrap.settings.tgEnabled) ? '已开启' : '已暂停') : '未配置',
-          '累计推送 ' + fmt.int(cfgWrap.alertsSent || 0) + ' 次' + (cfgWrap.lastAlertAt ? ' · 最近 ' + fmt.dateTime(cfgWrap.lastAlertAt, tzOffset()) : ''))
+        ui.kpi('预警存档状态',
+          (cfgWrap.settings && cfgWrap.settings.enabled === false) ? '检测已暂停' : '仅看板存档',
+          '累计记录 ' + fmt.int(cfgWrap.alertsSent || alerts.length || 0) + ' 次 · 不发 TG 私信' + (cfgWrap.lastAlertAt ? ' · 最近 ' + fmt.dateTime(cfgWrap.lastAlertAt, tzOffset()) : ''))
       ));
 
       cardTitle.textContent = '异常盈利钱包排行 (' + state.window + ')';

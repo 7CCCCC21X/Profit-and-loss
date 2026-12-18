@@ -334,54 +334,50 @@ fn continuous_tracking_cooldown_upgrade_delta_ignore_and_tg_format() {
     for i in 0..6 {
         seed_settled_round(&board.bench.cache, SERIES, 300, now - 2400 + i * 300, W_ALPHA, "0.40", "500", "Up", 25);
     }
+    // 注入 6 场分散在 6 个独立开盘的盈利轮(每场投入 200U @0.40 赢 +294U, 6场约 +1764U -> 同时触发 1h 一级预警)
+    // 异常盈利报警已改为仅看板存档追踪、不发 Telegram 私信(平局提醒不受影响)
     assert_eq!(board.app.anomaly.sync_and_scan(now, false).unwrap(), 1);
-    let calls = tg.calls();
-    assert_eq!(calls.len(), 1);
-    let text = calls[0]["text"].as_str().unwrap();
-    assert!(text.contains("Predict 异常盈利账户"), "{text}");
-    assert!(text.contains("AlphaTrader"), "{text}");
-    assert!(text.contains(W_ALPHA), "{text}");
-    assert!(text.contains("https://predict.fun/zh-cn/portfolio/AlphaTrader"), "{text}");
-    assert!(text.contains("累计投入"), "{text}");
-    assert!(text.contains("ROI"), "{text}");
-    assert!(text.contains("触发原因"), "{text}");
-    assert_eq!(
-        calls[0]["reply_markup"]["inline_keyboard"][0][0]["url"],
-        format!("https://board.test/#/anomalies/{W_ALPHA}")
-    );
+    assert!(tg.calls().is_empty(), "异常盈利报警不得私信推送 Telegram: {:?}", tg.calls());
 
-    // 首次触发已自动加入重点追踪名单, 并写入报警快照
+    // 首次触发已自动加入重点追踪名单, 并写入报警快照(tg_sent=false)
     let watch = board.bench.cache.load_anomaly_watch().unwrap();
     assert_eq!(watch.get(W_ALPHA).map(|w| w.status.as_str()), Some("auto"));
-    assert_eq!(board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap().len(), 1);
+    let alerts1 = board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap();
+    assert_eq!(alerts1.len(), 1);
+    assert!(!alerts1[0].tg_sent);
 
-    // 10 分钟后新增小额盈利(+100U < +500U, 同等级在 60m 冷却期内) -> 不重复推送
+    // 10 分钟后新增小额盈利(+100U < +500U, 同等级在 60m 冷却期内) -> 不重复记录
     let t2 = now + 600;
     seed_settled_round(&board.bench.cache, SERIES, 300, t2 - 300, W_ALPHA, "0.40", "160", "Up", 25);
     assert_eq!(board.app.anomaly.sync_and_scan(t2, false).unwrap(), 0);
-    assert_eq!(tg.calls().len(), 1);
+    assert_eq!(board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap().len(), 1);
+    assert!(tg.calls().is_empty());
 
-    // 再过 5 分钟新增大额盈利(+580U >= +500U delta) -> 立即追加推送!
+    // 再过 5 分钟新增大额盈利(+580U >= +500U delta) -> 立即追加存档记录, 仍不发 TG 私信
     let t3 = t2 + 300;
     seed_settled_round(&board.bench.cache, ETH_5M, 300, t3 - 300, W_ALPHA, "0.40", "1000", "Up", 25);
     assert_eq!(board.app.anomaly.sync_and_scan(t3, false).unwrap(), 1);
-    assert_eq!(tg.calls().len(), 2);
+    assert_eq!(board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap().len(), 2);
+    assert!(tg.calls().is_empty());
 
-    // 升级为二级预警(6h >=12 场 >=6 独立开盘 >=1500U) -> 立即推送升级报警!
+    // 升级为二级预警(6h >=12 场 >=6 独立开盘 >=1500U) -> 立即记录升级报警, 仍不发 TG 私信
     let t4 = t3 + 1200;
     for i in 0..4 {
         seed_settled_round(&board.bench.cache, NVDA_15M, 900, t4 - 3600 + i * 900, W_ALPHA, "0.40", "300", "Up", 25);
     }
     assert_eq!(board.app.anomaly.sync_and_scan(t4, false).unwrap(), 1);
-    assert_eq!(tg.calls().len(), 3);
-    assert!(tg.calls()[2]["text"].as_str().unwrap().contains("🟠"));
+    let alerts3 = board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap();
+    assert_eq!(alerts3.len(), 3);
+    assert_eq!(alerts3[0].level, 2);
+    assert!(tg.calls().is_empty());
 
-    // 手动设为忽略后, 即使再暴赚也不推送
+    // 手动设为忽略后, 即使再暴赚也不再记录
     board.app.anomaly.update_watch(W_ALPHA, "ignore", Some("内部测试号"), t4).unwrap();
     let t5 = t4 + 4000;
     seed_settled_round(&board.bench.cache, SERIES, 300, t5 - 300, W_ALPHA, "0.40", "2000", "Up", 25);
     assert_eq!(board.app.anomaly.sync_and_scan(t5, false).unwrap(), 0);
-    assert_eq!(tg.calls().len(), 3);
+    assert_eq!(board.bench.cache.list_anomaly_alerts(Some(W_ALPHA), 10).unwrap().len(), 3);
+    assert!(tg.calls().is_empty());
 }
 
 #[test]
@@ -443,11 +439,12 @@ fn http_api_filters_sorts_profile_settings_persistence_and_auth() {
     }
     assert_eq!(an["preEntryMarket"]["causalOnly"], true);
 
-    // 4. POST /api/anomalysettings 修改阈值并持久化到 anomaly.json
+    // 4. POST /api/anomalysettings 修改阈值并持久化到 anomaly.json; tgEnabled 始终强制为 false
     let saved = board
         .post(
             "/api/anomalysettings",
             &json!({
+                "tgEnabled": true,
                 "cooldownMins": 45,
                 "deltaPnlU": 750.0,
                 "tier1": { "minPnlU": 650.0, "minRounds": 7 }
@@ -456,24 +453,25 @@ fn http_api_filters_sorts_profile_settings_persistence_and_auth() {
         .send();
     assert_eq!(saved.status, 200, "{}", saved.excerpt());
     let sj = saved.json();
+    assert_eq!(sj["settings"]["tgEnabled"], false, "异常盈利不得开启 Telegram 私信推送");
     assert_eq!(sj["settings"]["cooldownMins"], 45);
     assert_eq!(sj["settings"]["deltaPnlU"], 750.0);
     assert_eq!(sj["settings"]["tier1"]["minPnlU"], 650.0);
     let persisted_path = board.bench.dir.0.join("anomaly.json");
     assert!(persisted_path.exists(), "anomaly.json 应当被持久化");
     let reloaded = AnomalySettings::load(&persisted_path).unwrap();
+    assert!(!reloaded.tg_enabled);
     assert_eq!(reloaded.cooldown_mins, 45);
     assert_eq!(reloaded.tier1.min_pnl_u, 650.0);
     assert_eq!(reloaded.tier1.min_rounds, 7);
 
-    // 5. POST /api/anomalywatch (pin + test alert)
+    // 5. POST /api/anomalywatch (pin + test alert 已停发 TG 私信返回 400)
     let pinned = board.post("/api/anomalywatch", &json!({ "address": W_GAMMA, "action": "pin", "note": "重点观察" })).send();
     assert_eq!(pinned.status, 200);
     assert_eq!(pinned.json()["status"], "pinned");
     let test_rep = board.post("/api/anomalywatch", &json!({ "action": "test" })).send();
-    assert_eq!(test_rep.status, 200, "{}", test_rep.excerpt());
-    assert_eq!(tg.calls().len(), 1);
-    assert!(tg.calls()[0]["text"].as_str().unwrap().contains("测试提醒样本"));
+    assert_eq!(test_rep.status, 400, "异常盈利停发 TG 后测试推送应拒绝: {}", test_rep.excerpt());
+    assert!(tg.calls().is_empty(), "不得调用 Telegram 发送异常盈利消息");
 
     // 6. 密码保护与同源 CSRF 防护
     let locked = board.serve(Listen { password: Some("secret-pass-2026"), ..Listen::default() });

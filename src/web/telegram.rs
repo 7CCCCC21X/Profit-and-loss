@@ -1323,11 +1323,13 @@ impl TelegramNotifier {
     }
 
     /// 看板对外访问地址(用于构造消息里的可点击链接)。
+    #[allow(dead_code)]
     pub fn board_url(&self) -> Option<&str> {
         self.config.as_ref().and_then(|cfg| cfg.board_url.as_deref())
     }
 
-    /// 复用同一套 Bot Token、多会话列表、并发投递、429 退避与脱敏逻辑发送自定义 HTML 告警(如异常盈利提醒)。
+    /// 复用同一套 Bot Token、多会话列表、并发投递、429 退避与脱敏逻辑发送自定义 HTML 告警。
+    #[allow(dead_code)]
     pub fn send_custom(&self, kind: &str, text: &str, buttons: &[Vec<(String, String)>], now: f64) -> Out<usize> {
         let Some(config) = &self.config else {
             return Err(Fail::bad("Telegram 机器人未配置(请设置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));

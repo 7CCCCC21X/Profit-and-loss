@@ -778,47 +778,13 @@
           });
         });
         anomBox.appendChild(h('label', { title: '跨全站所有短周期市场增量扫描异常盈利钱包，配置持久化到 anomaly.json' }, onBox, '启用全站异常盈利检测'));
-        var tgOn = h('input', { type: 'checkbox' });
-        tgOn.checked = s.tgEnabled !== false;
-        tgOn.disabled = !(info && info.tgConfigured);
-        tgOn.addEventListener('change', function () {
-          var mine = ++anomToken;
-          tgOn.disabled = true;
-          PB.source.saveAnomalySettings({ tgEnabled: tgOn.checked }).then(function (next) {
-            if (mine !== anomToken) return;
-            PB.meta.anomaly = next;
-            if (anomBox.isConnected) drawAnom(next);
-            PB.toast(next.settings && next.settings.tgEnabled ? '已开启异常盈利 Telegram 报警' : '已暂停异常盈利 Telegram 报警');
-          }, function (err) {
-            if (mine !== anomToken) return;
-            tgOn.disabled = false;
-            tgOn.checked = !tgOn.checked;
-            PB.toast('修改失败: ' + ((err && err.message) || '请求失败'), 'bad');
-          });
-        });
-        anomBox.appendChild(h('label', { title: info && info.tgConfigured ? '触发三级预警或 6 条特殊异常策略时通过 Telegram 推送' : '需先配置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID' },
-          tgOn, '异常盈利时推送 Telegram 报警'));
-        var cfgBtn = h('button', { class: 'btn small', type: 'button', title: '调整三级预警、6 条特殊策略、冷却与 +500U 追加推送参数' }, '调阈值…');
+        anomBox.appendChild(h('p', { class: 'note tg-meta' }, '仅在看板存档与追踪，不发 Telegram 私信（平局提醒仍正常推送）'));
+        var cfgBtn = h('button', { class: 'btn small', type: 'button', title: '调整三级预警、6 条特殊策略、冷却与 +500U 追加记录参数' }, '调阈值…');
         cfgBtn.addEventListener('click', function () { close(); if (PB.openAnomalySettingsModal) PB.openAnomalySettingsModal(); });
         var openPage = h('button', { class: 'btn small', type: 'button' }, '看异动榜');
         openPage.addEventListener('click', function () { close(); PB.go('/anomalies'); });
-        var testAnom = info && info.tgConfigured ? h('button', { class: 'btn small', type: 'button' }, '测报警') : null;
-        if (testAnom) {
-          testAnom.addEventListener('click', function () {
-            testAnom.disabled = true;
-            testAnom.textContent = '发送中…';
-            PB.source.testAnomalyAlert().then(function (res) {
-              if (res && res.status) PB.meta.anomaly = res.status;
-              if (anomBox.isConnected) drawAnom(PB.meta.anomaly);
-              PB.toast('异常盈利测试报警已发送');
-            }, function (err) {
-              if (testAnom.isConnected) { testAnom.disabled = false; testAnom.textContent = '测报警'; }
-              PB.toast('发送失败: ' + ((err && err.message) || '请求失败'), 'bad', 8000);
-            });
-          });
-        }
-        anomBox.appendChild(h('div', { class: 'row tg-actions' }, cfgBtn, openPage, testAnom));
-        var metaBits = ['追踪 ' + fmt.int((info && info.trackedCount) || 0), '已推 ' + fmt.int((info && info.alertsSent) || 0) + ' 次'];
+        anomBox.appendChild(h('div', { class: 'row tg-actions' }, cfgBtn, openPage));
+        var metaBits = ['追踪 ' + fmt.int((info && info.trackedCount) || 0), '已存档 ' + fmt.int((info && info.alertsSent) || 0) + ' 次'];
         if (info && info.persisted) metaBits.push('已持久化');
         anomBox.appendChild(h('p', { class: 'note tg-meta' }, metaBits.join(' · ')));
       }

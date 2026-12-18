@@ -468,10 +468,11 @@
   //            label, hint(index) -> { head, rows } 提示框, onPick(index) 点一根, onOpen(index) 双击一根 }
   // 画好以后 node.slotPoint(index) 是那一根在屏幕上的位置(键盘换一轮时提示框跟过去), node.selectSlot(index) 换选中的一轮,
   // node.moveNow(now) 挪"现在"那条线; 别的选项(底色、只看的钟点)改了用 charts.redraw(node) 重画
+  var candleGradSeq = 0;
   charts.candles = function (node, options) {
     return charts.mount(node, function (root, width) {
       var slots = options.slots, lane = options.lane, priceH = options.height || 240;
-      var left = 60, right = 12, top = 30, bottom = 24, laneGap = lane ? 14 : 0, laneH = lane ? 60 : 0;
+      var left = 60, right = 12, top = 38, bottom = 24, laneGap = lane ? 14 : 0, laneH = lane ? 60 : 0;
       var height = top + priceH + laneGap + laneH + bottom, plotW = width - left - right;
       var svg = s('svg', { width: width, height: height, viewBox: '0 0 ' + width + ' ' + height, role: 'img', 'aria-label': options.label || '走势图' });
       root.appendChild(svg);
@@ -496,6 +497,19 @@
       function py(value) { return top + (1 - (value - domain[0]) / (domain[1] - domain[0])) * priceH; }
       var bottomY = top + priceH + laneGap + laneH;
 
+      // 连涨/连跌背景渐变定义(顶部略浓、底部渐隐, 浅深色双主题均有层次)
+      var gid = ++candleGradSeq;
+      var defs = s('defs');
+      function makeGrad(id, cls) {
+        var g = s('linearGradient', { id: id, x1: '0', y1: '0', x2: '0', y2: '1' });
+        g.appendChild(s('stop', { offset: '0%', class: 'run-stop-top ' + cls }));
+        g.appendChild(s('stop', { offset: '100%', class: 'run-stop-bot ' + cls }));
+        return g;
+      }
+      defs.appendChild(makeGrad('pb-rg-up-' + gid, 'up'));
+      defs.appendChild(makeGrad('pb-rg-down-' + gid, 'down'));
+      svg.appendChild(defs);
+
       // 只看的钟点、标出来的几段: 底色垫在最下面(滚动 24H 跨零点拆分的边界小时可能分成两段)
       if (options.shade) {
         var shades = Array.isArray(options.shade) ? options.shade : [options.shade];
@@ -505,8 +519,19 @@
       }
       // faint: 段太碎时只垫淡淡的底色, 别的轮次也不淡下去(也不写角标, 见 rounds.js)
       var bands = options.bands || [], inBand = new Set(), faint = bands.some(function (band) { return band.faint; });
+      var bandRefs = [];
       bands.forEach(function (band) {
-        svg.appendChild(s('rect', { class: 'run-band ' + band.cls + (band.faint ? ' faint' : ''), x: at(band.from), y: top, width: (band.to - band.from + 1) * slotW, height: priceH }));
+        var bx = at(band.from), bw = Math.max(2, (band.to - band.from + 1) * slotW);
+        var bNodes = [];
+        var rectAttrs = { class: 'run-band ' + band.cls + (band.faint ? ' faint' : ''), x: bx.toFixed(2), y: top, width: bw.toFixed(2), height: priceH };
+        if (!band.faint) rectAttrs.fill = 'url(#pb-rg-' + band.cls + '-' + gid + ')';
+        bNodes.push(svg.appendChild(s('rect', rectAttrs)));
+        if (!band.faint) {
+          bNodes.push(svg.appendChild(s('line', { class: 'run-band-edge ' + band.cls, x1: (Math.round(bx) + 0.5), x2: (Math.round(bx) + 0.5), y1: top, y2: top + priceH })));
+          bNodes.push(svg.appendChild(s('line', { class: 'run-band-edge ' + band.cls, x1: (Math.round(bx + bw) + 0.5), x2: (Math.round(bx + bw) + 0.5), y1: top, y2: top + priceH })));
+          bNodes.push(svg.appendChild(s('rect', { class: 'run-band-cap ' + band.cls, x: bx.toFixed(2), y: top, width: bw.toFixed(2), height: 3, rx: 1.5 })));
+        }
+        bandRefs.push({ from: band.from, to: band.to, nodes: bNodes });
         for (var i = band.from; i <= band.to; i++) inBand.add(i);
       });
       yTicks.forEach(function (value) {
@@ -546,9 +571,15 @@
             width: bodyW.toFixed(2), height: tall.toFixed(2) }));
         });
       }
-      // 选中的那一轮: 那一根描边、一条竖线。换一轮只改这两样(root.selectSlot), 不用整张重画(鼠标底下的东西不换, 双击照样认)
+      // 选中的那一轮: 那一根描边、一条竖线; 同步高亮它所在的连涨/连跌区段与顶部胶囊
       var cursor = s('line', { class: 'cursor-line hidden', y1: top, y2: bottomY });
       svg.appendChild(cursor);
+      function markBandState(clsName, check) {
+        bandRefs.forEach(function (ref) {
+          var hit = check(ref);
+          ref.nodes.forEach(function (el) { el.classList.toggle(clsName, hit); });
+        });
+      }
       root.selectSlot = function (index) {
         var old = candleAt[options.selected];
         if (old) old.classList.remove('sel');
@@ -558,8 +589,11 @@
         cursor.classList.toggle('hidden', !shown);
         cursor.setAttribute('x1', sx);
         cursor.setAttribute('x2', sx);
+        markBandState('is-active', function (ref) { return shown && index >= ref.from && index <= ref.to; });
       };
-      root.selectSlot(options.selected);
+      root.hoverBand = function (from, to) {
+        markBandState('is-hover', function (ref) { return from != null && ref.from === from && ref.to === to; });
+      };
       // "现在"那条线: 一直放着, 不在这一天里就藏起来; 时间走了只挪它(root.moveNow), 不用整张重画
       var nowLine = s('line', { class: 'now-line', y1: top, y2: bottomY }), nowText = s('text', { class: 'now-text', y: bottomY - 4 }, '现在');
       svg.appendChild(nowLine);
@@ -574,18 +608,6 @@
         nowText.setAttribute('x', nx + 4);
       };
       root.moveNow(options.now);
-      // 标出来的几段上面写字(比如"涨 6"); 挨得近、字会叠在一起时往上挪一行, 两行都放不下就不写(提示框里照样有)
-      var placed = [];
-      bands.forEach(function (band) {
-        if (!band.label) return;
-        var center = (at(band.from) + at(band.to + 1)) / 2, half = textWidth(band.label) / 2;
-        for (var row = 0; row < 2; row++) {
-          if (placed.some(function (box) { return box.row === row && center - half < box.x1 + 4 && center + half > box.x0 - 4; })) continue;
-          placed.push({ x0: center - half, x1: center + half, row: row });
-          svg.appendChild(s('text', { class: 'run-label ' + band.cls, x: center, y: top - 6 - row * 13, 'text-anchor': 'middle' }, band.label));
-          break;
-        }
-      });
       // 鼠标: 对准哪个时间就是哪一轮(不用对准那一根)
       var cross = s('line', { class: 'crosshair hidden', y1: top, y2: bottomY });
       svg.appendChild(cross);
@@ -611,6 +633,37 @@
       }
       if (options.onOpen) hit.addEventListener('dblclick', function (event) { options.onOpen(slotOf(event)); });
       svg.appendChild(hit);
+
+      // 标出来的几段顶部彩色胶囊角标(如 "▲ 涨 7" / "▼ 跌 6", 窄屏压缩为 "▲7"/"▼6"); 放在 hit 之上以便直接点击定位
+      var placed = [], tight = width < 520;
+      bands.forEach(function (band, bIdx) {
+        if (!band.label) return;
+        var numMatch = String(band.label).match(/\d+/);
+        var arrow = band.cls === 'up' ? '▲' : '▼';
+        var pillText = tight && numMatch ? (arrow + numMatch[0]) : (arrow + ' ' + band.label);
+        var pillW = Math.max(tight ? 26 : 44, textWidth(pillText) + (tight ? 10 : 14));
+        var half = pillW / 2;
+        var rawCenter = (at(band.from) + at(band.to + 1)) / 2;
+        var center = Math.max(left + half + 1, Math.min(width - right - half - 1, rawCenter));
+        for (var row = 0; row < 2; row++) {
+          if (placed.some(function (box) { return box.row === row && center - half < box.x1 + 3 && center + half > box.x0 - 3; })) continue;
+          placed.push({ x0: center - half, x1: center + half, row: row });
+          var pillH = 16, pyTop = top - pillH - 4 - row * 17;
+          var g = s('g', { class: 'run-tag ' + band.cls + (options.onPick ? ' clickable' : '') });
+          g.appendChild(s('rect', { class: 'run-pill', x: (center - half).toFixed(1), y: pyTop.toFixed(1), width: pillW.toFixed(1), height: pillH, rx: 8, ry: 8 }));
+          g.appendChild(s('text', { class: 'run-label ' + band.cls, x: center.toFixed(1), y: (pyTop + 11.5).toFixed(1), 'text-anchor': 'middle' }, pillText));
+          if (options.onPick) {
+            (function (targetSlot) {
+              g.addEventListener('click', function (ev) { ev.stopPropagation(); options.onPick(targetSlot); });
+            })(band.from);
+          }
+          svg.appendChild(g);
+          if (bandRefs[bIdx]) bandRefs[bIdx].nodes.push(g);
+          break;
+        }
+      });
+      root.selectSlot(options.selected);
+
       root.slotPoint = function (index) {
         var box = svg.getBoundingClientRect(), item = options.items[index];
         return { x: box.left + mid(index), y: box.top + (item ? py(Math.max(item.open, item.close)) : top + priceH / 2) };
