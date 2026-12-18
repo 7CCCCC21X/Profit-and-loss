@@ -1028,3 +1028,756 @@ pub fn predators(
         "disclaimer": "盘口快照仅记录各价位总挂单量，无法直接识别未成交挂单归属；「深度骤降紧随吃单」与「吃单后行情同向」仅提示疑似毒流或盘口异动特征，不作为操盘定论。",
     }))
 }
+
+// --------------------------------------------------------------------------- //
+// 阶段 3A: 聪明钱 4 类分榜 (/api/smartmoney)
+// --------------------------------------------------------------------------- //
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartMoneyKind {
+    Steady,
+    Direction,
+    Reversal,
+    NewBurst,
+}
+
+impl SmartMoneyKind {
+    pub fn parse(raw: &str) -> Out<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "steady" => Ok(Self::Steady),
+            "direction" | "dir" => Ok(Self::Direction),
+            "reversal" | "lowprice" => Ok(Self::Reversal),
+            "newburst" | "new" => Ok(Self::NewBurst),
+            _ => Err(Fail::bad("type 应当是 steady、direction、reversal 或 newburst")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::Direction => "direction",
+            Self::Reversal => "reversal",
+            Self::NewBurst => "newburst",
+        }
+    }
+}
+
+pub struct SmartMoneyRequest {
+    pub scope: String,
+    pub end: Date,
+    pub days: usize,
+    pub kind: SmartMoneyKind,
+    // 稳定盈利型
+    pub min_days: usize,
+    pub min_win_day_pct: f64,
+    pub require_ex_top3: bool,
+    // 方向预测型
+    pub min_taker_pct: f64,
+    pub min_dir_rounds: i64,
+    // 低价反转型
+    pub max_price_cents: f64,
+    pub min_rounds: i64,
+    // 新号爆发型
+    pub max_age_hours: f64,
+    pub min_pnl_usd: f64,
+    pub min_roi_pct: f64,
+    pub limit: usize,
+}
+
+#[derive(Default)]
+struct SmAcc {
+    spelling: String,
+    pnl: i64,
+    rounds: i64,
+    wins: i64,
+    losses: i64,
+    fees: i64,
+    rebates: i64,
+    fills: i64,
+    volume: i64,
+    invested: i64,
+    maker_volume: i64,
+    dir_rounds: i64,
+    dir_wins: i64,
+    buy_usd: i64,
+    buy_shares: i64,
+    last: i64,
+    active_days: usize,
+    profit_days: usize,
+    top10_days: usize,
+    top10_days_pnl: i64,
+    // 按日期升序的每日净盈亏(用于计算区间最大回撤)
+    daily_pnls: Vec<i64>,
+}
+
+impl SmAcc {
+    fn taker_share(&self) -> f64 {
+        if self.volume > 0 {
+            ((self.volume - self.maker_volume).max(0) as f64 / self.volume as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn avg_buy_price(&self) -> Option<f64> {
+        (self.buy_shares > 0 && self.buy_usd > 0).then(|| (self.buy_usd as f64 / self.buy_shares as f64).clamp(0.0, 1.0))
+    }
+
+    fn roi(&self) -> Option<f64> {
+        (self.invested > 0).then(|| self.pnl as f64 / self.invested as f64)
+    }
+
+    fn win_rate(&self) -> Option<f64> {
+        let total = self.wins + self.losses;
+        (total > 0).then(|| self.wins as f64 / total as f64)
+    }
+
+    fn dir_rate(&self) -> Option<f64> {
+        (self.dir_rounds > 0).then(|| self.dir_wins as f64 / self.dir_rounds as f64)
+    }
+
+    fn profit_day_ratio(&self) -> f64 {
+        if self.active_days > 0 { self.profit_days as f64 / self.active_days as f64 } else { 0.0 }
+    }
+
+    fn max_drawdown(&self) -> i64 {
+        let (mut cum, mut peak, mut max_dd) = (0i64, 0i64, 0i64);
+        for &d in &self.daily_pnls {
+            cum += d;
+            if cum > peak {
+                peak = cum;
+            }
+            let dd = peak - cum;
+            if dd > max_dd {
+                max_dd = dd;
+            }
+        }
+        max_dd
+    }
+
+    fn price_edge(&self) -> Option<f64> {
+        match (self.dir_rate(), self.avg_buy_price()) {
+            (Some(dr), Some(ap)) => Some(dr - ap),
+            _ => None,
+        }
+    }
+}
+
+/// 扫描候选地址在区间内的最高 3 轮单轮盈利之和(用于核算剔除最赚 3 轮后盈亏, 控制扫描上限与时间预算)。
+fn collect_sm_top3_gains(markets: &[&Market], dates: &[Date], keys: &[String]) -> HashMap<String, (i64, usize)> {
+    if keys.is_empty() || markets.is_empty() || dates.is_empty() {
+        return HashMap::new();
+    }
+    let capped: Vec<String> = keys.iter().take(200).cloned().collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+    let mut top3: HashMap<String, Vec<i64>> = HashMap::with_capacity(capped.len());
+    'outer: for market in markets {
+        for &day in dates {
+            if std::time::Instant::now() >= deadline {
+                break 'outer;
+            }
+            let Ok(info) = market.engine.day_info(day) else { continue };
+            if info.settled == 0 {
+                continue;
+            }
+            let Ok(found) = market.engine.address_days(day, &capped) else { continue };
+            for (addr, rows) in found {
+                let k = addr.to_ascii_lowercase();
+                let list = top3.entry(k).or_default();
+                for row in rows {
+                    if row.len() <= 1 + f::PNL {
+                        continue;
+                    }
+                    let pnl = row[1 + f::PNL];
+                    if pnl <= 0 {
+                        continue;
+                    }
+                    if list.len() < 3 {
+                        list.push(pnl);
+                        list.sort_unstable_by_key(|&v| Reverse(v));
+                    } else if pnl > list[2] {
+                        list[2] = pnl;
+                        list.sort_unstable_by_key(|&v| Reverse(v));
+                    }
+                }
+            }
+        }
+    }
+    top3.into_iter().map(|(k, v)| (k, (v.iter().sum(), v.len()))).collect()
+}
+
+pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
+    let resolved = super::topn::resolve_scope(app, &req.scope)?;
+    let days = req.days.clamp(1, 30);
+    let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| shift_date(req.end, -back)).collect();
+    if dates.is_empty() {
+        return Err(Fail::bad("日期范围为空"));
+    }
+
+    #[derive(Default)]
+    struct DayRow {
+        spelling: String,
+        pnl: i64,
+        rounds: i64,
+        wins: i64,
+        losses: i64,
+        fees: i64,
+        rebates: i64,
+        fills: i64,
+        volume: i64,
+        invested: i64,
+        maker_volume: i64,
+        dir_rounds: i64,
+        dir_wins: i64,
+        buy_usd: i64,
+        buy_shares: i64,
+        last: i64,
+    }
+
+    // 1. 单次遍历全区间按日缓存(engine.day_people 零开销复用内存/SQLite 汇总), 同步统计每日 Top 10 以核算"未上榜日盈亏"
+    let mut accs: HashMap<String, SmAcc> = HashMap::new();
+    let mut valid_days = 0usize;
+    for &day in &dates {
+        let mut day_map: HashMap<String, DayRow> = HashMap::new();
+        let mut any_settled = false;
+        for market in &resolved.markets {
+            if let Ok(Some(found)) = market.engine.day_people(day, true) {
+                if found.info.settled > 0 {
+                    any_settled = true;
+                }
+                for row in found.rows.iter() {
+                    let key = row.address.to_ascii_lowercase();
+                    let e = day_map.entry(key).or_insert_with(|| DayRow { spelling: row.address.clone(), ..Default::default() });
+                    e.pnl += row.pnl;
+                    e.rounds += row.rounds;
+                    e.wins += row.wins;
+                    e.losses += row.losses;
+                    e.fees += row.fees;
+                    e.rebates += row.rebates;
+                    e.fills += row.fills;
+                    e.volume += row.volume;
+                    e.invested += row.invested;
+                    e.maker_volume += row.maker_volume;
+                    e.dir_rounds += row.dir_rounds;
+                    e.dir_wins += row.dir_wins;
+                    e.buy_usd += row.buy_usd;
+                    e.buy_shares += row.buy_shares;
+                    if row.last > e.last {
+                        e.last = row.last;
+                    }
+                }
+            }
+        }
+        if !any_settled || day_map.is_empty() {
+            continue;
+        }
+        valid_days += 1;
+
+        // 找出当日盈利 Top 10(用于核算未上榜日盈亏)
+        let mut day_rank: Vec<(&String, i64)> = day_map.iter().filter(|(_, v)| v.pnl > 0).map(|(k, v)| (k, v.pnl)).collect();
+        day_rank.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let top10_set: HashSet<&String> = day_rank.iter().take(10).map(|(k, _)| *k).collect();
+
+        for (key, d) in &day_map {
+            let acc = accs.entry(key.clone()).or_insert_with(|| SmAcc { spelling: d.spelling.clone(), ..Default::default() });
+            acc.pnl += d.pnl;
+            acc.rounds += d.rounds;
+            acc.wins += d.wins;
+            acc.losses += d.losses;
+            acc.fees += d.fees;
+            acc.rebates += d.rebates;
+            acc.fills += d.fills;
+            acc.volume += d.volume;
+            acc.invested += d.invested;
+            acc.maker_volume += d.maker_volume;
+            acc.dir_rounds += d.dir_rounds;
+            acc.dir_wins += d.dir_wins;
+            acc.buy_usd += d.buy_usd;
+            acc.buy_shares += d.buy_shares;
+            if d.last > acc.last {
+                acc.last = d.last;
+            }
+            acc.active_days += 1;
+            if d.pnl > 0 {
+                acc.profit_days += 1;
+            }
+            if top10_set.contains(key) {
+                acc.top10_days += 1;
+                acc.top10_days_pnl += d.pnl;
+            }
+            acc.daily_pnls.push(d.pnl);
+        }
+    }
+
+    let now_ms = (app.engine.now() * 1000.0) as i64;
+    let min_pnl_micro = (req.min_pnl_usd * 1e6).round() as i64;
+
+    // 2. 分别初筛 4 类候选, 并计算每类数量给前端切换标签展示(非当前页签使用该类默认门槛, 避免切换至新号500U门槛时误伤其他3类计数)
+    let steady_min_pnl = if req.kind == SmartMoneyKind::Steady { min_pnl_micro } else { 0 };
+    let steady_pre: Vec<String> = accs
+        .iter()
+        .filter(|(_, a)| {
+            a.active_days >= req.min_days
+                && a.profit_day_ratio() * 100.0 >= req.min_win_day_pct - 1e-9
+                && a.pnl > steady_min_pnl
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let dir_min_pnl = if req.kind == SmartMoneyKind::Direction { min_pnl_micro } else { 0 };
+    let dir_cands: Vec<String> = accs
+        .iter()
+        .filter(|(_, a)| {
+            a.taker_share() * 100.0 >= req.min_taker_pct - 1e-9
+                && a.dir_rounds >= req.min_dir_rounds
+                && a.pnl > dir_min_pnl
+                && a.price_edge().is_some_and(|e| e > 0.0)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let rev_min_pnl = if req.kind == SmartMoneyKind::Reversal { min_pnl_micro } else { 0 };
+    let rev_min_rounds = if req.kind == SmartMoneyKind::Reversal { req.min_rounds } else { 20 };
+    let rev_cands: Vec<String> = accs
+        .iter()
+        .filter(|(_, a)| {
+            a.rounds >= rev_min_rounds
+                && a.pnl > rev_min_pnl
+                && a.avg_buy_price().is_some_and(|p| p * 100.0 <= req.max_price_cents + 1e-9)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    // 新号爆发型: 先按轮次/净利/ROI 初筛, 再一次性批量读本地缓存的首次交易时间(accounts)
+    let nb_min_pnl = if req.kind == SmartMoneyKind::NewBurst { min_pnl_micro } else { 500_000_000 };
+    let nb_min_rounds = if req.kind == SmartMoneyKind::NewBurst { req.min_rounds } else { 5 };
+    let nb_pre: Vec<String> = accs
+        .iter()
+        .filter(|(_, a)| {
+            a.rounds >= nb_min_rounds
+                && a.pnl >= nb_min_pnl
+                && a.roi().is_some_and(|r| r * 100.0 >= req.min_roi_pct - 1e-9)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let first_trades_nb = app.engine.cache.get_first_trades_batch(&nb_pre).unwrap_or_default();
+    let mut nb_age_known = 0usize;
+    let mut nb_age_unknown = 0usize;
+    let mut nb_cands: Vec<String> = Vec::new();
+    for k in &nb_pre {
+        if let Some(&first_ms) = first_trades_nb.get(k) {
+            nb_age_known += 1;
+            let age_h = (now_ms - first_ms) as f64 / 3_600_000.0;
+            if (0.0..=req.max_age_hours).contains(&age_h) {
+                nb_cands.push(k.clone());
+            }
+        } else {
+            nb_age_unknown += 1;
+        }
+    }
+
+    // 3. 根据当前选中的类别做精确二次核验(如稳健型的剔除最赚3轮后仍盈利)并排序
+    let mut active_keys: Vec<String> = match req.kind {
+        SmartMoneyKind::Steady => steady_pre.clone(),
+        SmartMoneyKind::Direction => dir_cands.clone(),
+        SmartMoneyKind::Reversal => rev_cands.clone(),
+        SmartMoneyKind::NewBurst => nb_cands.clone(),
+    };
+    active_keys.sort_unstable_by(|a, b| {
+        let pa = accs.get(a).map(|x| x.pnl).unwrap_or(0);
+        let pb = accs.get(b).map(|x| x.pnl).unwrap_or(0);
+        pb.cmp(&pa).then_with(|| a.cmp(b))
+    });
+
+    // 为当前榜单的前 200 名核算"剔除最赚 3 轮后盈亏"
+    let top3_map = collect_sm_top3_gains(&resolved.markets, &dates, &active_keys);
+    if req.kind == SmartMoneyKind::Steady && req.require_ex_top3 {
+        active_keys.retain(|k| {
+            let pnl = accs.get(k).map(|a| a.pnl).unwrap_or(0);
+            let t3 = top3_map.get(k).map(|x| x.0).unwrap_or(0);
+            pnl - t3 > 0
+        });
+    }
+    let matched_total = active_keys.len();
+    active_keys.truncate(req.limit.clamp(1, 200));
+
+    let first_trades_all = app.engine.cache.get_first_trades_batch(&active_keys).unwrap_or_default();
+    let names_map = app.names(&active_keys).unwrap_or_default();
+    let remarks_map = app.remarks.get();
+    let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    let flags_map = app.engine.cache.get_flags(Some(&active_keys)).unwrap_or_default();
+
+    let mut rows: Vec<Value> = Vec::with_capacity(active_keys.len());
+    for k in &active_keys {
+        let Some(a) = accs.get(k) else { continue };
+        let (top3_pnl, top3_cnt) = top3_map.get(k).copied().unwrap_or((0, 0));
+        let ex_top3 = a.pnl - top3_pnl;
+        let non_top_days_pnl = a.pnl - a.top10_days_pnl;
+        let age_hours = first_trades_all.get(k).map(|&ms| ((now_ms - ms) as f64 / 3_600_000.0).max(0.0));
+        let api_flag = flags_map.get(k).map(|(flag, _, _)| if *flag == 1 { "api" } else { "human" });
+        rows.push(json!({
+            "address": a.spelling,
+            "name": names_map.get(k).cloned(),
+            "remark": remarks_map.get(k).cloned(),
+            "watched": watch_set.contains(k),
+            "apiFlag": api_flag,
+            "pnl": a.pnl,
+            "invested": a.invested,
+            "roi": a.roi(),
+            "volume": a.volume,
+            "fees": a.fees,
+            "rebates": a.rebates,
+            "rounds": a.rounds,
+            "wins": a.wins,
+            "losses": a.losses,
+            "winRate": a.win_rate(),
+            "dirRounds": a.dir_rounds,
+            "dirWins": a.dir_wins,
+            "dirRate": a.dir_rate(),
+            "takerShare": a.taker_share(),
+            "makerShare": 1.0 - a.taker_share(),
+            "avgBuyPrice": a.avg_buy_price(),
+            "priceEdge": a.price_edge(),
+            "activeDays": a.active_days,
+            "profitDays": a.profit_days,
+            "profitDayRatio": a.profit_day_ratio(),
+            "top10Days": a.top10_days,
+            "top10DaysPnl": a.top10_days_pnl,
+            "nonTopDaysPnl": non_top_days_pnl,
+            "top3RoundsPnl": top3_pnl,
+            "top3RoundsCount": top3_cnt,
+            "exTop3RoundsPnl": ex_top3,
+            "maxDrawdown": a.max_drawdown(),
+            "ageHours": age_hours,
+            "lastTrade": a.last,
+        }));
+    }
+
+    Ok(json!({
+        "type": req.kind.as_str(),
+        "scope": resolved.canonical,
+        "scopeLabel": resolved.label,
+        "marketCount": resolved.markets.len(),
+        "start": dates.first().map(|d| d.to_string()),
+        "end": req.end.to_string(),
+        "days": days,
+        "validDays": valid_days,
+        "totalWalletsScanned": accs.len(),
+        "matchedTotal": matched_total,
+        "counts": {
+            "steady": if req.kind == SmartMoneyKind::Steady { matched_total } else { steady_pre.len() },
+            "direction": dir_cands.len(),
+            "reversal": rev_cands.len(),
+            "newburst": nb_cands.len(),
+        },
+        "newBurstAgeCoverage": {
+            "candidates": nb_pre.len(),
+            "ageKnown": nb_age_known,
+            "ageUnknown": nb_age_unknown,
+        },
+        "params": {
+            "minDays": req.min_days,
+            "minWinDayPct": req.min_win_day_pct,
+            "requireExTop3": req.require_ex_top3,
+            "minTakerPct": req.min_taker_pct,
+            "minDirRounds": req.min_dir_rounds,
+            "maxPriceCents": req.max_price_cents,
+            "minRounds": req.min_rounds,
+            "maxAgeHours": req.max_age_hours,
+            "minPnlUsd": req.min_pnl_usd,
+            "minRoiPct": req.min_roi_pct,
+        },
+        "rows": rows,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// 阶段 3B: 报警后收益追踪 (+1h / +6h / +24h / +7d, /api/postalert)
+// --------------------------------------------------------------------------- //
+
+const HORIZONS: [(&str, i64); 4] = [("1h", 3_600), ("6h", 21_600), ("24h", 86_400), ("7d", 604_800)];
+
+#[derive(Clone, Copy)]
+struct ForwardRound {
+    start: i64,
+    pnl: i64,
+    invested: i64,
+    is_win: bool,
+}
+
+#[derive(Default)]
+struct HorizonRollup {
+    completed: usize,
+    pending: usize,
+    active: usize,
+    profitable: usize,
+    total_pnl: i64,
+    pnls: Vec<i64>,
+}
+
+impl HorizonRollup {
+    fn record(&mut self, pending: bool, rounds: usize, pnl: i64) {
+        if pending {
+            self.pending += 1;
+            return;
+        }
+        self.completed += 1;
+        if rounds > 0 {
+            self.active += 1;
+            self.total_pnl += pnl;
+            self.pnls.push(pnl);
+            if pnl > 0 {
+                self.profitable += 1;
+            }
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let med = median_i64(self.pnls.clone()).map(|m| m.round() as i64);
+        let avg = (self.active > 0).then(|| (self.total_pnl as f64 / self.active as f64).round() as i64);
+        let rate = (self.active > 0).then(|| self.profitable as f64 / self.active as f64);
+        json!({
+            "completed": self.completed,
+            "pending": self.pending,
+            "active": self.active,
+            "profitable": self.profitable,
+            "profitableRate": rate,
+            "totalPnl": self.total_pnl,
+            "avgPnl": avg,
+            "medianPnl": med,
+        })
+    }
+}
+
+fn split_alert_rules(raw: &str) -> Vec<String> {
+    raw.split(" / ")
+        .flat_map(|part| part.split([';', '；']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, rule_filter: Option<&str>, limit: usize) -> Out<Value> {
+    let now = app.engine.now() as i64;
+    let days = days.clamp(1, 60);
+    let since = now - (days as i64) * 86_400;
+    let raw_alerts = app.engine.cache.list_anomaly_alerts(None, 300)?;
+    let rule_q = rule_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+
+    let mut alerts = Vec::new();
+    for a in raw_alerts {
+        if a.triggered_at < since {
+            continue;
+        }
+        if let Some(lv) = level_filter {
+            if a.level != lv {
+                continue;
+            }
+        }
+        if let Some(ref rq) = rule_q {
+            if !a.rules.to_ascii_lowercase().contains(rq) {
+                continue;
+            }
+        }
+        alerts.push(a);
+    }
+    let total_alerts = alerts.len();
+    alerts.truncate(limit.clamp(1, 300));
+
+    if alerts.is_empty() {
+        let empty_h = HorizonRollup::default().to_json();
+        return Ok(json!({
+            "days": days,
+            "now": now,
+            "totalAlerts": 0,
+            "uniqueWallets": 0,
+            "summary": { "1h": empty_h, "6h": empty_h, "24h": empty_h, "7d": empty_h },
+            "byLevel": [],
+            "byRule": [],
+            "rows": [],
+            "note": "只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，未走完的观察窗口标为进行中且不计入胜率分母。",
+        }));
+    }
+
+    let mut unique_addrs: Vec<String> = Vec::new();
+    let mut seen_addr: HashSet<String> = HashSet::new();
+    let mut min_trigger = i64::MAX;
+    for a in &alerts {
+        let k = a.address.to_ascii_lowercase();
+        if seen_addr.insert(k.clone()) {
+            unique_addrs.push(k);
+        }
+        if a.triggered_at < min_trigger {
+            min_trigger = a.triggered_at;
+        }
+    }
+
+    // 扫描从 min_trigger 当天到今天(含全部市场)中这批报警地址的所有已结算轮次
+    let start_day = app.engine.day_of(min_trigger);
+    let end_day = app.engine.today();
+    let mut scan_dates: Vec<Date> = Vec::new();
+    let mut cursor = start_day;
+    while cursor <= end_day && scan_dates.len() < 70 {
+        scan_dates.push(cursor);
+        let Some(next) = shift_date(cursor, 1) else { break };
+        cursor = next;
+    }
+
+    let mut wallet_rounds: HashMap<String, Vec<ForwardRound>> = HashMap::new();
+    for market in &app.markets {
+        for &day in &scan_dates {
+            let Ok(info) = market.engine.day_info(day) else { continue };
+            if info.settled == 0 {
+                continue;
+            }
+            let Ok(found) = market.engine.address_days(day, &unique_addrs) else { continue };
+            for (addr, rows) in found {
+                let k = addr.to_ascii_lowercase();
+                let list = wallet_rounds.entry(k).or_default();
+                for row in rows {
+                    if row.len() <= 1 + f::SELL_SHARES_B {
+                        continue;
+                    }
+                    let start = row[0];
+                    if start < min_trigger {
+                        continue;
+                    }
+                    let vals = &row[1..];
+                    let pnl = vals[f::PNL];
+                    let buy = record_buy(vals);
+                    let minted = (vals[f::SELL_SHARES_A] - vals[f::BUY_SHARES_A])
+                        .max(vals[f::SELL_SHARES_B] - vals[f::BUY_SHARES_B])
+                        .max(0);
+                    list.push(ForwardRound { start, pnl, invested: buy + minted, is_win: pnl > 0 });
+                }
+            }
+        }
+    }
+    for list in wallet_rounds.values_mut() {
+        list.sort_unstable_by_key(|r| r.start);
+    }
+
+    let names_map = app.names(&unique_addrs).unwrap_or_default();
+    let remarks_map = app.remarks.get();
+    let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
+
+    let mut overall: [HorizonRollup; 4] = Default::default();
+    let mut by_level: BTreeMap<i64, (usize, [HorizonRollup; 4])> = BTreeMap::new();
+    let mut by_rule: BTreeMap<String, (usize, [HorizonRollup; 4])> = BTreeMap::new();
+    let mut rows: Vec<Value> = Vec::with_capacity(alerts.len());
+
+    for a in &alerts {
+        let k = a.address.to_ascii_lowercase();
+        let rounds = wallet_rounds.get(&k).map(Vec::as_slice).unwrap_or(&[]);
+        let start_idx = rounds.partition_point(|r| r.start < a.triggered_at);
+        let forward = &rounds[start_idx..];
+
+        let mut h_map = serde_json::Map::new();
+        let rule_list = split_alert_rules(&a.rules);
+        by_level.entry(a.level).or_default().0 += 1;
+        for rule_name in &rule_list {
+            by_rule.entry(rule_name.clone()).or_default().0 += 1;
+        }
+
+        for (h_idx, &(h_label, h_secs)) in HORIZONS.iter().enumerate() {
+            let cutoff = a.triggered_at + h_secs;
+            let pending = now < cutoff;
+            let (mut r_cnt, mut w_cnt, mut pnl_sum, mut inv_sum) = (0usize, 0usize, 0i64, 0i64);
+            for fr in forward {
+                if fr.start >= cutoff {
+                    break;
+                }
+                r_cnt += 1;
+                if fr.is_win {
+                    w_cnt += 1;
+                }
+                pnl_sum += fr.pnl;
+                inv_sum += fr.invested;
+            }
+            let roi = (inv_sum > 0).then(|| pnl_sum as f64 / inv_sum as f64);
+            overall[h_idx].record(pending, r_cnt, pnl_sum);
+            by_level.entry(a.level).or_default().1[h_idx].record(pending, r_cnt, pnl_sum);
+            for rule_name in &rule_list {
+                by_rule.entry(rule_name.clone()).or_default().1[h_idx].record(pending, r_cnt, pnl_sum);
+            }
+            h_map.insert(
+                h_label.to_string(),
+                json!({
+                    "pending": pending,
+                    "rounds": r_cnt,
+                    "wins": w_cnt,
+                    "pnl": pnl_sum,
+                    "invested": inv_sum,
+                    "roi": roi,
+                }),
+            );
+        }
+
+        rows.push(json!({
+            "id": a.id,
+            "address": a.address,
+            "name": names_map.get(&k).cloned(),
+            "remark": remarks_map.get(&k).cloned(),
+            "watched": watch_set.contains(&k),
+            "level": a.level,
+            "rules": a.rules,
+            "strategy": a.strategy,
+            "triggeredAt": a.triggered_at,
+            "windowPnl": a.window_pnl,
+            "windowRoi": a.roi,
+            "tgSent": a.tg_sent,
+            "horizons": Value::Object(h_map),
+        }));
+    }
+
+    let level_rows: Vec<Value> = by_level
+        .into_iter()
+        .map(|(lv, (cnt, hr))| {
+            json!({
+                "level": lv,
+                "alerts": cnt,
+                "h1": hr[0].to_json(),
+                "h6": hr[1].to_json(),
+                "h24": hr[2].to_json(),
+                "d7": hr[3].to_json(),
+            })
+        })
+        .collect();
+
+    let mut rule_rows: Vec<(usize, Value)> = by_rule
+        .into_iter()
+        .map(|(name, (cnt, hr))| {
+            (
+                cnt,
+                json!({
+                    "rule": name,
+                    "alerts": cnt,
+                    "h1": hr[0].to_json(),
+                    "h6": hr[1].to_json(),
+                    "h24": hr[2].to_json(),
+                    "d7": hr[3].to_json(),
+                }),
+            )
+        })
+        .collect();
+    rule_rows.sort_unstable_by_key(|a| Reverse(a.0));
+
+    Ok(json!({
+        "days": days,
+        "now": now,
+        "totalAlerts": total_alerts,
+        "uniqueWallets": unique_addrs.len(),
+        "summary": {
+            "1h": overall[0].to_json(),
+            "6h": overall[1].to_json(),
+            "24h": overall[2].to_json(),
+            "7d": overall[3].to_json(),
+        },
+        "byLevel": level_rows,
+        "byRule": rule_rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "rows": rows,
+        "note": "严格前向口径：只统计报警触发时刻之后新开盘并已结算的轮次(start >= triggeredAt)，绝不与触发前窗口重叠；未走完的窗口标为进行中且不计入胜率分母。",
+    }))
+}
+

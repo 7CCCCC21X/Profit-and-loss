@@ -1800,5 +1800,32 @@ html.flow-max .back-top { display: none; }
   .res-quick-sel { max-width: 100%; width: 100%; }
 }
 
+.res-sm-types { display: flex; gap: 8px; flex-wrap: wrap; }
+.res-sm-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
+  border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--text); font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.res-sm-pill:hover { border-color: var(--accent); }
+.res-sm-pill.active {
+  border-color: var(--accent); color: var(--accent); font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
+}
+.res-sm-pill-cnt {
+  font-size: 11.5px; padding: 1px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.res-sm-pill.active .res-sm-pill-cnt {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.res-param-strip {
+  padding-top: 8px; border-top: 1px dashed var(--border);
+}
+.res-row-links { display: inline-flex; gap: 4px; }
+.res-pending-pill {
+  display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  color: var(--tie-text); background: color-mix(in srgb, var(--down) 14%, transparent);
+}
+
 
 

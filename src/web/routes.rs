@@ -728,6 +728,81 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             super::research::predators(app, market, address_opt, end, days, trigger_fetch, limit)?
         }
+        "smartmoney" => {
+            let kind = super::research::SmartMoneyKind::parse(given(query, "type"))?;
+            let scope = match given(query, "scope") {
+                "" => "all".to_string(),
+                s => s.to_string(),
+            };
+            let end = match given(query, "end") {
+                "" => app.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let days = match given(query, "days") {
+                "" => 14,
+                text => py::parse_int(text).filter(|n| (1..=30).contains(n)).ok_or_else(|| Fail::bad("days 应当在 1 到 30 之间"))? as usize,
+            };
+            let parse_f = |k: &str, default: f64, lo: f64, hi: f64| -> Out<f64> {
+                match given(query, k) {
+                    "" => Ok(default),
+                    t => t
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= lo && *v <= hi)
+                        .ok_or_else(|| Fail::bad(format!("{k} 应当在 {lo} ~ {hi} 之间"))),
+                }
+            };
+            let parse_i = |k: &str, default: i64, lo: i64, hi: i64| -> Out<i64> {
+                match given(query, k) {
+                    "" => Ok(default),
+                    t => py::parse_int(t)
+                        .filter(|v| (*v >= lo) && (*v <= hi))
+                        .ok_or_else(|| Fail::bad(format!("{k} 应当在 {lo} ~ {hi} 之间"))),
+                }
+            };
+            let default_min_rounds = if kind == super::research::SmartMoneyKind::NewBurst { 5 } else { 20 };
+            let default_min_pnl = if kind == super::research::SmartMoneyKind::NewBurst { 500.0 } else { 0.0 };
+            let req = super::research::SmartMoneyRequest {
+                scope,
+                end,
+                days,
+                kind,
+                min_days: parse_i("minDays", 7, 1, 30)? as usize,
+                min_win_day_pct: parse_f("minWinDayPct", 70.0, 0.0, 100.0)?,
+                require_ex_top3: !matches!(given(query, "requireExTop3"), "0" | "false"),
+                min_taker_pct: parse_f("minTakerPct", 80.0, 0.0, 100.0)?,
+                min_dir_rounds: parse_i("minDirRounds", 50, 1, 10_000)?,
+                max_price_cents: parse_f("maxPrice", 40.0, 1.0, 99.0)?,
+                min_rounds: parse_i("minRounds", default_min_rounds, 1, 10_000)?,
+                max_age_hours: parse_f("maxAgeHours", 72.0, 1.0, 8_760.0)?,
+                min_pnl_usd: parse_f("minPnl", default_min_pnl, -1_000_000.0, 100_000_000.0)?,
+                min_roi_pct: parse_f("minRoiPct", 25.0, 0.0, 10_000.0)?,
+                limit: parse_i("limit", 100, 1, 200)? as usize,
+            };
+            super::research::smart_money(app, &req)?
+        }
+        "postalert" => {
+            let days = match given(query, "days") {
+                "" => 14,
+                text => py::parse_int(text).filter(|n| (1..=60).contains(n)).ok_or_else(|| Fail::bad("days 应当在 1 到 60 之间"))? as usize,
+            };
+            let level = match given(query, "level") {
+                "" => None,
+                text => Some(py::parse_int(text).filter(|n| (1..=3).contains(n)).ok_or_else(|| Fail::bad("level 应当是 1、2 或 3"))?),
+            };
+            let rule = match given(query, "rule") {
+                "" => None,
+                text => Some(text),
+            };
+            let limit = match given(query, "limit") {
+                "" => 150,
+                text => py::parse_int(text).filter(|n| (1..=300).contains(n)).unwrap_or(150) as usize,
+            };
+            super::research::post_alert_tracking(app, days, level, rule, limit)?
+        }
         "recorder" => market()?.lab.status(),
         "snapshot" => {
             let market = market()?;

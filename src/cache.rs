@@ -1572,6 +1572,31 @@ impl Cache {
         })
     }
 
+    /// 批量读取已缓存的地址首次交易时间(Unix 毫秒, 仅返回非空的记录; 零外网请求)。
+    pub fn get_first_trades_batch<A: AsRef<str>>(&self, addresses: &[A]) -> Res<HashMap<String, i64>> {
+        let mut out = HashMap::new();
+        if addresses.is_empty() {
+            return Ok(out);
+        }
+        let keys: Vec<String> = addresses.iter().map(|a| a.as_ref().to_ascii_lowercase()).collect();
+        self.with_reader(|db| {
+            for chunk in keys.chunks(400) {
+                let sql = format!(
+                    "SELECT address, first_trade FROM accounts WHERE first_trade IS NOT NULL AND address IN ({})",
+                    vec!["?"; chunk.len()].join(",")
+                );
+                let mut stmt = db.prepare(&sql).map_err(db_error)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter())).map_err(db_error)?;
+                while let Some(row) = rows.next().map_err(db_error)? {
+                    let addr: String = row.get(0).map_err(db_error)?;
+                    let first_ms: i64 = row.get(1).map_err(db_error)?;
+                    out.insert(addr, first_ms);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。存的都是一直找到底查到的。
     pub fn save_first_trade(&self, address: &str, first: Option<i64>, now: f64) -> Res<()> {
         let key = address.to_lowercase();

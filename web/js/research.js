@@ -8,7 +8,7 @@
 
   var WATCH_LIMIT = 300;
   var state = {
-    tab: 'predators',
+    tab: 'smartmoney',
     address: '',
     series: '',
     days: 14,
@@ -18,7 +18,35 @@
     sort: 'gainFromMe',
     dir: 'desc',
     selectedPeer: '',
-    checked: {}
+    checked: {},
+    // 阶段 3A: 聪明钱 4 类分榜状态
+    sm: {
+      type: 'steady',
+      scope: 'all',
+      days: 14,
+      end: '',
+      minDays: 7,
+      minWinDayPct: 70,
+      requireExTop3: true,
+      minTakerPct: 80,
+      minDirRounds: 50,
+      maxPrice: 40,
+      minRounds: 20,
+      maxAgeHours: 72,
+      minPnl: 0,
+      minRoiPct: 25,
+      sort: 'pnl',
+      dir: 'desc',
+      checked: {}
+    },
+    // 阶段 3B: 报警后收益追踪状态
+    pa: {
+      days: 14,
+      level: '',
+      rule: '',
+      sort: 'triggeredAt',
+      dir: 'desc'
+    }
   };
 
   function tzOffset() { return (PB.meta && PB.meta.utcOffset) || 0; }
@@ -28,6 +56,11 @@
   function signedCents(v) {
     if (v == null || !isFinite(v)) return '–';
     return (v > 0 ? '+' : '') + v.toFixed(2) + '¢';
+  }
+  function ageLabel(hVal) {
+    if (hVal == null || !isFinite(hVal)) return '未知';
+    if (hVal < 72) return hVal.toFixed(1) + 'h';
+    return Math.round(hVal / 24) + '天';
   }
   function offsetLabel(sec) {
     if (sec == null || !isFinite(sec)) return '–';
@@ -40,8 +73,10 @@
   // 共享子导航: 挂在「钱包研究」(#/research) 与「异常盈利榜」(#/anomalies) 顶部
   PB.researchTabs = function (activeKey) {
     var tabs = [
+      { key: 'smartmoney', label: '聪明钱榜', desc: '稳定盈利 / 方向预测 / 低价反转 / 新号爆发 4 类聪明钱', href: '/research?tab=smartmoney' },
       { key: 'anomalies', label: '异常盈利榜', desc: '全站 10 窗口异动与特殊策略', href: '/anomalies' },
-      { key: 'predators', label: '我的亏损对手', desc: '反查持续吃我挂单的毒流与盘口异动', href: '/research?tab=predators' }
+      { key: 'predators', label: '我的亏损对手', desc: '反查持续吃我挂单的毒流与盘口异动', href: '/research?tab=predators' },
+      { key: 'postalert', label: '报警后追踪', desc: '检验发现异常地址后 +1h / +6h / +24h / +7d 真实延续盈利', href: '/research?tab=postalert' }
     ];
     var bar = h('div', { class: 'res-tabs', role: 'tablist', 'aria-label': '钱包研究模块' });
     tabs.forEach(function (t) {
@@ -265,7 +300,7 @@
 
     var roundCols = [
       { key: 'start', title: '轮次时间', cell: function (m) { return PB.link('/round/' + m.start, { class: 'mono' }, fmt.dateTime(m.start, tzOffset())); } },
-      { key: 'gainFromMe', title: '从我赚走', align: 'right', cell: function (m) { return h('span', { class: 'num ' + (m.gainFromMe > 0 ? 'loss' : m.gainFromMe < 0 ? 'win' : '') }, fmt.signed(m.gainFromMe)); } },
+      { key: 'gainFromMe', title: '从我赚走', align: 'right', cell: function (m) { return h('span', { class: 'num ' + (m.gainFromMe > 0 ? 'loss' : m.gainFromMe < 0 ? 'gain' : '') }, fmt.signed(m.gainFromMe)); } },
       { key: 'myMakerUsd', title: '吃我挂单额', align: 'right', cell: function (m) { return h('span', { class: 'num' }, fmt.usd(m.myMakerUsd, 0)); } },
       { key: 'myTakerUsd', title: '我吃对方额', align: 'right', cell: function (m) { return h('span', { class: 'num muted' }, fmt.usd(m.myTakerUsd, 0)); } },
       { key: 'myPrice', title: '均价', align: 'right', cell: function (m) { return h('span', { class: 'num' }, centsStr(m.myPrice)); } },
@@ -525,7 +560,7 @@
       bodySlot.appendChild(h('div', { class: 'res-kpi-grid' },
         h('div', { class: 'card res-kpi' },
           h('div', { class: 'muted small' }, '我的区间净盈亏 / 挂单占比'),
-          h('div', { class: 'res-kpi-val num ' + (sum.myTotalPnl >= 0 ? 'win' : 'loss') }, fmt.signed(sum.myTotalPnl || 0)),
+          h('div', { class: 'res-kpi-val num ' + (sum.myTotalPnl >= 0 ? 'gain' : 'loss') }, fmt.signed(sum.myTotalPnl || 0)),
           h('div', { class: 'muted small num' }, '总成交 ' + fmt.usd(sum.myTotalVolume || 0, 0) + ' · 挂单 ' + pctStr(sum.myMakerShare, 1))
         ),
         h('div', { class: 'card res-kpi' },
@@ -556,7 +591,7 @@
           h('div', { class: 'res-lvl-chips' }, makerLvls.slice(0, 14).map(function (lv) {
             return h('div', { class: 'res-lvl-chip' + (lv.isBand46_49 ? ' is-band' : '') },
               h('span', { class: 'res-lvl-px num' }, (lv.price / 10).toFixed(1) + '¢'),
-              h('span', { class: 'num ' + (lv.pnl >= 0 ? 'win' : 'loss') }, fmt.signed(lv.pnl)),
+              h('span', { class: 'num ' + (lv.pnl >= 0 ? 'gain' : 'loss') }, fmt.signed(lv.pnl)),
               h('span', { class: 'muted small num' }, fmt.usd(lv.usd, 0) + ' · ' + lv.rounds + '轮')
             );
           }))
@@ -632,7 +667,7 @@
             sort: true,
             align: 'right',
             cell: function (r) {
-              return h('strong', { class: 'num ' + (r.gainFromMe > 0 ? 'loss' : r.gainFromMe < 0 ? 'win' : '') }, fmt.signed(r.gainFromMe));
+              return h('strong', { class: 'num ' + (r.gainFromMe > 0 ? 'loss' : r.gainFromMe < 0 ? 'gain' : '') }, fmt.signed(r.gainFromMe));
             }
           },
           {
@@ -817,31 +852,773 @@
     else loadData(false);
   }
 
+  // =========================================================================
+  // 阶段 3A: 聪明钱 4 类分榜 (#/research?tab=smartmoney)
+  // =========================================================================
+  var SM_TYPES = [
+    { key: 'steady', label: '稳定盈利型', desc: '多日活跃、高盈利日占比、剔除最赚 3 轮后仍盈利' },
+    { key: 'direction', label: '方向预测型', desc: '主动吃单为主、高定向场次、扣买入成本后有正优势' },
+    { key: 'reversal', label: '低价反转型', desc: '低买价区间(≤40¢)、足够场次、扣费后仍盈利' },
+    { key: 'newburst', label: '新号爆发型', desc: '首次交易≤72h、短周期高净利与高 ROI' }
+  ];
+
+  function smQueryParams() {
+    var s = state.sm;
+    var p = {
+      type: s.type,
+      scope: s.scope || 'all',
+      end: s.end || PB.today(),
+      days: s.days || 14
+    };
+    if (s.type === 'steady') {
+      p.minDays = s.minDays;
+      p.minWinDayPct = s.minWinDayPct;
+      p.requireExTop3 = s.requireExTop3 ? 1 : 0;
+      p.minPnl = s.minPnl;
+    } else if (s.type === 'direction') {
+      p.minTakerPct = s.minTakerPct;
+      p.minDirRounds = s.minDirRounds;
+      p.minPnl = s.minPnl;
+    } else if (s.type === 'reversal') {
+      p.maxPrice = s.maxPrice;
+      p.minRounds = s.minRounds;
+      p.minPnl = s.minPnl;
+    } else if (s.type === 'newburst') {
+      p.maxAgeHours = s.maxAgeHours;
+      p.minRounds = s.minRounds;
+      p.minPnl = s.minPnl;
+      p.minRoiPct = s.minRoiPct;
+    }
+    return p;
+  }
+
+  function resetSmDefaults(kind) {
+    state.sm.type = kind;
+    state.sm.checked = {};
+    if (kind === 'steady') {
+      state.sm.minDays = 7; state.sm.minWinDayPct = 70; state.sm.requireExTop3 = true; state.sm.minPnl = 0;
+    } else if (kind === 'direction') {
+      state.sm.minTakerPct = 80; state.sm.minDirRounds = 50; state.sm.minPnl = 0;
+    } else if (kind === 'reversal') {
+      state.sm.maxPrice = 40; state.sm.minRounds = 20; state.sm.minPnl = 0;
+    } else if (kind === 'newburst') {
+      state.sm.maxAgeHours = 72; state.sm.minRounds = 5; state.sm.minPnl = 500; state.sm.minRoiPct = 25;
+    }
+  }
+
+  function exportSmartMoneyCsv(data, rows) {
+    var headers = [
+      '序号', '钱包地址', '名称/备注', '类型', '区间净盈亏(U)', '剔除最赚3轮后盈亏(U)', '未上榜日盈亏(U)',
+      'ROI', '活跃天数', '盈利天数', '盈利日占比', '总轮数', '胜率', '方向胜率', '价格优势(胜率-均买价)',
+      '均买价', '吃单占比', '最大回撤(U)', '成交额(U)', '账龄(小时)', 'API标记', '已在观察列表'
+    ];
+    var esc = function (v) {
+      var s = v == null ? '' : String(v);
+      return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    var typeMeta = SM_TYPES.filter(function (x) { return x.key === data.type; })[0];
+    var lines = [
+      '# 钱包研究 - 聪明钱分榜 (' + (typeMeta ? typeMeta.label : data.type) + ')',
+      '# 范围: ' + (data.scopeLabel || data.scope) + ' | 区间: ' + (data.start || '') + ' ~ ' + (data.end || '') + ' (' + data.days + '天, 有效 ' + data.validDays + ' 天)',
+      headers.map(esc).join(',')
+    ];
+    rows.forEach(function (r, idx) {
+      lines.push([
+        idx + 1,
+        r.address,
+        displayName(r),
+        typeMeta ? typeMeta.label : data.type,
+        (r.pnl / 1e6).toFixed(2),
+        (r.exTop3RoundsPnl / 1e6).toFixed(2),
+        (r.nonTopDaysPnl / 1e6).toFixed(2),
+        r.roi != null ? (r.roi * 100).toFixed(2) + '%' : '',
+        r.activeDays,
+        r.profitDays,
+        (r.profitDayRatio * 100).toFixed(1) + '%',
+        r.rounds,
+        r.winRate != null ? (r.winRate * 100).toFixed(1) + '%' : '',
+        r.dirRate != null ? (r.dirRate * 100).toFixed(1) + '%' : '',
+        r.priceEdge != null ? (r.priceEdge * 100).toFixed(2) + '%' : '',
+        r.avgBuyPrice != null ? (r.avgBuyPrice * 100).toFixed(1) + '¢' : '',
+        (r.takerShare * 100).toFixed(1) + '%',
+        (r.maxDrawdown / 1e6).toFixed(2),
+        (r.volume / 1e6).toFixed(2),
+        r.ageHours != null ? r.ageHours.toFixed(1) : '',
+        r.apiFlag || '',
+        (r.watched || (PB.watch && PB.watch.has(r.address))) ? '是' : '否'
+      ].map(esc).join(','));
+    });
+    var blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'smartmoney-' + (data.type || 'steady') + '-' + (data.end || PB.today()) + '-' + (data.days || 14) + 'd.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+    PB.toast('已导出聪明钱 CSV（' + rows.length + ' 条）');
+  }
+
+  function buildScopeOptions() {
+    var opts = [{ value: 'all', label: '全站全部市场' }];
+    var markets = (PB.meta && PB.meta.markets) || [];
+    var assets = {}, assetList = [];
+    markets.forEach(function (m) {
+      var sym = (m.symbol || (m.series || '').split('-')[0] || '').toUpperCase();
+      if (sym && !assets[sym]) { assets[sym] = 0; assetList.push(sym); }
+      if (sym) assets[sym]++;
+    });
+    assetList.forEach(function (sym) {
+      if (assets[sym] >= 2) opts.push({ value: 'asset:' + sym, label: '全部 ' + sym + ' 市场 (' + assets[sym] + ')' });
+    });
+    markets.forEach(function (m) {
+      opts.push({ value: m.series, label: m.label || m.series });
+    });
+    return opts;
+  }
+
+  function drawSmartMoney(root, initial, ctx) {
+    PB.clear(root);
+    root.appendChild(PB.researchTabs('smartmoney'));
+
+    var lastData = (initial && initial.data) || null;
+    if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
+      if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
+    }
+    if (!state.sm.end) state.sm.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+
+    var ctrlSlot = h('div', { class: 'card res-ctrl-card' });
+    var bodySlot = h('div', { class: 'res-body' });
+    root.appendChild(ctrlSlot);
+    root.appendChild(bodySlot);
+    var reqSeq = 0;
+
+    function numInput(val, min, max, step, width, onChange) {
+      var inp = h('input', {
+        type: 'number',
+        value: String(val),
+        min: String(min),
+        max: String(max),
+        step: String(step || 1),
+        style: { width: (width || 68) + 'px' }
+      });
+      inp.addEventListener('change', function () {
+        var n = parseFloat(inp.value);
+        if (!isNaN(n)) { onChange(n); loadSm(); }
+      });
+      return inp;
+    }
+
+    function drawControls(counts) {
+      PB.clear(ctrlSlot);
+      counts = counts || (lastData && lastData.counts) || {};
+      // 1. 4 类聪明钱切换胶囊
+      var typeRow = h('div', { class: 'res-sm-types' });
+      SM_TYPES.forEach(function (t) {
+        var active = state.sm.type === t.key;
+        var cnt = counts[t.key];
+        typeRow.appendChild(h('button', {
+          type: 'button',
+          class: 'res-sm-pill' + (active ? ' active' : ''),
+          title: t.desc,
+          onclick: function () {
+            resetSmDefaults(t.key);
+            drawControls(counts);
+            loadSm();
+          }
+        },
+          h('span', { class: 'res-sm-pill-lbl' }, t.label),
+          cnt != null ? h('span', { class: 'res-sm-pill-cnt num' }, String(cnt)) : null
+        ));
+      });
+      ctrlSlot.appendChild(typeRow);
+
+      // 2. 范围 + 区间
+      var scopeSel = h('select', { 'aria-label': '选择统计范围' });
+      buildScopeOptions().forEach(function (o) {
+        scopeSel.appendChild(h('option', { value: o.value, selected: o.value === state.sm.scope ? true : null }, o.label));
+      });
+      scopeSel.addEventListener('change', function () { state.sm.scope = scopeSel.value; loadSm(); });
+
+      var endIn = h('input', { type: 'date', value: state.sm.end, 'aria-label': '截止日期' });
+      endIn.addEventListener('change', function () { if (endIn.value) { state.sm.end = endIn.value; loadSm(); } });
+
+      var dayPills = h('span', { class: 'res-day-pills' });
+      [7, 14, 30].forEach(function (d) {
+        dayPills.appendChild(h('button', {
+          type: 'button',
+          class: 'btn small ' + (state.sm.days === d ? 'primary' : 'ghost'),
+          onclick: function () { state.sm.days = d; drawControls(counts); loadSm(); }
+        }, d + '天'));
+      });
+
+      ctrlSlot.appendChild(h('div', { class: 'res-ctrl-row' },
+        h('label', { class: 'res-inline-lbl' }, '范围', scopeSel),
+        h('label', { class: 'res-inline-lbl' }, '截止', endIn),
+        dayPills,
+        h('button', { type: 'button', class: 'btn small', onclick: function () { loadSm(); } }, '刷新'),
+        h('button', { type: 'button', class: 'btn small ghost', onclick: function () { resetSmDefaults(state.sm.type); drawControls(counts); loadSm(); } }, '恢复建议参数')
+      ));
+
+      // 3. 当前类别的专属参数微调条
+      var paramRow = h('div', { class: 'res-ctrl-row res-param-strip' });
+      var s = state.sm;
+      if (s.type === 'steady') {
+        var ex3Cb = h('input', { type: 'checkbox', checked: s.requireExTop3 ? true : null });
+        ex3Cb.addEventListener('change', function () { s.requireExTop3 = ex3Cb.checked; loadSm(); });
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '活跃天数 ≥', numInput(s.minDays, 1, 30, 1, 56, function (v) { s.minDays = Math.round(v); })));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '盈利日占比 ≥', numInput(s.minWinDayPct, 0, 100, 5, 62, function (v) { s.minWinDayPct = v; }), '%'));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 >', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
+        paramRow.appendChild(h('label', { class: 'res-check-lbl' }, ex3Cb, '剔除最赚 3 轮后仍盈利'));
+      } else if (s.type === 'direction') {
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '主动吃单 ≥', numInput(s.minTakerPct, 0, 100, 5, 62, function (v) { s.minTakerPct = v; }), '%'));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '有效方向场次 ≥', numInput(s.minDirRounds, 1, 5000, 10, 68, function (v) { s.minDirRounds = Math.round(v); })));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 >', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
+        paramRow.appendChild(h('span', { class: 'muted small' }, '且要求 方向胜率 − 买入均价 > 0（扣成本后仍有真实优势）'));
+      } else if (s.type === 'reversal') {
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '均买价 ≤', numInput(s.maxPrice, 1, 95, 2, 60, function (v) { s.maxPrice = v; }), '¢'));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '参与轮数 ≥', numInput(s.minRounds, 1, 5000, 5, 66, function (v) { s.minRounds = Math.round(v); })));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '扣费后净利 >', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
+      } else {
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '首次交易 ≤', numInput(s.maxAgeHours, 1, 720, 6, 64, function (v) { s.maxAgeHours = v; }), '小时'));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '轮数 ≥', numInput(s.minRounds, 1, 1000, 1, 58, function (v) { s.minRounds = Math.round(v); })));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 ≥', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
+        paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, 'ROI ≥', numInput(s.minRoiPct, 0, 1000, 5, 62, function (v) { s.minRoiPct = v; }), '%'));
+      }
+      ctrlSlot.appendChild(paramRow);
+    }
+
+    function sortedRows(data) {
+      var rows = (data.rows || []).slice();
+      var key = state.sm.sort, mul = state.sm.dir === 'asc' ? 1 : -1;
+      rows.sort(function (a, b) {
+        var av = a[key] != null ? a[key] : -1e18;
+        var bv = b[key] != null ? b[key] : -1e18;
+        var d = (av - bv) * mul;
+        return d !== 0 ? d : (b.pnl - a.pnl);
+      });
+      return rows;
+    }
+
+    function drawResult(data) {
+      PB.clear(bodySlot);
+      if (!data) return;
+      var rows = sortedRows(data);
+      var typeMeta = SM_TYPES.filter(function (x) { return x.key === data.type; })[0];
+      var selected = Object.keys(state.sm.checked).filter(function (k) { return state.sm.checked[k]; });
+
+      // 概览提示条
+      var ageCov = data.newBurstAgeCoverage || {};
+      var infoText = (data.scopeLabel || data.scope) + ' · ' + (data.start || '') + ' ~ ' + (data.end || '')
+        + '（有效 ' + data.validDays + ' / ' + data.days + ' 天 · 扫描 ' + fmt.int(data.totalWalletsScanned || 0) + ' 个钱包 · 入围 ' + fmt.int(data.matchedTotal || 0) + ' 个）';
+      bodySlot.appendChild(h('div', { class: 'res-cov-bar' },
+        h('span', null, h('strong', null, typeMeta ? typeMeta.label : ''), ' — ', infoText),
+        data.type === 'newburst' && ageCov.ageUnknown > 0
+          ? h('span', { class: 'muted small' }, '账龄已缓存 ' + ageCov.ageKnown + ' / ' + ageCov.candidates + ' 个候选（未查账龄的不会误判为新号）')
+          : null
+      ));
+
+      bodySlot.appendChild(h('div', { class: 'res-table-bar' },
+        h('span', { class: 'muted small' }, typeMeta ? typeMeta.desc : ''),
+        h('div', { class: 'res-table-ops' },
+          h('button', {
+            type: 'button', class: 'btn small',
+            disabled: selected.length === 0 ? true : null,
+            onclick: function () {
+              batchWatchSelected(selected, '聪明钱·' + (typeMeta ? typeMeta.label : ''), function () { drawResult(data); });
+            }
+          }, '勾选加入观察 (' + selected.length + ')'),
+          h('button', {
+            type: 'button', class: 'btn small',
+            disabled: selected.length < 2 ? true : null,
+            onclick: function () {
+              if (selected.length === 2) {
+                PB.go('/versus?mode=pair&a=' + encodeURIComponent(selected[0]) + '&b=' + encodeURIComponent(selected[1]) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days);
+              } else if (PB.watchCompare) {
+                PB.watchCompare(selected.slice(0, 4));
+              }
+            }
+          }, selected.length === 2 ? '双钱包集群对比' : '多钱包对比'),
+          h('button', {
+            type: 'button', class: 'btn small',
+            disabled: rows.length === 0 ? true : null,
+            onclick: function () { exportSmartMoneyCsv(data, rows); }
+          }, '导出 CSV')
+        )
+      ));
+
+      if (!rows.length) {
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'empty' }, data.type === 'newburst' && ageCov.ageUnknown > 0
+            ? '当前区间暂无已确认账龄 ≤ ' + state.sm.maxAgeHours + 'h 的新号入围（有 ' + ageCov.ageUnknown + ' 个高收益钱包尚未在地址页查询过首次交易时间）。'
+            : '当前筛选条件下暂无符合的聪明钱钱包，可适当放宽上方门槛或切换范围/天数。')
+        ));
+        return;
+      }
+
+      var allCb = h('input', {
+        type: 'checkbox',
+        'aria-label': '全选当前聪明钱列表',
+        checked: rows.length > 0 && rows.every(function (r) { return !!state.sm.checked[r.address]; }) ? true : null
+      });
+      allCb.addEventListener('change', function () {
+        rows.forEach(function (r) { state.sm.checked[r.address] = allCb.checked; });
+        drawResult(data);
+      });
+
+      var cols = [
+        {
+          key: '_sel',
+          title: allCb,
+          cell: function (r) {
+            var cb = h('input', { type: 'checkbox', checked: state.sm.checked[r.address] ? true : null, 'aria-label': '选择 ' + displayName(r) });
+            cb.addEventListener('change', function () { state.sm.checked[r.address] = cb.checked; drawResult(data); });
+            return cb;
+          }
+        },
+        {
+          key: 'address',
+          title: '钱包地址',
+          cls: 'left',
+          cell: function (r) {
+            return h('div', { class: 'res-peer-cell' },
+              h('div', { class: 'res-peer-main' },
+                PB.link('/address/' + r.address, { class: 'res-peer-name' }, displayName(r)),
+                r.apiFlag === 'api' ? h('span', { class: 'tag api' }, 'API') : null,
+                (r.watched || (PB.watch && PB.watch.has(r.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
+              ),
+              h('div', { class: 'mono muted small' }, shortAddr(r.address))
+            );
+          }
+        },
+        {
+          key: 'pnl',
+          title: '区间净盈亏',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('div', { class: 'num' },
+              h('strong', { class: r.pnl >= 0 ? 'gain' : 'loss' }, fmt.signed(r.pnl)),
+              h('div', { class: 'muted small' }, 'ROI ' + (r.roi != null ? fmt.signedPct(r.roi, 1) : '–'))
+            );
+          }
+        },
+        {
+          key: 'exTop3RoundsPnl',
+          title: '剔除最赚3轮',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('span', { class: 'num ' + (r.exTop3RoundsPnl > 0 ? 'gain' : r.exTop3RoundsPnl < 0 ? 'loss' : '') }, fmt.signed(r.exTop3RoundsPnl));
+          }
+        },
+        {
+          key: 'nonTopDaysPnl',
+          title: '未上榜日盈亏',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            var tip = '区间上日榜 Top 10 共 ' + r.top10Days + ' 天（上榜日盈亏 ' + fmt.signed(r.top10DaysPnl) + '）';
+            return h('div', { class: 'num', title: tip },
+              h('div', { class: r.nonTopDaysPnl > 0 ? 'gain' : r.nonTopDaysPnl < 0 ? 'loss' : 'muted' }, fmt.signed(r.nonTopDaysPnl)),
+              h('div', { class: 'muted small' }, '上榜 ' + r.top10Days + ' 天')
+            );
+          }
+        },
+        {
+          key: 'profitDayRatio',
+          title: '盈利日占比',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('div', { class: 'num' },
+              h('div', null, pctStr(r.profitDayRatio, 0)),
+              h('div', { class: 'muted small' }, r.profitDays + ' / ' + r.activeDays + ' 天')
+            );
+          }
+        },
+        {
+          key: 'dirRate',
+          title: '方向胜率 / 优势',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('div', { class: 'num' },
+              h('div', null, pctStr(r.dirRate, 1) + ' ', h('span', { class: 'muted small' }, '(' + r.dirRounds + ')')),
+              h('div', { class: 'small ' + ((r.priceEdge || 0) > 0 ? 'gain' : 'muted') }, r.priceEdge != null ? '优势 ' + fmt.signedPct(r.priceEdge, 1) : '–')
+            );
+          }
+        },
+        {
+          key: 'avgBuyPrice',
+          title: '均买价 / 吃单%',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('div', { class: 'num' },
+              h('div', null, centsStr(r.avgBuyPrice)),
+              h('div', { class: 'muted small' }, '吃单 ' + pctStr(r.takerShare, 0))
+            );
+          }
+        },
+        {
+          key: 'maxDrawdown',
+          title: '日度回撤',
+          sort: true,
+          align: 'right',
+          cell: function (r) {
+            return h('span', { class: 'num ' + (r.maxDrawdown > 0 ? 'loss' : 'muted') }, r.maxDrawdown > 0 ? '-' + fmt.usd(r.maxDrawdown, 0) : '0');
+          }
+        },
+        {
+          key: 'ageHours',
+          title: '账龄',
+          sort: true,
+          align: 'right',
+          cell: function (r) { return h('span', { class: 'num muted' }, ageLabel(r.ageHours)); }
+        },
+        {
+          key: '_op',
+          title: '查看',
+          align: 'right',
+          cell: function (r) {
+            return h('span', { class: 'res-row-links' },
+              PB.link('/address/' + r.address, { class: 'btn small ghost' }, '画像'),
+              PB.link('/anomalies/' + r.address, { class: 'btn small ghost' }, '诊断')
+            );
+          }
+        }
+      ];
+
+      bodySlot.appendChild(h('div', { class: 'card res-table-card' }, ui.table({
+        columns: cols,
+        rows: rows,
+        stickyHead: true,
+        sort: { key: state.sm.sort, dir: state.sm.dir },
+        onSort: function (k) {
+          if (state.sm.sort === k) state.sm.dir = state.sm.dir === 'desc' ? 'asc' : 'desc';
+          else { state.sm.sort = k; state.sm.dir = 'desc'; }
+          drawResult(data);
+        }
+      })));
+    }
+
+    function loadSm() {
+      var seq = ++reqSeq;
+      if (!lastData) {
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('p', { class: 'empty' }, '正在扫描多日聪明钱榜单…'));
+      }
+      PB.source.smartMoney(smQueryParams()).then(function (res) {
+        if (seq !== reqSeq) return;
+        lastData = res;
+        drawControls(res.counts);
+        drawResult(res);
+      }, function (err) {
+        if (seq !== reqSeq) return;
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'loss' }, '加载聪明钱榜失败：' + ((err && err.message) || String(err))),
+          h('button', { type: 'button', class: 'btn small', onclick: loadSm }, '重试')
+        ));
+      });
+    }
+
+    drawControls(lastData && lastData.counts);
+    if (lastData) drawResult(lastData);
+    else loadSm();
+  }
+
+  // =========================================================================
+  // 阶段 3B: 报警后收益追踪 (+1h / +6h / +24h / +7d, #/research?tab=postalert)
+  // =========================================================================
+  function horizonCellNode(hObj) {
+    if (!hObj) return h('span', { class: 'muted num' }, '–');
+    if (hObj.pending) {
+      return h('div', { class: 'num' },
+        h('span', { class: 'res-pending-pill' }, '进行中'),
+        hObj.rounds > 0 ? h('div', { class: 'muted small' }, fmt.signed(hObj.pnl) + ' · ' + hObj.rounds + '轮') : null
+      );
+    }
+    if (!hObj.rounds) return h('span', { class: 'muted num small' }, '0 轮');
+    return h('div', { class: 'num' },
+      h('div', { class: hObj.pnl > 0 ? 'gain' : hObj.pnl < 0 ? 'loss' : '' }, fmt.signed(hObj.pnl)),
+      h('div', { class: 'muted small' }, hObj.wins + '/' + hObj.rounds + '轮' + (hObj.roi != null ? ' · ' + fmt.signedPct(hObj.roi, 0) : ''))
+    );
+  }
+
+  function rollupCellNode(r) {
+    if (!r || !r.active) return h('span', { class: 'muted num small' }, r && r.pending ? '进行中(' + r.pending + ')' : '无样本');
+    return h('div', { class: 'num' },
+      h('div', { class: r.totalPnl > 0 ? 'gain' : r.totalPnl < 0 ? 'loss' : '' }, pctStr(r.profitableRate, 0) + ' · ' + fmt.signed(r.totalPnl)),
+      h('div', { class: 'muted small' }, '中位 ' + fmt.signed(r.medianPnl || 0) + ' (' + r.active + '条)')
+    );
+  }
+
+  function exportPostAlertCsv(data, rows) {
+    var headers = [
+      '报警时间', '等级', '钱包地址', '名称/备注', '触发规则', '疑似策略', '触发时窗口净利(U)',
+      '+1h状态', '+1h净利(U)', '+1h轮数', '+6h状态', '+6h净利(U)', '+6h轮数',
+      '+24h状态', '+24h净利(U)', '+24h轮数', '+7d状态', '+7d净利(U)', '+7d轮数'
+    ];
+    var esc = function (v) {
+      var s = v == null ? '' : String(v);
+      return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    var hCols = function (ho) {
+      if (!ho) return ['', '', ''];
+      return [ho.pending ? '进行中' : '已完成', (ho.pnl / 1e6).toFixed(2), ho.rounds];
+    };
+    var lines = [
+      '# 钱包研究 - 报警后收益追踪 (+1h / +6h / +24h / +7d)',
+      '# 回溯天数: ' + data.days + '天 | 报警数: ' + data.totalAlerts + ' | 严格前向口径(start >= triggeredAt)',
+      headers.map(esc).join(',')
+    ];
+    rows.forEach(function (r) {
+      var hz = r.horizons || {};
+      var rowArr = [
+        fmt.dateTime(r.triggeredAt, tzOffset()),
+        r.level,
+        r.address,
+        displayName(r),
+        r.rules || '',
+        r.strategy || '',
+        (r.windowPnl / 1e6).toFixed(2)
+      ].concat(hCols(hz['1h']), hCols(hz['6h']), hCols(hz['24h']), hCols(hz['7d']));
+      lines.push(rowArr.map(esc).join(','));
+    });
+    var blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'post-alert-tracking-' + (data.days || 14) + 'd.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+    PB.toast('已导出报警后追踪 CSV（' + rows.length + ' 条）');
+  }
+
+  function drawPostAlert(root, initial) {
+    PB.clear(root);
+    root.appendChild(PB.researchTabs('postalert'));
+
+    var lastData = (initial && initial.data) || null;
+    var ctrlSlot = h('div', { class: 'card res-ctrl-card' });
+    var bodySlot = h('div', { class: 'res-body' });
+    root.appendChild(ctrlSlot);
+    root.appendChild(bodySlot);
+    var reqSeq = 0;
+
+    function drawControls() {
+      PB.clear(ctrlSlot);
+      var dayPills = h('span', { class: 'res-day-pills' });
+      [7, 14, 30, 60].forEach(function (d) {
+        dayPills.appendChild(h('button', {
+          type: 'button',
+          class: 'btn small ' + (state.pa.days === d ? 'primary' : 'ghost'),
+          onclick: function () { state.pa.days = d; drawControls(); loadPa(); }
+        }, '近' + d + '天'));
+      });
+      var lvlSel = h('select', { 'aria-label': '报警等级筛选' },
+        h('option', { value: '', selected: state.pa.level === '' ? true : null }, '全部等级'),
+        h('option', { value: '3', selected: state.pa.level === '3' ? true : null }, '🔴 三级预警'),
+        h('option', { value: '2', selected: state.pa.level === '2' ? true : null }, '🟠 二级预警'),
+        h('option', { value: '1', selected: state.pa.level === '1' ? true : null }, '🟡 一级预警')
+      );
+      lvlSel.addEventListener('change', function () { state.pa.level = lvlSel.value; loadPa(); });
+
+      var ruleIn = h('input', {
+        type: 'text',
+        placeholder: '按触发规则关键词筛选（如 新钱包 / 低价反转）',
+        value: state.pa.rule || '',
+        style: { width: '260px', 'max-width': '100%' }
+      });
+      ruleIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { state.pa.rule = ruleIn.value.trim(); loadPa(); } });
+
+      ctrlSlot.appendChild(h('div', { class: 'res-ctrl-row' },
+        h('span', { class: 'muted small' }, '报警回溯：'),
+        dayPills,
+        lvlSel,
+        ruleIn,
+        h('button', { type: 'button', class: 'btn primary small', onclick: function () { state.pa.rule = ruleIn.value.trim(); loadPa(); } }, '筛选'),
+        state.pa.rule ? h('button', { type: 'button', class: 'btn small ghost', onclick: function () { state.pa.rule = ''; drawControls(); loadPa(); } }, '清空规则筛选') : null
+      ));
+    }
+
+    function drawResult(data) {
+      PB.clear(bodySlot);
+      if (!data) return;
+      var sum = data.summary || {};
+      var horizonsMeta = [
+        { k: '1h', title: '报警后 +1 小时' },
+        { k: '6h', title: '报警后 +6 小时' },
+        { k: '24h', title: '报警后 +24 小时' },
+        { k: '7d', title: '报警后 +7 天' }
+      ];
+
+      // 4 个前向窗口 KPI 卡片
+      bodySlot.appendChild(h('div', { class: 'res-kpi-grid' }, horizonsMeta.map(function (hm) {
+        var s = sum[hm.k] || {};
+        var rateTxt = s.active > 0 ? pctStr(s.profitableRate, 1) + ' 延续盈利' : '暂无已完成活跃样本';
+        return h('div', { class: 'card res-kpi' },
+          h('div', { class: 'muted small' }, hm.title + '（已完成 ' + (s.completed || 0) + ' · 进行中 ' + (s.pending || 0) + '）'),
+          h('div', { class: 'res-kpi-val num ' + ((s.totalPnl || 0) > 0 ? 'gain' : (s.totalPnl || 0) < 0 ? 'loss' : '') },
+            s.active > 0 ? fmt.signed(s.totalPnl || 0) : '–'),
+          h('div', { class: 'muted small num' }, rateTxt + (s.active > 0 ? ' · 中位 ' + fmt.signed(s.medianPnl || 0) : ''))
+        );
+      })));
+
+      // 各触发规则有效性对比表
+      var byRule = data.byRule || [];
+      if (byRule.length) {
+        var ruleCols = [
+          { key: 'rule', title: '触发规则（点击筛选下方明细）', cls: 'left', cell: function (r) { return h('strong', null, r.rule); } },
+          { key: 'alerts', title: '触发次数', align: 'right', cell: function (r) { return h('span', { class: 'num' }, String(r.alerts)); } },
+          { key: 'h1', title: '+1h 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.h1); } },
+          { key: 'h6', title: '+6h 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.h6); } },
+          { key: 'h24', title: '+24h 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.h24); } },
+          { key: 'd7', title: '+7d 胜率 / 净利', align: 'right', cell: function (r) { return rollupCellNode(r.d7); } }
+        ];
+        bodySlot.appendChild(h('div', { class: 'card res-table-card' },
+          h('div', { class: 'card-head' }, h('h2', null, '各报警规则后续跟踪价值评估'), h('span', { class: 'muted small' }, '仅计已走完窗口且有后续成交的报警')),
+          ui.table({
+            columns: ruleCols,
+            rows: byRule,
+            onRow: function (r) { state.pa.rule = r.rule; drawControls(); loadPa(); }
+          })
+        ));
+      }
+
+      // 逐条报警追踪明细
+      var rows = (data.rows || []).slice();
+      bodySlot.appendChild(h('div', { class: 'res-table-bar' },
+        h('span', { class: 'muted small' }, '近 ' + data.days + ' 天共 ' + data.totalAlerts + ' 条历史报警（涉及 ' + data.uniqueWallets + ' 个独立钱包）'),
+        h('div', { class: 'res-table-ops' },
+          h('button', { type: 'button', class: 'btn small', disabled: rows.length === 0 ? true : null, onclick: function () { exportPostAlertCsv(data, rows); } }, '导出 CSV')
+        )
+      ));
+
+      if (!rows.length) {
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'empty' }, '当前回溯范围内还没有已保存的异常报警记录（anomaly_alerts）。异常监控触发预警后会自动存档并在此持续跟踪后续 +1h / +6h / +24h / +7d 收益。')
+        ));
+      } else {
+        var lvlPill = function (lv) {
+          if (lv >= 3) return h('span', { class: 'anom-pill lvl-3' }, '🔴 三级');
+          if (lv === 2) return h('span', { class: 'anom-pill lvl-2' }, '🟠 二级');
+          return h('span', { class: 'anom-pill lvl-1' }, '🟡 一级');
+        };
+        var alertCols = [
+          { key: 'triggeredAt', title: '触发时间', cls: 'nowrap', cell: function (r) { return h('span', { class: 'num' }, fmt.dateTime(r.triggeredAt, tzOffset())); } },
+          { key: 'level', title: '等级', cell: function (r) { return lvlPill(r.level); } },
+          {
+            key: 'address',
+            title: '钱包与触发原因',
+            cls: 'left',
+            cell: function (r) {
+              return h('div', { class: 'res-peer-cell' },
+                h('div', { class: 'res-peer-main' },
+                  PB.link('/anomalies/' + r.address, { class: 'res-peer-name' }, displayName(r)),
+                  r.watched ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
+                ),
+                h('div', { class: 'muted small' }, r.rules || r.strategy || shortAddr(r.address))
+              );
+            }
+          },
+          {
+            key: 'windowPnl',
+            title: '触发时净利',
+            align: 'right',
+            cell: function (r) {
+              return h('div', { class: 'num' },
+                h('div', { class: r.windowPnl >= 0 ? 'gain' : 'loss' }, fmt.signed(r.windowPnl)),
+                h('div', { class: 'muted small' }, r.windowRoi != null ? fmt.signedPct(r.windowRoi, 1) : '')
+              );
+            }
+          },
+          { key: 'h1', title: '报警后 +1h', align: 'right', cell: function (r) { return horizonCellNode(r.horizons && r.horizons['1h']); } },
+          { key: 'h6', title: '报警后 +6h', align: 'right', cell: function (r) { return horizonCellNode(r.horizons && r.horizons['6h']); } },
+          { key: 'h24', title: '报警后 +24h', align: 'right', cell: function (r) { return horizonCellNode(r.horizons && r.horizons['24h']); } },
+          { key: 'd7', title: '报警后 +7d', align: 'right', cell: function (r) { return horizonCellNode(r.horizons && r.horizons['7d']); } }
+        ];
+        bodySlot.appendChild(h('div', { class: 'card res-table-card' }, ui.table({
+          columns: alertCols,
+          rows: rows,
+          stickyHead: true,
+          onRow: function (r) { PB.go('/anomalies/' + r.address); }
+        })));
+      }
+
+      if (data.note) bodySlot.appendChild(h('p', { class: 'muted small res-disclaimer' }, '统计口径：' + data.note));
+    }
+
+    function loadPa() {
+      var seq = ++reqSeq;
+      if (!lastData) {
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('p', { class: 'empty' }, '正在计算各报警后续 +1h / +6h / +24h / +7d 收益…'));
+      }
+      PB.source.postAlert({ days: state.pa.days, level: state.pa.level, rule: state.pa.rule }).then(function (res) {
+        if (seq !== reqSeq) return;
+        lastData = res;
+        drawResult(res);
+      }, function (err) {
+        if (seq !== reqSeq) return;
+        PB.clear(bodySlot);
+        bodySlot.appendChild(h('div', { class: 'card' },
+          h('p', { class: 'loss' }, '加载报警后追踪失败：' + ((err && err.message) || String(err))),
+          h('button', { type: 'button', class: 'btn small', onclick: loadPa }, '重试')
+        ));
+      });
+    }
+
+    drawControls();
+    if (lastData) drawResult(lastData);
+    else loadPa();
+  }
+
   PB.views.research = {
     title: '钱包研究',
     usesRange: false,
     load: function (ctx) {
-      var tab = (ctx && ctx.params && ctx.params.tab) || state.tab || 'predators';
+      var tab = (ctx && ctx.params && ctx.params.tab) || state.tab || 'smartmoney';
       state.tab = tab;
-      if (ctx && ctx.params && ctx.params.address && PB.isAddress(ctx.params.address)) {
-        state.address = ctx.params.address;
-      }
-      return PB.source.researchConfig().then(function (cfg) {
-        var addr = state.address || (cfg && cfg.myAddresses && cfg.myAddresses[0]) || '';
-        var series = (ctx && ctx.params && ctx.params.series) || state.series || (cfg && cfg.defaultSeries) || PB.meta.series || '';
-        var end = state.end || (ctx && ctx.end) || PB.today();
-        var days = state.days || (cfg && cfg.defaultDays) || 14;
-        return PB.source.predators({ address: addr, series: series, end: end, days: days, fetch: 0 }).then(function (data) {
-          return { tab: tab, config: cfg, data: data };
+      if (tab === 'anomalies') return Promise.resolve({ tab: 'anomalies' });
+      if (tab === 'postalert') {
+        return PB.source.postAlert({ days: state.pa.days, level: state.pa.level, rule: state.pa.rule }).then(function (data) {
+          return { tab: 'postalert', data: data };
         });
+      }
+      if (tab === 'predators') {
+        if (ctx && ctx.params && ctx.params.address && PB.isAddress(ctx.params.address)) {
+          state.address = ctx.params.address;
+        }
+        return PB.source.researchConfig().then(function (cfg) {
+          var addr = state.address || (cfg && cfg.myAddresses && cfg.myAddresses[0]) || '';
+          var series = (ctx && ctx.params && ctx.params.series) || state.series || (cfg && cfg.defaultSeries) || PB.meta.series || '';
+          var end = state.end || (ctx && ctx.end) || PB.today();
+          var days = state.days || (cfg && cfg.defaultDays) || 14;
+          return PB.source.predators({ address: addr, series: series, end: end, days: days, fetch: 0 }).then(function (data) {
+            return { tab: 'predators', config: cfg, data: data };
+          });
+        });
+      }
+      if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
+        if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
+      }
+      if (!state.sm.end) state.sm.end = (ctx && ctx.end) || PB.today();
+      return PB.source.smartMoney(smQueryParams()).then(function (data) {
+        return { tab: 'smartmoney', data: data };
       });
     },
     draw: function (root, loaded, ctx) {
-      if (loaded && loaded.tab === 'anomalies') {
-        PB.go('/anomalies');
-        return;
-      }
-      drawPredators(root, loaded, ctx);
+      var tab = (loaded && loaded.tab) || 'smartmoney';
+      if (tab === 'anomalies') { PB.go('/anomalies'); return; }
+      if (tab === 'predators') { drawPredators(root, loaded, ctx); return; }
+      if (tab === 'postalert') { drawPostAlert(root, loaded); return; }
+      drawSmartMoney(root, loaded, ctx);
     }
   };
 })();

@@ -289,11 +289,231 @@ fn predators_detects_toxic_maker_snipers_timing_levels_markout_depth_drop_and_co
 }
 
 #[test]
+fn smart_money_four_categories_and_ex_top3_and_non_top_days() {
+    let board = Kit::new("research-smartmoney-4cat").open();
+    let w_steady = "0x1010101010101010101010101010101010101010";
+    let w_onehit = "0x2020202020202020202020202020202020202020";
+    let w_dir = "0x3030303030303030303030303030303030303030";
+    let w_rev = "0x4040404040404040404040404040404040404040";
+    let w_new = "0x5050505050505050505050505050505050505050";
+    let w_old = "0x6060606060606060606060606060606060606060";
+    let mm = "0x9898989898989898989898989898989898989898";
+
+    let mut tx_seq = 100usize;
+    // 在过去 8 天(含今天 day())构造数据:
+    // 1) w_steady: 8 天全活跃, 每天 2 轮各赚 +100U -> 共 16 轮 +1600U, 剔除最赚3轮仍 +1300U > 0
+    // 2) w_onehit: 8 天全活跃, 前 7 天各赢 +10U, 第 1 天有 2 轮暴赚各 +500U, 但第 8 天亏 -300U -> 总净利 +770U > 0, 但剔除最赚3轮(-1010U)后 = -240U <= 0!
+    // 3) w_dir: 100% 主动吃单, 8 天共 56 轮 (每天 7 轮, 5 赢 2 输 @ 50¢ => dirRate=71.4% > 50¢, 净赚!)
+    // 4) w_rev: 8 天共 24 轮 (每天 3 轮, 2 赢 1 输 @ 35¢ => avgBuyPrice=35¢ <= 40¢, 扣费后净赚!)
+    // 5) w_new / w_old: 今天 6 轮全赢 @ 50¢ 各买 250U (赚 +1500U, ROI 100%); w_new 首次交易 20h 前, w_old 首次交易 200h 前
+    let now_s = (board.bench.clock.clock())() as i64;
+    for back in 0..8i64 {
+        let day_base = MIDNIGHT - back * 86_400;
+        for r in 0..7i64 {
+            let st = day_base + (r + 1) * 300;
+            let mut evs = Vec::new();
+            // w_steady: 前 2 轮稳定赢 (+100U/轮: 买 200 份 @ 50¢)
+            if r < 2 {
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 15, w_steady, mm, "Up", "Up", 200, 50));
+            }
+            // w_onehit: 第 0 天(back==0)第 0 轮大亏 -300U; back==1 前 2 轮暴赚各 +500U; 其余 6 天各第 0 轮小赢 +10U
+            if back == 0 && r == 0 {
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 16, w_onehit, mm, "Down", "Up", 600, 50));
+            } else if back == 1 && r < 2 {
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 16, w_onehit, mm, "Up", "Up", 1000, 50));
+            } else if back >= 2 && r == 0 {
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 16, w_onehit, mm, "Up", "Up", 20, 50));
+            }
+            // w_dir: 每天 7 轮 (r<5 买 Up 赢, r>=5 买 Down 输), 全部主动吃单 @ 50¢
+            tx_seq += 1;
+            let dir_side = if r < 5 { "Up" } else { "Down" };
+            evs.push(fill_event(tx_seq, st, 20, w_dir, mm, dir_side, "Up", 100, 50));
+            // w_rev: 每天 3 轮 (r<2 买 Up 赢 @ 35¢, r==2 买 Down 输 @ 35¢) => 24 轮, 均买价 35¢, 盈利!
+            if r < 3 {
+                tx_seq += 1;
+                let rev_side = if r < 2 { "Up" } else { "Down" };
+                evs.push(fill_event(tx_seq, st, 25, w_rev, mm, rev_side, "Up", 200, 35));
+            }
+            // w_new & w_old: 今天(back==0) 6 轮全赢 @ 50¢, 每轮投入 250U 赚 +250U (共 +1500U, ROI 100%)
+            if back == 0 && r < 6 {
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 30, w_new, mm, "Up", "Up", 500, 50));
+                tx_seq += 1;
+                evs.push(fill_event(tx_seq, st, 31, w_old, mm, "Up", "Up", 500, 50));
+            }
+            let res = settle_events_every(&board.bench.cache, st, evs, 300);
+            board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+        }
+    }
+
+    // 写入账户首次交易时间缓存(毫秒): w_new 20h 前, w_old 200h 前
+    board.bench.cache.save_first_trade(w_new, Some((now_s - 20 * 3600) * 1000), now_s as f64).unwrap();
+    board.bench.cache.save_first_trade(w_old, Some((now_s - 200 * 3600) * 1000), now_s as f64).unwrap();
+
+    // 1) 稳定盈利型 (默认 requireExTop3=1): w_steady 入围, w_onehit 因剔除最赚3轮转负必须被淘汰!
+    let steady = board.get_json(&format!("/api/smartmoney?type=steady&scope=all&end={}&days=14", day()));
+    let s_addrs: Vec<String> = steady["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap().to_ascii_lowercase()).collect();
+    assert!(s_addrs.contains(&w_steady.to_string()), "w_steady 应入围稳定盈利榜: {steady}");
+    assert!(!s_addrs.contains(&w_onehit.to_string()), "w_onehit 剔除最赚3轮后亏损, 必须被淘汰: {steady}");
+    let st_row = steady["rows"].as_array().unwrap().iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_steady)).unwrap();
+    assert_eq!(st_row["activeDays"], json!(8));
+    assert_eq!(st_row["profitDays"], json!(8));
+    assert!(st_row["exTop3RoundsPnl"].as_i64().unwrap() > 0, "{st_row}");
+
+    // 关掉 requireExTop3=0 时, w_onehit 才可出现
+    let steady_lax = board.get_json(&format!("/api/smartmoney?type=steady&scope=all&end={}&days=14&requireExTop3=0", day()));
+    let lax_addrs: Vec<String> = steady_lax["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap().to_ascii_lowercase()).collect();
+    assert!(lax_addrs.contains(&w_onehit.to_string()), "关闭剔除最赚3轮后 w_onehit 应出现: {steady_lax}");
+
+    // 2) 方向预测型: w_dir 入围且 priceEdge > 0.15
+    let dir_rep = board.get_json(&format!("/api/smartmoney?type=direction&scope=all&end={}&days=14", day()));
+    let d_row = dir_rep["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_dir))
+        .expect("w_dir 应入围方向预测型");
+    assert!(d_row["takerShare"].as_f64().unwrap() >= 0.99);
+    assert_eq!(d_row["dirRounds"], json!(56));
+    assert!(d_row["priceEdge"].as_f64().unwrap() > 0.15, "{d_row}");
+
+    // 3) 低价反转型: w_rev 入围且 avgBuyPrice ~ 0.35
+    let rev_rep = board.get_json(&format!("/api/smartmoney?type=reversal&scope=all&end={}&days=14", day()));
+    let r_row = rev_rep["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_rev))
+        .expect("w_rev 应入围低价反转型");
+    assert!((r_row["avgBuyPrice"].as_f64().unwrap() - 0.35).abs() < 0.01, "{r_row}");
+    assert!(r_row["pnl"].as_i64().unwrap() > 0);
+
+    // 4) 新号爆发型: w_new (20h) 入围, w_old (200h) 必须排除!
+    let nb_rep = board.get_json(&format!("/api/smartmoney?type=newburst&scope=all&end={}&days=14", day()));
+    let nb_addrs: Vec<String> = nb_rep["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap().to_ascii_lowercase()).collect();
+    assert!(nb_addrs.contains(&w_new.to_string()), "w_new (20h) 应入围新号爆发型: {nb_rep}");
+    assert!(!nb_addrs.contains(&w_old.to_string()), "w_old (200h) 绝不可入围新号爆发型: {nb_rep}");
+
+    // 5) 认证保护
+    let locked = board.serve(Listen { password: Some("secret-pass-2026"), ..Listen::default() });
+    assert_eq!(locked.ask("GET", "/api/smartmoney").send().status, 401);
+}
+
+#[test]
+fn post_alert_strict_forward_tracking_and_pending_horizons() {
+    let board = Kit::new("research-postalert-forward").open();
+    let w_a = "0x7070707070707070707070707070707070707070";
+    let w_b = "0x8080808080808080808080808080808080808080";
+    let mm = "0x9797979797979797979797979797979797979797";
+
+    let now_s = (board.bench.clock.clock())() as i64;
+    // Alert A 触发于 48 小时前 -> +1h / +6h / +24h 已走完, +7d 必须标记 pending=true
+    let trig_a = ((now_s - 48 * 3600) / 300) * 300;
+    // Alert B 触发于 30 分钟前 -> 全部 4 个窗口(+1h/+6h/+24h/+7d)都必须标记 pending=true
+    let trig_b = ((now_s - 1800) / 300) * 300;
+
+    board
+        .bench
+        .cache
+        .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0,
+            address: w_a.to_string(),
+            level: 2,
+            rules: "二级预警 / 低价反转异常盈利".into(),
+            strategy: "低价反转".into(),
+            triggered_at: trig_a,
+            window_pnl: 2_000_000_000,
+            roi: Some(0.35),
+            tg_sent: true,
+            snapshot: "{}".into(),
+        })
+        .unwrap();
+    board
+        .bench
+        .cache
+        .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0,
+            address: w_b.to_string(),
+            level: 1,
+            rules: "一级预警".into(),
+            strategy: "盘中动量".into(),
+            triggered_at: trig_b,
+            window_pnl: 600_000_000,
+            roi: Some(0.22),
+            tg_sent: false,
+            snapshot: "{}".into(),
+        })
+        .unwrap();
+
+    // 构造严格前向与触发前轮次:
+    // - trig_a - 3600 (触发前 1h): w_a 赚 +999U -> 绝不可混入报警后收益!
+    // - trig_a + 1800 (+30m): w_a 买 200 份 Up @ 50¢ 赢 -> +100U (落入 +1h, +6h, +24h, +7d)
+    // - trig_a + 10800 (+3h): w_a 买 400 份 Up @ 50¢ 赢 -> +200U (落入 +6h, +24h, +7d)
+    // - trig_a + 43200 (+12h): w_a 买 100 份 Down @ 50¢ 输 -> -50U (落入 +24h, +7d)
+    let specs: [(i64, &str, &str, i64); 4] = [
+        (trig_a - 3600, w_a, "Up", 1998),
+        (trig_a + 1800, w_a, "Up", 200),
+        (trig_a + 10800, w_a, "Up", 400),
+        (trig_a + 43200, w_a, "Down", 100),
+    ];
+    for (idx, (st, who, side, shares)) in specs.into_iter().enumerate() {
+        let evs = vec![fill_event(900 + idx, st, 20, who, mm, side, "Up", shares, 50)];
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+
+    let rep = board.get_json("/api/postalert?days=14");
+    assert_eq!(rep["totalAlerts"], json!(2), "{rep}");
+    assert_eq!(rep["uniqueWallets"], json!(2), "{rep}");
+
+    // 找 Alert A 与 Alert B
+    let rows = rep["rows"].as_array().unwrap();
+    let row_a = rows.iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_a)).unwrap();
+    let row_b = rows.iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(w_b)).unwrap();
+
+    // Alert A 严格前向收益: +1h=+100U, +6h=+300U, +24h=+250U (绝不含触发前 +999U!), 且 +7d 必须 pending=true
+    assert_eq!(row_a["horizons"]["1h"]["pending"], json!(false), "{row_a}");
+    assert_eq!(row_a["horizons"]["1h"]["pnl"], json!(100_000_000), "{row_a}");
+    assert_eq!(row_a["horizons"]["6h"]["pending"], json!(false), "{row_a}");
+    assert_eq!(row_a["horizons"]["6h"]["pnl"], json!(300_000_000), "{row_a}");
+    assert_eq!(row_a["horizons"]["24h"]["pending"], json!(false), "{row_a}");
+    assert_eq!(row_a["horizons"]["24h"]["pnl"], json!(250_000_000), "{row_a}");
+    assert_eq!(row_a["horizons"]["7d"]["pending"], json!(true), "未满7天必须标为 pending: {row_a}");
+
+    // Alert B 才刚触发 30 分钟, 全部 4 个窗口都 pending
+    for k in ["1h", "6h", "24h", "7d"] {
+        assert_eq!(row_b["horizons"][k]["pending"], json!(true), "Alert B {k} 应 pending: {row_b}");
+    }
+
+    // 汇总与按规则拆解: summary.24h completed=1, pending=1, profitableRate=1.0; summary.7d completed=0, pending=2
+    assert_eq!(rep["summary"]["24h"]["completed"], json!(1), "{rep}");
+    assert_eq!(rep["summary"]["24h"]["pending"], json!(1), "{rep}");
+    assert_eq!(rep["summary"]["24h"]["totalPnl"], json!(250_000_000), "{rep}");
+    assert_eq!(rep["summary"]["7d"]["completed"], json!(0), "{rep}");
+    assert_eq!(rep["summary"]["7d"]["pending"], json!(2), "{rep}");
+
+    let by_rule = rep["byRule"].as_array().unwrap();
+    let rev_rule = by_rule.iter().find(|r| r["rule"] == json!("低价反转异常盈利")).expect("应拆出 低价反转异常盈利 规则统计");
+    assert_eq!(rev_rule["alerts"], json!(1));
+    assert_eq!(rev_rule["h24"]["totalPnl"], json!(250_000_000));
+
+    // 认证保护
+    let locked = board.serve(Listen { password: Some("secret-pass-2026"), ..Listen::default() });
+    assert_eq!(locked.ask("GET", "/api/postalert").send().status, 401);
+}
+
+#[test]
 fn research_assets_embedded_and_safe() {
     let assets = Assets::Embedded;
     let js = assets.read("js/research.js").expect("js/research.js 应当嵌入静态资源");
     assert!(js.contains("PB.views.research"));
     assert!(js.contains("PB.researchTabs"));
+    assert!(js.contains("drawSmartMoney"));
+    assert!(js.contains("drawPostAlert"));
     assert!(!js.contains("innerHTML"), "js/research.js 不得使用 innerHTML");
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");

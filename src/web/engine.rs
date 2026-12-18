@@ -353,6 +353,9 @@ pub struct PersonDay {
     pub dir_wins: i64,
     /// 挂单成交额(算挂单占比用)
     pub maker_volume: i64,
+    /// 两个方向买入总额与买入总份额(算买入均价用)
+    pub buy_usd: i64,
+    pub buy_shares: i64,
     /// 该地址在这一天这个市场最后一次成交的 Unix 秒时间戳
     pub last: i64,
 }
@@ -1343,6 +1346,8 @@ impl Engine {
                     dir_rounds,
                     dir_wins,
                     maker_volume,
+                    buy_usd: buy_a + buy_b,
+                    buy_shares: bought_a + bought_b,
                     last,
                 })
             })
