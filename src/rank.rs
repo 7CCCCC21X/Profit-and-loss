@@ -25,7 +25,9 @@ use crate::error::{Error, Res};
 use crate::ledger::{fmt_money, fmt_pct};
 use crate::pnl::{parse_addresses, Io};
 use crate::py::{self, csv_cell, csv_line, dumps, group_int, int_of, render_table, repr, repr_str, truthy, Json};
-use crate::rounds::{add_record, fetch_round, from_micro, s, total_buy, total_sell, RoundResult, State, SUM_FIELDS};
+#[cfg(test)]
+use crate::rounds::fetch_round;
+use crate::rounds::{add_record, fetch_round_with_signals, from_micro, s, total_buy, total_sell, RoundResult, State, SUM_FIELDS};
 
 pub const DEFAULT_TOP: i64 = 20;
 pub const DEFAULT_WORKERS: i64 = 8;
@@ -500,7 +502,7 @@ pub fn sync_rounds_tracking(
     let next = AtomicUsize::new(0);
     let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
     let yield_mode = crate::client::is_yielding();
-    let (sender, receiver) = mpsc::channel::<(i64, Res<RoundResult>)>();
+    let (sender, receiver) = mpsc::channel();
 
     std::thread::scope(|scope| {
         for _ in 0..job.workers.clamp(1, total) {
@@ -514,7 +516,7 @@ pub fn sync_rounds_tracking(
                         let Some(&start) = starts.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
                         };
-                        let result = fetch_round(job.api, job.series, start, job.rebate_rate, Some(halt), job.interval);
+                        let result = fetch_round_with_signals(job.api, job.series, start, job.rebate_rate, Some(halt), job.interval);
                         if sender.send((start, result)).is_err() {
                             break;
                         }
@@ -544,9 +546,10 @@ pub fn sync_rounds_tracking(
                         }
                     }
                     Err(other) => return Err(other),
-                    Ok(result) => match result.state {
+                    Ok((result, signals)) => match result.state {
                         State::Settled => {
                             job.cache.save_round(&result, job.now_ts)?;
+                            let _ = job.cache.save_round_signals(&result.series, result.start, &signals);
                             report.fetched += 1;
                         }
                         State::Open => report.open += 1,

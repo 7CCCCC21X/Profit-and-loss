@@ -49,9 +49,9 @@
   }
   var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minDir: 0, minVolume: 0 };
   var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];
-  var QUICK_ALL = ['all', 'watch', 'remark', 'win', 'lose'];
+  var QUICK_ALL = ['all', 'watch', 'remark', 'anomaly', 'win', 'lose'];
   var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000], DIRS = [0, 10, 30, 50, 100];
-  var QUICK_NAMES = { watch: '只看观察列表', remark: '只看已备注', win: '只看盈利的', lose: '只看亏损的' };
+  var QUICK_NAMES = { watch: '只看观察列表', remark: '只看已备注', anomaly: '只看异常异动', win: '只看盈利的', lose: '只看亏损的' };
   var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
   function bandOf(key) { for (var i = 0; i < calc.BUCKETS.length; i++) if (calc.BUCKETS[i].key === key) return i; return -1; }
@@ -170,14 +170,19 @@
   // 筛过、排过的结果记着, 条件没变就不再算。搜的字也对着名字搜, 所以名字变了(查到了昵称、改了备注名)要重算;
   // 只看观察列表时, 列表变了要重算(换了一个地址, 个数不变, 光看个数看不出来)
   // 按"是不是 API 用户"筛的时候, 标记是陆续查到的, 查到了新的也要重算
-  var listCache = { key: null, rows: null }, namesSeen = 0, watchSeen = 0, flagsSeen = 0;
+  var listCache = { key: null, rows: null }, namesSeen = 0, watchSeen = 0, flagsSeen = 0, anomSeen = 0;
   PB.on('names', function () { namesSeen++; });
   PB.on('watch', function () { watchSeen++; });
   PB.on('flags', function () { flagsSeen++; });
+  PB.on('anomalybadges', function () {
+    anomSeen++;
+    if (live() && state.quick === 'anomaly') { drawTable(); drawChips(); }
+  });
   function listRows(range, cols) {
     var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind, state.band, state.api,
       state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');
     if (state.quick === 'remark') key += '~r:' + namesSeen + '/' + watchSeen;
+    if (state.quick === 'anomaly') key += '~a:' + anomSeen;
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;
@@ -185,6 +190,7 @@
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
         if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;
+        if (state.quick === 'anomaly' && !(PB.anomalyBadges && PB.anomalyBadges[row[0].toLowerCase()])) return false;
         if (state.quick === 'win' && !(row[R.pnl] > 0)) return false;
         if (state.quick === 'lose' && !(row[R.pnl] < 0)) return false;
         if (state.minRounds && row[R.rounds] < state.minRounds) return false;
@@ -870,7 +876,9 @@
           var preset = presetOf(key);
           change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minDir: preset.minDir || 0, minVolume: preset.minVolume });
         }, '榜单'),
-        quick: ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }],
+        quick: ui.seg(([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }]
+          .concat(PB.meta.snapshot ? [] : [{ value: 'anomaly', label: '异动', title: '只看全站异常盈利监控已触发或永久关注的钱包' }])
+          .concat([{ value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }])),
           state.quick, function (value) { change({ quick: value }); }, '快速筛选'),
         rounds: ui.select(ROUNDS.map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
           state.minRounds, function (value) { change({ minRounds: +value, preset: '' }); }, '最少轮数'),

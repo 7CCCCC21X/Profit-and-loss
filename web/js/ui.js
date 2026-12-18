@@ -182,8 +182,27 @@
       h('span', { class: 'hex' }, options.full ? address : fmt.short(address)));
     var link = options.link === false ? body : PB.link('/address/' + address, {}, body);
     if (options.card !== false) cardFor(link, address);
-    return h('span', { class: 'addr-row', 'data-addr': options.tag === false ? null : address.toLowerCase() }, options.star === false ? null : ui.star(address), link,
-      options.tag === false ? null : ui.apiTag(address));
+    return h('span', { class: 'addr-row', 'data-addr': options.tag === false ? null : address.toLowerCase(), 'data-no-anom': options.anomaly === false ? '1' : null }, options.star === false ? null : ui.star(address), link,
+      options.tag === false ? null : ui.apiTag(address),
+      options.tag === false || options.anomaly === false ? null : ui.anomalyBadge(address));
+  };
+  ui.anomalyBadge = function (address) {
+    var badges = PB.anomalyBadges;
+    if (!badges || !address) return null;
+    var info = badges[address.toLowerCase()];
+    if (!info) return null;
+    var lvl = info.level || 0;
+    var icon = lvl >= 3 ? '🔴' : lvl === 2 ? '🟠' : lvl === 1 ? '🟡' : '★';
+    var cls = 'anom-pill ' + (lvl >= 3 ? 'lvl-3' : lvl === 2 ? 'lvl-2' : lvl === 1 ? 'lvl-1' : 'lvl-pin');
+    var label = lvl >= 3 ? '三级' : lvl === 2 ? '二级' : lvl === 1 ? '一级' : '追踪';
+    var tip = (info.strategy ? info.strategy + ' · ' : '') + ((info.rules && info.rules.length) ? info.rules.join(' / ') : '重点追踪异常钱包');
+    var el = h('span', { class: cls, title: tip }, icon, h('span', { class: 'anom-pill-lbl' }, label));
+    el.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      PB.go('/anomalies/' + address);
+    });
+    return el;
   };
   // 问过看板才知道哪些地址"待查"(见 PB.flagUnknown): 知道了不整页重画, 只给已经画出来、还没有标记的地址补上
   PB.on('flagsnone', function (keys) {
@@ -193,6 +212,17 @@
       if (!waiting.has(key) || row.querySelector('.tag')) return;
       var tag = ui.apiTag(key);
       if (tag) row.appendChild(tag);
+    });
+  });
+  PB.on('anomalybadges', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('.addr-row[data-addr]'), function (row) {
+      if (row.getAttribute('data-no-anom') === '1') return;
+      var key = row.getAttribute('data-addr');
+      var existing = row.querySelector('.anom-pill');
+      var next = ui.anomalyBadge(key);
+      if (existing && !next) existing.remove();
+      else if (!existing && next) row.appendChild(next);
+      else if (existing && next && existing.textContent !== next.textContent) existing.replaceWith(next);
     });
   });
 

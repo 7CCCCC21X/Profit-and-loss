@@ -1,6 +1,7 @@
 //! predict: Predict.fun 涨跌市场的账户盈亏、盈利排行榜、网页看板, 以及订单簿录制与策略分析。
 
 mod analyze;
+mod anomaly_backtest;
 mod api;
 mod backtest;
 mod book;

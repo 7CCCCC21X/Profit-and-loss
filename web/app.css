@@ -1022,10 +1022,18 @@ details.exec > .form-grid { margin: 10px 0 0; }
   /* 手机竖着拿: 换主题在"设置"里, 顶栏上不放这个按钮, 搜索框宽一点 */
   .theme-toggle { display: none; }
   .topbar-inner { padding: 6px 10px 0; gap: 0 8px; }
-  /* 7 个导航标签在 375px / 390px 屏宽下完整展示、零裁切 */
+  /* 8 个导航标签在 375px / 390px 屏宽下完整展示、零裁切 */
   .nav { height: 36px; gap: 0; }
-  .nav a { padding: 0 3px; font-size: 12px; gap: 3px; flex: 1 0 auto; justify-content: center; }
+  .nav a { padding: 0 2px; font-size: 11px; gap: 2px; flex: 1 0 auto; justify-content: center; }
   .nav .dot { width: 5px; height: 5px; }
+  .tbl td.sticky .addr-row { gap: 4px; }
+  .tbl td.sticky .anom-pill { width: 8px; height: 8px; padding: 0; font-size: 0; border-width: 0; flex: none; }
+  .tbl td.sticky .anom-pill.lvl-3 { background: var(--red); }
+  .tbl td.sticky .anom-pill.lvl-2 { background: var(--down); }
+  .tbl td.sticky .anom-pill.lvl-1 { background: var(--series-4); }
+  .tbl td.sticky .anom-pill.lvl-pin { background: var(--accent); }
+  .tbl td.sticky .anom-pill-lbl { display: none; }
+  .tbl td.sticky .addr .name { max-width: 96px; }
   /* 手机上榜单预设和工具栏分组按钮自动换行, 避免"成交额榜 / 稳定榜 / 它输的"被截出屏幕 */
   .toolbar .seg { flex-wrap: wrap; overflow: hidden; }
   .toolbar .seg button { flex: 1 0 auto; height: 32px; padding: 0 8px; font-size: 12.5px; border-bottom: 1px solid var(--border); margin-bottom: -1px; }
@@ -1515,4 +1523,76 @@ html.flow-max .back-top { display: none; }
 .remark-import-file { font-size: 12.5px; max-width: 100%; }
 .remark-import-check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); cursor: pointer; user-select: none; }
 .remark-import-summary { margin: 0; font-size: 12.5px; line-height: 1.5; }
+
+/* ---------- 全站异常盈利监控 & 15 维策略分析 ---------- */
+.anom-pill { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 1.4; white-space: nowrap; cursor: pointer; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+.anom-pill.lvl-3 { color: var(--red-text); background: color-mix(in srgb, var(--red) 14%, transparent); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+.anom-pill.lvl-2 { color: var(--down); background: color-mix(in srgb, var(--down) 14%, transparent); border-color: color-mix(in srgb, var(--down) 40%, transparent); }
+.anom-pill.lvl-1 { color: var(--tie-text); background: color-mix(in srgb, var(--series-4) 16%, transparent); border-color: color-mix(in srgb, var(--series-4) 45%, transparent); }
+.anom-pill.lvl-pin { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: color-mix(in srgb, var(--accent) 36%, transparent); }
+.anom-pill.lvl-dim, .anom-pill.lvl-none { color: var(--text-2); }
+
+.anom-diag-slot:empty { display: none; }
+.anom-banner { border-left: 4px solid var(--accent); padding: 10px 14px; }
+.anom-banner.lvl-3 { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 6%, var(--surface)); }
+.anom-banner.lvl-2 { border-left-color: var(--down); background: color-mix(in srgb, var(--down) 6%, var(--surface)); }
+.anom-banner.lvl-1 { border-left-color: var(--series-4); background: color-mix(in srgb, var(--series-4) 7%, var(--surface)); }
+.anom-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.anom-banner-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.anom-banner .chip, .anom-rule-list .chip { white-space: normal; height: auto; line-height: 1.4; padding: 4px 9px; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+
+.anom-bar { gap: 8px; flex-wrap: wrap; }
+.anom-minpnl { width: 112px; }
+.anom-cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 110px; }
+.anom-cell-row { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.anom-mini-tag { font-size: 11px; }
+.anom-strat-sub { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
+.anom-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.tbl tbody tr.anom-row-l3 td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+.tbl tbody tr.anom-row-l2 td:first-child { box-shadow: inset 3px 0 0 var(--down); }
+
+.anom-rule-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; max-width: 100%; }
+.anom-status-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.anom-market-sub { margin-top: 14px; }
+.anom-sub-h { margin: 0 0 8px; font-size: 13px; color: var(--text-2); }
+
+.anom-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.anom-dim { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: color-mix(in srgb, var(--surface-2) 35%, var(--surface)); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.anom-dim-head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.anom-dim-num { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border-strong); color: var(--text-2); font-size: 11px; font-weight: 600; flex: 0 0 auto; }
+.anom-dim-body { font-size: 12.5px; min-width: 0; }
+.anom-big { font-size: 14px; font-weight: 650; margin-bottom: 4px; word-break: break-word; }
+.anom-mini-list { display: flex; flex-direction: column; gap: 4px; }
+.anom-kv { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 2px 0; border-bottom: 1px dashed var(--border); }
+.anom-kv:last-child { border-bottom: 0; }
+
+.anom-bars { display: flex; flex-direction: column; gap: 4px; margin-bottom: 4px; }
+.anom-bar-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) 86px; gap: 6px; align-items: center; font-size: 11.5px; }
+.anom-bar-lbl { color: var(--text-2); white-space: nowrap; }
+.anom-bar-track { height: 7px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.anom-bar-fill { display: block; height: 100%; background: var(--accent); border-radius: 4px; min-width: 2px; }
+.anom-bar-val { text-align: right; color: var(--text-2); white-space: nowrap; }
+
+.anom-modal-body { display: flex; flex-direction: column; gap: 8px; }
+.anom-sec-title { margin: 8px 0 2px; font-size: 13px; color: var(--text); border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.anom-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 12.5px; }
+.anom-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.anom-fields-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.anom-tier-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 12px; }
+.anom-tier-row > strong, .anom-tier-row > label { min-width: 112px; display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.anom-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.anom-field-in { display: inline-flex; align-items: center; gap: 3px; }
+.anom-num { width: 72px; padding: 3px 6px; font-size: 12px; }
+
+@media (max-width: 1120px) {
+  .anom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 720px) {
+  .anom-grid { grid-template-columns: 1fr; }
+  .anom-checks { grid-template-columns: 1fr; }
+  .anom-bar-row { grid-template-columns: 58px minmax(0, 1fr) 78px; }
+  .anom-minpnl { width: 96px; }
+  .page-head .addr.plain .hex { overflow-wrap: anywhere; word-break: break-all; }
+}
+
 

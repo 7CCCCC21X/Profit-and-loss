@@ -77,6 +77,8 @@ pub struct Options {
     pub tg_api_base: Option<String>,
     /// Telegram 消息附带的看板跳转基准地址(取 --public-url 第一项或环境变量 RAILWAY_PUBLIC_DOMAIN)
     pub tg_board_url: Option<String>,
+    /// 启动时自动从接口发现更多短周期涨跌市场(环境变量 PREDICT_DISCOVER_SERIES=1)
+    pub discover_series: bool,
 }
 
 impl Default for Options {
@@ -115,6 +117,7 @@ impl Default for Options {
             tg_tie_scope: None,
             tg_api_base: None,
             tg_board_url: None,
+            discover_series: false,
         }
     }
 }
@@ -191,8 +194,12 @@ pub const DEFAULT_MARKETS: [&str; 29] = [
     "qqq-updown-15m",
     "spy-updown-15m",
 ];
-/// 一个看板最多管几个市场(每个市场都有自己的后台同步, 要占接口额度; 排在前面三个以外的会让一让, 见 app::MAIN_MARKETS)
+/// 环境变量开启启动自动发现短周期涨跌市场
+pub const DISCOVER_SERIES_ENV: &str = "PREDICT_DISCOVER_SERIES";
+/// 一个看板最多手写几个市场(每个市场都有自己的后台同步, 要占接口额度; 排在前面三个以外的会让一让, 见 app::MAIN_MARKETS)
 pub const MAX_MARKETS: usize = 40;
+/// 开启 `--discover-series` 时自动发现并追加的短周期市场总上限
+pub const MAX_DISCOVERED_MARKETS: usize = 60;
 
 /// --series 里写的市场: 逗号或空格隔开, 去掉重复的, 先后照写的(第一个是页面默认看的)。
 pub fn market_list(text: &str) -> Res<Vec<String>> {
@@ -320,11 +327,42 @@ fn other_markets(listed: &[String], cache: &Arc<Cache>, api: Option<&SharedApi>,
     kept
 }
 
+/// 可选自动发现: 问接口 `/series` 把尚未列入的短周期涨跌系列(`*-updown-5m/15m/1h`)补进来, 上限 `MAX_DISCOVERED_MARKETS`。
+fn discover_updown_series(api: &dyn crate::client::Api, markets: &mut Vec<String>, log: &Log) {
+    let query = crate::client::Query::new().with("first", 100);
+    let Ok(payload) = api.get("/series", &query) else {
+        return;
+    };
+    let Some(items) = payload["data"].as_array() else {
+        return;
+    };
+    let mut added = 0usize;
+    for item in items {
+        if markets.len() >= MAX_DISCOVERED_MARKETS {
+            break;
+        }
+        let Some(slug) = item["slug"].as_str().map(str::trim) else {
+            continue;
+        };
+        let is_short_updown = slug.contains("-updown-")
+            && (slug.ends_with("-5m") || slug.ends_with("-15m") || slug.ends_with("-1h"))
+            && slug.len() <= 60
+            && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if is_short_updown && !markets.iter().any(|known| known == slug) {
+            markets.push(slug.to_string());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        log(&format!("自动发现了 {added} 个短周期涨跌市场(当前共 {} 个)", markets.len()));
+    }
+}
+
 /// 按命令行参数把看板搭起来。`api` 可以传入现成的接口客户端(测试用)。
 pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, now: Clock, log: Log) -> Res<App> {
     let zone = clock::resolve_zone(&options.tz).map_err(Error::usage)?;
-    let markets = market_list(&options.series)?;
-    let series = markets[0].as_str();
+    let mut markets = market_list(&options.series)?;
+    let series = markets[0].clone();
     if options.workers < 1 {
         return Err(Error::usage("--workers 至少为 1"));
     }
@@ -338,6 +376,12 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
             Err(other) => return Err(other),
         }
     }
+    if options.discover_series {
+        if let Some(client) = api.as_deref() {
+            discover_updown_series(client, &mut markets, &log);
+        }
+    }
+    let series = series.as_str();
     let settings = {
         let client = api.as_deref();
         let mut connect = || -> Res<()> { Ok(()) };

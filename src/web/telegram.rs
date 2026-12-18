@@ -253,7 +253,7 @@ pub fn board_round_url(base: &str, primary_series: Option<&str>, series: &str, s
     format!("{base}/{market_q}#/round/{start}")
 }
 
-fn escape_html(text: &str) -> String {
+pub fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -1320,6 +1320,71 @@ impl TelegramNotifier {
             state.last_error = batch_error;
         }
         Ok(sent_now)
+    }
+
+    /// 看板对外访问地址(用于构造消息里的可点击链接)。
+    pub fn board_url(&self) -> Option<&str> {
+        self.config.as_ref().and_then(|cfg| cfg.board_url.as_deref())
+    }
+
+    /// 复用同一套 Bot Token、多会话列表、并发投递、429 退避与脱敏逻辑发送自定义 HTML 告警(如异常盈利提醒)。
+    pub fn send_custom(&self, kind: &str, text: &str, buttons: &[Vec<(String, String)>], now: f64) -> Out<usize> {
+        let Some(config) = &self.config else {
+            return Err(Fail::bad("Telegram 机器人未配置(请设置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
+        };
+        let safe_buttons: Vec<Vec<(String, String)>> = buttons
+            .iter()
+            .map(|row| row.iter().filter(|(_, url)| is_tg_button_url(url)).cloned().collect())
+            .filter(|row: &Vec<(String, String)>| !row.is_empty())
+            .collect();
+        let outcomes: Vec<SendOutcome> =
+            if config.chats.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = config
+                        .chats
+                        .iter()
+                        .map(|target| {
+                            let btns = &safe_buttons;
+                            scope.spawn(move || {
+                                guarded(|| self.deliver(config, target, text, btns, TG_ATTEMPTS))
+                                    .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}")))
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                })
+            } else {
+                config
+                    .chats
+                    .iter()
+                    .map(|target| self.deliver(config, target, text, &safe_buttons, TG_ATTEMPTS))
+                    .collect()
+            };
+        let mut ok_count = 0usize;
+        let mut first_err: Option<String> = None;
+        for outcome in outcomes {
+            match outcome {
+                SendOutcome::Ok => ok_count += 1,
+                SendOutcome::Permanent(err) | SendOutcome::Transient(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if ok_count > 0 {
+            (self.log)(&format!("[Telegram] 已推送{kind}({ok_count}/{} 个会话)", config.chats.len()));
+            let mut state = locked(&self.state);
+            state.sent += ok_count as u64;
+            state.last_sent_at = Some(now);
+            state.last_error = first_err;
+            Ok(ok_count)
+        } else {
+            let err = first_err.unwrap_or_else(|| "发送失败".into());
+            (self.log)(&format!("[注意] Telegram {kind}发送失败: {err}"));
+            locked(&self.state).last_error = Some(err.clone());
+            Err(Fail::internal(err))
+        }
     }
 
     fn deliver(

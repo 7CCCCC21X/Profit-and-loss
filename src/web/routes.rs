@@ -596,6 +596,49 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             market.versus.day(day, address, peer, given(query, "brief") == "1", want)?
         }
         "flags" => app.flags.summary()?,
+        "anomalies" => {
+            let filter = super::anomaly::ListFilter {
+                window: match given(query, "window") { "" => "24h".into(), s => s.to_ascii_lowercase() },
+                asset: given(query, "asset").to_ascii_uppercase(),
+                interval: match given(query, "interval") {
+                    "" => None,
+                    text => Some(
+                        py::parse_int(text)
+                            .filter(|iv| *iv > 0 && *iv <= 86400)
+                            .ok_or_else(|| Fail::bad("interval 应当是正整数秒(如 300/900/3600)"))?,
+                    ),
+                },
+                role: match given(query, "role") { "" => "all".into(), s => s.to_ascii_lowercase() },
+                age: match given(query, "age") { "" => "all".into(), s => s.to_ascii_lowercase() },
+                min_pnl_u: match given(query, "minPnl") {
+                    "" => None,
+                    text => Some(
+                        text.parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && (-1_000_000.0..=10_000_000.0).contains(v))
+                            .ok_or_else(|| Fail::bad("minPnl 应当是合法数字"))?,
+                    ),
+                },
+                status: match given(query, "status") { "" => "all".into(), s => s.to_ascii_lowercase() },
+                sort: match given(query, "sort") { "" => "pnl".into(), s => s.to_string() },
+                dir: match given(query, "dir") { "" => "desc".into(), s => s.to_ascii_lowercase() },
+                only_alerted: matches!(given(query, "only"), "1" | "true"),
+                limit: match given(query, "limit") {
+                    "" => 120,
+                    text => py::parse_int(text).filter(|n| (1..=500).contains(n)).unwrap_or(120) as usize,
+                },
+            };
+            app.anomaly.list(&filter, app.engine.now() as i64)?
+        }
+        "anomalybadges" => app.anomaly.badges(app.engine.now() as i64)?,
+        "anomalyprofile" => {
+            let address = given(query, "address");
+            if !is_address(address) {
+                return Err(Fail::bad(WRONG_ADDRESS));
+            }
+            app.anomaly.profile(address, &app.markets, app.engine.now() as i64)?
+        }
+        "anomalysettings" => app.anomaly.status_summary(),
         "recorder" => market()?.lab.status(),
         "snapshot" => {
             let market = market()?;
@@ -642,7 +685,9 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) -> Out<Reply> {
     let app = &site.app;
-    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram") && !(name == "logout" && site.gate.locked()) {
+    if !matches!(name, "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch")
+        && !(name == "logout" && site.gate.locked())
+    {
         return Err(Fail::not_found("没有这个接口"));
     }
     let body = exchange.read_json(&site.gate)?;
@@ -714,6 +759,22 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
                     return Err(Fail::bad("请指定 action: \"test\"、enabled 或 scope"));
                 }
                 app.telegram.update(enabled, scope)?
+            }
+        }
+        // 异常盈利报警配置修改并持久化(anomaly.json)
+        "anomalysettings" => app.anomaly.update_settings(&body)?,
+        // 异常重点追踪状态修改(pin / ignore / auto / remove) 或 发送异常测试推送(action: "test")
+        "anomalywatch" => {
+            let action = field("action").as_str().unwrap_or("");
+            if action == "test" {
+                app.anomaly.send_test_alert(app.engine.now() as i64)?
+            } else {
+                let address = field("address").as_str().unwrap_or("");
+                if !is_address(address) {
+                    return Err(Fail::bad(WRONG_ADDRESS));
+                }
+                let note = field("note").as_str();
+                app.anomaly.update_watch(address, action, note, app.engine.now() as i64)?
             }
         }
         // addresses: 问这些地址是不是 API 用户; results + source: 存下页面自己查到的或用户导入的结果

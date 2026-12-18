@@ -7,6 +7,7 @@
   var NAV = [
     { view: 'board', label: '排行榜' },
     { view: 'all', label: '全部市场' },
+    { view: 'anomalies', label: '异常监控' },
     { view: 'watch', label: '观察列表' },
     { view: 'rounds', label: '轮次复盘' },
     { view: 'versus', label: '对手方' },
@@ -106,7 +107,7 @@
     if (changed && nodes.search && document.activeElement !== nodes.search && nodes.search.value) nodes.search.value = '';
     route = { view: parsed.view, arg: parsed.arg, params: params };
     if (keeps(parsed.view)) lastParams[parsed.view] = params;
-    if ((parsed.view === 'address' || parsed.view === 'versus' || parsed.view === 'all') && PB.isAddress(parsed.arg)) recordRecent(parsed.arg);
+    if ((parsed.view === 'address' || parsed.view === 'versus' || parsed.view === 'all' || parsed.view === 'anomalies') && PB.isAddress(parsed.arg)) recordRecent(parsed.arg);
   }
   // 切换视图; patch 可以顺便改日期范围, 比如 { end: '2026-01-02', days: 1 }。
   // path 里带了参数(比如 /strategy/123?at=5 或 /versus/0x...?end=2026-01-02&days=1)就用它的, 没带就接着用这个页面上次的
@@ -285,6 +286,7 @@
   function marketUrl(series, first) {
     var target = (PB.meta.markets || []).filter(function (item) { return item.series === series; })[0] || {};
     var view = route.view, arg = view === 'address' || view === 'versus' ? route.arg : '', end = span.end, days = span.days;
+    if (view === 'anomalies') arg = route.arg;
     // 在"全部市场"点顶栏切换具体市场: 进了某地址就去那个市场看该地址, 否则去该市场的排行榜
     if (view === 'all') {
       if (PB.isAddress(route.arg)) { view = 'address'; arg = route.arg; }
@@ -342,7 +344,7 @@
       if (item.view === 'live' && !PB.meta.online) return;
       // 全部市场的汇总: 看板只管一个市场、离线快照(只带一个市场)里不要
       if (item.view === 'all' && (PB.meta.snapshot || (PB.meta.markets || []).length < 2)) return;
-      if ((item.view === 'versus' || item.view === 'strategy') && PB.meta.snapshot) return;
+      if ((item.view === 'versus' || item.view === 'strategy' || item.view === 'anomalies') && PB.meta.snapshot) return;
       out.push(item);
     });
     return out;
@@ -749,6 +751,81 @@
       PB.source.telegram().then(function (fresh) { if (initTg === tgToken && tgBox.isConnected) { PB.meta.telegram = fresh; drawTg(fresh); } }, function () {});
       left.appendChild(tgBox);
     }
+    if (!PB.meta.snapshot) {
+      right.appendChild(h('h3', null, '异常盈利监控'));
+      var anomBox = h('div', { class: 'tg-settings anom-settings' }), anomToken = 0;
+      function drawAnom(info) {
+        PB.clear(anomBox);
+        var s = (info && info.settings) || {};
+        var onBox = h('input', { type: 'checkbox' });
+        onBox.checked = s.enabled !== false;
+        onBox.addEventListener('change', function () {
+          var mine = ++anomToken;
+          onBox.disabled = true;
+          PB.source.saveAnomalySettings({ enabled: onBox.checked }).then(function (next) {
+            if (mine !== anomToken) return;
+            PB.meta.anomaly = next;
+            if (anomBox.isConnected) drawAnom(next);
+            PB.toast(next.settings && next.settings.enabled ? '已启用全站异常盈利检测' : '已暂停全站异常盈利检测');
+          }, function (err) {
+            if (mine !== anomToken) return;
+            onBox.disabled = false;
+            onBox.checked = !onBox.checked;
+            PB.toast('修改失败: ' + ((err && err.message) || '请求失败'), 'bad');
+          });
+        });
+        anomBox.appendChild(h('label', { title: '跨全站所有短周期市场增量扫描异常盈利钱包，配置持久化到 anomaly.json' }, onBox, '启用全站异常盈利检测'));
+        var tgOn = h('input', { type: 'checkbox' });
+        tgOn.checked = s.tgEnabled !== false;
+        tgOn.disabled = !(info && info.tgConfigured);
+        tgOn.addEventListener('change', function () {
+          var mine = ++anomToken;
+          tgOn.disabled = true;
+          PB.source.saveAnomalySettings({ tgEnabled: tgOn.checked }).then(function (next) {
+            if (mine !== anomToken) return;
+            PB.meta.anomaly = next;
+            if (anomBox.isConnected) drawAnom(next);
+            PB.toast(next.settings && next.settings.tgEnabled ? '已开启异常盈利 Telegram 报警' : '已暂停异常盈利 Telegram 报警');
+          }, function (err) {
+            if (mine !== anomToken) return;
+            tgOn.disabled = false;
+            tgOn.checked = !tgOn.checked;
+            PB.toast('修改失败: ' + ((err && err.message) || '请求失败'), 'bad');
+          });
+        });
+        anomBox.appendChild(h('label', { title: info && info.tgConfigured ? '触发三级预警或 6 条特殊异常策略时通过 Telegram 推送' : '需先配置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID' },
+          tgOn, '异常盈利时推送 Telegram 报警'));
+        var cfgBtn = h('button', { class: 'btn small', type: 'button', title: '调整三级预警、6 条特殊策略、冷却与 +500U 追加推送参数' }, '调阈值…');
+        cfgBtn.addEventListener('click', function () { close(); if (PB.openAnomalySettingsModal) PB.openAnomalySettingsModal(); });
+        var openPage = h('button', { class: 'btn small', type: 'button' }, '看异动榜');
+        openPage.addEventListener('click', function () { close(); PB.go('/anomalies'); });
+        var testAnom = info && info.tgConfigured ? h('button', { class: 'btn small', type: 'button' }, '测报警') : null;
+        if (testAnom) {
+          testAnom.addEventListener('click', function () {
+            testAnom.disabled = true;
+            testAnom.textContent = '发送中…';
+            PB.source.testAnomalyAlert().then(function (res) {
+              if (res && res.status) PB.meta.anomaly = res.status;
+              if (anomBox.isConnected) drawAnom(PB.meta.anomaly);
+              PB.toast('异常盈利测试报警已发送');
+            }, function (err) {
+              if (testAnom.isConnected) { testAnom.disabled = false; testAnom.textContent = '测报警'; }
+              PB.toast('发送失败: ' + ((err && err.message) || '请求失败'), 'bad', 8000);
+            });
+          });
+        }
+        anomBox.appendChild(h('div', { class: 'row tg-actions' }, cfgBtn, openPage, testAnom));
+        var metaBits = ['追踪 ' + fmt.int((info && info.trackedCount) || 0), '已推 ' + fmt.int((info && info.alertsSent) || 0) + ' 次'];
+        if (info && info.persisted) metaBits.push('已持久化');
+        anomBox.appendChild(h('p', { class: 'note tg-meta' }, metaBits.join(' · ')));
+      }
+      drawAnom(PB.meta.anomaly);
+      var initAnom = ++anomToken;
+      PB.source.anomalySettings().then(function (fresh) {
+        if (initAnom === anomToken && anomBox.isConnected) { PB.meta.anomaly = fresh; drawAnom(fresh); }
+      }, function () {});
+      right.appendChild(anomBox);
+    }
     var keysButton = h('button', { class: 'btn small', type: 'button', title: '查看全站键盘快捷键 (按 ? 也能打开)' }, '快捷键 (?)');
     keysButton.addEventListener('click', function () { close(); PB.openShortcuts(); });
     if (!PB.meta.snapshot) {
@@ -1078,6 +1155,7 @@
   PB.on('status', function (changed) {
     drawBanner();
     drawRangebar(true);
+    if (changed && changed.length && PB.data && PB.data.refreshAnomalyBadges) PB.data.refreshAnomalyBadges();
     var view = PB.views[route.view];
     if (!view || !view.usesRange) return;
     // 过了零点: 看的是"今天"的话, 日期已经换成新的一天, 页面也跟着换(不然日期栏写着新的一天, 下面还是昨天的数)

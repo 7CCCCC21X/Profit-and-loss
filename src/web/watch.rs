@@ -76,6 +76,10 @@ impl Watchlist {
         Ok(cleaned.into_values().collect())
     }
 
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn get(&self) -> Vec<Value> {
         locked(&self.items).clone()
     }

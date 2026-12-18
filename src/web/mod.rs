@@ -16,6 +16,7 @@ use crate::rounds::{FIELDS, PAIR_FIELDS, SUM_FIELDS};
 
 pub mod account;
 pub mod analytics;
+pub mod anomaly;
 pub mod app;
 pub mod assets;
 pub mod engine;

@@ -3,6 +3,7 @@
 mod account;
 mod addresses;
 mod analytics;
+mod anomaly;
 mod board_style;
 mod book;
 mod cli;

@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Res};
 use crate::py::{dumps, Json};
-use crate::rounds::{RoundResult, State, Stats, CACHE_VERSION, FIELDS, PAIR_VERSION};
+use crate::rounds::{RoundResult, RoundSignal, State, Stats, CACHE_VERSION, FIELDS, PAIR_VERSION};
 use crate::space::Space;
 
 /// 缓存文件的名字(放在数据目录里)
@@ -140,6 +140,45 @@ const SCHEMA: &str = "
         checked_at INTEGER NOT NULL,
         PRIMARY KEY (address, tz, day)
     );
+    -- 每一轮各地址的异常检测细粒度信号(前 60s 低价主动买、<=30c 买入、吃单笔数等), 单独存表保持旧版本兼容
+    CREATE TABLE IF NOT EXISTS anomaly_signals (
+        series TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (series, start)
+    );
+    -- 异常盈利报警记录与触发时完整数据快照(供回测、冷却与事后复盘)
+    CREATE TABLE IF NOT EXISTS anomaly_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        address TEXT NOT NULL,
+        level INTEGER NOT NULL,
+        rules TEXT NOT NULL,
+        strategy TEXT NOT NULL,
+        triggered_at INTEGER NOT NULL,
+        window_pnl INTEGER NOT NULL,
+        roi REAL,
+        tg_sent INTEGER NOT NULL,
+        snapshot TEXT NOT NULL
+    );
+    -- 异常钱包重点追踪名单(auto 自动加入 / pinned 永久关注 / ignored 忽略提醒)
+    CREATE TABLE IF NOT EXISTS anomaly_watch (
+        address TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        first_alert_at INTEGER NOT NULL,
+        last_alert_at INTEGER NOT NULL,
+        last_level INTEGER NOT NULL,
+        last_pnl INTEGER NOT NULL,
+        last_strategy TEXT NOT NULL,
+        last_rules TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT ''
+    );
+    -- 按需缓存的异常/已查看钱包逐笔成交(含 txHash、精确撮合时间、单笔价格/份额/Maker-Taker)
+    CREATE TABLE IF NOT EXISTS wallet_fills (
+        address TEXT PRIMARY KEY,
+        fetched_at INTEGER NOT NULL,
+        from_ts INTEGER NOT NULL,
+        data BLOB NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_state_start
         ON rounds(series, version, state, start);
     CREATE INDEX IF NOT EXISTS idx_rounds_series_ver_start_stats
@@ -154,6 +193,10 @@ const SCHEMA: &str = "
         ON pair_levels(series, start, address);
     CREATE INDEX IF NOT EXISTS idx_api_users_source
         ON api_users(source, fetched_at);
+    CREATE INDEX IF NOT EXISTS idx_anomaly_alerts_addr_time
+        ON anomaly_alerts(address, triggered_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_anomaly_alerts_time
+        ON anomaly_alerts(triggered_at DESC);
 ";
 
 fn db_error(err: rusqlite::Error) -> Error {
@@ -447,6 +490,10 @@ pub struct Cache {
     folder: Option<PathBuf>,
     space_cache: Mutex<Option<(Instant, Option<Space>)>>,
     flags_version: AtomicU64,
+    rounds_version: AtomicU64,
+    all_rounds_version: AtomicU64,
+    accounts_version: AtomicU64,
+    series_versions: Mutex<HashMap<String, u64>>,
 }
 
 /// 一个地址在一些轮次里存着的对手方数据: 开始时间 -> (和记录对得上吗, 对手 -> 数值, 拉的时候照着的记录)。
@@ -539,11 +586,45 @@ impl Cache {
             folder,
             space_cache: Mutex::default(),
             flags_version: AtomicU64::new(0),
+            rounds_version: AtomicU64::new(1),
+            all_rounds_version: AtomicU64::new(1),
+            accounts_version: AtomicU64::new(1),
+            series_versions: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn flags_version(&self) -> u64 {
         self.flags_version.load(Ordering::Acquire)
+    }
+
+    /// 轮次表或异常信号表写入版本号(任意本进程写入递增), 供异常监控做零查询快速跳过。
+    pub fn rounds_version(&self) -> u64 {
+        self.rounds_version.load(Ordering::Acquire)
+    }
+
+    /// 单个系列的写入版本号(至少不小于全表版本号)。
+    pub fn series_version(&self, series: &str) -> u64 {
+        let global = self.all_rounds_version.load(Ordering::Acquire);
+        let guard = self.series_versions.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get(series).copied().unwrap_or(0).max(global)
+    }
+
+    /// `accounts`(首次交易时间)表写入版本号。
+    pub fn accounts_version(&self) -> u64 {
+        self.accounts_version.load(Ordering::Acquire)
+    }
+
+    fn bump_rounds(&self, series: Option<&str>) {
+        let next = self.rounds_version.fetch_add(1, Ordering::Release) + 1;
+        match series {
+            Some(s) => {
+                let mut guard = self.series_versions.lock().unwrap_or_else(|p| p.into_inner());
+                guard.insert(s.to_string(), next);
+            }
+            None => {
+                self.all_rounds_version.store(next, Ordering::Release);
+            }
+        }
     }
 
     fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> Res<T>) -> Res<T> {
@@ -596,7 +677,10 @@ impl Cache {
     /// 直接执行一条 SQL(测试里用来伪造旧数据)。
     #[cfg(test)]
     pub fn execute(&self, sql: &str) -> Res<usize> {
-        self.db().execute(sql, []).map_err(db_error)
+        let changed = self.db().execute(sql, []).map_err(db_error)?;
+        self.bump_rounds(None);
+        self.accounts_version.fetch_add(1, Ordering::Release);
+        Ok(changed)
     }
 
     /// 按一条查询把表原样读出来(测试里用来和原先的 Python 版写下的内容逐项对照); 压缩的列解开成文字。
@@ -645,6 +729,7 @@ impl Cache {
                 ],
             )
             .map_err(db_error)?;
+        self.bump_rounds(Some(&result.series));
         Ok(())
     }
 
@@ -877,6 +962,7 @@ impl Cache {
             batch.commit().map_err(db_error)?;
         }
         self.invalidate_space();
+        self.bump_rounds(Some(series));
         Ok(())
     }
 
@@ -1045,8 +1131,10 @@ impl Cache {
             pruned.more = due.len() > most;
             due.truncate(most);
             let mut delete = batch.prepare_cached("DELETE FROM rounds WHERE series = ? AND start = ?").map_err(db_error)?;
+            let mut del_sig = batch.prepare_cached("DELETE FROM anomaly_signals WHERE series = ? AND start = ?").map_err(db_error)?;
             for start in &due {
                 pruned.rounds += delete.execute(params![series, start]).map_err(db_error)?;
+                let _ = del_sig.execute(params![series, start]);
             }
             // 对手方数据: 每个地址每一轮一条, 也是一批批删
             let limit = most.max(1) * PAIRS_PER_ROUND;
@@ -1083,6 +1171,9 @@ impl Cache {
         batch.commit().map_err(db_error)?;
         drop(db);
         self.invalidate_space();
+        if pruned.rounds > 0 {
+            self.bump_rounds(Some(series));
+        }
         Ok(pruned)
     }
 
@@ -1146,6 +1237,35 @@ impl Cache {
                 }
             }
             Ok(names)
+        })
+    }
+
+    /// 批量按主键查询指定地址的已缓存昵称(不限过期时间, 避免全表扫描 `names`)。
+    pub fn names_of<A: AsRef<str>>(&self, addresses: &[A]) -> Res<HashMap<String, String>> {
+        if addresses.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut keys: Vec<String> = addresses.iter().map(|a| a.as_ref().to_ascii_lowercase()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        self.with_reader(|db| {
+            let mut out = HashMap::with_capacity(keys.len());
+            for chunk in keys.chunks(400) {
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT address, name FROM names WHERE address IN ({marks})");
+                let mut stmt = db.prepare(&sql).map_err(db_error)?;
+                let params = chunk.iter().map(|k| rusqlite::types::Value::Text(k.clone()));
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(params), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .map_err(db_error)?;
+                for row in rows {
+                    let (addr, name) = row.map_err(db_error)?;
+                    if !name.is_empty() {
+                        out.insert(addr, name);
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1445,24 +1565,31 @@ impl Cache {
     /// 记下某个地址的第一笔成交(Unix 毫秒; 一笔成交都没有的是 None), 地址存成小写。存的都是一直找到底查到的。
     pub fn save_first_trade(&self, address: &str, first: Option<i64>, now: f64) -> Res<()> {
         let key = address.to_lowercase();
-        let mut db = self.db();
-        let batch = db.transaction().map_err(db_error)?;
-        batch.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).map_err(db_error)?;
-        match first {
-            Some(first) => batch.execute("INSERT OR REPLACE INTO first_trade_exact VALUES (?, ?)", params![key, first]),
-            None => batch.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]),
+        {
+            let mut db = self.db();
+            let batch = db.transaction().map_err(db_error)?;
+            batch.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).map_err(db_error)?;
+            match first {
+                Some(first) => batch.execute("INSERT OR REPLACE INTO first_trade_exact VALUES (?, ?)", params![key, first]),
+                None => batch.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]),
+            }
+            .map_err(db_error)?;
+            batch.commit().map_err(db_error)?;
         }
-        .map_err(db_error)?;
-        batch.commit().map_err(db_error)
+        self.accounts_version.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// 装作是以前的版本存的第一笔成交(没有"找到底"的记号), 测试用。
     #[cfg(test)]
     pub fn save_old_first_trade(&self, address: &str, first: i64, now: f64) {
         let key = address.to_lowercase();
-        let db = self.db();
-        db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).unwrap();
-        db.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]).unwrap();
+        {
+            let db = self.db();
+            db.execute("INSERT OR REPLACE INTO accounts VALUES (?, ?, ?)", params![key, first, now as i64]).unwrap();
+            db.execute("DELETE FROM first_trade_exact WHERE address = ?", [&key]).unwrap();
+        }
+        self.accounts_version.fetch_add(1, Ordering::Release);
     }
 
     /// 某个地址在 Predict 上 `[since, until]` 之间(按看板时区 `tz`)已经核对过的日子: 日期 -> (有没有成交, 核对时间)。
@@ -1528,6 +1655,341 @@ impl Cache {
         }
         batch.commit().map_err(db_error)
     }
+
+    // -- 全站异常盈利检测 ---------------------------------------------------- //
+    /// 某个系列自 `since_start`(含)以来已结算轮次的 `(start, fetched_at)`, 走 `idx_rounds_series_ver_start_stats` 纯覆盖索引供增量刷新。
+    pub fn settled_round_headers(&self, series: &str, since_start: i64) -> Res<Vec<(i64, i64)>> {
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT start, state, fetched_at FROM rounds
+                     WHERE series = ? AND version = ? AND start >= ?
+                     ORDER BY start",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, since_start], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                })
+                .map_err(db_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (start, state, fetched_at) = row.map_err(db_error)?;
+                if state == "settled" {
+                    out.push((start, fetched_at));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// 缓存里全部已知的首次交易时间(小写地址 -> Unix 毫秒)。
+    pub fn all_first_trades(&self) -> Res<HashMap<String, i64>> {
+        self.with_reader(|db| {
+            let mut query = db.prepare_cached("SELECT address, first_trade FROM accounts WHERE first_trade IS NOT NULL").map_err(db_error)?;
+            let rows = query
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(db_error)?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let (addr, ts) = row.map_err(db_error)?;
+                out.insert(addr, ts);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 存一轮各地址的细粒度异常信号(空映射时清理旧记录)。
+    pub fn save_round_signals(&self, series: &str, start: i64, signals: &HashMap<String, RoundSignal>) -> Res<()> {
+        if signals.is_empty() {
+            self.db()
+                .execute("DELETE FROM anomaly_signals WHERE series = ? AND start = ?", params![series, start])
+                .map_err(db_error)?;
+            self.bump_rounds(Some(series));
+            return Ok(());
+        }
+        let mut map = Map::with_capacity(signals.len());
+        for (addr, sig) in signals {
+            map.insert(
+                addr.to_ascii_lowercase(),
+                Value::Array(vec![
+                    Value::from(sig.taker_fills),
+                    Value::from(sig.early60_rev_a_usd),
+                    Value::from(sig.early60_rev_a_shares),
+                    Value::from(sig.early60_rev_b_usd),
+                    Value::from(sig.early60_rev_b_shares),
+                    Value::from(sig.low30_a_usd),
+                    Value::from(sig.low30_a_shares),
+                    Value::from(sig.low30_b_usd),
+                    Value::from(sig.low30_b_shares),
+                ]),
+            );
+        }
+        let blob = compress(&dumps(&Value::Object(map), Json::COMPACT));
+        self.db()
+            .execute("INSERT OR REPLACE INTO anomaly_signals (series, start, data) VALUES (?, ?, ?)", params![series, start, blob])
+            .map_err(db_error)?;
+        self.bump_rounds(Some(series));
+        Ok(())
+    }
+
+    /// 批量读出指定轮次的细粒度异常信号。
+    pub fn round_signals(&self, series: &str, starts: &[i64]) -> Res<HashMap<i64, HashMap<String, RoundSignal>>> {
+        let mut out = HashMap::new();
+        if starts.is_empty() {
+            return Ok(out);
+        }
+        let mut raw_blobs: Vec<(i64, Vec<u8>)> = Vec::new();
+        self.with_reader(|db| {
+            for chunk in starts.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT start, data FROM anomaly_signals WHERE series = ? AND start IN ({placeholders})");
+                let mut stmt = db.prepare(&sql).map_err(db_error)?;
+                let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+                values.push(rusqlite::types::Value::Text(series.to_string()));
+                for &s in chunk {
+                    values.push(rusqlite::types::Value::Integer(s));
+                }
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(values), |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+                    .map_err(db_error)?;
+                for row in rows {
+                    raw_blobs.push(row.map_err(db_error)?);
+                }
+            }
+            Ok(())
+        })?;
+        for (start, blob) in raw_blobs {
+            let Ok(bytes) = decompress(&blob) else {
+                continue;
+            };
+            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let mut per_round = HashMap::with_capacity(map.len());
+            for (addr, val) in map {
+                let Some(arr) = val.as_array() else {
+                    continue;
+                };
+                if arr.len() < 9 {
+                    continue;
+                }
+                let at = |i: usize| arr[i].as_i64().unwrap_or(0);
+                per_round.insert(
+                    addr,
+                    RoundSignal {
+                        taker_fills: at(0),
+                        early60_rev_a_usd: at(1),
+                        early60_rev_a_shares: at(2),
+                        early60_rev_b_usd: at(3),
+                        early60_rev_b_shares: at(4),
+                        low30_a_usd: at(5),
+                        low30_a_shares: at(6),
+                        low30_b_usd: at(7),
+                        low30_b_shares: at(8),
+                    },
+                );
+            }
+            out.insert(start, per_round);
+        }
+        Ok(out)
+    }
+
+    /// 持久化一次异常盈利报警与触发时的完整快照, 返回新记录 ID。
+    pub fn save_anomaly_alert(&self, record: &AnomalyAlertRecord) -> Res<i64> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO anomaly_alerts (address, level, rules, strategy, triggered_at, window_pnl, roi, tg_sent, snapshot)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                record.address.to_ascii_lowercase(),
+                record.level,
+                record.rules,
+                record.strategy,
+                record.triggered_at,
+                record.window_pnl,
+                record.roi,
+                i64::from(record.tg_sent),
+                record.snapshot,
+            ],
+        )
+        .map_err(db_error)?;
+        let id = db.last_insert_rowid();
+        // 防止报警历史无限增长: 保留最近 2000 条
+        let _ = db.execute(
+            "DELETE FROM anomaly_alerts WHERE id NOT IN (SELECT id FROM anomaly_alerts ORDER BY id DESC LIMIT 2000)",
+            [],
+        );
+        Ok(id)
+    }
+
+    /// 读出报警历史(按时间倒序); `address` 给了就只查该钱包。
+    pub fn list_anomaly_alerts(&self, address: Option<&str>, limit: usize) -> Res<Vec<AnomalyAlertRecord>> {
+        let cap = limit.clamp(1, 500) as i64;
+        self.with_reader(|db| {
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<AnomalyAlertRecord> {
+                Ok(AnomalyAlertRecord {
+                    id: row.get(0)?,
+                    address: row.get(1)?,
+                    level: row.get(2)?,
+                    rules: row.get(3)?,
+                    strategy: row.get(4)?,
+                    triggered_at: row.get(5)?,
+                    window_pnl: row.get(6)?,
+                    roi: row.get(7)?,
+                    tg_sent: row.get::<_, i64>(8)? != 0,
+                    snapshot: row.get(9)?,
+                })
+            };
+            match address {
+                Some(addr) => {
+                    let mut stmt = db
+                        .prepare_cached(
+                            "SELECT id, address, level, rules, strategy, triggered_at, window_pnl, roi, tg_sent, snapshot
+                             FROM anomaly_alerts WHERE address = ? ORDER BY triggered_at DESC, id DESC LIMIT ?",
+                        )
+                        .map_err(db_error)?;
+                    let rows = stmt.query_map(params![addr.to_ascii_lowercase(), cap], map_row).map_err(db_error)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+                }
+                None => {
+                    let mut stmt = db
+                        .prepare_cached(
+                            "SELECT id, address, level, rules, strategy, triggered_at, window_pnl, roi, tg_sent, snapshot
+                             FROM anomaly_alerts ORDER BY triggered_at DESC, id DESC LIMIT ?",
+                        )
+                        .map_err(db_error)?;
+                    let rows = stmt.query_map(params![cap], map_row).map_err(db_error)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+                }
+            }
+        })
+    }
+
+    /// 读出全部异常重点追踪名单(小写地址 -> 记录)。
+    pub fn load_anomaly_watch(&self) -> Res<HashMap<String, AnomalyWatchRecord>> {
+        self.with_reader(|db| {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT address, status, first_alert_at, last_alert_at, last_level, last_pnl, last_strategy, last_rules, note
+                     FROM anomaly_watch",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(AnomalyWatchRecord {
+                        address: row.get(0)?,
+                        status: row.get(1)?,
+                        first_alert_at: row.get(2)?,
+                        last_alert_at: row.get(3)?,
+                        last_level: row.get(4)?,
+                        last_pnl: row.get(5)?,
+                        last_strategy: row.get(6)?,
+                        last_rules: row.get(7)?,
+                        note: row.get(8)?,
+                    })
+                })
+                .map_err(db_error)?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let rec = row.map_err(db_error)?;
+                out.insert(rec.address.clone(), rec);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_anomaly_watch(&self, rec: &AnomalyWatchRecord) -> Res<()> {
+        self.db()
+            .execute(
+                "INSERT OR REPLACE INTO anomaly_watch
+                 (address, status, first_alert_at, last_alert_at, last_level, last_pnl, last_strategy, last_rules, note)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    rec.address.to_ascii_lowercase(),
+                    rec.status,
+                    rec.first_alert_at,
+                    rec.last_alert_at,
+                    rec.last_level,
+                    rec.last_pnl,
+                    rec.last_strategy,
+                    rec.last_rules,
+                    rec.note,
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn delete_anomaly_watch(&self, address: &str) -> Res<()> {
+        self.db()
+            .execute("DELETE FROM anomaly_watch WHERE address = ?", params![address.to_ascii_lowercase()])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// 读出缓存的单钱包逐笔成交(解压后的 JSON 数组字符串 + 抓取时间与起始时间戳)。
+    pub fn load_wallet_fills(&self, address: &str) -> Res<Option<(i64, i64, Value)>> {
+        let found: Option<(i64, i64, Vec<u8>)> = self.with_reader(|db| {
+            db.prepare_cached("SELECT fetched_at, from_ts, data FROM wallet_fills WHERE address = ?")
+                .map_err(db_error)?
+                .query_row(params![address.to_ascii_lowercase()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .optional()
+                .map_err(db_error)
+        })?;
+        let Some((fetched_at, from_ts, blob)) = found else {
+            return Ok(None);
+        };
+        let bytes = decompress(&blob)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|err| data_error("钱包逐笔缓存", err))?;
+        Ok(Some((fetched_at, from_ts, value)))
+    }
+
+    /// 写入单钱包逐笔成交缓存(自动控制总条数不超过 200 个钱包, 防止库无限膨胀)。
+    pub fn save_wallet_fills(&self, address: &str, fetched_at: i64, from_ts: i64, data: &Value) -> Res<()> {
+        let blob = compress(&dumps(data, Json::COMPACT));
+        let db = self.db();
+        db.execute(
+            "INSERT OR REPLACE INTO wallet_fills (address, fetched_at, from_ts, data) VALUES (?, ?, ?, ?)",
+            params![address.to_ascii_lowercase(), fetched_at, from_ts, blob],
+        )
+        .map_err(db_error)?;
+        let _ = db.execute(
+            "DELETE FROM wallet_fills WHERE address NOT IN (SELECT address FROM wallet_fills ORDER BY fetched_at DESC LIMIT 200)",
+            [],
+        );
+        Ok(())
+    }
+}
+
+/// 一条已落库的异常盈利报警记录。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnomalyAlertRecord {
+    pub id: i64,
+    pub address: String,
+    pub level: i64,
+    pub rules: String,
+    pub strategy: String,
+    pub triggered_at: i64,
+    pub window_pnl: i64,
+    pub roi: Option<f64>,
+    pub tg_sent: bool,
+    pub snapshot: String,
+}
+
+/// 一个异常重点追踪钱包的持久化状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnomalyWatchRecord {
+    pub address: String,
+    /// `auto` / `pinned` / `ignored`
+    pub status: String,
+    pub first_alert_at: i64,
+    pub last_alert_at: i64,
+    pub last_level: i64,
+    pub last_pnl: i64,
+    pub last_strategy: String,
+    pub last_rules: String,
+    pub note: String,
 }
 
 #[cfg(test)]

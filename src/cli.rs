@@ -114,6 +114,42 @@ enum Command {
         #[command(subcommand)]
         command: BookCommand,
     },
+    /// 全站异常盈利钱包检测与历史回测
+    #[command(
+        help_template = HELP_TEMPLATE,
+        subcommand_help_heading = "命令",
+        disable_help_subcommand = true
+    )]
+    Anomaly {
+        #[command(subcommand)]
+        command: AnomalyCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnomalyCommand {
+    /// 严格按时间轴回放历史已结算轮次, 验证预警触发时刻、误报与报警后 1h/6h/24h 新增盈亏
+    #[command(help_template = HELP_TEMPLATE, next_help_heading = "选项")]
+    Backtest(AnomalyBacktestArgs),
+}
+
+#[derive(Args)]
+struct AnomalyBacktestArgs {
+    /// 可选: 重点输出某一个完整钱包地址(0x...)的各级预警触发时间线
+    #[arg(short = 'a', long = "address", value_name = "0x...")]
+    address: Option<String>,
+    /// 回测起始日期(YYYY-MM-DD, 含)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    from: Option<String>,
+    /// 回测结束日期(YYYY-MM-DD, 含, 默认今天)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    to: Option<String>,
+    /// 未指定 --from 时默认回看最近 N 天(含结束日)
+    #[arg(long, default_value_t = 7, value_name = "N")]
+    days: i64,
+    /// 以 JSON 格式输出完整回测报表
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -379,6 +415,9 @@ struct WebArgs {
     /// 自定义 Telegram Bot API 地址(默认 https://api.telegram.org), 也可设环境变量 PREDICT_TG_API_BASE
     #[arg(long = "tg-api-base", value_name = "URL", hide = true)]
     tg_api_base: Option<String>,
+    /// 启动时自动发现 Predict.fun 更多短周期涨跌市场(5m/15m/1h), 也可设环境变量 PREDICT_DISCOVER_SERIES=1
+    #[arg(long)]
+    discover_series: bool,
 }
 
 /// 读一个环境变量(测试里换成假的)。
@@ -459,6 +498,7 @@ fn web_options(common: &Common, args: &WebArgs, env: Env) -> web::run::Options {
         tg_tie_scope: given(args.tg_tie_scope.clone()).or_else(|| given(env(web::telegram::TG_SCOPE_ENV))),
         tg_api_base: given(args.tg_api_base.clone()).or_else(|| given(env(web::telegram::TG_API_BASE_ENV))),
         tg_board_url,
+        discover_series: args.discover_series || switched_on(env(web::run::DISCOVER_SERIES_ENV)),
     }
 }
 
@@ -468,6 +508,76 @@ fn run_web(common: &Common, args: &WebArgs) -> ExitCode {
         Err(halt) => {
             eprintln!("{}", halt.line);
             ExitCode::from(halt.code)
+        }
+    }
+}
+
+fn run_anomaly(common: &Common, command: &AnomalyCommand) -> crate::error::Res<()> {
+    match command {
+        AnomalyCommand::Backtest(args) => {
+            let zone = crate::clock::resolve_zone(&common.tz).map_err(Error::usage)?;
+            let cache = crate::cache::Cache::open(&common.data_dir().join(crate::cache::DB_FILE))?;
+            let now_us = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64)
+                * 1_000_000;
+            let today = zone.date_of(now_us);
+            let to_day = match &args.to {
+                Some(text) => text.trim().parse::<jiff::civil::Date>().map_err(|_| Error::usage(format!("日期格式不对: {text}(应为 YYYY-MM-DD)")))?,
+                None => today,
+            };
+            let from_day = match &args.from {
+                Some(text) => text.trim().parse::<jiff::civil::Date>().map_err(|_| Error::usage(format!("日期格式不对: {text}(应为 YYYY-MM-DD)")))?,
+                None => {
+                    let span = args.days.clamp(1, 90) - 1;
+                    crate::clock::shift_date(to_day, -span).unwrap_or(to_day)
+                }
+            };
+            if from_day > to_day {
+                return Err(Error::usage("--from 不能晚于 --to"));
+            }
+            if let Some(addr) = &args.address {
+                if !web::is_address(addr.trim()) {
+                    return Err(Error::usage(format!("钱包地址格式不对: {addr}")));
+                }
+            }
+            let series_raw = web_series(common, &real_env);
+            let series_names = web::run::market_list(&series_raw)?;
+            let mut series_intervals = Vec::new();
+            for s in series_names {
+                let iv = cache
+                    .get_series_info(&s)
+                    .ok()
+                    .flatten()
+                    .map(|info| info.0)
+                    .unwrap_or_else(|| {
+                        if s.ends_with("-5m") { 300 }
+                        else if s.ends_with("-15m") { 900 }
+                        else if s.ends_with("-1h") { 3600 }
+                        else if s.ends_with("-1d") { 86400 }
+                        else { 300 }
+                    });
+                series_intervals.push((s, iv));
+            }
+            let settings_path = common.data_dir().join("anomaly.json");
+            let settings = web::anomaly::AnomalySettings::load(&settings_path).unwrap_or_default();
+            let (from_ts, to_ts) = crate::anomaly_backtest::day_bounds_ts(&zone, from_day, to_day);
+            let report = crate::anomaly_backtest::replay_from_cache(
+                &cache,
+                &series_intervals,
+                &zone,
+                from_ts,
+                to_ts,
+                args.address.as_deref().map(str::trim),
+                &settings,
+            )?;
+            if args.json {
+                println!("{}", crate::py::dumps(&report.to_json(), crate::py::Json::PRETTY));
+            } else {
+                println!("{}", report.render_text());
+            }
+            Ok(())
         }
     }
 }
@@ -535,6 +645,7 @@ pub fn main() -> ExitCode {
         Command::Rank(args) => run_rank(&cli.common, args),
         Command::Web(args) => return run_web(&cli.common, args),
         Command::Book { command } => return bookcli::run(&cli.common, command),
+        Command::Anomaly { command } => run_anomaly(&cli.common, command),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

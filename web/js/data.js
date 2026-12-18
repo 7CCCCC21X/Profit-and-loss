@@ -83,6 +83,18 @@
       telegram: function () { return request('/api/telegram'); },
       setTelegram: function (patch) { return post('/api/telegram', patch); },
       testTelegram: function () { return post('/api/telegram', { action: 'test' }); },
+      // 全站异常盈利钱包检测: 排行榜、轻量徽章表、15 维深度策略分析、参数配置持久化、重点追踪
+      anomalies: function (params) {
+        var qs = Object.keys(params || {}).filter(function (k) { return params[k] != null && params[k] !== ''; })
+          .map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
+        return request('/api/anomalies' + (qs ? '?' + qs : ''));
+      },
+      anomalyBadges: function () { return request('/api/anomalybadges'); },
+      anomalyProfile: function (address) { return request('/api/anomalyprofile?address=' + encodeURIComponent(address)); },
+      anomalySettings: function () { return request('/api/anomalysettings'); },
+      saveAnomalySettings: function (patch) { return post('/api/anomalysettings', patch); },
+      updateAnomalyWatch: function (payload) { return post('/api/anomalywatch', payload); },
+      testAnomalyAlert: function () { return post('/api/anomalywatch', { action: 'test' }); },
       // 实时监控里的对手方: 一个地址这一轮(round = 'prev': 上一轮)和每个对手的往来
       livePeers: function (address, round) { return request('/api/livepeers?address=' + address + '&round=' + (round === 'prev' ? 'prev' : 'now')); },
       book: function (next) { return request('/api/book' + (next ? '?round=next' : '')); },
@@ -235,6 +247,13 @@
       telegram: function () { return ok({ configured: false, enabled: false, scope: 'crypto', chats: 0, sent: 0, lastSentAt: null, lastError: null }); },
       setTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能修改 Telegram 提醒')); },
       testTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能发送 Telegram 测试消息')); },
+      anomalies: function () { return Promise.reject(new Error('快照是离线文件, 里面没有全站异常盈利监控数据。请运行 predict web 查看。')); },
+      anomalyBadges: function () { return ok({}); },
+      anomalyProfile: function () { return Promise.reject(new Error('快照是离线文件, 里面没有全站异常盈利分析数据。请运行 predict web 查看。')); },
+      anomalySettings: function () { return ok({ settings: { enabled: false, tgEnabled: false }, persisted: false, tgConfigured: false }); },
+      saveAnomalySettings: function () { return Promise.reject(new Error('快照是离线文件, 不能修改异常盈利配置')); },
+      updateAnomalyWatch: function () { return Promise.reject(new Error('快照是离线文件, 不能修改异常追踪状态')); },
+      testAnomalyAlert: function () { return Promise.reject(new Error('快照是离线文件, 不能发送异常测试消息')); },
       names: function () { return ok(blob.names || {}); },
       lookupNames: function () { return ok({}); },
       watchlist: function () { return ok({ items: PB.store.get('snapshot-watch.' + (blob.meta.generatedAt || 0), blob.watchlist || []), revision: null }); },
@@ -404,7 +423,29 @@
       if (Object.keys(PB.remarks.shown).length) PB.emit('names');      // 一个备注名都没有就不用重画
       PB.emit('remarks');
     });
+    if (!PB.meta.snapshot) data.refreshAnomalyBadges(true);
     return Promise.all([flags, names, watch, remarks]);
+  };
+
+  // 全站异常盈利徽章缓存(小写地址 -> {level, score, strategy, status, rules})
+  PB.anomalyBadges = {};
+  var badgesAt = 0, badgesBusy = false;
+  data.refreshAnomalyBadges = function (force) {
+    if (PB.meta && PB.meta.snapshot) return Promise.resolve(PB.anomalyBadges);
+    if (badgesBusy || (!force && Date.now() - badgesAt < 25000)) return Promise.resolve(PB.anomalyBadges);
+    badgesBusy = true;
+    return PB.source.anomalyBadges().then(function (map) {
+      badgesBusy = false;
+      badgesAt = Date.now();
+      if (map && typeof map === 'object' && !Array.isArray(map)) {
+        PB.anomalyBadges = map;
+        PB.emit('anomalybadges', map);
+      }
+      return PB.anomalyBadges;
+    }, function () {
+      badgesBusy = false;
+      return PB.anomalyBadges;
+    });
   };
 
   // 看板回答的观察列表像不像样: 要有 items(每一项都有地址)和版本号。回答是 200 但内容坏了(不是 JSON、是空对象……)

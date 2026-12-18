@@ -284,6 +284,31 @@ pub fn phase_of(offset: f64, interval: i64, phases: usize) -> usize {
     last.min((step as i64).saturating_add(1)).max(0) as usize
 }
 
+/// 一个地址在单轮里的异常检测细粒度信号(随成交遍历一次性提取, 存入独立的 `anomaly_signals` 表)。
+/// 金额/份额单位均为百万分之一整数(micro)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoundSignal {
+    pub taker_fills: i64,
+    pub early60_rev_a_usd: i64,
+    pub early60_rev_a_shares: i64,
+    pub early60_rev_b_usd: i64,
+    pub early60_rev_b_shares: i64,
+    pub low30_a_usd: i64,
+    pub low30_a_shares: i64,
+    pub low30_b_usd: i64,
+    pub low30_b_shares: i64,
+}
+
+impl RoundSignal {
+    pub fn is_empty(&self) -> bool {
+        self.taker_fills == 0
+            && self.early60_rev_a_usd == 0
+            && self.early60_rev_b_usd == 0
+            && self.low30_a_usd == 0
+            && self.low30_b_usd == 0
+    }
+}
+
 /// 一个地址在一轮里怎么交易的: 分方向的买卖金额和份额、首末成交时间、买入金额的时间分布。
 #[derive(Clone, Debug, Default)]
 pub struct Activity {
@@ -295,7 +320,14 @@ pub struct Activity {
     pub first: Option<f64>,
     pub last: Option<f64>,
     pub phases: [Dec; PHASES],
+    /// 开盘后 0..=60s 内主动吃单且成交价 < 0.50 的买入(方向 indexSet -> (USDT, 份额))
+    pub early60_rev: IndexMap<i64, (Dec, Dec)>,
+    /// 成交价 <= 0.30 的买入(方向 indexSet -> (USDT, 份额))
+    pub low30_buy: IndexMap<i64, (Dec, Dec)>,
 }
+
+static HALF: LazyLock<Dec> = LazyLock::new(|| Dec::parse("0.5").expect("0.5"));
+static LOW30: LazyLock<Dec> = LazyLock::new(|| Dec::parse("0.3").expect("0.3"));
 
 impl Activity {
     pub fn add(&mut self, index: i64, buying: bool, usd: &Dec, shares: &Dec, offset: f64, interval: i64) {
@@ -313,12 +345,37 @@ impl Activity {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_signal(&mut self, role: Role, index: i64, buying: bool, price: &Dec, usd: &Dec, shares: &Dec, offset: f64) {
+        if !buying || !usd.is_positive() || !shares.is_positive() {
+            return;
+        }
+        if role == Role::Taker && (0.0..=60.0).contains(&offset) && *price < *HALF {
+            let slot = self.early60_rev.entry(index).or_default();
+            slot.0 += usd;
+            slot.1 += shares;
+        }
+        if *price <= *LOW30 {
+            let slot = self.low30_buy.entry(index).or_default();
+            slot.0 += usd;
+            slot.1 += shares;
+        }
+    }
+
     pub fn usd_of(&self, index: i64, buying: bool) -> Dec {
         self.usd.get(&(index, buying)).cloned().unwrap_or_default()
     }
 
     pub fn shares_of(&self, index: i64, buying: bool) -> Dec {
         self.shares.get(&(index, buying)).cloned().unwrap_or_default()
+    }
+
+    pub fn early60_of(&self, index: i64) -> (Dec, Dec) {
+        self.early60_rev.get(&index).cloned().unwrap_or_default()
+    }
+
+    pub fn low30_of(&self, index: i64) -> (Dec, Dec) {
+        self.low30_buy.get(&index).cloned().unwrap_or_default()
     }
 }
 
@@ -515,8 +572,11 @@ impl RoundBook {
             }
         };
         let seat = &mut self.seats[position];
+        let index = index_set(leg)?;
+        let buying = is_bid(leg);
         seat.book.apply_fill_parsed(role, leg, 0, shares, price, notional)?;
-        seat.activity.add(index_set(leg)?, is_bid(leg), notional, shares, offset, self.interval);
+        seat.activity.add(index, buying, notional, shares, offset, self.interval);
+        seat.activity.add_signal(role, index, buying, price, notional, shares, offset);
         Ok(Some(position))
     }
 
@@ -573,6 +633,32 @@ impl RoundBook {
         }
         Ok(values)
     }
+
+    /// 这一轮各个地址(小写)的异常检测细粒度信号。
+    pub fn signals(&self, sides: (i64, i64)) -> Res<HashMap<String, RoundSignal>> {
+        let mut out = HashMap::new();
+        for (address, seat) in &self.seats {
+            let (e_a_usd, e_a_sh) = seat.activity.early60_of(sides.0);
+            let (e_b_usd, e_b_sh) = seat.activity.early60_of(sides.1);
+            let (l_a_usd, l_a_sh) = seat.activity.low30_of(sides.0);
+            let (l_b_usd, l_b_sh) = seat.activity.low30_of(sides.1);
+            let sig = RoundSignal {
+                taker_fills: seat.book.taker_fills as i64,
+                early60_rev_a_usd: micro(&e_a_usd)?,
+                early60_rev_a_shares: micro(&e_a_sh)?,
+                early60_rev_b_usd: micro(&e_b_usd)?,
+                early60_rev_b_shares: micro(&e_b_sh)?,
+                low30_a_usd: micro(&l_a_usd)?,
+                low30_a_shares: micro(&l_a_sh)?,
+                low30_b_usd: micro(&l_b_usd)?,
+                low30_b_shares: micro(&l_b_sh)?,
+            };
+            if !sig.is_empty() {
+                out.insert(address.clone(), sig);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// 接口里的价格(数字或数字写成的字符串) -> 浮点数; 读不出来、不是有限的数都当作没有。
@@ -587,6 +673,7 @@ pub fn price(value: &Value) -> Value {
 ///
 /// 只统计成交: 拆分/合并不影响已结算轮次的盈亏(1 USDT 换成的一对 Up+Down 结算时
 /// 正好兑回 1 USDT), 所以不需要逐个地址去查。`stop` 被置位时尽快停下, 返回 [`Error::Cancelled`]。
+#[cfg(test)]
 pub fn fetch_round(
     api: &dyn Api,
     series: &str,
@@ -595,6 +682,18 @@ pub fn fetch_round(
     stop: Option<&AtomicBool>,
     interval: i64,
 ) -> Res<RoundResult> {
+    fetch_round_with_signals(api, series, start, rebate_rate, stop, interval).map(|(round, _)| round)
+}
+
+/// 同 [`fetch_round`], 同时返回各地址本轮的细粒度异常检测信号(开盘 60 秒低价主动买、≤30¢ 买入等)。
+pub fn fetch_round_with_signals(
+    api: &dyn Api,
+    series: &str,
+    start: i64,
+    rebate_rate: &Dec,
+    stop: Option<&AtomicBool>,
+    interval: i64,
+) -> Res<(RoundResult, HashMap<String, RoundSignal>)> {
     let slug = crate::clock::round_slug(series, start);
     let mut book = RoundBook::new(start, rebate_rate.clone(), interval);
     for event in paginate(api, "/orders/matches", Query::new().with("categoryId", &slug), PAGE_SIZE) {
@@ -609,12 +708,12 @@ pub fn fetch_round(
         // 没有任何成交: 可能是这一轮不存在, 也可能只是没人交易
         let category = match api.get(&format!("/categories/{slug}"), &Query::new()) {
             Ok(mut payload) => payload["data"].take(),
-            Err(err) if err.status == 404 => return Ok(RoundResult::new(series, start, State::Missing)),
+            Err(err) if err.status == 404 => return Ok((RoundResult::new(series, start, State::Missing), HashMap::new())),
             Err(err) => return Err(err.into()),
         };
         match category["markets"].as_array().and_then(|markets| markets.first()) {
             Some(first) => book.market = Some(Arc::new(Market::slim(first))),
-            None => return Ok(RoundResult::new(series, start, State::Missing)),
+            None => return Ok((RoundResult::new(series, start, State::Missing), HashMap::new())),
         }
     }
     let market = book.market.clone().unwrap_or_else(|| Arc::new(Market::slim(&Value::Null)));
@@ -627,7 +726,7 @@ pub fn fetch_round(
         let mut result = RoundResult::new(series, start, State::Open);
         result.market_id = market_id;
         result.events = book.count();
-        return Ok(result);
+        return Ok((result, HashMap::new()));
     };
 
     let sides = book.sides()?;
@@ -640,6 +739,7 @@ pub fn fetch_round(
     for (address, seat) in &book.seats {
         stats.insert(seat.spelling.clone(), book.record(address, sides)?);
     }
+    let signals = book.signals(sides)?;
     let won = |side: i64| payouts.iter().any(|(index, value)| *index == side && value.is_positive());
     let (won_a, won_b) = (won(side_a), won(side_b));
     let total = |pick: &dyn Fn(&[i64]) -> i64| stats.values().map(|values| pick(values)).sum::<i64>();
@@ -667,16 +767,19 @@ pub fn fetch_round(
         meta.insert("worst".into(), Value::Array(vec![Value::from(worst.0.as_str()), Value::from(worst.1[f::PNL])]));
     }
 
-    Ok(RoundResult {
-        series: series.to_string(),
-        start,
-        state: State::Settled,
-        market_id,
-        result: RoundPnl::new(market, market_id.unwrap_or(0), true).result(),
-        events: book.count(),
-        stats,
-        meta,
-    })
+    Ok((
+        RoundResult {
+            series: series.to_string(),
+            start,
+            state: State::Settled,
+            market_id,
+            result: RoundPnl::new(market, market_id.unwrap_or(0), true).result(),
+            events: book.count(),
+            stats,
+            meta,
+        },
+        signals,
+    ))
 }
 
 /// [`peek_round`] 问几笔成交。几笔就够: 成交按先后出现在接口里, 挂单明细还没写全的只会是最新出现的那几笔。

@@ -169,10 +169,40 @@
           platform && platform !== name ? h('span', { class: 'chip' }, '平台昵称: ' + platform) : null),
         item && item.note ? h('p', { class: 'sub', style: { 'margin-top': '6px', 'max-width': '720px' } }, '备注: ' + item.note) : null),
       h('div', { class: 'addr-row' },
+        PB.meta.snapshot ? null : PB.link('/anomalies/' + address, { class: 'btn', title: '跨全站所有短周期市场的 10 窗口指标、异常预警判定与 15 维因果策略分析' }, '异常策略诊断'),
         PB.meta.snapshot ? null : PB.link('/versus/' + address, { class: 'btn', title: '看它的成交都是和谁做的: 和谁成交得最多、从谁身上赚、输给了谁' }, '查看对手方'),
         PB.meta.snapshot ? null : PB.link('/versus?mode=pair&a=' + address, { class: 'btn', title: '选另一个钱包逐轮对比成交时间、方向、作息与集群特征' }, '集群对比'),
         PB.link('/rounds/' + address, { class: 'btn', title: '在一天的轮次地图上标出这个地址每一轮的盈亏' }, '在轮次地图上看'),
         PB.backLink('board', { class: 'btn ghost' }, '← 返回排行榜')));
+  }
+
+  function drawAnomalyBanner(address) {
+    var slot = h('div', { class: 'anom-diag-slot' });
+    if (PB.meta && PB.meta.snapshot) return slot;
+    var key = address.toLowerCase();
+    function paint() {
+      PB.clear(slot);
+      var info = PB.anomalyBadges && PB.anomalyBadges[key];
+      if (!info) return;
+      var lvl = info.level || 0;
+      var icon = lvl >= 3 ? '🔴 三级预警' : lvl === 2 ? '🟠 二级预警' : lvl === 1 ? '🟡 一级预警' : '★ 重点追踪';
+      var cls = 'anom-banner ' + (lvl >= 3 ? 'lvl-3' : lvl === 2 ? 'lvl-2' : lvl === 1 ? 'lvl-1' : 'lvl-pin');
+      var rules = (info.rules || []).slice(0, 4).map(function (r) { return h('span', { class: 'chip' }, r); });
+      slot.appendChild(h('section', { class: 'card ' + cls },
+        h('div', { class: 'anom-banner-row' },
+          h('div', { class: 'anom-banner-main' },
+            h('strong', null, icon),
+            info.strategy ? h('span', { class: 'chip ok' }, '疑似策略: ' + info.strategy) : null,
+            rules),
+          PB.link('/anomalies/' + address, { class: 'btn small primary' }, '查看 15 维策略分析 →'))));
+    }
+    paint();
+    var off = PB.on('anomalybadges', function () {
+      if (!slot.isConnected) { if (off) off(); return; }
+      paint();
+    });
+    if (PB.data && PB.data.refreshAnomalyBadges) PB.data.refreshAnomalyBadges();
+    return slot;
   }
 
   function drawHero(address, range, row) {
@@ -2010,6 +2040,7 @@
       root.appendChild(headWrap);
       root.appendChild(box);
       if (!row) {
+        box.appendChild(drawAnomalyBanner(address));
         box.appendChild(h('div', { class: 'card' }, ui.empty(range.label() + ' 没有它的成交',
           range.rows.length ? '这个地址在' + PB.marketLabel() + '所选日期里没有已结算的成交。把日期范围放宽(比如近 7 天)再看看' +
             (severalMarkets() ? ', 或者看下面它在别的市场的。' : '。') : '所选日期还没有已结算的数据。')));
@@ -2018,6 +2049,7 @@
         return;
       }
       box.appendChild(drawHero(address, range, row));
+      box.appendChild(drawAnomalyBanner(address));
       if (severalMarkets()) box.appendChild(drawMarkets(address, range));
       // 页内定位条: 类型 · 质量 · 活跃 · 曲线 · 每小时 · 价位 · 画像 · 逐轮明细(整页有四五屏高, 一点直达); 画完才知道有哪几块
       var jumps = h('div'), targets = {};

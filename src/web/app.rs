@@ -14,6 +14,7 @@ use crate::py::{dumps, Json};
 use crate::{clock, rank};
 
 use super::account::Accounts;
+use super::anomaly::AnomalyEngine;
 use super::assets::Assets;
 use super::engine::{DayPeople, DayRounds, DayTotals, Engine, MarketVolume, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
@@ -179,6 +180,7 @@ impl Market {
     /// `main`: 排在前面的常用市场(见 [`MAIN_MARKETS`])。别的市场的自动历史补拉可以让一让: 限流额度剩得不多时等下一个窗口
     /// (见 [`client::yielding`](crate::client::yielding)), 同时只拉 [`BACKGROUND_WORKERS`] 轮 —— 十几个市场一起补拉时,
     /// 常用的那几个和所有刚收盘的轮次照样一收盘就有结果。页面上点的(实时监控、对手方、拉取某一天)和刚收盘探测照常发。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         parts: MarketParts,
         api: &Option<SharedApi>,
@@ -187,6 +189,7 @@ impl Market {
         main: bool,
         ties: &Arc<Ties>,
         telegram: &Arc<TelegramNotifier>,
+        anomaly: &Arc<AnomalyEngine>,
     ) -> Market {
         let MarketParts { engine, lab, rebate_rate } = parts;
         let label = market_label(&engine.series, engine.interval);
@@ -197,10 +200,12 @@ impl Market {
             let settled_cache = Arc::clone(&status_cache);
             let settled_ties = Arc::clone(ties);
             let settled_tg = Arc::clone(telegram);
+            let settled_anomaly = Arc::clone(anomaly);
             let on_settled: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 *locked(&settled_cache) = None;
                 settled_ties.invalidate();
                 settled_tg.notify_settled();
+                settled_anomaly.notify_settled();
             });
             let early_tg = Arc::clone(telegram);
             let on_early_tie: EarlyTieHook = Arc::new(move |series, start, interval, sp, ep| {
@@ -483,7 +488,7 @@ pub struct App {
     pub log: Log,
     pub flags: Arc<ApiUsers>,
     /// 各个地址在 Predict 上的第一笔成交(地址页的"账号与活跃")
-    pub accounts: Accounts,
+    pub accounts: Arc<Accounts>,
     /// 导出全部地址一次只算一份(见 address_list)
     address_lock: Mutex<()>,
     /// 总览页缓存与按区间分的单飞锁(见 overall / overall_gzip)
@@ -493,6 +498,8 @@ pub struct App {
     pub ties: Arc<Ties>,
     /// 平局 Telegram 机器人提醒
     pub telegram: Arc<TelegramNotifier>,
+    /// 全站异常盈利钱包检测、策略分析与持续追踪引擎
+    pub anomaly: Arc<AnomalyEngine>,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -514,14 +521,25 @@ impl App {
             market_count,
             log.clone(),
         ));
+        let accounts = Arc::new(Accounts::new(engine.clone(), api.clone()));
+        let anomaly_path = watchlist.path().map(|p| p.with_file_name("anomaly.json"));
+        let anomaly = Arc::new(AnomalyEngine::new(
+            engine.cache.clone(),
+            api.clone(),
+            accounts.clone(),
+            telegram.clone(),
+            engine.zone.clone(),
+            anomaly_path,
+            log.clone(),
+        ));
         let mut markets = Vec::with_capacity(market_count);
         for (index, parts) in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more).enumerate() {
             // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
             let label = market_label(&parts.engine.series, parts.engine.interval);
             let market_log = if several { tagged(&log, &label) } else { log.clone() };
-            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS, &ties, &telegram));
+            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS, &ties, &telegram, &anomaly));
         }
-        let accounts = Accounts::new(engine.clone(), api.clone());
+        anomaly.bind_markets(&markets);
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
         let check = api.is_some() && api_check;
         let poster = match poster {
@@ -546,6 +564,7 @@ impl App {
             overall_locks: Mutex::new(HashMap::new()),
             ties,
             telegram,
+            anomaly,
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }
@@ -1035,6 +1054,7 @@ impl App {
             let sources: Vec<TieSource> = self.markets.iter().map(TieSource::from_market).collect();
             self.telegram.start(sources);
         }
+        self.anomaly.start(self.engine.clock.clone());
         let tidy = self.tidy.clone();
         launch(
             "predict-tidy",
@@ -1055,6 +1075,7 @@ impl App {
         }
         self.flags.stop();
         self.telegram.stop();
+        self.anomaly.stop();
         self.tidy.stop();
     }
 
@@ -1092,6 +1113,7 @@ impl App {
             "graphql": GRAPHQL_URL,
             "lab": {"managed": market.lab.record, "hasBook": market.lab.store_path().exists(), "maxDays": BOOK_MAX_DAYS, "maxGrid": BOOK_MAX_GRID},
             "telegram": self.telegram.status(),
+            "anomaly": self.anomaly.status_summary(),
         })
     }
 
