@@ -30,6 +30,7 @@ pub mod research;
 pub mod routes;
 pub mod run;
 pub mod snapshot;
+pub mod suspicious;
 pub mod sync;
 pub mod telegram;
 pub mod ties;

@@ -706,6 +706,27 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         }
         "anomalysettings" => app.anomaly.status_summary(),
         "researchconfig" => app.research.config_json(),
+        "suspicious" => {
+            let market = market()?;
+            let end = match given(query, "end") {
+                "" => market.engine.today(),
+                text => parse_iso_day(text)?,
+            };
+            if too_late(site, end) {
+                return Err(Fail::bad("这一天还没到"));
+            }
+            let days = match given(query, "days") {
+                "" => 7,
+                text => py::parse_int(text).filter(|n| (1..=30).contains(n)).ok_or_else(|| Fail::bad("days 应当在 1 到 30 之间"))? as usize,
+            };
+            let status_filter = given(query, "status");
+            let signal_filter = given(query, "signal");
+            let fetch_funding = matches!(given(query, "fetchFunding"), "1" | "true");
+            let Some(_slot) = site.analytics.enter() else {
+                return Err(Fail::bad("分析请求较多, 请稍后再试"));
+            };
+            super::suspicious::suspicious(app, market, end, days, status_filter, signal_filter, fetch_funding)?
+        }
         "predators" => {
             let market = market()?;
             let address_raw = given(query, "address");
@@ -860,7 +881,7 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
     let app = &site.app;
     if !matches!(
         name,
-        "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch" | "researchconfig" | "clusters"
+        "names" | "watchlist" | "remarks" | "sync" | "flags" | "telegram" | "anomalysettings" | "anomalywatch" | "researchconfig" | "researchreview" | "clusters"
     )
         && !(name == "logout" && site.gate.locked())
     {
@@ -941,6 +962,8 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         "anomalysettings" => app.anomaly.update_settings(&body)?,
         // 钱包研究配置修改并持久化(research.json, 如"我的地址")
         "researchconfig" => app.research.update_config(&body)?,
+        // 疑似操控线索复核状态更新并持久化(research.json: 待复核 / 观察中 / 已排除 + 原因 + 快照)
+        "researchreview" => app.research.update_review(&body, app.engine.now() as i64)?,
         // 阶段 4: 批量钱包集群发现(最多 50 钱包 N×N + 链上资金共源/归集/同步充提关联)
         "clusters" => {
             if let Some(end_str) = field("end").as_str().filter(|s| !s.trim().is_empty()) {

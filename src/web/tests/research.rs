@@ -972,3 +972,483 @@ fn research_assets_embedded_and_safe() {
     assert!(!js.contains("outerHTML"), "js/research.js 不得使用 outerHTML");
     assert!(!js.contains("insertAdjacentHTML"), "js/research.js 不得使用 insertAdjacentHTML");
 }
+
+#[test]
+fn p0_no_future_funding_alert_or_first_trade_leakage_in_historical_lookback() {
+    // P0 阻断验收: 后来(12月17日)才发生的资金直转/共源/同步提现/报警/建号, 绝对不能给 12月15日 的历史集群或可疑队列加分;
+    // 查询 12月18日 时才应当正常显现!
+    let kit = Kit::new("research-p0-no-future-leak");
+    let zone = shanghai();
+    let d15 = jiff::civil::date(2026, 12, 15);
+    let d17 = jiff::civil::date(2026, 12, 17);
+    let d18 = jiff::civil::date(2026, 12, 18);
+    let d15_start = zone.instant(d15.at(0, 0, 0, 0)).div_euclid(1_000_000);
+    let d17_10am = zone.instant(d17.at(10, 0, 0, 0)).div_euclid(1_000_000);
+    let d18_noon = zone.instant(d18.at(12, 0, 0, 0)).div_euclid(1_000_000);
+    kit.bench.clock.set(d18_noon as f64);
+    let board = kit.open();
+
+    let w_a = "0xa100000000000000000000000000000000000001";
+    let w_b = "0xb200000000000000000000000000000000000002";
+    let w_new15 = "0xc300000000000000000000000000000000000003";
+    let w_alert17 = "0xd400000000000000000000000000000000000004";
+    let priv_funder = "0xf100000000000000000000000000000000000009";
+    let mm = "0x9494949494949494949494949494949494949494";
+
+    // 12月15日: w_a 与 w_b 各独立打了 3 轮(0 轮重合, 无任何异常交易); w_new15 打了 6 轮赚 +1500U
+    let mut tx = 7000usize;
+    for r in 0..6i64 {
+        let st = d15_start + (r + 1) * 300;
+        let mut evs = Vec::new();
+        if r < 3 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 20, w_a, mm, "Up", "Up", 200, 50));
+        } else {
+            tx += 1;
+            evs.push(fill_event(tx, st, 80, w_b, mm, "Up", "Up", 200, 50));
+        }
+        tx += 1;
+        evs.push(fill_event(tx, st, 30, w_new15, mm, "Up", "Up", 500, 50));
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+    // w_new15 建号在 12月14日 18:00 (对 12-15 而言仅 30h 账龄 <= 72h; 对 12-18 而言已 90h > 72h!)
+    let d14_18 = zone.instant(jiff::civil::date(2026, 12, 14).at(18, 0, 0, 0)).div_euclid(1_000_000);
+    board.bench.cache.save_first_trade(w_new15, Some(d14_18 * 1000), d18_noon as f64).unwrap();
+
+    // 基线: 写入 17 日转账之前查询 end=2026-12-15
+    let req_15 = serde_json::to_vec(&json!({
+        "series": SERIES,
+        "end": "2026-12-15",
+        "days": 1,
+        "addresses": [w_a, w_b],
+        "fetchFunding": false
+    }))
+    .unwrap();
+    let clu_before = board.ask("POST", "/api/clusters").header("Content-Type", "application/json").body(&req_15).expect(200);
+    assert_eq!(clu_before["clusterCount"], json!(0), "写入 17 日转账前 15 日应无集群: {clu_before}");
+    let susp_before = board.get_json("/api/suspicious?end=2026-12-15&days=1");
+
+    // 注入 12月17日 才发生的直转(+48)、共入金(+35)、同步提现(+18)、无时间戳流水(0)、17日建号时间(+10)、17日异常报警
+    let save_f = |addr: &str, flows: Value| {
+        board
+            .bench
+            .cache
+            .save_wallet_funding(&crate::cache::WalletFundingRecord {
+                address: addr.to_string(),
+                fetched_at: d18_noon,
+                status: "ok".into(),
+                error: String::new(),
+                scanned: 50,
+                filtered: 0,
+                flows,
+            })
+            .unwrap();
+    };
+    save_f(
+        w_a,
+        json!([
+            { "direction": "out", "counterparty": w_b,         "amountUsdt": 500.0,  "timestamp": d17_10am,      "isExchangeHot": false },
+            { "direction": "in",  "counterparty": priv_funder, "amountUsdt": 2000.0, "timestamp": d17_10am + 60, "isExchangeHot": false },
+            { "direction": "out", "counterparty": priv_funder, "amountUsdt": 1000.0, "timestamp": d17_10am + 300,"isExchangeHot": false },
+            { "direction": "out", "counterparty": w_b,         "amountUsdt": 100.0,  "timestamp": 0,             "isExchangeHot": false }
+        ]),
+    );
+    save_f(
+        w_b,
+        json!([
+            { "direction": "in",  "counterparty": w_a,         "amountUsdt": 500.0,  "timestamp": d17_10am,      "isExchangeHot": false },
+            { "direction": "in",  "counterparty": priv_funder, "amountUsdt": 1800.0, "timestamp": d17_10am + 80, "isExchangeHot": false },
+            { "direction": "out", "counterparty": priv_funder, "amountUsdt": 1000.0, "timestamp": d17_10am + 325,"isExchangeHot": false }
+        ]),
+    );
+    board.bench.cache.save_first_trade(w_a, Some(d17_10am * 1000), d18_noon as f64).unwrap();
+    board.bench.cache.save_first_trade(w_b, Some((d17_10am + 1800) * 1000), d18_noon as f64).unwrap();
+    board
+        .bench
+        .cache
+        .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0,
+            address: w_alert17.to_string(),
+            triggered_at: d17_10am,
+            level: 3,
+            window_pnl: 4_000_000_000,
+            roi: Some(0.45),
+            strategy: "盘中方向".into(),
+            rules: "三级预警".into(),
+            tg_sent: false,
+            snapshot: "{}".into(),
+        })
+        .unwrap();
+
+    // 关键 P0 断言 1: 注入 17 日未来记录后, 再查 2026-12-15 必须 100% 不受任何影响!
+    let clu_after_15 = board.ask("POST", "/api/clusters").header("Content-Type", "application/json").body(&req_15).expect(200);
+    assert_eq!(clu_after_15["clusterCount"], json!(0), "17日转账绝不能给15日集群加分: {clu_after_15}");
+    assert_eq!(clu_after_15["strongEdgeCount"], json!(0), "{clu_after_15}");
+    assert_eq!(clu_after_15["pairs"], clu_before["pairs"]);
+    assert!(clu_after_15["fundingCoverage"]["excludedFuture"].as_u64().unwrap() >= 6, "应明确记录滤除的未来资金条数: {clu_after_15}");
+
+    let seed_anom_15 = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(br#"{"series":"btc-updown-5m","end":"2026-12-15","days":1,"seed":"anomalies","fetchFunding":false}"#)
+        .expect(200);
+    assert_eq!(seed_anom_15["scannedWallets"], json!(0), "17日才触发的报警绝不能混入15日种子: {seed_anom_15}");
+
+    let susp_after_15 = board.get_json("/api/suspicious?end=2026-12-15&days=1");
+    assert_eq!(susp_after_15["items"], susp_before["items"], "17日转账/报警绝不能改变15日可疑队列: {susp_after_15}");
+    assert_eq!(susp_after_15["counts"], susp_before["counts"]);
+
+    // 关键 P0 断言 2: 查询 end=2026-12-18 时, 17日转账应当正常生效并显现(同时 0 时间戳流水仍不计入)
+    let req_18 = serde_json::to_vec(&json!({
+        "series": SERIES,
+        "end": "2026-12-18",
+        "days": 5,
+        "addresses": [w_a, w_b],
+        "fetchFunding": false
+    }))
+    .unwrap();
+    let clu_18 = board.ask("POST", "/api/clusters").header("Content-Type", "application/json").body(&req_18).expect(200);
+    assert_eq!(clu_18["clusterCount"], json!(1), "18日查询应正常识别17日发生的资金关联: {clu_18}");
+    let c0 = &clu_18["clusters"][0];
+    assert!(c0["linkScore"].as_u64().unwrap() >= 80, "{c0}");
+    assert_eq!(c0["behaviorScore"], json!(0), "纯资金关联无异常交易, behaviorScore 必须为 0: {c0}");
+    assert_eq!(c0["priority"], json!("low"), "纯资金关联无异常交易必须排低优先, 不能误判重点复核: {c0}");
+    assert_eq!(c0["pairs"][0]["funding"]["directTransfers"].as_array().unwrap().len(), 1, "timestamp=0 的未知时间直转必须被排除");
+
+    // 关键 P0 断言 3: Smart Money 新号爆发型在 12-15 回看应按 12-15 日终算账龄(30h <= 72h -> 入围), 而 12-18 已 90h -> 不入围
+    let sm_15 = board.get_json("/api/smartmoney?type=newburst&scope=all&end=2026-12-15&days=1");
+    let sm_15_addrs: Vec<String> = sm_15["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap().to_ascii_lowercase()).collect();
+    assert!(sm_15_addrs.contains(&w_new15.to_string()), "12-15回看时 w_new15 仅 30h 应入围新号爆发型: {sm_15}");
+    let sm_18 = board.get_json("/api/smartmoney?type=newburst&scope=all&end=2026-12-18&days=5");
+    let sm_18_addrs: Vec<String> = sm_18["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap().to_ascii_lowercase()).collect();
+    assert!(!sm_18_addrs.contains(&w_new15.to_string()), "12-18回看时 w_new15 已 90h 应自然退出新号榜: {sm_18}");
+}
+
+#[test]
+fn three_dimensional_scoring_core_peripheral_and_batch_wash_one_way_transfer() {
+    let board = Kit::new("research-3d-wash-core").open();
+    let now_s = (board.bench.clock.clock())() as i64;
+    let wash_win = "0xaa01000000000000000000000000000000000001";
+    let wash_lose = "0xaa02000000000000000000000000000000000002"; // 持续亏损的配合号(pnl < 0)
+    let periph = "0xaa03000000000000000000000000000000000003";    // 外围成员: 仅与 wash_lose 有一笔小直转, 0 交易重合
+    let fund_only_a = "0xbb01000000000000000000000000000000000001";
+    let fund_only_b = "0xbb02000000000000000000000000000000000002";
+    let funder = "0xf999000000000000000000000000000000000001";
+    let mm = "0x9191919191919191919191919191919191919191";
+
+    // 1) wash_win 与 wash_lose 在 5 轮里直接互成交对敲: wash_win 买 Up 赢 +150U/轮(共+750U), wash_lose 挂卖(实际做 Down)亏 -150U/轮(共-750U)!
+    //    同时 fund_only_a / fund_only_b 各自独立打 3 轮(无重合, 无异常交易), 但有直转+共入金(linkScore=83, behaviorScore=0)
+    let mut tx = 8000usize;
+    for r in 0..5i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let mut evs = Vec::new();
+        tx += 1;
+        // wash_win 主动吃 wash_lose 挂单: 反向同步且直接互成交!
+        evs.push(fill_event(tx, st, 25, wash_win, wash_lose, "Up", "Up", 300, 50));
+        if r < 3 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 70, fund_only_a, mm, "Up", "Up", 200, 50));
+        } else {
+            tx += 1;
+            evs.push(fill_event(tx, st, 120, fund_only_b, mm, "Up", "Up", 200, 50));
+        }
+        if r == 4 {
+            tx += 1;
+            evs.push(fill_event(tx, st, 200, periph, mm, "Up", "Up", 100, 50));
+        }
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+
+        // 写入本地 pairs 缓存记录 wash_win <-> wash_lose 直接互成交
+        let loaded = board.bench.cache.load_rounds(SERIES, &[st]).unwrap();
+        let win_rec = loaded[&st].stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(wash_win)).unwrap().1.clone();
+        let basis = record_basis(&win_rec);
+        let mut pairs = Stats::new();
+        // fills=1, taker_usd=150U, maker_usd=0, buy=150U, shares=300, edge=+150U (wash_win 从 wash_lose 赢走 150U)
+        pairs.insert(wash_lose.to_string(), vec![1, 150_000_000, 0, 150_000_000, 300_000_000, 150_000_000, 25, 25]);
+        board.bench.cache.save_pairs(SERIES, wash_win, st, &pairs, true, 1, (st + 325) as f64, &basis).unwrap();
+    }
+
+    // 写入资金缓存(全部早于 now_s):
+    // - wash_lose <-> periph 有一笔资金直转(构成 A←强对敲→B←仅直转→C 的链式集群, 检验核心/外围分级)
+    // - fund_only_a <-> fund_only_b 有资金直转 + 共用私人入金源(linkScore=83, behaviorScore=0)
+    let t_fund = MIDNIGHT + 3600;
+    let t_fund_b = MIDNIGHT + 1800;
+    let save_f = |addr: &str, flows: Value| {
+        board
+            .bench
+            .cache
+            .save_wallet_funding(&crate::cache::WalletFundingRecord {
+                address: addr.to_string(),
+                fetched_at: now_s,
+                status: "ok".into(),
+                error: String::new(),
+                scanned: 50,
+                filtered: 0,
+                flows,
+            })
+            .unwrap();
+    };
+    save_f(wash_lose, json!([{ "direction": "out", "counterparty": periph, "amountUsdt": 400.0, "timestamp": t_fund, "isExchangeHot": false }]));
+    save_f(periph, json!([{ "direction": "in", "counterparty": wash_lose, "amountUsdt": 400.0, "timestamp": t_fund, "isExchangeHot": false }]));
+    save_f(
+        fund_only_a,
+        json!([
+            { "direction": "out", "counterparty": fund_only_b, "amountUsdt": 900.0, "timestamp": t_fund_b, "isExchangeHot": false },
+            { "direction": "in",  "counterparty": funder,      "amountUsdt": 2000.0, "timestamp": t_fund_b - 300, "isExchangeHot": false }
+        ]),
+    );
+    save_f(
+        fund_only_b,
+        json!([
+            { "direction": "in", "counterparty": fund_only_a, "amountUsdt": 900.0, "timestamp": t_fund_b, "isExchangeHot": false },
+            { "direction": "in", "counterparty": funder,      "amountUsdt": 2000.0, "timestamp": t_fund_b - 100, "isExchangeHot": false }
+        ]),
+    );
+
+    // 1) 调用 POST /api/clusters (seed="auto") — 亏损号 wash_lose 与 1-hop 外围号 periph/fund_only_b 必须自动入选!
+    let auto_rep = board
+        .ask("POST", "/api/clusters")
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_string(&json!({ "series": SERIES, "end": day().to_string(), "days": 1, "seed": "auto" })).unwrap().as_bytes())
+        .expect(200);
+    let clus = auto_rep["clusters"].as_array().unwrap();
+    assert!(clus.len() >= 2, "应至少发现对敲集群与纯资金关联集群: {auto_rep}");
+
+    // 排序第一的必须是「对敲 + 利益单向转移」集群(重点复核), 而绝不是 linkScore=83 的纯资金关联!
+    let top_c = &clus[0];
+    assert_eq!(top_c["priority"], json!("high"), "对敲集群应为重点复核: {top_c}");
+    assert!(top_c["behaviorScore"].as_u64().unwrap() >= 80, "{top_c}");
+    let top_tags: Vec<&str> = top_c["evidenceTags"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(top_tags.contains(&"反向同步直接对敲"), "批量集群应接入直接对敲检测: {top_tags:?}");
+    assert!(top_tags.contains(&"利益单向转移"), "固定一方连赢5轮净转750U应命中利益单向转移: {top_tags:?}");
+
+    // 核心 vs 外围分级验收: wash_win & wash_lose 为 core, periph 为 peripheral!
+    let members = top_c["members"].as_array().unwrap();
+    let find_m = |addr: &str| members.iter().find(|m| m["address"].as_str().unwrap().eq_ignore_ascii_case(addr));
+    let m_win = find_m(wash_win).expect("wash_win 应在集群内");
+    let m_lose = find_m(wash_lose).expect("亏损配合号 wash_lose 必须被自动发现");
+    let m_periph = find_m(periph).expect("1-hop 资金关联外围成员 periph 必须自动拉入");
+    assert_eq!(m_win["role"], json!("core"), "{m_win}");
+    assert_eq!(m_lose["role"], json!("core"), "{m_lose}");
+    assert_eq!(m_periph["role"], json!("peripheral"), "仅直转无交易重合的外围成员不得被标为核心成员: {m_periph}");
+    assert_eq!(m_periph["maxBehaviorScore"], json!(0), "{m_periph}");
+
+    // 纯资金关联集群(fund_only_a <-> fund_only_b)必须 linkScore>=80, behaviorScore==0, priority=="low"
+    let fund_c = clus
+        .iter()
+        .find(|c| {
+            c["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["address"].as_str().unwrap().eq_ignore_ascii_case(fund_only_a))
+        })
+        .expect("应识别 fund_only 集群");
+    assert!(fund_c["linkScore"].as_u64().unwrap() >= 80, "{fund_c}");
+    assert_eq!(fund_c["behaviorScore"], json!(0), "{fund_c}");
+    assert_eq!(fund_c["priority"], json!("low"), "纯资金直转+共源无交易重合必须降级为低优先: {fund_c}");
+    assert_eq!(fund_c["confidence"], json!("link_only"), "{fund_c}");
+
+    // 2) 统一入口 GET /api/suspicious 排名校验: 对敲集群排在纯资金集群之前
+    let susp = board.get_json(&format!("/api/suspicious?end={}&days=1", day()));
+    let items = susp["items"].as_array().unwrap();
+    assert!(items.len() >= 2, "{susp}");
+    assert_eq!(items[0]["priority"], json!("high"), "{susp}");
+    assert!(items[0]["signalCodes"].as_array().unwrap().iter().any(|v| v == "wash_direct"), "{items:?}");
+    let low_idx = items.iter().position(|it| it["priority"] == "low").expect("纯资金集群应在低优先里");
+    assert!(low_idx > 0, "低优先纯资金关联绝不能排在重点复核对敲集群前面");
+}
+
+#[test]
+fn triphase_book_drop_rejects_after_fill_drop_and_computes_baseline() {
+    let board = Kit::new("research-triphase-book").open();
+    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
+    let normal_w = "0x7777000000000000000000000000000000000001";
+
+    // 构造 3 轮:
+    // - 轮 0: 深度骤降发生在 t0 + 400ms (成交之后, 吃单自身消耗!) -> 严格吃单前 preDropEvents 必须为 0, duringDropEvents 必须为 1!
+    // - 轮 1, 2: 深度骤降发生在 t0 - 200ms (严格成交之前) -> preDropEvents 累加为 2!
+    // - 普通钱包 normal_w 在每轮 t0 + 40s 安静盘口入场 -> 同轮普通钱包基线 preDropRate = 0.0!
+    for i in 0..3i64 {
+        let st = MIDNIGHT + (i + 1) * 300;
+        let evs = vec![
+            fill_event((i * 10 + 1) as usize, st, -40, SNIPER, ME, "Down", "Down", 200, 52),
+            fill_event((i * 10 + 2) as usize, st, 40, normal_w, OTHER_MAKER, "Up", "Down", 100, 50),
+        ];
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+
+        let loaded = board.bench.cache.load_rounds(SERIES, &[st]).unwrap();
+        let me_rec = loaded[&st].stats.iter().find(|(a, _)| a.eq_ignore_ascii_case(ME)).unwrap().1.clone();
+        let basis = record_basis(&me_rec);
+        let mut pairs = Stats::new();
+        pairs.insert(SNIPER.to_string(), vec![1, 0, 96_000_000, 96_000_000, 200_000_000, -96_000_000, -40, -40]);
+        board.bench.cache.save_pairs(SERIES, ME, st, &pairs, true, 1, (st + 325) as f64, &basis).unwrap();
+
+        let mid = 9900 + i;
+        store
+            .save_round(
+                SERIES,
+                &RoundInfo {
+                    slug: format!("btc-updown-5m-{st}"),
+                    start: st,
+                    end: st + 300,
+                    market_id: mid,
+                    title: "Triphase Test".into(),
+                    precision: 2,
+                    fee_bps: Some(200),
+                    status: "RESOLVED".into(),
+                    trading_status: "CLOSED".into(),
+                    start_price: Some(98000.0),
+                    end_price: Some(97900.0),
+                    result: Some(RoundResult::Down),
+                },
+            )
+            .unwrap();
+        let t0_ms = (st - 40) * 1000;
+        let f_thick = encode_frame(None, &make_book(&[(47, 100_000)], &[(49, 200_000)])); // 2000 份
+        let f_thin = encode_frame(None, &make_book(&[(47, 100_000)], &[(49, 30_000)]));  // 300 份 (-85%)
+        let f_quiet = encode_frame(None, &make_book(&[(47, 100_000)], &[(49, 100_000)]));
+        if i == 0 {
+            // 成交前盘口稳定厚实, 直到成交后 +400ms 才骤降(吃单消耗)
+            store.add_frame(mid, t0_ms - 2_000, 0, &f_thick).unwrap();
+            store.add_frame(mid, t0_ms - 100, 0, &f_thick).unwrap();
+            store.add_frame(mid, t0_ms + 400, 0, &f_thin).unwrap();
+            store.add_frame(mid, t0_ms + 5_000, 0, &f_quiet).unwrap();
+        } else {
+            // 严格成交前骤降(-200ms)
+            store.add_frame(mid, t0_ms - 2_000, 0, &f_thick).unwrap();
+            store.add_frame(mid, t0_ms - 200, 0, &f_thin).unwrap();
+            store.add_frame(mid, t0_ms + 400, 0, &f_thin).unwrap();
+            store.add_frame(mid, t0_ms + 5_000, 0, &f_quiet).unwrap();
+        }
+        // normal_w 在 st+40s 入场时盘口平稳
+        let nt0 = (st + 40) * 1000;
+        store.add_frame(mid, nt0 - 2_000, 0, &f_quiet).unwrap();
+        store.add_frame(mid, nt0 - 100, 0, &f_quiet).unwrap();
+        store.finish_round(SERIES, st).unwrap();
+    }
+    drop(store);
+
+    let rep = board.get_json(&format!("/api/predators?address={ME}&end={}&days=1", day()));
+    let mk = &rep["rows"][0]["markout"];
+    assert_eq!(mk["bookCoveredRounds"], json!(3), "{mk}");
+    assert!((mk["bookCoverageRate"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{mk}");
+    assert_eq!(mk["preDropEvents"], json!(2), "轮0成交后+400ms骤降绝不能误算作吃单前骤降: {mk}");
+    assert_eq!(mk["depthDropEvents"], json!(2), "{mk}");
+    assert_eq!(mk["duringDropEvents"], json!(1), "轮0应在 duringDropEvents 体现成交瞬间消耗: {mk}");
+    assert!(mk["baselineSamples"].as_u64().unwrap() >= 3, "{mk}");
+    assert_eq!(mk["baselinePreDropRate"], json!(0.0), "同轮普通钱包基线应为 0: {mk}");
+}
+
+#[test]
+fn suspicious_unified_queue_late_round_review_persistence_and_auto_reopen() {
+    let mut kit = Kit::new("research-suspicious-triage");
+    let watch_path = kit.bench.dir.0.join("watchlist.json");
+    kit.parts.watchlist = Watchlist::open(Some(&watch_path)).unwrap();
+    let board = kit.open();
+    let now_s = (board.bench.clock.clock())() as i64;
+    let late_whale = "0xdd01000000000000000000000000000000000001";
+    let mm = "0x9292929292929292929292929292929292929292";
+
+    // 构造 5 轮尾盘集中大额交易(5m 市场最后 50s 入场, 每轮买 200U 共 1000U)
+    for r in 0..5i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let evs = vec![fill_event((9000 + r) as usize, st, 250, late_whale, mm, "Up", "Up", 400, 50)];
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+
+    // 1) 初始应出现在待复核队列
+    let init = board.get_json(&format!("/api/suspicious?end={}&days=1&status=pending", day()));
+    assert_eq!(init["counts"]["pending"], json!(1), "{init}");
+    let item = &init["items"][0];
+    let lead_id = item["id"].as_str().unwrap().to_string();
+    assert!(item["signalCodes"].as_array().unwrap().iter().any(|c| c == "late_round"), "{item}");
+
+    // 2) POST /api/researchreview 校验非法状态 400、CSRF 403、密码锁 401
+    assert_eq!(
+        board
+            .ask("POST", "/api/researchreview")
+            .header("Content-Type", "application/json")
+            .body(br#"{"id":"wallet:0xdd01000000000000000000000000000000000001","status":"bogus"}"#)
+            .send()
+            .status,
+        400
+    );
+    assert_eq!(
+        board
+            .ask("POST", "/api/researchreview")
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://evil.example")
+            .body(br#"{"id":"wallet:0xdd01000000000000000000000000000000000001","status":"dismissed"}"#)
+            .send()
+            .status,
+        403
+    );
+    let locked = board.serve(Listen { password: Some("secret-review-2026"), ..Listen::default() });
+    assert_eq!(
+        locked
+            .ask("POST", "/api/researchreview")
+            .header("Content-Type", "application/json")
+            .body(br#"{"id":"wallet:0xdd01000000000000000000000000000000000001","status":"dismissed"}"#)
+            .send()
+            .status,
+        401
+    );
+
+    // 3) 标记为「已排除」并持久化到 research.json
+    let dismiss_body = serde_json::to_vec(&json!({
+        "id": lead_id,
+        "kind": "wallet",
+        "addresses": [late_whale],
+        "status": "dismissed",
+        "reason": "确认为正常尾盘套利",
+        "snapshotBehaviorScore": item["scores"]["behaviorScore"],
+        "snapshotEvidenceCodes": item["signalCodes"],
+    }))
+    .unwrap();
+    let saved = board
+        .ask("POST", "/api/researchreview")
+        .header("Content-Type", "application/json")
+        .body(&dismiss_body)
+        .expect(200);
+    assert_eq!(saved["persisted"], json!(true));
+    assert_eq!(saved["entry"]["status"], json!("dismissed"));
+
+    // 从磁盘重载 ResearchStore 验证持久化不丢失
+    let reloaded = crate::web::research::ResearchStore::open(Some(board.bench.dir.0.join("research.json")), Lines::default().log());
+    assert_eq!(reloaded.reviews()[&lead_id].status, "dismissed");
+    assert_eq!(reloaded.reviews()[&lead_id].reason, "确认为正常尾盘套利");
+
+    // 此时 pending 队列为空, dismissed 队列为 1
+    let after_dismiss = board.get_json(&format!("/api/suspicious?end={}&days=1&status=pending", day()));
+    assert_eq!(after_dismiss["counts"]["pending"], json!(0), "{after_dismiss}");
+    assert_eq!(after_dismiss["counts"]["dismissed"], json!(1), "{after_dismiss}");
+
+    // 4) 出现新关键证据(三级异常预警, 且早于 as_of_sec) -> 自动重回待复核(reopened=true)!
+    board
+        .bench
+        .cache
+        .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0,
+            address: late_whale.to_string(),
+            triggered_at: now_s - 600,
+            level: 3,
+            window_pnl: 5_000_000_000,
+            roi: Some(0.55),
+            strategy: "尾盘集中".into(),
+            rules: "三级预警".into(),
+            tg_sent: false,
+            snapshot: "{}".into(),
+        })
+        .unwrap();
+    let reopened_rep = board.get_json(&format!("/api/suspicious?end={}&days=1&status=pending", day()));
+    assert_eq!(reopened_rep["counts"]["pending"], json!(1), "出现新关键证据后应自动重回待复核: {reopened_rep}");
+    assert_eq!(reopened_rep["counts"]["reopened"], json!(1), "{reopened_rep}");
+    assert_eq!(reopened_rep["items"][0]["reopened"], json!(true));
+    assert!(!reopened_rep["items"][0]["newEvidence"].as_array().unwrap().is_empty());
+}
+
