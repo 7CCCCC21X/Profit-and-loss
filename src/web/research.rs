@@ -3179,13 +3179,14 @@ pub(crate) fn clusters_for_market(
                 && opp_rate >= 0.70
                 && ((opp_side > 0 && sync15_opp * 100 >= opp_side * 40) || sync5_opp >= 2);
             let wash_confirmed = reverse_sync && (direct_rounds >= 2 || (direct_rounds >= 1 && jaccard >= 0.50));
-            // 未缓存对手明细的反向同步必须满足高重合 + 5秒紧同步 + 接近等额仓位，防止常规做市商把全市场磁吸成一个大假集群
+            // 未缓存对手明细的反向同步必须满足高重合 + 5秒紧同步 + 接近等额仓位(0.7~1.4x 且低波动)，防止常规多笔做市商被误聚
             let opp_sync_unverified = reverse_sync
                 && direct_rounds == 0
                 && direct_cached_rounds < 3
                 && dir_overlap >= 4
                 && sync5_opp >= 3
                 && jaccard >= 0.65
+                && med_ratio.is_some_and(|m| (0.70..=1.40).contains(&m))
                 && rel_iqr.is_some_and(|iqr| iqr <= 0.25);
             let repeat_direct = direct_rounds >= 3 && direct_usd >= 300_000_000;
             let decided_direct = direct_a_wins + direct_b_wins;

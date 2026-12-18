@@ -2507,6 +2507,20 @@ html.flow-max .back-top { display: none; }
 .res-sr-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .res-hist-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 8px; border-radius: 6px; background: var(--surface-2); }
 .res-book-baseline { margin-top: 6px; }
+.res-new-member-pill {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700; white-space: nowrap;
+  color: var(--vol);
+  background: color-mix(in srgb, var(--vol) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vol) 38%, transparent);
+}
+.res-flow-strip {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--vol) 34%, var(--border));
+  background: color-mix(in srgb, var(--vol) 7%, var(--surface));
+}
+.res-log-filters { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 
 @media (max-width: 960px) {
   .res-tabs-desc { flex-basis: 100%; padding-left: 4px; }

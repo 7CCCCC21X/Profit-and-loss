@@ -965,6 +965,9 @@ fn research_assets_embedded_and_safe() {
     assert!(js.contains("openEvidenceDrawer"));
     assert!(js.contains("saveResearchReview"));
     assert!(js.contains("res-triage-cards"));
+    assert!(js.contains("exportReviewLogCsv"));
+    assert!(js.contains("res-eff-card"));
+    assert!(js.contains("res-reviewlog-card"));
     assert!(js.contains("疑似操控发现"));
     assert!(js.contains("drawSmartMoney"));
     assert!(js.contains("drawPostAlert"));
@@ -1456,4 +1459,121 @@ fn suspicious_unified_queue_late_round_review_persistence_and_auto_reopen() {
     assert_eq!(reopened_rep["items"][0]["reopened"], json!(true));
     assert!(!reopened_rep["items"][0]["newEvidence"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn phase_c_cluster_expansion_new_member_rollup_and_rule_stats_conversion() {
+    let mut kit = Kit::new("research-phase-c-automation");
+    let watch_path = kit.bench.dir.0.join("watchlist.json");
+    kit.parts.watchlist = Watchlist::open(Some(&watch_path)).unwrap();
+    let board = kit.open();
+    let now_s = (board.bench.clock.clock())() as i64;
+
+    let core_a = "0xee01000000000000000000000000000000000001";
+    let core_b = "0xee02000000000000000000000000000000000002";
+    let new_c = "0xee03000000000000000000000000000000000003";
+    let ext_funder = "0xf777000000000000000000000000000000000001";
+    let ext_sink = "0xf888000000000000000000000000000000000002";
+    let mm = "0x9393939393939393939393939393939393939393";
+
+    // 1) core_a 与 core_b 同步交易 5 轮(固定 2x 仓位, 同向买 Up) -> 先聚成 2 人集群
+    let mut tx = 9500usize;
+    for r in 0..5i64 {
+        let st = MIDNIGHT + (r + 1) * 300;
+        let mut evs = vec![
+            fill_event(tx + 1, st, 20, core_a, mm, "Up", "Up", 400, 50),
+            fill_event(tx + 2, st, 21, core_b, mm, "Up", "Up", 200, 50),
+        ];
+        tx += 3;
+        if r == 4 {
+            // new_c 仅参与 1 轮, 初始无任何资金关联
+            evs.push(fill_event(tx, st, 180, new_c, mm, "Up", "Up", 100, 50));
+        }
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+
+    // 给 core_a 写入外部入金 3000U、外部出金 1200U (均早于 now_s)
+    let t_f = MIDNIGHT + 3000;
+    let save_f = |addr: &str, flows: Value| {
+        board
+            .bench
+            .cache
+            .save_wallet_funding(&crate::cache::WalletFundingRecord {
+                address: addr.to_string(),
+                fetched_at: now_s,
+                status: "ok".into(),
+                error: String::new(),
+                scanned: 40,
+                filtered: 0,
+                flows,
+            })
+            .unwrap();
+    };
+    save_f(
+        core_a,
+        json!([
+            { "direction": "in",  "counterparty": ext_funder, "amountUsdt": 3000.0, "timestamp": t_f - 600, "isExchangeHot": false },
+            { "direction": "out", "counterparty": ext_sink,   "amountUsdt": 1200.0, "timestamp": t_f - 200, "isExchangeHot": false }
+        ]),
+    );
+
+    // 初始查到 2 人集群, 手动将其标记为「已排除」
+    let rep1 = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    assert_eq!(rep1["counts"]["pending"], json!(1), "{rep1}");
+    let c2_item = &rep1["items"][0];
+    let c2_id = c2_item["id"].as_str().unwrap().to_string();
+    assert_eq!(c2_item["addresses"].as_array().unwrap().len(), 2, "{c2_item}");
+
+    let dismiss_req = serde_json::to_vec(&json!({
+        "id": c2_id,
+        "kind": "cluster",
+        "addresses": [core_a, core_b],
+        "status": "dismissed",
+        "reason": "先排除观察后续扩容",
+        "snapshotBehaviorScore": c2_item["scores"]["behaviorScore"],
+        "snapshotEvidenceCodes": c2_item["signalCodes"],
+    }))
+    .unwrap();
+    board.ask("POST", "/api/researchreview").header("Content-Type", "application/json").body(&dismiss_req).expect(200);
+
+    // 验证 ruleStats 中 coord_sync 已统计 dismissed=1, confirmRate=0.0, reviewLog 包含该排除记录
+    let rep_dis = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    assert_eq!(rep_dis["counts"]["dismissed"], json!(1), "{rep_dis}");
+    let rs_sync = rep_dis["ruleStats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "coord_sync")
+        .expect("ruleStats 应包含 coord_sync");
+    assert_eq!(rs_sync["dismissed"], json!(1), "{rs_sync}");
+    assert_eq!(rs_sync["confirmRate"], json!(0.0), "{rs_sync}");
+    assert_eq!(rep_dis["reviewLog"].as_array().unwrap().len(), 1, "{rep_dis}");
+    assert_eq!(rep_dis["reviewLog"][0]["reason"], json!("先排除观察后续扩容"));
+
+    // 2) 老集群出现新成员: core_b -> new_c 发生 550U 资金直转 -> 集群扩成 3 人!
+    //    必须自动识别 new_cluster_member、列出 newMembers=[new_c]、自动重回待复核(reopened=true), 并正确拆分 corePnl/peripheralPnl 与 fundingFlowSummary!
+    save_f(core_b, json!([{ "direction": "out", "counterparty": new_c, "amountUsdt": 550.0, "timestamp": t_f, "isExchangeHot": false }]));
+    save_f(new_c, json!([{ "direction": "in",  "counterparty": core_b, "amountUsdt": 550.0, "timestamp": t_f, "isExchangeHot": false }]));
+
+    let rep2 = board.get_json(&format!("/api/suspicious?end={}&days=1&status=pending", day()));
+    assert_eq!(rep2["counts"]["pending"], json!(1), "老集群新增成员应自动重回待复核: {rep2}");
+    assert_eq!(rep2["counts"]["reopened"], json!(1), "{rep2}");
+    let expanded = &rep2["items"][0];
+    assert_eq!(expanded["reopened"], json!(true), "{expanded}");
+    let nms = expanded["newMembers"].as_array().unwrap();
+    assert_eq!(nms.len(), 1, "应精准列出 1 个新增成员: {expanded}");
+    assert_eq!(nms[0]["address"].as_str().unwrap().to_ascii_lowercase(), new_c);
+    assert!(expanded["signalCodes"].as_array().unwrap().iter().any(|c| c == "new_cluster_member"), "{expanded}");
+
+    // 核验核心/外围盈亏拆分与链上资金流向聚合(内部直转去重只计 1 笔 550U, 外部入金 3000U / 出金 1200U / 净流入 +1800U)
+    assert_eq!(expanded["evidence"]["corePnl"], json!(1_500_000_000), "{expanded}");
+    assert_eq!(expanded["evidence"]["peripheralPnl"], json!(50_000_000), "{expanded}");
+    let ffs = &expanded["evidence"]["fundingFlowSummary"];
+    assert_eq!(ffs["directTransferCount"], json!(1), "内部直转双向缓存不得重复计数: {ffs}");
+    assert_eq!(ffs["directTransferUsd"], json!(550.0), "{ffs}");
+    assert_eq!(ffs["extInUsd"], json!(3000.0), "{ffs}");
+    assert_eq!(ffs["extOutUsd"], json!(1200.0), "{ffs}");
+    assert_eq!(ffs["netExtFlowUsd"], json!(1800.0), "{ffs}");
+}
+
 

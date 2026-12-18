@@ -617,6 +617,51 @@ pub fn suspicious(
                 )
             };
 
+            // 阶段 C: 集群核心/外围盈亏拆分与 Point-in-Time (< as_of_sec) 链上资金流向聚合
+            let mut core_pnl: i64 = 0;
+            let mut peripheral_pnl: i64 = 0;
+            if let Some(ms) = c.get("members").and_then(Value::as_array) {
+                for m in ms {
+                    let mp = m.get("pnl").and_then(Value::as_i64).unwrap_or(0);
+                    if m.get("role").and_then(Value::as_str) == Some("peripheral") {
+                        peripheral_pnl += mp;
+                    } else {
+                        core_pnl += mp;
+                    }
+                }
+            }
+            let mut internal_seen: HashSet<(String, String, i64, i64)> = HashSet::new();
+            let mut direct_tx_cnt = 0usize;
+            let mut direct_tx_usd = 0.0f64;
+            let mut ext_in_usd = 0.0f64;
+            let mut ext_out_usd = 0.0f64;
+            for low in &lows {
+                if let Some(rec) = funding_cache.get(low) {
+                    for ev in parse_funding_events(rec) {
+                        if ev.time <= 0 || ev.time >= as_of_sec {
+                            continue;
+                        }
+                        if lows.contains(&ev.peer) {
+                            let (p1, p2) = if *low <= ev.peer {
+                                (low.clone(), ev.peer.clone())
+                            } else {
+                                (ev.peer.clone(), low.clone())
+                            };
+                            let cents = (ev.amount_usd * 100.0).round() as i64;
+                            if internal_seen.insert((p1, p2, ev.time, cents)) {
+                                direct_tx_cnt += 1;
+                                direct_tx_usd += ev.amount_usd;
+                            }
+                        } else if ev.direction == "in" {
+                            ext_in_usd += ev.amount_usd;
+                        } else if ev.direction == "out" {
+                            ext_out_usd += ev.amount_usd;
+                        }
+                    }
+                }
+            }
+            let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
             raw_leads.push(RawLead {
                 id: canon_id,
                 kind: "cluster",
@@ -642,6 +687,15 @@ pub fn suspicious(
                     "clusterId": c.get("id"),
                     "coreCount": c.get("coreCount"),
                     "peripheralCount": c.get("peripheralCount"),
+                    "corePnl": core_pnl,
+                    "peripheralPnl": peripheral_pnl,
+                    "fundingFlowSummary": {
+                        "directTransferCount": direct_tx_cnt,
+                        "directTransferUsd": round2(direct_tx_usd),
+                        "extInUsd": round2(ext_in_usd),
+                        "extOutUsd": round2(ext_out_usd),
+                        "netExtFlowUsd": round2(ext_in_usd - ext_out_usd),
+                    },
                     "fundingHighlights": c.get("fundingHighlights"),
                     "pairs": pairs,
                     "sampleRounds": sample_rounds,
@@ -965,10 +1019,30 @@ pub fn suspicious(
 
     for mut lead in raw_leads {
         let (review_opt, new_member_added) = match_review_entry(&reviews_map, &lead.id, lead.kind, &lead.addr_lows);
-        if new_member_added && !lead.signal_codes.iter().any(|c| c == "new_cluster_member") {
-            lead.signal_codes.push("new_cluster_member".to_string());
-            lead.top_reasons.insert(0, "老集群出现新关联成员".to_string());
-            lead.top_reasons.truncate(3);
+        let mut new_members: Vec<Value> = Vec::new();
+        if new_member_added {
+            if let Some(entry) = review_opt {
+                let prev_addrs: HashSet<String> = entry.addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
+                for addr in &lead.addresses {
+                    let low = addr.to_ascii_lowercase();
+                    if !prev_addrs.contains(&low) {
+                        new_members.push(json!({
+                            "address": addr,
+                            "name": display_name(&low),
+                        }));
+                    }
+                }
+            }
+            if !lead.signal_codes.iter().any(|c| c == "new_cluster_member") {
+                lead.signal_codes.push("new_cluster_member".to_string());
+                let lbl = if new_members.is_empty() {
+                    "老集群出现新关联成员".to_string()
+                } else {
+                    format!("老集群新增 {} 个关联成员", new_members.len())
+                };
+                lead.top_reasons.insert(0, lbl);
+                lead.top_reasons.truncate(3);
+            }
         }
 
         let mut status = review_opt.map(|r| r.status.clone()).unwrap_or_else(|| "pending".to_string());
@@ -998,6 +1072,8 @@ pub fn suspicious(
                     status = "pending".to_string();
                 }
             }
+        } else if status == "watching" && !new_members.is_empty() {
+            new_evidence.push(format!("老集群新增 {} 个关联成员", new_members.len()));
         }
 
         match status.as_str() {
@@ -1034,6 +1110,7 @@ pub fn suspicious(
             "status": status,
             "reopened": reopened,
             "newEvidence": new_evidence,
+            "newMembers": new_members,
             "reviewReason": review_reason,
             "reviewedAt": reviewed_at,
             "reviewHistory": review_history,
@@ -1115,6 +1192,42 @@ pub fn suspicious(
         })
         .collect();
 
+    // 阶段 C: 持久化历史调查与排除台账(按更新时间倒序, 最多 100 条, 供「效果复盘」查阅与导出)
+    let mut review_entries: Vec<&ReviewEntry> = reviews_map.values().collect();
+    review_entries.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    let review_log: Vec<Value> = review_entries
+        .into_iter()
+        .take(100)
+        .map(|e| {
+            let title = if e.addresses.len() >= 2 {
+                let first = display_name(&e.addresses[0].to_ascii_lowercase());
+                let second = display_name(&e.addresses[1].to_ascii_lowercase());
+                if e.addresses.len() == 2 {
+                    format!("{first} ↔ {second}")
+                } else {
+                    format!("{first} ↔ {second} 等 {} 个钱包", e.addresses.len())
+                }
+            } else if let Some(a) = e.addresses.first() {
+                display_name(&a.to_ascii_lowercase())
+            } else {
+                e.id.clone()
+            };
+            json!({
+                "id": e.id,
+                "kind": e.kind,
+                "title": title,
+                "addresses": e.addresses,
+                "status": e.status,
+                "reason": e.reason,
+                "updatedAt": e.updated_at,
+                "snapshotBehaviorScore": e.snapshot_behavior_score,
+                "snapshotEvidenceCodes": e.snapshot_evidence_codes,
+                "historyCount": e.history.len(),
+                "history": e.history,
+            })
+        })
+        .collect();
+
     Ok(json!({
         "series": market.series(),
         "marketLabel": market_label(market.series(), market.engine.interval),
@@ -1143,6 +1256,7 @@ pub fn suspicious(
             "myAddressConfigured": !cfg.my_addresses.is_empty(),
         },
         "ruleStats": rule_stats,
+        "reviewLog": review_log,
         "items": filtered_items,
         "note": "所有线索严格按所选截止日 Point-in-Time 截断，按异常交易行为与复核优先级排序（仅资金关联且无异常交易自动降为低优先）；仅在看板内复核存档，不发 Telegram 私信。",
     }))
