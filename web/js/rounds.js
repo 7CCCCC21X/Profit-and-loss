@@ -1313,11 +1313,69 @@
     return attempt(0);
   }
 
-  function entryColumns() {
+  function dayRankInfo(day) {
+    var map = new Map();
+    var rows = (day && Array.isArray(day.rows)) ? day.rows : [];
+    var total = rows.length;
+    if (total > 0 && PB.R) {
+      var R = PB.R, sorted = rows;
+      for (var ci = 1; ci < rows.length; ci++) {
+        if (rows[ci][R.pnl] > rows[ci - 1][R.pnl]) {
+          sorted = rows.slice().sort(function (a, b) { return b[R.pnl] - a[R.pnl]; });
+          break;
+        }
+      }
+      for (var i = 0; i < sorted.length; i++) {
+        var r = sorted[i];
+        if (!r || !r[0]) continue;
+        var low = r[0].toLowerCase();
+        if (!map.has(low)) map.set(low, { rank: i + 1, pnl: r[R.pnl], rounds: r[R.rounds] });
+      }
+    }
+    var isToday = !!(day && day.date && day.date === PB.today());
+    return {
+      map: map,
+      total: total,
+      isToday: isToday,
+      title: isToday ? '今日排名' : '当日排名',
+      dateLabel: day && day.date ? (isToday ? '今日(' + day.date + ')' : day.date + ' 当日') : '当日'
+    };
+  }
+
+  function renderDayRank(item, rankMeta) {
+    if (item.dayRank == null) return h('span', { class: 'muted' }, '–');
+    var r = item.dayRank;
+    var badgeCls = r <= 3 ? 'rc-rank-badge is-top3'
+      : r <= 10 ? 'rc-rank-badge is-top10'
+      : r <= 50 ? 'rc-rank-badge is-top50'
+      : 'rc-rank-num';
+    var pnlCls = 'rc-rank-pnl num ' + (item.dayPnl > 0 ? 'gain' : item.dayPnl < 0 ? 'loss' : 'muted');
+    var tip = ((rankMeta && rankMeta.dateLabel) || '当日') + '盈利榜第 ' + fmt.int(r) + ' / ' + fmt.int(item.dayTotal || (rankMeta && rankMeta.total) || 0)
+      + ' 名 · 累计净盈亏 ' + fmt.signed(item.dayPnl) + ' USDT'
+      + (item.dayRounds != null ? ' · 共 ' + fmt.int(item.dayRounds) + ' 轮' : '');
+    return h('div', { class: 'rc-day-rank', title: tip },
+      h('span', { class: badgeCls + ' num' }, '#' + fmt.int(r)),
+      h('span', { class: pnlCls }, fmt.signed(item.dayPnl)));
+  }
+
+  function entryColumns(rankMeta) {
     function bought(amount, shares) {
       return amount ? h('span', null, fmt.usd(amount), shares > 0 ? h('small', { class: 'muted' }, ' @' + fmt.price(amount / shares, 3)) : null) : h('span', { class: 'muted' }, '–');
     }
-    return [
+    var cols = [];
+    if (rankMeta && rankMeta.total > 0) {
+      cols.push({
+        key: 'dayRank',
+        title: rankMeta.title,
+        align: 'right',
+        cls: 'right',
+        sort: true,
+        tip: '该地址在' + rankMeta.dateLabel + '净盈亏排行榜中的名次与累计净盈亏（点表头可按排名排序）',
+        value: function (i) { return i.dayRank; },
+        cell: function (i) { return renderDayRank(i, rankMeta); }
+      });
+    }
+    return cols.concat([
       { key: 'pnl', title: '净盈亏', sort: true, value: function (i) { return i.pnl; }, cell: function (i) { return ui.pnl(i.pnl); } },
       { key: 'side', title: '净方向', align: 'left', cls: 'left', sort: true, tip: '净买入的是哪一边', value: function (i) { return i.lean; }, cell: function (i) { return ui.side(i.side, i.side == null ? '两边一样' : null); } },
       { key: 'buyA', title: '买入 Up', sort: true, tip: '金额 @ 平均价格', value: function (i) { return i.buyA; }, cell: function (i) { return bought(i.buyA, i.buySharesA); } },
@@ -1329,7 +1387,7 @@
       { key: 'fills', title: '笔数', sort: true, value: function (i) { return i.fills; }, cell: function (i) { return fmt.int(i.fills); } },
       { key: 'maker', title: '挂单占比', sort: true, value: function (i) { return i.volume ? i.makerVolume / i.volume : null; }, cell: function (i) { return fmt.pct(i.volume ? i.makerVolume / i.volume : null, 0); } },
       { key: 'phases', title: '入场时间', align: 'center', cls: 'center', cell: function (i) { return ui.phaseBars(i.phases); } }
-    ];
+    ]);
   }
 
   function pickEntries(entries, columns) {
@@ -1344,7 +1402,9 @@
       if (query && item.address.toLowerCase().indexOf(query) < 0 && PB.nameText(item.address).indexOf(query) < 0) return false;
       return true;
     });
-    var column = columns.filter(function (item) { return item.key === state.sort; })[0] || columns[0];
+    var column = columns.filter(function (item) { return item.key === state.sort; })[0]
+      || columns.filter(function (item) { return item.key === 'pnl'; })[0]
+      || columns[0];
     var sign = state.dir === 'asc' ? 1 : -1;
     rows.sort(function (a, b) {
       var x = column.value(a), y = column.value(b);
@@ -1360,6 +1420,9 @@
     var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var sideName = function (value) { return value === 0 ? 'Up' : value === 1 ? 'Down' : '两边一样'; };
+    var isToday = !!(day && day.date && day.date === PB.today());
+    var rankColName = isToday ? '今日排名' : '当日排名';
+    var dayPnlColName = isToday ? '今日净盈亏' : '当日净盈亏';
     var filters = [];
     if (roundState.quick !== 'all') filters.push(ROUND_QUICK_NAMES[roundState.quick] || roundState.quick);
     if (roundState.query.trim()) filters.push('搜索: ' + roundState.query.trim());
@@ -1373,9 +1436,9 @@
       ['地址数', shown.length + ' 个' + (shown.length < totalCount ? '(本轮共 ' + totalCount + ' 个里符合条件的)' : '')],
       ['名称一栏', '有你起的备注名就写备注名(私人的), 没有就写平台昵称; 发给别人之前先看一眼']
     ].filter(Boolean);
-    var header = ['序号', '地址', '名称', '净盈亏', '净方向', '买入Up金额', '买入Up均价', '买入Down金额', '买入Down均价', '卖出金额', '成交额', '首笔(秒)', '末笔(秒)', '笔数', '挂单占比'];
+    var header = ['序号', '地址', '名称', rankColName, dayPnlColName, '净盈亏', '净方向', '买入Up金额', '买入Up均价', '买入Down金额', '买入Down均价', '卖出金额', '成交额', '首笔(秒)', '末笔(秒)', '笔数', '挂单占比'];
     var body = shown.map(function (item, index) {
-      return [index + 1, item.address, PB.nameOf(item.address), usd(item.pnl), sideName(item.side),
+      return [index + 1, item.address, PB.nameOf(item.address), item.dayRank == null ? '' : item.dayRank, usd(item.dayPnl), usd(item.pnl), sideName(item.side),
         usd(item.buyA), ratio(item.buySharesA > 0 ? item.buyA / item.buySharesA : null),
         usd(item.buyB), ratio(item.buySharesB > 0 ? item.buyB / item.buySharesB : null),
         usd(item.sell), usd(item.volume), item.first, item.last, item.fills,
@@ -1409,8 +1472,8 @@
     return false;
   }
 
-  function drawEntries(holder, entries, onRows, onPickChange) {
-    var state = roundState, columns = entryColumns();
+  function drawEntries(holder, entries, onRows, onPickChange, rankMeta) {
+    var state = roundState, columns = entryColumns(rankMeta);
     var rows = pickEntries(entries, columns);
     if (typeof onRows === 'function') onRows(rows);
     var pages = Math.max(1, Math.ceil(rows.length / state.size));
@@ -1439,7 +1502,7 @@
               e.stopPropagation();
               togglePicked(item.address);
               if (typeof onPickChange === 'function') onPickChange();
-              drawEntries(holder, entries, onRows, onPickChange);
+              drawEntries(holder, entries, onRows, onPickChange, rankMeta);
             });
             var wrap = h('label', { class: 'rc-check-wrap', title: checked ? '取消勾选' : '勾选以对比(最多选 2 个)' }, box);
             wrap.addEventListener('click', function (e) { e.stopPropagation(); });
@@ -1455,9 +1518,10 @@
         columns: headCols.concat(columns),
         rows: slice, offset: from, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
         onSort: function (key) {
-          if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
+          if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc';
+          else { state.sort = key; state.dir = key === 'dayRank' ? 'asc' : 'desc'; }
           state.page = 1;
-          drawEntries(holder, entries, onRows, onPickChange);
+          drawEntries(holder, entries, onRows, onPickChange, rankMeta);
         },
         onRow: function (item) { PB.go('/address/' + item.address); },
         rowClass: function (item) {
@@ -1467,7 +1531,7 @@
           return cls.join(' ');
         }
       }));
-      holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows, onPickChange); }));
+      holder.appendChild(ui.pager(rows.length, state, function () { drawEntries(holder, entries, onRows, onPickChange, rankMeta); }));
       var nextWrap = holder.querySelector('.table-wrap');
       if (nextWrap && prevScrollLeft > 0) nextWrap.scrollLeft = prevScrollLeft;
     });
@@ -1870,9 +1934,15 @@
       }
       var record = function (row) { return [start].concat(row.slice(1)); };
       var joinDay = day || { roundIndex: new Map(), date: '', utcOffset: offset };
+      var rankMeta = dayRankInfo(day);
       var entries = data.detail.rows.map(function (row) {
         var item = calc.join(record(row), joinDay);
         item.address = row[0];
+        var dr = rankMeta.map.get(row[0].toLowerCase());
+        item.dayRank = dr ? dr.rank : null;
+        item.dayPnl = dr ? dr.pnl : null;
+        item.dayRounds = dr ? dr.rounds : null;
+        item.dayTotal = rankMeta.total;
         return item;
       });
 
@@ -1888,6 +1958,9 @@
         exportBtn.disabled = !rows.length;
         exportBtn.textContent = rows.length < entries.length ? '导出筛选结果(' + fmt.int(rows.length) + ')' : '导出 CSV';
       }
+      function redrawEntries() {
+        drawEntries(holder, entries, syncExport, syncPickBar, rankMeta);
+      }
       function syncPickBar() {
         PB.clear(pickBar);
         if (PB.meta.snapshot) return;
@@ -1900,7 +1973,7 @@
         clearBtn.addEventListener('click', function () {
           roundState.picked = [];
           syncPickBar();
-          drawEntries(holder, entries, syncExport, syncPickBar);
+          redrawEntries();
         });
         if (list.length === 1) {
           pickBar.appendChild(h('span', { class: 'chip' }, '已选 1/2: ' + (PB.nameOf(list[0]) || fmt.short(list[0]))));
@@ -1917,18 +1990,18 @@
         pickBar.appendChild(clearBtn);
       }
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、昵称或备注名', value: roundState.query, 'aria-label': '搜索地址' });
-      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; drawEntries(holder, entries, syncExport, syncPickBar); }, 180));
+      search.addEventListener('input', PB.debounce(function () { roundState.query = search.value; roundState.page = 1; redrawEntries(); }, 180));
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' },
           h('h2', { style: { 'font-size': '14px' } }, '这一轮的全部地址'), h('span', { class: 'muted' }, '共 ' + fmt.int(entries.length) + ' 个'),
           search,
           ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' },
             { value: 'up', label: '净买 Up' }, { value: 'down', label: '净买 Down' }],
-            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; drawEntries(holder, entries, syncExport, syncPickBar); }, '筛选地址'),
+            roundState.quick, function (value) { roundState.quick = value; roundState.page = 1; redrawEntries(); }, '筛选地址'),
           h('span', { class: 'spacer' }), pickBar, exportBtn),
         holder));
       syncPickBar();
-      drawEntries(holder, entries, syncExport, syncPickBar);
+      redrawEntries();
 
       // 2) 谁赚谁亏 & 观察列表里的地址
       var groups = [{ label: '净买 Up', side: 0, count: 0, pnl: 0, buy: 0, winners: 0 }, { label: '净买 Down', side: 1, count: 0, pnl: 0, buy: 0, winners: 0 },
@@ -1943,15 +2016,21 @@
       var watchedHost = h('div');
       function paintWatched() {
         var watched = entries.filter(function (item) { return PB.watch.has(item.address); });
+        var watchCols = [
+          { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } }
+        ];
+        if (rankMeta.total > 0) {
+          watchCols.push({ key: 'dayRank', title: rankMeta.title, align: 'right', cls: 'right', cell: function (item) { return renderDayRank(item, rankMeta); } });
+        }
+        watchCols.push(
+          { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
+          { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
+          { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
+          { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
+        );
         ui.keepFocus(watchedHost, function () {
           PB.clear(watchedHost).appendChild(ui.card('观察列表里的地址', watched.length ? '这一轮有 ' + watched.length + ' 个在场' : '', watched.length ? ui.table({
-            columns: [
-              { key: 'address', title: '地址', align: 'left', cls: 'left', cell: function (item) { return ui.address(item.address); } },
-              { key: 'side', title: '净方向', align: 'left', cls: 'left', cell: function (item) { return ui.side(item.side, item.side == null ? '两边一样' : null); } },
-              { key: 'price', title: '均买价', cell: function (item) { return fmt.price(item.sidePrice); } },
-              { key: 'buy', title: '买入额', cell: function (item) { return fmt.usd(item.buy); } },
-              { key: 'pnl', title: '净盈亏', cell: function (item) { return ui.pnl(item.pnl); } }
-            ],
+            columns: watchCols,
             rows: watched.sort(function (a, b) { return b.pnl - a.pnl; }),
             onRow: function (item) { PB.go('/address/' + item.address); }
           }) : ui.empty('观察列表里的地址这一轮都没有参与')));
@@ -1984,7 +2063,7 @@
           paintWatched();
           if (clusterCtrl) clusterCtrl.refresh();
           syncPickBar();
-          drawEntries(holder, entries, syncExport, syncPickBar);
+          redrawEntries();
         }
       };
     }

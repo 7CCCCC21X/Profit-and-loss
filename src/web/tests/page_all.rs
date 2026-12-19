@@ -289,6 +289,28 @@ fn frontend_bugfix_regressions_are_in_place() {
     let pos_watched = round_view.find("ui.card('谁赚谁亏'").unwrap();
     let pos_cluster = round_view.find("var clusterCtrl = roundClustersCard(start, offset);").unwrap();
     assert!(pos_entries < pos_watched && pos_watched < pos_cluster, "单轮复盘页「这一轮的全部地址」优先级必须在「谁赚谁亏」与「本轮疑似同集群钱包」之上");
+
+    for line in [
+        "function dayRankInfo(day) {",
+        "title: isToday ? '今日排名' : '当日排名',",
+        "function renderDayRank(item, rankMeta) {",
+        "key: 'dayRank',",
+        "state.dir = key === 'dayRank' ? 'asc' : 'desc';",
+        "var rankColName = isToday ? '今日排名' : '当日排名';",
+        "var rankMeta = dayRankInfo(day);",
+        "function redrawEntries() {",
+    ] {
+        assert!(rounds.contains(line), "rounds.js 缺少单轮地址表今日/当日盈利排名功能: {line}");
+    }
+    let css = embedded("app.css");
+    for line in [
+        ".rc-day-rank {",
+        ".rc-rank-badge.is-top3 {",
+        ".rc-rank-badge.is-top10 {",
+        ".rc-rank-pnl {",
+    ] {
+        assert!(css.contains(line), "app.css 缺少单轮今日盈利排名样式: {line}");
+    }
 }
 
 /// 排行榜「最后交易」时间: 精确到秒格式化、单日/多日展示、总榜解析与排序、以及排行榜与全部市场页默认展示。
