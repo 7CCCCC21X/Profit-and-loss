@@ -727,9 +727,9 @@
     if (!(raw.end > raw.first)) raw.end = raw.first + raw.slots * raw.interval;
     return raw;
   }
-  data.day = function (date) {
+  data.day = function (date, force) {
     var info = PB.dayInfo(date), entry = dayCache.get(date);
-    if (entry) {
+    if (entry && !force) {
       var stale = info && entry.signature && entry.signature !== info.signature && PB.statusAt > entry.fetchedAt;
       if (!stale) { dayCache.delete(date); dayCache.set(date, entry); return entry.promise; }
     }

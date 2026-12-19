@@ -1301,12 +1301,12 @@
     return date.getUTCFullYear() + '-' + PB.pad(date.getUTCMonth() + 1) + '-' + PB.pad(date.getUTCDate());
   }
   // 这一轮属于哪一天: 先按看板时区猜(这一刻的偏移; 浏览器算不了就用今天的), 不对就看前后一天
-  function findDay(start) {
+  function findDay(start, force) {
     var guess = isoDate(start + PB.offsetAt(start, PB.meta.utcOffset || 0));
     var tries = [guess, PB.dates.add(guess, -1), PB.dates.add(guess, 1)];
     function attempt(index) {
       if (index >= tries.length) return Promise.resolve(null);
-      return PB.data.day(tries[index]).then(function (day) {
+      return PB.data.day(tries[index], force).then(function (day) {
         return start >= day.first && start < day.end ? day : attempt(index + 1);
       }, function () { return attempt(index + 1); });
     }
@@ -1332,7 +1332,7 @@
         if (!map.has(low)) map.set(low, { rank: i + 1, pnl: r[R.pnl], rounds: r[R.rounds] });
       }
     }
-    var isToday = !!(day && day.date && day.date === PB.today());
+    var isToday = !PB.meta.snapshot && !!(day && day.date && day.date === PB.today());
     return {
       map: map,
       total: total,
@@ -1344,13 +1344,15 @@
 
   function renderDayRank(item, rankMeta) {
     if (item.dayRank == null) return h('span', { class: 'muted' }, '–');
-    var r = item.dayRank;
-    var badgeCls = r <= 3 ? 'rc-rank-badge is-top3'
+    var r = item.dayRank, profiting = item.dayPnl > 0;
+    var badgeCls = !profiting ? 'rc-rank-num'
+      : r <= 3 ? 'rc-rank-badge is-top3'
       : r <= 10 ? 'rc-rank-badge is-top10'
       : r <= 50 ? 'rc-rank-badge is-top50'
       : 'rc-rank-num';
     var pnlCls = 'rc-rank-pnl num ' + (item.dayPnl > 0 ? 'gain' : item.dayPnl < 0 ? 'loss' : 'muted');
-    var tip = ((rankMeta && rankMeta.dateLabel) || '当日') + '盈利榜第 ' + fmt.int(r) + ' / ' + fmt.int(item.dayTotal || (rankMeta && rankMeta.total) || 0)
+    var boardWord = profiting ? '盈利榜' : '净盈亏榜';
+    var tip = ((rankMeta && rankMeta.dateLabel) || '当日') + boardWord + '第 ' + fmt.int(r) + ' / ' + fmt.int(item.dayTotal || (rankMeta && rankMeta.total) || 0)
       + ' 名 · 累计净盈亏 ' + fmt.signed(item.dayPnl) + ' USDT'
       + (item.dayRounds != null ? ' · 共 ' + fmt.int(item.dayRounds) + ' 轮' : '');
     return h('div', { class: 'rc-day-rank', title: tip },
@@ -1420,7 +1422,7 @@
     var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var sideName = function (value) { return value === 0 ? 'Up' : value === 1 ? 'Down' : '两边一样'; };
-    var isToday = !!(day && day.date && day.date === PB.today());
+    var isToday = !PB.meta.snapshot && !!(day && day.date && day.date === PB.today());
     var rankColName = isToday ? '今日排名' : '当日排名';
     var dayPnlColName = isToday ? '今日净盈亏' : '当日净盈亏';
     var filters = [];
@@ -1474,6 +1476,10 @@
 
   function drawEntries(holder, entries, onRows, onPickChange, rankMeta) {
     var state = roundState, columns = entryColumns(rankMeta);
+    if (state.sort === 'dayRank' && !(rankMeta && rankMeta.total > 0)) {
+      state.sort = 'pnl';
+      state.dir = 'desc';
+    }
     var rows = pickEntries(entries, columns);
     if (typeof onRows === 'function') onRows(rows);
     var pages = Math.max(1, Math.ceil(rows.length / state.size));
@@ -1862,8 +1868,18 @@
       var start = parseInt(ctx.arg, 10);
       if (!(start > 0)) return Promise.resolve({ start: null });
       return findDay(start).then(function (day) {
-        return PB.data.round(start).then(function (detail) { return { start: start, day: day, detail: detail }; },
-          function (error) { return { start: start, day: day, detail: null, error: error.message || String(error) }; });
+        return PB.data.round(start).then(function (detail) {
+          if (!PB.meta.snapshot && detail && (!day || !day.roundIndex || !day.roundIndex.has(start))) {
+            return findDay(start, true).then(function (fresh) {
+              return { start: start, day: fresh || day, detail: detail };
+            }, function () {
+              return { start: start, day: day, detail: detail };
+            });
+          }
+          return { start: start, day: day, detail: detail };
+        }, function (error) {
+          return { start: start, day: day, detail: null, error: error.message || String(error) };
+        });
       });
     },
     draw: function (root, data, ctx) {

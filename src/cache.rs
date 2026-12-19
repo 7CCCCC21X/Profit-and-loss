@@ -1901,6 +1901,47 @@ impl Cache {
         })
     }
 
+    /// 按时间窗 [start_sec, end_sec) 与可选等级在 SQL 侧过滤后列出异常报警记录，防止新报警在 LIMIT 截断前挤掉历史窗口内的报警。
+    pub fn list_anomaly_alerts_window(
+        &self,
+        level: Option<i64>,
+        start_sec: Option<i64>,
+        end_sec: Option<i64>,
+        limit: usize,
+    ) -> Res<Vec<AnomalyAlertRecord>> {
+        let cap = limit.clamp(1, 2000) as i64;
+        self.with_reader(|db| {
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT id, address, level, rules, strategy, triggered_at, window_pnl, roi, tg_sent, snapshot
+                     FROM anomaly_alerts
+                     WHERE (?1 IS NULL OR level = ?1)
+                       AND (?2 IS NULL OR triggered_at >= ?2)
+                       AND (?3 IS NULL OR triggered_at < ?3)
+                     ORDER BY triggered_at DESC, id DESC
+                     LIMIT ?4",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map(params![level, start_sec, end_sec, cap], |row| {
+                    Ok(AnomalyAlertRecord {
+                        id: row.get(0)?,
+                        address: row.get(1)?,
+                        level: row.get(2)?,
+                        rules: row.get(3)?,
+                        strategy: row.get(4)?,
+                        triggered_at: row.get(5)?,
+                        window_pnl: row.get(6)?,
+                        roi: row.get(7)?,
+                        tg_sent: row.get::<_, i64>(8)? != 0,
+                        snapshot: row.get(9)?,
+                    })
+                })
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+        })
+    }
+
     /// 读出全部异常重点追踪名单(小写地址 -> 记录)。
     pub fn load_anomaly_watch(&self) -> Res<HashMap<String, AnomalyWatchRecord>> {
         self.with_reader(|db| {

@@ -157,6 +157,8 @@ fn tagged(log: &Log, label: &str) -> Log {
 }
 
 type StatusCache = Arc<Mutex<Option<(Instant, Arc<Value>)>>>;
+type LateDayMap = Arc<HashMap<String, super::suspicious::LateRoundWallet>>;
+type LateDayCache = Mutex<HashMap<(jiff::civil::Date, String), LateDayMap>>;
 type EarlyTieHook = Arc<dyn Fn(&str, i64, i64, Option<f64>, Option<f64>) + Send + Sync>;
 
 /// 一个市场: 它自己的数据引擎、后台同步、实时监控、订单簿、对手方和策略实验室。缓存、观察列表、备注名、昵称、
@@ -174,6 +176,8 @@ pub struct Market {
     log: Log,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: StatusCache,
+    /// 按 (日期, 当日签名) 缓存单日尾盘大额扫描结果，避免 /api/suspicious 重复解压整月轮次 BLOB
+    pub(crate) late_day_cache: LateDayCache,
 }
 
 impl Market {
@@ -220,7 +224,8 @@ impl Market {
         let live = api.as_ref().map(|api| Arc::new(LiveTracker::new(engine.clone(), api.clone(), rebate_rate.clone())));
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
         let versus = Versus::new(engine.clone(), api.clone(), settings.workers, log.clone());
-        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache }
+        let late_day_cache = Mutex::new(HashMap::new());
+        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache, late_day_cache }
     }
 
     pub fn series(&self) -> &str {

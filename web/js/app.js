@@ -105,7 +105,7 @@
     // 换了页面: 上一页"填的地址不对"这类提示一起收起来
     if (parsed.view !== route.view || parsed.arg !== route.arg) PB.clearPageToasts();
     if (changed && nodes.search && document.activeElement !== nodes.search && nodes.search.value) nodes.search.value = '';
-    route = { view: parsed.view, arg: parsed.arg, params: params };
+    route = { view: parsed.view, arg: parsed.arg, params: params, hasDays: !!parsed.hasDays, hasEnd: !!parsed.hasEnd };
     if (keeps(parsed.view)) lastParams[parsed.view] = params;
     if ((parsed.view === 'address' || parsed.view === 'versus' || parsed.view === 'all' || parsed.view === 'anomalies') && PB.isAddress(parsed.arg)) recordRecent(parsed.arg);
   }
@@ -1012,7 +1012,8 @@
     var view = PB.views[route.view];
     var rolling = view && view.usesRolling && !PB.meta.snapshot ? span.rolling : null;
     return {
-      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days, rolling: rolling, params: route.params || {},
+      view: route.view, arg: route.arg, end: endDate(), days: view && view.singleDay ? 1 : span.days, rolling: rolling,
+      hasDays: !!route.hasDays, hasEnd: !!route.hasEnd, params: route.params || {},
       redraw: function () { redraw(); }, reload: function () { render({}); }
     };
   }
@@ -1082,7 +1083,10 @@
     PB.tip.hide();
     ui.closePopover();
     ui.hideCard();
-    if (options.top) ui.closeModal();        // 换页了: 之前开着的浮层不再对应当前页面
+    if (options.top) {
+      ui.closeModal();        // 换页了: 之前开着的浮层不再对应当前页面
+      if (PB.closeDrawers) PB.closeDrawers();
+    }
     drawNav();
     drawRangebar();
     document.title = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';
@@ -1139,9 +1143,9 @@
   var namesLater = false;
   PB.on('names', PB.debounce(function () {
     var view = PB.views[route.view];
-    if (view && view.ownsRefresh) return;        // 这个视图自己会更新
-    // 只重画受影响那一块的页面(排行榜只重画榜单)不会碰到输入框, 正在输入也照画
-    if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint()) { namesLater = false; return; }
+    // 只重画受影响那一块的页面(排行榜、研究页等)不会碰到输入框/抽屉, 优先走局部 repaint
+    if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('names')) { namesLater = false; return; }
+    if (view && view.ownsRefresh) return;        // 这个视图自己会更新, 不整页重画
     if (typing()) { namesLater = true; return; }
     namesLater = false;
     redraw();
@@ -1149,8 +1153,8 @@
   // 查到了新的 API 用户标记: 把"API"补到地址后面。标记是一个个陆续查到的, 所以隔一会儿才重画一次
   PB.on('flags', PB.throttle(function () {
     var view = PB.views[route.view];
-    if (view && view.ownsRefresh) return;
     if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('flags')) return;
+    if (view && view.ownsRefresh) return;
     if (!typing() && !document.querySelector('.popover')) repaint();
   }, 2000));
   // 看板服务和这个页面都查不了"是不是 API 用户"(predict.fun 拒绝了): 提醒一下可以照引导自己查, 一天最多提醒一次
@@ -1160,9 +1164,10 @@
     PB.store.set('flag-guide-hint', Date.now());
     PB.toast('predict.fun 现在不让自动查"是不是 API 用户"。可以自己查了再导入: 右上角"设置" → "怎么查? 看引导"', '', 12000);
   });
-  // 观察列表变了: 观察列表页整页更新; 地址页只局部重画页头(刚改的观察备注、星标立刻生效, 不冲掉下面正在拉的数据)
+  // 观察列表变了: 观察列表页整页更新; 地址页、单轮页及支持局部重画的视图即时局部更新
   PB.on('watch', function () {
-    if (route.view === 'address') { repaint(); return; }
+    if (route.view === 'address' || route.view === 'round') { repaint(); return; }
+    if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('watch')) return;
     if (route.view !== 'watch') return;
     setTimeout(function () { if (route.view === 'watch') softRefresh(); }, 60);
   });
@@ -1479,7 +1484,7 @@
     var target = event.target;
     if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
     if (target && target.isContentEditable) return;
-    if (document.querySelector('.modal-back')) return;
+    if (document.querySelector('.modal-back, .res-drawer-backdrop')) return;
     if (event.key === '/') { event.preventDefault(); nodes.search.focus(); return; }
     if (event.key === '?') { event.preventDefault(); PB.openShortcuts(); return; }
     if (!event.shiftKey && /^[1-9]$/.test(event.key)) {

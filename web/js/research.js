@@ -299,27 +299,29 @@
   }
 
   function batchWatchSelected(addresses, noteText, itemLabel, onDone) {
-    if (!addresses.length) return;
+    if (!addresses.length) return Promise.resolve(false);
     var noun = itemLabel || '钱包';
-    if (!PB.watch || PB.watch.pending) { PB.toast('正在读取观察列表，请稍候再试', 'bad'); return; }
-    if (PB.watch.failed) { PB.toast('观察列表未读出，为避免覆盖已有数据暂不能导入', 'bad'); return; }
+    if (!PB.watch || PB.watch.pending) { PB.toast('正在读取观察列表，请稍候再试', 'bad'); return Promise.resolve(false); }
+    if (PB.watch.failed) { PB.toast('观察列表未读出，为避免覆盖已有数据暂不能导入', 'bad'); return Promise.resolve(false); }
     var newCount = addresses.filter(function (a) { return !PB.watch.has(a); }).length;
     if (PB.watch.items.length + newCount > WATCH_LIMIT) {
       var left = Math.max(0, WATCH_LIMIT - PB.watch.items.length);
       PB.toast('超出观察列表 300 个上限，当前最多还能新增 ' + left + ' 个', 'bad');
-      return;
+      return Promise.resolve(false);
     }
     var entries = addresses.map(function (addr) {
       return { address: addr, note: noteText || '钱包研究', keepNote: true };
     });
     var res = PB.watch.merge(entries);
-    if (!res) return;
-    res.saved.then(function (ok) {
-      if (!ok && (res.added || res.updated)) return;
+    if (!res) return Promise.resolve(false);
+    return res.saved.then(function (ok) {
+      if (!ok && (res.added || res.updated)) return false;
       PB.toast(res.added ? '已将 ' + res.added + ' 个新' + noun + '加入观察列表' : '所选' + noun + '均已在观察列表中');
       if (onDone) onDone();
+      return true;
     }, function (err) {
       PB.toast('加入观察列表失败: ' + ((err && err.message) || String(err)), 'bad');
+      return false;
     });
   }
 
@@ -736,6 +738,9 @@
         ));
       }
 
+      var visiblePeerMap = {};
+      rows.forEach(function (r) { visiblePeerMap[r.address] = true; });
+      Object.keys(state.checked).forEach(function (k) { if (!visiblePeerMap[k]) delete state.checked[k]; });
       var selectedList = Object.keys(state.checked).filter(function (k) { return state.checked[k]; });
       bodySlot.appendChild(h('div', { class: 'res-table-bar' },
         h('span', { class: 'muted small' }, '共 ' + rows.length + ' 个对手（点击任意行展开吃单时间、Markout 与逐轮详情）'),
@@ -973,7 +978,7 @@
         days: state.days,
         fetch: triggerFetch ? 1 : 0
       }).then(function (res) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         lastData = res;
         if (res.address && !state.address) {
           state.address = res.address;
@@ -984,7 +989,7 @@
           PB.toast('已触发补拉：' + res.coverage.triggeredDays.join(', ') + (res.coverage.missingRounds > 0 ? '，可再次点击继续补齐' : '，缓存已补齐'));
         }
       }, function (err) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'loss' }, '加载失败：' + ((err && err.message) || String(err))),
@@ -992,6 +997,12 @@
         ));
       });
     }
+
+    activeResearchRepaint = function () {
+      if (!bodySlot.isConnected) return;
+      drawControls();
+      if (lastData) drawResult(lastData);
+    };
 
     drawControls();
     if (lastData) drawResult(lastData);
@@ -1242,6 +1253,9 @@
       seedKnownNames(data.rows || []);
       var rows = sortedRows(data);
       var typeMeta = SM_TYPES.filter(function (x) { return x.key === data.type; })[0];
+      var visibleSmMap = {};
+      rows.forEach(function (r) { visibleSmMap[r.address] = true; });
+      Object.keys(state.sm.checked).forEach(function (k) { if (!visibleSmMap[k]) delete state.sm.checked[k]; });
       var selected = Object.keys(state.sm.checked).filter(function (k) { return state.sm.checked[k]; });
       var singleSeries = (data.scope && data.scope !== 'all' && data.scope.indexOf('asset:') !== 0) ? data.scope : '';
 
@@ -1465,12 +1479,12 @@
         bodySlot.appendChild(h('p', { class: 'empty' }, '正在扫描多日聪明钱榜单…'));
       }
       PB.source.smartMoney(smQueryParams()).then(function (res) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         lastData = res;
         drawControls(res.counts);
         drawResult(res);
       }, function (err) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'loss' }, '加载聪明钱榜失败：' + ((err && err.message) || String(err))),
@@ -1478,6 +1492,11 @@
         ));
       });
     }
+
+    activeResearchRepaint = function () {
+      if (!bodySlot.isConnected || !lastData) return;
+      drawResult(lastData);
+    };
 
     drawControls(lastData && lastData.counts);
     if (lastData) drawResult(lastData);
@@ -1653,7 +1672,12 @@
         {
           key: '_go', title: '操作', align: 'right', cls: 'nowrap',
           cell: function (r) {
-            return PB.link('/research?tab=triage&signal=' + encodeURIComponent(r.code), { class: 'btn small res-act-btn' }, '去复核 →');
+            var paD = Number(state.pa.days) || 14;
+            var tDays = paD >= 30 ? 30 : paD >= 14 ? 14 : 7;
+            var q = '/research?tab=triage&status=pending&signal=' + encodeURIComponent(r.code)
+              + '&days=' + tDays + '&end=' + encodeURIComponent(PB.today());
+            if (state.tr.series) q += '&series=' + encodeURIComponent(state.tr.series);
+            return PB.link(q, { class: 'btn small res-act-btn' }, '去复核 →');
           }
         }
       ];
@@ -2308,11 +2332,11 @@
       PB.clear(bodySlot);
       bodySlot.appendChild(h('p', { class: 'empty' }, state.clu.fetchFunding ? '正在刷新链上充提并计算 N×N 钱包集群关联…' : '正在计算 N×N 行为同步与链上资金集群关联…'));
       PB.source.clusters(cluPayload()).then(function (res) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         lastData = res;
         drawResult(res);
       }, function (err) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'loss' }, '集群扫描失败：' + ((err && err.message) || String(err))),
@@ -2320,6 +2344,11 @@
         ));
       });
     }
+
+    activeResearchRepaint = function () {
+      if (!bodySlot.isConnected || !lastData) return;
+      drawResult(lastData);
+    };
 
     drawControls();
     if (lastData) drawResult(lastData);
@@ -2343,6 +2372,8 @@
   var DISMISS_PRESETS = ['正常做市商', '个人多钱包无异常', '偶发同向重合'];
 
   var activeDrawerCleanup = null;
+  var activeResearchRepaint = null;
+  var deferredResearchRepaint = false;
   function closeEvidenceDrawer() {
     if (activeDrawerCleanup) {
       var fn = activeDrawerCleanup;
@@ -2353,6 +2384,15 @@
     for (var i = 0; i < stale.length; i++) {
       if (stale[i].parentNode) stale[i].parentNode.removeChild(stale[i]);
     }
+    if (deferredResearchRepaint) {
+      deferredResearchRepaint = false;
+      if (activeResearchRepaint) activeResearchRepaint();
+    }
+  }
+  PB.closeDrawers = closeEvidenceDrawer;
+  function closeDrawerIfNav(e) {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button)) return;
+    closeEvidenceDrawer();
   }
 
   function itemMatchesSignal(item, filterKey) {
@@ -2435,16 +2475,19 @@
       status: nextStatus,
       reason: String(reasonText || '').trim(),
       snapshotBehaviorScore: sc.behaviorScore || 0,
-      snapshotEvidenceCodes: item.signalCodes || []
+      snapshotEvidenceCodes: (item.signalCodes || []).filter(function (c) { return c !== 'new_cluster_member'; })
     };
     return PB.source.saveResearchReview(payload).then(function () {
       var stLabel = nextStatus === 'watching' ? '观察中' : nextStatus === 'dismissed' ? '已排除' : '待复核';
       PB.toast('已将「' + (item.title || item.id) + '」标记为' + stLabel);
+      var watchDone = Promise.resolve();
       if (nextStatus === 'watching' && syncWatch && item.addresses && item.addresses.length) {
         var note = '疑似操控·' + ((item.topReasons && item.topReasons[0]) || (data.marketLabel || data.series));
-        batchWatchSelected(item.addresses, note.slice(0, 60), '可疑钱包');
+        watchDone = batchWatchSelected(item.addresses, note.slice(0, 60), '可疑钱包');
       }
-      if (onSuccess) onSuccess();
+      return watchDone.then(function () {
+        if (onSuccess) onSuccess();
+      });
     }, function (err) {
       PB.toast('保存复核状态失败：' + ((err && err.message) || String(err)), 'bad');
     });
@@ -2467,6 +2510,8 @@
     var statusCls = item.status === 'watching' ? 'is-watching' : item.status === 'dismissed' ? 'is-dismissed' : 'is-pending';
 
     var dismissOpen = false;
+    var reviewBusy = false;
+    var reviewBtns = [];
     var dismissBox = h('div', { class: 'res-dismiss-box', style: { display: 'none' } });
     var dismissInput = h('input', {
       type: 'text',
@@ -2479,12 +2524,19 @@
     var syncCb = h('input', { type: 'checkbox', checked: state.tr.syncWatch ? true : null });
     syncCb.addEventListener('change', function () { state.tr.syncWatch = syncCb.checked; });
 
+    function setReviewBusy(on) {
+      reviewBusy = on;
+      reviewBtns.forEach(function (b) { if (b) b.disabled = on; });
+      dismissInput.disabled = on;
+    }
     function doReview(nextStatus, reason) {
+      if (reviewBusy) return;
+      setReviewBusy(true);
       submitReviewAction(data, item, nextStatus, reason, state.tr.syncWatch, function () {
         closeEvidenceDrawer();
         state.tr.selectedId = '';
         if (onReviewed) onReviewed();
-      });
+      }).then(function () { setReviewBusy(false); }, function () { setReviewBusy(false); });
     }
 
     dismissBox.appendChild(h('div', { class: 'res-dismiss-presets' },
@@ -2497,9 +2549,11 @@
         }, txt);
       })
     ));
+    var confirmDismissBtn = h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('dismissed', dismissInput.value); } }, '确认排除');
+    reviewBtns.push(confirmDismissBtn);
     dismissBox.appendChild(h('div', { class: 'res-dismiss-row' },
       dismissInput,
-      h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('dismissed', dismissInput.value); } }, '确认排除'),
+      confirmDismissBtn,
       h('button', { type: 'button', class: 'btn small ghost', onclick: function () { dismissOpen = false; dismissBox.style.display = 'none'; } }, '取消')
     ));
     dismissInput.addEventListener('keydown', function (e) {
@@ -2553,11 +2607,16 @@
       : null;
 
     // 4. 一键复核操作栏
+    var watchBtn = item.status !== 'watching'
+      ? h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('watching', item.reviewReason || '重点跟踪'); } }, '★ 加入观察中')
+      : null;
+    var reopenBtn = item.status !== 'pending'
+      ? h('button', { type: 'button', class: 'btn small ghost', onclick: function () { doReview('pending', ''); } }, '↺ 恢复待复核')
+      : null;
+    reviewBtns.push(watchBtn, reopenBtn);
     var actionBar = h('div', { class: 'res-triage-actions' },
       h('div', { class: 'res-triage-btn-row' },
-        item.status !== 'watching'
-          ? h('button', { type: 'button', class: 'btn small primary', onclick: function () { doReview('watching', item.reviewReason || '重点跟踪'); } }, '★ 加入观察中')
-          : null,
+        watchBtn,
         item.status !== 'dismissed'
           ? h('button', {
               type: 'button',
@@ -2569,9 +2628,7 @@
               }
             }, '✕ 标记已排除')
           : null,
-        item.status !== 'pending'
-          ? h('button', { type: 'button', class: 'btn small ghost', onclick: function () { doReview('pending', ''); } }, '↺ 恢复待复核')
-          : null,
+        reopenBtn,
         item.status !== 'watching'
           ? h('label', { class: 'res-check-lbl small' }, syncCb, '同步加入全局观察列表')
           : null
@@ -2623,13 +2680,13 @@
         h('div', { class: 'res-dm-top' },
           h('div', { class: 'res-peer-main' },
             roleBadge(m, isPureFunding),
-            marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name', onclick: closeEvidenceDrawer }, displayName(m)),
+            marketLink(data.series, '/address/' + m.address, { class: 'res-peer-name', onclick: closeDrawerIfNav }, displayName(m)),
             h('span', { class: 'mono muted small' }, shortAddr(m.address)),
             (m.watched || (PB.watch && PB.watch.has(m.address))) ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
           ),
           h('div', { class: 'res-row-links' },
-            marketLink(data.series, '/address/' + m.address, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '画像'),
-            PB.link('/anomalies/' + m.address, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '15维诊断')
+            marketLink(data.series, '/address/' + m.address, { class: 'btn small res-act-btn', onclick: closeDrawerIfNav }, '画像'),
+            PB.link('/anomalies/' + m.address, { class: 'btn small res-act-btn', onclick: closeDrawerIfNav }, '15维诊断')
           )
         ),
         h('div', { class: 'res-dm-meta num small' },
@@ -2677,7 +2734,7 @@
               h('div', { class: 'res-row-links' },
                 h('span', { class: 'muted small num' }, '行' + (p.behaviorScore || 0) + ' · 关' + (p.linkScore || 0)),
                 marketLink(data.series, '/versus?mode=pair&a=' + encodeURIComponent(p.a) + '&b=' + encodeURIComponent(p.b) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days,
-                  { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '双钱包对比 →')
+                  { class: 'btn small res-act-btn', onclick: closeDrawerIfNav }, '双钱包对比 →')
               )
             ),
             chips.length ? h('div', { class: 'res-dm-tags' }, chips) : null
@@ -2747,8 +2804,8 @@
               h('span', { class: 'muted small' }, detailTxt)
             ),
             h('div', { class: 'res-row-links' },
-              marketLink(data.series, '/round/' + sr.start, { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '轮次明细'),
-              marketLink(data.series, '/strategy/' + sr.start + '?at=' + Math.round(sec || 0), { class: 'btn small res-act-btn', onclick: closeEvidenceDrawer }, '盘口回放')
+              marketLink(data.series, '/round/' + sr.start, { class: 'btn small res-act-btn', onclick: closeDrawerIfNav }, '轮次明细'),
+              marketLink(data.series, '/strategy/' + sr.start + '?at=' + Math.round(sec || 0), { class: 'btn small res-act-btn', onclick: closeDrawerIfNav }, '盘口回放')
             )
           );
         }))
@@ -2845,12 +2902,18 @@
     function onKey(e) {
       if (e.key === 'Escape') { closeEvidenceDrawer(); state.tr.selectedId = ''; }
     }
+    function onHash() {
+      closeEvidenceDrawer();
+      state.tr.selectedId = '';
+    }
     document.addEventListener('keydown', onKey);
+    window.addEventListener('hashchange', onHash);
     document.body.appendChild(backdrop);
     closeBtn.focus();
 
     activeDrawerCleanup = function () {
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('hashchange', onHash);
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
       if (triggerEl && typeof triggerEl.focus === 'function' && document.body.contains(triggerEl)) {
         triggerEl.focus();
@@ -2858,7 +2921,7 @@
     };
   }
 
-  function triageQueryParams() {
+  function triageQueryParams(withFunding) {
     var t = state.tr;
     return {
       series: t.series || (PB.meta && PB.meta.series) || '',
@@ -2866,8 +2929,21 @@
       days: t.days || 7,
       status: 'all',
       signal: 'all',
-      fetchFunding: (t.fetchFunding && PB.meta && PB.meta.online) ? 1 : 0
+      fetchFunding: (withFunding && PB.meta && PB.meta.online) ? 1 : 0
     };
+  }
+
+  function applyTriageCtx(ctx) {
+    if (!ctx) return;
+    if (ctx.params) {
+      if (ctx.params.series) state.tr.series = ctx.params.series;
+      if (ctx.params.status && ['pending', 'watching', 'dismissed'].indexOf(ctx.params.status) >= 0) {
+        state.tr.status = ctx.params.status;
+      }
+      if (ctx.params.signal) state.tr.signal = ctx.params.signal;
+    }
+    if (ctx.hasDays && Number(ctx.days) >= 1) state.tr.days = Math.min(30, Number(ctx.days));
+    if (ctx.hasEnd && ctx.end) state.tr.end = ctx.end;
   }
 
   function drawTriage(root, initial, ctx) {
@@ -2877,14 +2953,7 @@
 
     var markets = (PB.meta && PB.meta.markets) || [{ series: PB.meta.series, label: PB.meta.label || PB.meta.series }];
     var lastData = (initial && initial.data) || null;
-    if (ctx && ctx.params) {
-      if (ctx.params.series) state.tr.series = ctx.params.series;
-      if (ctx.params.status && ['pending', 'watching', 'dismissed'].indexOf(ctx.params.status) >= 0) {
-        state.tr.status = ctx.params.status;
-      }
-      if (ctx.params.signal) state.tr.signal = ctx.params.signal;
-      if (ctx.params.days && Number(ctx.params.days) >= 1) state.tr.days = Math.min(30, Number(ctx.params.days));
-    }
+    applyTriageCtx(ctx);
     if (!state.tr.series) state.tr.series = (lastData && lastData.series) || PB.meta.series || (markets[0] && markets[0].series) || '';
     if (!state.tr.end) state.tr.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
 
@@ -2899,6 +2968,14 @@
       return all.filter(function (it) {
         return it.status === state.tr.status && itemMatchesSignal(it, state.tr.signal);
       });
+    }
+
+    function resetAndReload(withFunding) {
+      closeEvidenceDrawer();
+      state.tr.selectedId = '';
+      lastData = null;
+      drawTop(null);
+      loadTriage(withFunding);
     }
 
     function drawTop(data) {
@@ -2923,7 +3000,7 @@
             onclick: function () {
               state.tr.status = q.key;
               drawTop(lastData);
-              drawList(lastData);
+              if (lastData) drawList(lastData);
             }
           },
             h('span', { class: 'res-queue-lbl' }, q.label),
@@ -2938,14 +3015,14 @@
       markets.forEach(function (m) {
         marketSel.appendChild(h('option', { value: m.series, selected: m.series === state.tr.series ? true : null }, m.label || m.series));
       });
-      marketSel.addEventListener('change', function () { state.tr.series = marketSel.value; loadTriage(); });
+      marketSel.addEventListener('change', function () { state.tr.series = marketSel.value; resetAndReload(false); });
 
       var daySel = h('select', { 'aria-label': '统计天数', class: 'res-triage-sel' },
         [1, 7, 14, 30].map(function (d) {
           return h('option', { value: String(d), selected: state.tr.days === d ? true : null }, d === 1 ? '仅截止日 (1天)' : ('近 ' + d + ' 天'));
         })
       );
-      daySel.addEventListener('change', function () { state.tr.days = Number(daySel.value) || 7; loadTriage(); });
+      daySel.addEventListener('change', function () { state.tr.days = Number(daySel.value) || 7; resetAndReload(false); });
 
       var sigKnown = SIGNAL_FILTERS.some(function (sf) { return sf.key === state.tr.signal; });
       var sigOpts = SIGNAL_FILTERS.map(function (sf) {
@@ -2960,7 +3037,7 @@
       sigSel.addEventListener('change', function () {
         state.tr.signal = sigSel.value;
         drawTop(lastData);
-        drawList(lastData);
+        if (lastData) drawList(lastData);
       });
 
       var advBtn = h('button', {
@@ -2977,11 +3054,11 @@
         advBtn
       );
 
-      // 3. 默认折叠的高级参数区（截止日期回看 / 链上充提刷新 / CSV 导出 / 刷新）
+      // 3. 默认折叠的高级参数区（截止日期回看 / 单次链上充提刷新 / CSV 导出 / 刷新）
       var advPanel = null;
       if (state.tr.showAdv) {
         var endIn = h('input', { type: 'date', value: state.tr.end, 'aria-label': '历史回看截止日期' });
-        endIn.addEventListener('change', function () { if (endIn.value) { state.tr.end = endIn.value; loadTriage(); } });
+        endIn.addEventListener('change', function () { if (endIn.value) { state.tr.end = endIn.value; resetAndReload(false); } });
 
         var online = !!(PB.meta && PB.meta.online);
         var fundCb = h('input', {
@@ -2996,48 +3073,71 @@
           return it.priority === 'low' && ((it.scores && it.scores.behaviorScore) || 0) === 0;
         });
         var cov = (data && data.coverage) || {};
+        var rescanBtn = h('button', {
+          type: 'button',
+          class: 'btn small primary',
+          onclick: function () {
+            var wantFund = !!(state.tr.fetchFunding && online);
+            // 单次生效: 触发后自动复位，避免后续复核/切页反复打 Etherscan 外部接口
+            state.tr.fetchFunding = false;
+            resetAndReload(wantFund);
+          }
+        }, '重新扫描');
+        var batchDismissBtn = null;
+        if (lowPureItems.length > 0) {
+          batchDismissBtn = h('button', {
+            type: 'button',
+            class: 'btn small',
+            title: '将当前列表里所有「低优先、0 异常行为」的纯资金关联线索一键归入已排除（若日后出现异常交易会自动重提）',
+            onclick: function () {
+              if (batchDismissBtn.disabled) return;
+              batchDismissBtn.disabled = true;
+              batchDismissBtn.textContent = '批量排除中…';
+              var chain = Promise.resolve();
+              var done = 0, failed = 0, lastErr = null;
+              lowPureItems.forEach(function (it) {
+                chain = chain.then(function () {
+                  var sc = it.scores || {};
+                  return PB.source.saveResearchReview({
+                    id: it.id,
+                    kind: it.kind,
+                    addresses: it.addresses || [],
+                    status: 'dismissed',
+                    reason: '仅资金关联暂不跟踪',
+                    snapshotBehaviorScore: sc.behaviorScore || 0,
+                    snapshotEvidenceCodes: (it.signalCodes || []).filter(function (c) { return c !== 'new_cluster_member'; })
+                  }).then(function () {
+                    done++;
+                  }, function (err) {
+                    failed++;
+                    lastErr = err;
+                  });
+                });
+              });
+              chain.then(function () {
+                if (failed === 0) {
+                  PB.toast('已批量排除 ' + done + ' 条低优先纯资金关联线索');
+                } else if (done > 0) {
+                  PB.toast('批量排除完成：成功 ' + done + ' 条，失败 ' + failed + ' 条', 'bad');
+                } else {
+                  PB.toast('批量排除失败：' + ((lastErr && lastErr.message) || String(lastErr || '请求失败')), 'bad');
+                }
+                if (bodySlot.isConnected) loadTriage(false);
+              });
+            }
+          }, '批量排除纯资金线索 (' + lowPureItems.length + ')');
+        }
         advPanel = h('div', { class: 'res-triage-adv' },
           h('label', { class: 'res-inline-lbl' }, '历史截止日', endIn),
-          h('label', { class: 'res-check-lbl' + (online ? '' : ' muted') }, fundCb, online ? '刷新链上充提 (每次≤12个)' : '链上充提刷新 (离线禁用)'),
-          h('button', { type: 'button', class: 'btn small primary', onclick: loadTriage }, '重新扫描'),
+          h('label', { class: 'res-check-lbl' + (online ? '' : ' muted') }, fundCb, online ? '本次刷新链上充提 (≤12个)' : '链上充提刷新 (离线禁用)'),
+          rescanBtn,
           h('button', {
             type: 'button',
             class: 'btn small',
             disabled: visibleItems.length === 0 ? true : null,
             onclick: function () { if (lastData) exportTriageCsv(lastData, filteredItems(lastData)); }
           }, '导出当前队列 CSV'),
-          lowPureItems.length > 0
-            ? h('button', {
-                type: 'button',
-                class: 'btn small',
-                title: '将当前列表里所有「低优先、0 异常行为」的纯资金关联线索一键归入已排除（若日后出现异常交易会自动重提）',
-                onclick: function () {
-                  var chain = Promise.resolve();
-                  var done = 0;
-                  lowPureItems.forEach(function (it) {
-                    chain = chain.then(function () {
-                      var sc = it.scores || {};
-                      return PB.source.saveResearchReview({
-                        id: it.id,
-                        kind: it.kind,
-                        addresses: it.addresses || [],
-                        status: 'dismissed',
-                        reason: '仅资金关联暂不跟踪',
-                        snapshotBehaviorScore: sc.behaviorScore || 0,
-                        snapshotEvidenceCodes: it.signalCodes || []
-                      }).then(function () { done++; });
-                    });
-                  });
-                  chain.then(function () {
-                    PB.toast('已批量排除 ' + done + ' 条低优先纯资金关联线索');
-                    loadTriage();
-                  }, function (err) {
-                    PB.toast('批量排除部分失败：' + ((err && err.message) || String(err)), 'bad');
-                    loadTriage();
-                  });
-                }
-              }, '批量排除纯资金线索 (' + lowPureItems.length + ')')
-            : null,
+          batchDismissBtn,
           !cov.myAddressConfigured
             ? PB.link('/research?tab=predators', { class: 'btn small ghost' }, '去配置我的地址（开启吃单毒流与盘口骤降）')
             : null
@@ -3049,7 +3149,7 @@
 
     function openItem(data, item, triggerEl) {
       state.tr.selectedId = item.id;
-      openEvidenceDrawer(data, item, triggerEl, function () { loadTriage(); });
+      openEvidenceDrawer(data, item, triggerEl, function () { if (bodySlot.isConnected) loadTriage(false); });
     }
 
     function drawList(data) {
@@ -3118,7 +3218,7 @@
             return h('div', { class: 'res-triage-who' },
               h('div', { class: 'res-triage-who-title' },
                 h('strong', null, it.title || it.id),
-                it.kind === 'wallet' && PB.watch && PB.watch.has(it.addresses && it.addresses[0])
+                it.kind === 'wallet' && (it.watched || (PB.watch && PB.watch.has(it.addresses && it.addresses[0])))
                   ? h('span', { class: 'topn-watched-tag' }, '已观察')
                   : null
               ),
@@ -3201,6 +3301,24 @@
           class: 'btn small primary',
           onclick: function () { openItem(data, it, evBtn); }
         }, '查看证据');
+        var cardOps = [evBtn];
+        function mkCardAction(label, cls, nextSt, reason, syncW) {
+          var b = h('button', {
+            type: 'button',
+            class: cls,
+            onclick: function () {
+              if (b.disabled) return;
+              b.disabled = true;
+              submitReviewAction(data, it, nextSt, reason, syncW, function () {
+                if (bodySlot.isConnected) loadTriage(false);
+              }).then(function () { b.disabled = false; }, function () { b.disabled = false; });
+            }
+          }, label);
+          return b;
+        }
+        if (it.status !== 'watching') cardOps.push(mkCardAction('观察', 'btn small', 'watching', '重点跟踪', true));
+        if (it.status !== 'dismissed') cardOps.push(mkCardAction('排除', 'btn small ghost', 'dismissed', '', false));
+        else cardOps.push(mkCardAction('恢复待复核', 'btn small ghost', 'pending', '', false));
         return h('article', { class: 'card res-triage-card is-' + (it.priority || 'low') + (it.reopened ? ' is-reopened' : '') },
           h('div', { class: 'res-tc-top' },
             h('div', { class: 'res-tc-badges' },
@@ -3215,27 +3333,7 @@
           h('div', { class: 'res-tc-reasons' }, (it.topReasons || []).slice(0, 3).map(function (r) {
             return h('div', { class: 'res-triage-reason-line' }, r);
           })),
-          h('div', { class: 'res-tc-ops' },
-            evBtn,
-            it.status !== 'watching'
-              ? h('button', {
-                  type: 'button',
-                  class: 'btn small',
-                  onclick: function () { submitReviewAction(data, it, 'watching', '重点跟踪', true, loadTriage); }
-                }, '观察')
-              : null,
-            it.status !== 'dismissed'
-              ? h('button', {
-                  type: 'button',
-                  class: 'btn small ghost',
-                  onclick: function () { submitReviewAction(data, it, 'dismissed', '', false, loadTriage); }
-                }, '排除')
-              : h('button', {
-                  type: 'button',
-                  class: 'btn small ghost',
-                  onclick: function () { submitReviewAction(data, it, 'pending', '', false, loadTriage); }
-                }, '恢复待复核')
-          )
+          h('div', { class: 'res-tc-ops' }, cardOps)
         );
       }));
       bodySlot.appendChild(cards);
@@ -3247,36 +3345,56 @@
       }
     }
 
-    function loadTriage() {
+    function loadTriage(withFunding) {
       var seq = ++reqSeq;
       if (!lastData) {
         PB.clear(bodySlot);
         bodySlot.appendChild(h('p', { class: 'empty' }, '正在扫描全市场可疑钱包、对敲与集群线索…'));
       }
-      PB.source.suspicious(triageQueryParams()).then(function (res) {
-        if (seq !== reqSeq) return;
+      PB.source.suspicious(triageQueryParams(withFunding === true)).then(function (res) {
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
         lastData = res;
         drawTop(res);
         drawList(res);
       }, function (err) {
-        if (seq !== reqSeq) return;
+        if (!bodySlot.isConnected || seq !== reqSeq) return;
+        lastData = null;
+        drawTop(null);
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'loss' }, '加载可疑钱包发现队列失败：' + ((err && err.message) || String(err))),
-          h('button', { type: 'button', class: 'btn small', onclick: loadTriage }, '重试')
+          h('button', { type: 'button', class: 'btn small', onclick: function () { loadTriage(false); } }, '重试')
         ));
       });
     }
 
+    activeResearchRepaint = function () {
+      if (!bodySlot.isConnected || !lastData) return;
+      drawList(lastData);
+    };
+
     drawTop(lastData);
     if (lastData) drawList(lastData);
-    else loadTriage();
+    else loadTriage(false);
   }
 
   PB.views.research = {
     title: '钱包研究',
     usesRange: false,
     ownsRefresh: true,
+    repaint: function () {
+      if (document.querySelector('.res-drawer-backdrop')) {
+        deferredResearchRepaint = true;
+        return true;
+      }
+      var active = document.activeElement;
+      if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) || active.isContentEditable)) return true;
+      if (activeResearchRepaint) {
+        activeResearchRepaint();
+        return true;
+      }
+      return true;
+    },
     load: function (ctx) {
       closeEvidenceDrawer();
       var tab = (ctx && ctx.params && ctx.params.tab) || 'triage';
@@ -3327,22 +3445,17 @@
         });
       }
       // 默认首页: 疑似操控钱包发现中心 (triage)
-      if (ctx && ctx.params) {
-        if (ctx.params.series) state.tr.series = ctx.params.series;
-        if (ctx.params.status && ['pending', 'watching', 'dismissed'].indexOf(ctx.params.status) >= 0) {
-          state.tr.status = ctx.params.status;
-        }
-        if (ctx.params.signal) state.tr.signal = ctx.params.signal;
-        if (ctx.params.days && Number(ctx.params.days) >= 1) state.tr.days = Math.min(30, Number(ctx.params.days));
-      }
+      applyTriageCtx(ctx);
       if (!state.tr.series) state.tr.series = PB.meta.series || '';
       if (!state.tr.end) state.tr.end = (ctx && ctx.end) || PB.today();
-      return PB.source.suspicious(triageQueryParams()).then(function (data) {
+      return PB.source.suspicious(triageQueryParams(false)).then(function (data) {
         return { tab: 'triage', data: data };
       });
     },
     draw: function (root, loaded, ctx) {
       closeEvidenceDrawer();
+      activeResearchRepaint = null;
+      deferredResearchRepaint = false;
       var tab = (loaded && loaded.tab) || 'triage';
       if (tab === 'anomalies') { PB.go('/anomalies'); return; }
       if (tab === 'predators') { drawPredators(root, loaded, ctx); return; }

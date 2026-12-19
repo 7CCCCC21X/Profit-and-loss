@@ -1721,5 +1721,147 @@ fn my_address_excluded_from_wash_cluster_and_reasons_deduped_and_link_only_roles
     }
 }
 
+/// 回归: 1) 负缓存空昵称不得拼出 " ↔ " 空标题; 2) 老集群二次扩容(+C 排除后再 +D)仍须自动重提且不持久化 new_cluster_member;
+/// 3) 260 条未来报警不得挤掉历史窗口内报警(SQL 侧时间窗过滤); 4) 资金关联集群合并 L3 异常不得被降级成 low 且 link_only 不计入 corePnl;
+/// 5) 多个 myAddresses 之间互成交不得出现在亏损对手榜里。
+#[test]
+fn audit_regression_empty_names_alert_window_reopen_twice_funding_threat_floor_and_basis() {
+    let mut kit = Kit::new("research-audit-regressions");
+    let watch_path = kit.bench.dir.0.join("watchlist.json");
+    kit.parts.watchlist = Watchlist::open(Some(&watch_path)).unwrap();
+    let board = kit.open();
+    let now_s = (board.bench.clock.clock())() as i64;
+
+    let a1 = "0xe101000000000000000000000000000000000001";
+    let a2 = "0xe102000000000000000000000000000000000002";
+    let a3 = "0xe103000000000000000000000000000000000003";
+    let a4 = "0xe104000000000000000000000000000000000004";
+    let me2 = "0x1111111111111111111111111111111111111112";
+    let mm = "0x9595959595959595959595959595959595959595";
+
+    // 配置两个自身地址, 验证 predators 排除 myAddresses[1]
+    let cfg_body = serde_json::to_vec(&json!({ "myAddresses": [ME, me2], "defaultDays": 7 })).unwrap();
+    board.ask("POST", "/api/researchconfig").header("Content-Type", "application/json").body(&cfg_body).expect(200);
+
+    // 1) 为 a1/a2 写入负缓存空字符串昵称 "" (模拟 rank::fetch_names 404 负缓存)
+    board.bench.cache.save_names(&[(a1, ""), (a2, "")], now_s as f64).unwrap();
+
+    // 2) 构造 a1 与 a2 仅资金直转(0 异常交易重合) + a1 有一条窗口内 L3 异常报警, 且之后有 260 条未来报警
+    for r in 0..3i64 {
+        let st_a = MIDNIGHT + (r + 1) * 300;
+        let st_b = MIDNIGHT + (r + 10) * 300;
+        let res_a = settle_events_every(&board.bench.cache, st_a, vec![fill_event((1000 + r) as usize, st_a, 20, a1, mm, "Up", "Up", 400, 50)], 300);
+        let res_b = settle_events_every(&board.bench.cache, st_b, vec![fill_event((1100 + r) as usize, st_b, 80, a2, mm, "Down", "Down", 400, 50)], 300);
+        board.bench.cache.save_round(&res_a, (st_a + 320) as f64).unwrap();
+        board.bench.cache.save_round(&res_b, (st_b + 320) as f64).unwrap();
+    }
+    // ME 与 me2 互成交并缓存 pairs
+    let st_me = MIDNIGHT + 20 * 300;
+    let me_ev = fill_event(1200, st_me, 15, me2, ME, "Up", "Up", 400, 50);
+    let res_me = settle_events_every(&board.bench.cache, st_me, vec![me_ev], 300);
+    board.bench.cache.save_round(&res_me, (st_me + 320) as f64).unwrap();
+    let me_rec = &res_me.stats[ME];
+    let mut p_me = indexmap::IndexMap::new();
+    p_me.insert(me2.to_string(), vec![1, 0, 200_000_000, 0, 400_000_000, -200_000_000, 15, 15]);
+    board.bench.cache.save_pairs(SERIES, ME, st_me, &p_me, true, 1, (st_me + 330) as f64, &record_basis(me_rec)).unwrap();
+
+    // predators 不得把用户自己的 me2 当作亏损对手
+    let pred = board.get_json(&format!("/api/predators?address={ME}&end={}&days=1", day()));
+    assert!(
+        pred["rows"].as_array().unwrap().iter().all(|r| !r["address"].as_str().unwrap().eq_ignore_ascii_case(me2)),
+        "myAddresses 里的第二个自有地址不应出现在亏损对手榜: {pred}"
+    );
+
+    // 写入 a1 -> a2 窗口内直转
+    let tx_ts = MIDNIGHT + 120;
+    let save_f = |addr: &str, ts: i64, flows: Value| {
+        board.bench.cache.save_wallet_funding(&crate::cache::WalletFundingRecord {
+            address: addr.to_string(),
+            fetched_at: ts,
+            status: "ok".into(),
+            error: String::new(),
+            scanned: 1,
+            filtered: 1,
+            flows,
+        }).unwrap();
+    };
+    save_f(a1, tx_ts, json!([{"direction":"out","counterparty":a2,"amountUsdt":600.0,"timestamp":tx_ts}]));
+    save_f(a2, tx_ts, json!([{"direction":"in","counterparty":a1,"amountUsdt":600.0,"timestamp":tx_ts}]));
+
+    // 写入 a1 窗口内 L3 报警, 再写入 260 条未来时间(> as_of_sec)报警验证 SQL 侧窗口过滤不被挤掉
+    board.bench.cache.save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+        id: 0, address: a1.to_string(), level: 3, rules: "24h异常盈利".to_string(),
+        strategy: "盘中方向交易".to_string(), triggered_at: MIDNIGHT + 600,
+        window_pnl: 3_500_000_000, roi: Some(0.28), tg_sent: false, snapshot: "{}".to_string(),
+    }).unwrap();
+    let future_base = MIDNIGHT + 86_400 * 2;
+    for i in 0..260i64 {
+        board.bench.cache.save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+            id: 0, address: format!("0xf00000000000000000000000000000000000{:04x}", i + 1),
+            level: 1, rules: "未来报警".to_string(), strategy: "s".to_string(),
+            triggered_at: future_base + i, window_pnl: 600_000_000, roi: Some(0.2),
+            tg_sent: false, snapshot: "{}".to_string(),
+        }).unwrap();
+    }
+
+    let rep = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    let items = rep["items"].as_array().unwrap();
+    let clu = items
+        .iter()
+        .find(|it| it["addresses"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().eq_ignore_ascii_case(a1)))
+        .expect("a1 <-> a2 集群应被检出");
+    let title = clu["title"].as_str().unwrap();
+    assert!(!title.starts_with(" ↔") && title.contains("0xe101"), "负缓存空昵称不得渲染成空标题: {title}");
+    assert!(clu["signalCodes"].as_array().unwrap().iter().any(|c| c == "anomaly_t3"), "260 条未来报警不得挤掉窗口内 L3 报警: {clu}");
+    assert_eq!(clu["priority"], json!("high"), "含 L3 异常的资金关联集群不得被降级为 low: {clu}");
+    assert!(
+        clu["topReasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("异常规则")),
+        "归并进集群的异常报警必须写入 topReasons: {clu}"
+    );
+    assert_eq!(clu["evidence"]["coreCount"], json!(0));
+    assert_eq!(clu["evidence"]["corePnl"], json!(0), "link_only 成员盈亏不得错算进 corePnl: {clu}");
+
+    // 3) 测试老集群二次扩容自动重提: 排除 {a1,a2} -> 加入 a3 重提 -> 排除 {a1,a2,a3} (带 new_cluster_member) -> 加入 a4 必须再次重提!
+    let dis_ab = serde_json::to_vec(&json!({
+        "id": clu["id"], "addresses": [a1, a2], "status": "dismissed", "reason": "首轮排除",
+        "snapshotBehaviorScore": clu["scores"]["behaviorScore"], "snapshotEvidenceCodes": clu["signalCodes"],
+    })).unwrap();
+    board.ask("POST", "/api/researchreview").header("Content-Type", "application/json").body(&dis_ab).expect(200);
+
+    // 扩容 +a3
+    for r in 0..3i64 {
+        let st_c = MIDNIGHT + (r + 30) * 300;
+        let res_c = settle_events_every(&board.bench.cache, st_c, vec![fill_event((1300 + r) as usize, st_c, 90, a3, mm, "Up", "Up", 400, 50)], 300);
+        board.bench.cache.save_round(&res_c, (st_c + 320) as f64).unwrap();
+    }
+    save_f(a3, tx_ts + 60, json!([{"direction":"in","counterparty":a2,"amountUsdt":400.0,"timestamp":tx_ts + 60}]));
+    let rep_c = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    let clu_c = rep_c["items"].as_array().unwrap().iter().find(|it| it["addresses"].as_array().unwrap().len() == 3).expect("应扩容为 3 人集群");
+    assert_eq!(clu_c["reopened"], json!(true), "首次扩容必须重提: {clu_c}");
+
+    // 再次排除 {a1,a2,a3} 并故意带上前端可能回传的 "new_cluster_member"
+    let dis_abc = serde_json::to_vec(&json!({
+        "id": clu_c["id"], "addresses": [a1, a2, a3], "status": "dismissed", "reason": "二次排除",
+        "snapshotBehaviorScore": clu_c["scores"]["behaviorScore"], "snapshotEvidenceCodes": clu_c["signalCodes"],
+    })).unwrap();
+    let saved_abc = board.ask("POST", "/api/researchreview").header("Content-Type", "application/json").body(&dis_abc).expect(200);
+    assert!(
+        !saved_abc["entry"]["snapshotEvidenceCodes"].as_array().unwrap().iter().any(|c| c == "new_cluster_member"),
+        "new_cluster_member 不得写入持久化快照码: {saved_abc}"
+    );
+
+    // 二次扩容 +a4
+    for r in 0..3i64 {
+        let st_d = MIDNIGHT + (r + 40) * 300;
+        let res_d = settle_events_every(&board.bench.cache, st_d, vec![fill_event((1400 + r) as usize, st_d, 95, a4, mm, "Up", "Up", 400, 50)], 300);
+        board.bench.cache.save_round(&res_d, (st_d + 320) as f64).unwrap();
+    }
+    save_f(a4, tx_ts + 120, json!([{"direction":"in","counterparty":a3,"amountUsdt":400.0,"timestamp":tx_ts + 120}]));
+    let rep_d = board.get_json(&format!("/api/suspicious?end={}&days=1&status=all", day()));
+    let clu_d = rep_d["items"].as_array().unwrap().iter().find(|it| it["addresses"].as_array().unwrap().len() == 4).expect("应二次扩容为 4 人集群");
+    assert_eq!(clu_d["reopened"], json!(true), "老集群二次扩容仍必须自动重回待复核: {clu_d}");
+    assert_eq!(clu_d["status"], json!("pending"), "{clu_d}");
+}
+
 
 

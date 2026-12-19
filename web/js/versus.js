@@ -354,8 +354,9 @@
     PB.copy(items.map(function (item) { return item.address; }).join('\n'), '已复制 ' + fmt.int(items.length) + ' 个' + what + '的地址, 一行一个');
   }
   // all: 这一边的全部对手(按输赢的金额排好), 卡片上默认列前几个并支持勾选复制与展开更多; 标题行保留复制全部
-  function rankCard(title, sub, all, cls, emptyText, what, store, onRedraw) {
-    store = store || { picked: new Set(), limit: RANK_SHOWN, lastIdx: -1 };
+  function rankCard(title, sub, all, cls, emptyText, what, store, onRedraw, scopeKey) {
+    store = store || { picked: new Set(), limit: RANK_SHOWN, lastAddr: null };
+    scopeKey = scopeKey || 'rk';
     var valid = new Set(all.map(function (item) { return item.address.toLowerCase(); }));
     store.picked.forEach(function (key) { if (!valid.has(key)) store.picked.delete(key); });
 
@@ -378,7 +379,7 @@
       var totalPicked = store.picked.size;
       if (allCb) {
         allCb.checked = items.length > 0 && shownPicked === items.length;
-        allCb.indeterminate = shownPicked > 0 && shownPicked < items.length;
+        allCb.indeterminate = (shownPicked > 0 && shownPicked < items.length) || (totalPicked > 0 && shownPicked < items.length);
       }
       if (copyPicked) {
         copyPicked.classList.toggle('hidden', totalPicked === 0);
@@ -386,8 +387,14 @@
       }
     }
     function applyToggle(idx, nextOn, shift) {
-      if (shift && store.lastIdx >= 0 && store.lastIdx < items.length) {
-        var lo = Math.min(store.lastIdx, idx), hi = Math.max(store.lastIdx, idx);
+      var anchorIdx = -1;
+      if (shift && store.lastAddr) {
+        for (var j = 0; j < items.length; j++) {
+          if (items[j].address.toLowerCase() === store.lastAddr) { anchorIdx = j; break; }
+        }
+      }
+      if (shift && anchorIdx >= 0) {
+        var lo = Math.min(anchorIdx, idx), hi = Math.max(anchorIdx, idx);
         for (var k = lo; k <= hi; k++) {
           var rk = items[k].address.toLowerCase();
           if (nextOn) store.picked.add(rk); else store.picked.delete(rk);
@@ -396,7 +403,7 @@
         var key = items[idx].address.toLowerCase();
         if (nextOn) store.picked.add(key); else store.picked.delete(key);
       }
-      store.lastIdx = idx;
+      store.lastAddr = items[idx].address.toLowerCase();
       syncSelection();
     }
 
@@ -407,6 +414,7 @@
         var cb = h('input', {
           class: 'rank-pick-cb',
           type: 'checkbox',
+          'data-keep': scopeKey + '-cb-' + key,
           'aria-label': '勾选 ' + (PB.nameOf(item.address) || fmt.short(item.address))
         });
         cb.checked = store.picked.has(key);
@@ -416,7 +424,12 @@
         var track = h('span', { class: 'track', title: '成交额 ' + fmt.usd(item.usd) + ' USDT · ' + fmt.int(item.fills) + ' 笔（点击可勾选）' },
           h('i', { class: cls, style: { width: (top ? Math.abs(item.edge) / top * 100 : 0).toFixed(1) + '%' } }));
         var figure = h('span', { class: 'figure', title: '点击可勾选或取消勾选此地址' }, ui.pnl(item.edge));
-        var onQuickToggle = function (ev) { applyToggle(idx, !store.picked.has(key), ev.shiftKey); };
+        var onQuickToggle = function (ev) {
+          if (ev.shiftKey && window.getSelection) {
+            try { window.getSelection().removeAllRanges(); } catch (_) {}
+          }
+          applyToggle(idx, !store.picked.has(key), ev.shiftKey);
+        };
         track.addEventListener('click', onQuickToggle);
         figure.addEventListener('click', onQuickToggle);
         var row = h('div', { class: 'rank-row' + (cb.checked ? ' is-picked' : '') },
@@ -433,7 +446,7 @@
         var btns = [];
         if (limit < all.length && limit < 50) {
           var nextLimit = Math.min(all.length, limit < 20 ? 20 : 50);
-          var moreBtn = h('button', { class: 'btn small ghost', type: 'button' },
+          var moreBtn = h('button', { class: 'btn small ghost', type: 'button', 'data-keep': scopeKey + '-more' },
             '展开看前 ' + fmt.int(nextLimit) + '（共 ' + fmt.int(all.length) + '）');
           moreBtn.addEventListener('click', function () {
             store.limit = nextLimit;
@@ -443,9 +456,13 @@
           btns.push(moreBtn);
         }
         if (limit > RANK_SHOWN) {
-          var foldBtn = h('button', { class: 'btn small ghost', type: 'button' }, '收起前 ' + RANK_SHOWN);
+          var foldBtn = h('button', { class: 'btn small ghost', type: 'button', 'data-keep': scopeKey + '-fold' }, '收起前 ' + RANK_SHOWN);
           foldBtn.addEventListener('click', function () {
             store.limit = RANK_SHOWN;
+            // 收起后只保留仍可见的前 N 项的勾选，避免隐藏项残留导致“复制已选”默默复制折叠掉的地址
+            var kept = new Set(all.slice(0, RANK_SHOWN).map(function (it) { return it.address.toLowerCase(); }));
+            store.picked.forEach(function (k) { if (!kept.has(k)) store.picked.delete(k); });
+            store.lastAddr = null;
             onRedraw();
           });
           btns.push(foldBtn);
@@ -459,14 +476,14 @@
 
     var card = ui.card(title, sub, body);
     if (all.length) {
-      allCb = h('input', { class: 'rank-pick-cb', type: 'checkbox', 'aria-label': '全选本栏已列出的地址' });
+      allCb = h('input', { class: 'rank-pick-cb', type: 'checkbox', 'data-keep': scopeKey + '-all', 'aria-label': '全选本栏已列出的地址' });
       allCb.addEventListener('change', function () {
         if (allCb.checked) {
           items.forEach(function (it) { store.picked.add(it.address.toLowerCase()); });
         } else {
           store.picked.clear();
         }
-        store.lastIdx = -1;
+        store.lastAddr = null;
         syncSelection();
       });
       var allLabel = h('label', { class: 'rank-pick-all', title: '全选或取消全选本栏当前列出的 ' + fmt.int(items.length) + ' 个地址（支持 Shift 连选）' }, allCb, '全选');
@@ -750,17 +767,19 @@
       flowView.update(flowRows(flowPick(self.merged)), flowNote());
     }
     var rankState = {
-      winners: { picked: new Set(), limit: RANK_SHOWN, lastIdx: -1 },
-      losers: { picked: new Set(), limit: RANK_SHOWN, lastIdx: -1 }
+      winners: { picked: new Set(), limit: RANK_SHOWN, lastAddr: null },
+      losers: { picked: new Set(), limit: RANK_SHOWN, lastAddr: null }
     };
     function paintRanks(merged) {
       var others = merged.rows.filter(function (item) { return !item.self; });
       var winners = others.filter(function (item) { return item.edge > 0; }).sort(function (a, b) { return b.edge - a.edge; });
       var losers = others.filter(function (item) { return item.edge < 0; }).sort(function (a, b) { return a.edge - b.edge; });
       var onRedraw = function () { if (self.merged) paintRanks(self.merged); };
-      PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
-        rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手', rankState.winners, onRedraw),
-        rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手', rankState.losers, onRedraw)));
+      ui.keepFocus(ranks, function () {
+        PB.clear(ranks).appendChild(h('div', { class: 'cols-2' },
+          rankCard('它从谁身上赚得最多', '按结算价算, 不含手续费和返佣', winners, 'bg-gain', '没有赚到钱的对手。', '它赢了的对手', rankState.winners, onRedraw, 'win'),
+          rankCard('它输给谁最多', '同上; 条的长度是输赢的金额', losers, 'bg-loss', '没有输过钱的对手。', '它输给的对手', rankState.losers, onRedraw, 'lose')));
+      });
       return winners.slice(0, rankState.winners.limit).concat(losers.slice(0, rankState.losers.limit)).map(function (item) { return item.address; });
     }
     function paintSidePanels(merged) {

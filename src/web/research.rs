@@ -119,7 +119,19 @@ impl ResearchStore {
                     .and_then(|s| serde_json::from_str::<ResearchConfig>(&s).ok())
                 {
                     Some(loaded) => cfg = sanitize_config(loaded),
-                    None => log(&format!("[注意] 研究配置 {} 读取失败, 先使用默认配置", p.display())),
+                    None => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let backup = p.with_extension(format!("json.corrupt.{ts}"));
+                        let _ = std::fs::copy(p, &backup);
+                        log(&format!(
+                            "[注意] 研究配置 {} 读取失败(已尝试备份到 {}), 先使用默认配置",
+                            p.display(),
+                            backup.display()
+                        ));
+                    }
                 }
             }
         }
@@ -240,9 +252,9 @@ impl ResearchStore {
         if !matches!(status, "pending" | "watching" | "dismissed") {
             return Err(Fail::bad("status 应当是 pending、watching 或 dismissed"));
         }
-        let kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
-            None | Some("") => "wallet",
-            Some(k @ ("wallet" | "cluster")) => k,
+        let raw_kind = match obj.get("kind").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => None,
+            Some(k @ ("wallet" | "cluster")) => Some(k),
             Some(_) => return Err(Fail::bad("kind 应当是 wallet 或 cluster")),
         };
         let mut addrs: Vec<String> = Vec::new();
@@ -268,10 +280,16 @@ impl ResearchStore {
         let id = if let Some(raw_id) = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             normalize_review_id(raw_id)?
         } else if !addrs.is_empty() {
-            canonical_review_id(kind, &addrs)
+            let inferred = raw_kind.unwrap_or(if addrs.len() > 1 { "cluster" } else { "wallet" });
+            if inferred == "cluster" && addrs.len() < 2 {
+                return Err(Fail::bad("cluster 线索至少需要 2 个不同钱包地址"));
+            }
+            canonical_review_id(inferred, &addrs)
         } else {
             return Err(Fail::bad("请提供线索 id 或 addresses"));
         };
+        let id_kind = if id.starts_with("cluster:") { "cluster" } else { "wallet" };
+        let kind = id_kind;
         if addrs.is_empty() {
             if let Some(rest) = id.strip_prefix("wallet:") {
                 if is_address(rest) {
@@ -303,6 +321,10 @@ impl ResearchStore {
             let mut seen_c: HashSet<String> = HashSet::new();
             for v in arr.iter().take(32) {
                 if let Some(c) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    // new_cluster_member 为每次扩容动态产生的提醒码，不得持久化为已排除快照码，否则后续再次扩容无法自动重提
+                    if c == "new_cluster_member" {
+                        continue;
+                    }
                     let cs: String = c.chars().take(48).collect();
                     if seen_c.insert(cs.clone()) {
                         snap_codes.push(cs);
@@ -388,11 +410,11 @@ fn normalize_review_id(raw: &str) -> Out<String> {
             }
             parts.push(a.to_ascii_lowercase());
         }
-        if parts.is_empty() || parts.len() > 50 {
-            return Err(Fail::bad("cluster 线索 id 地址数量无效"));
-        }
         parts.sort();
         parts.dedup();
+        if parts.len() < 2 || parts.len() > 50 {
+            return Err(Fail::bad("cluster 线索 id 至少需要 2 个且不超过 50 个不同地址"));
+        }
         return Ok(format!("cluster:{}", parts.join(",")));
     }
     if is_address(t) {
@@ -403,11 +425,15 @@ fn normalize_review_id(raw: &str) -> Out<String> {
 
 fn sanitize_config(mut cfg: ResearchConfig) -> ResearchConfig {
     let mut seen = HashSet::new();
-    cfg.my_addresses.retain(|a| {
+    let mut clean_my = Vec::new();
+    for a in cfg.my_addresses {
         let t = a.trim();
-        is_address(t) && seen.insert(t.to_ascii_lowercase())
-    });
-    cfg.my_addresses.truncate(MAX_MY_ADDRESSES);
+        if is_address(t) && seen.insert(t.to_ascii_lowercase()) {
+            clean_my.push(t.to_string());
+        }
+    }
+    clean_my.truncate(MAX_MY_ADDRESSES);
+    cfg.my_addresses = clean_my;
     cfg.default_days = cfg.default_days.clamp(1, 30);
     // 清理非法复核记录并控制容量上限
     let mut clean_reviews = BTreeMap::new();
@@ -417,6 +443,33 @@ fn sanitize_config(mut cfg: ResearchConfig) -> ResearchConfig {
         }
         let Ok(norm_id) = normalize_review_id(&k) else { continue };
         v.id = norm_id.clone();
+        v.kind = if norm_id.starts_with("cluster:") {
+            "cluster".to_string()
+        } else {
+            "wallet".to_string()
+        };
+        let mut seen_va = HashSet::new();
+        let mut clean_va = Vec::new();
+        for a in v.addresses {
+            let t = a.trim();
+            if is_address(t) && seen_va.insert(t.to_ascii_lowercase()) {
+                clean_va.push(t.to_string());
+            }
+        }
+        if clean_va.is_empty() || (v.kind == "cluster" && clean_va.len() < 2) {
+            clean_va.clear();
+            if let Some(rest) = norm_id.strip_prefix("wallet:") {
+                clean_va.push(rest.to_string());
+            } else if let Some(rest) = norm_id.strip_prefix("cluster:") {
+                for p in rest.split(',') {
+                    if is_address(p) {
+                        clean_va.push(p.to_string());
+                    }
+                }
+            }
+        }
+        v.addresses = clean_va;
+        v.snapshot_evidence_codes.retain(|c| c != "new_cluster_member");
         v.reason = v.reason.trim().chars().take(MAX_REVIEW_REASON_CHARS).collect();
         if v.history.len() > MAX_REVIEW_HISTORY {
             let drop_n = v.history.len() - MAX_REVIEW_HISTORY;
@@ -873,6 +926,13 @@ pub fn predators(
     let mut total_loss_to_predators: i64 = 0;
     let mut total_maker_usd_cached: i64 = 0;
     let mut total_taker_usd_cached: i64 = 0;
+    let my_own_set: HashSet<String> = app
+        .research
+        .config()
+        .my_addresses
+        .into_iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
 
     for &start in &all_starts {
         let Some(my_rec) = my_rounds.get(&start) else { continue };
@@ -895,7 +955,7 @@ pub fn predators(
         let win = wins.get(&start).copied();
         for (peer_addr, vals) in peer_stats {
             let pkey = peer_addr.to_ascii_lowercase();
-            if pkey == me_key || vals.len() <= p::T_LAST {
+            if pkey == me_key || my_own_set.contains(&pkey) || vals.len() <= p::T_LAST {
                 continue;
             }
             let fills = vals[p::FILLS];
@@ -2064,7 +2124,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
     let now = app.engine.now() as i64;
     let days = days.clamp(1, 60);
     let since = now - (days as i64) * 86_400;
-    let raw_alerts = app.engine.cache.list_anomaly_alerts(None, 500)?;
+    let raw_alerts = app.engine.cache.list_anomaly_alerts_window(level_filter, Some(since), None, 2000)?;
     let rule_q = rule_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
 
     let mut alerts = Vec::new();
@@ -2326,6 +2386,8 @@ struct ClusterRound {
     t_first: i64,
     t_last: i64,
     buy_usd: i64,
+    basis: String,
+    raw_rec: Vec<i64>,
 }
 
 /// 单个钱包在已缓存对手方里与特定对手的逐轮直接互成交记录(按轮次去重)
@@ -2551,12 +2613,27 @@ pub(crate) fn clusters_for_market(
     custom_addrs: Option<&[String]>,
     fetch_funding: bool,
 ) -> Out<Value> {
+    clusters_for_market_with_seeds(app, market, end, days, seed, custom_addrs, fetch_funding, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clusters_for_market_with_seeds(
+    app: &App,
+    market: &Market,
+    end: Date,
+    days: usize,
+    seed: &str,
+    custom_addrs: Option<&[String]>,
+    fetch_funding: bool,
+    precomputed_predators: Option<&[String]>,
+) -> Out<Value> {
     let dates: Vec<Date> = (0..days as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
     if dates.is_empty() {
         return Err(Fail::bad("日期范围为空"));
     }
     let now_s = app.engine.now() as i64;
     let (as_of_sec, as_of_ms) = as_of_cutoff(&market.engine.zone, end, now_s);
+    let window_start_sec = market.engine.zone.instant(dates[0].at(0, 0, 0, 0)).div_euclid(1_000_000);
 
     // 1. 解析目标钱包集合(自定义最多 50 个, 否则按 seed 自动选种)
     let mut target_list: Vec<String> = Vec::new();
@@ -2587,10 +2664,11 @@ pub(crate) fn clusters_for_market(
         seed.to_string()
     };
 
+    let my_addresses = app.research.config().my_addresses;
     // 自动扫描模式(auto/top/predators/anomalies)排除用户已配置的自身地址，
     // 防止自身被动预挂钱包与持续吃单的毒流因同秒互成交被误聚为同一对敲操控集群
     if seed_used != "custom" && seed_used != "watchlist" {
-        for my in &app.research.config().my_addresses {
+        for my in &my_addresses {
             seen_keys.insert(my.to_ascii_lowercase());
         }
     }
@@ -2607,12 +2685,13 @@ pub(crate) fn clusters_for_market(
                 }
             }
             "anomalies" => {
-                // Point-in-Time: 仅采信 triggered_at < as_of_sec 的历史报警种子
-                if let Ok(alerts) = app.engine.cache.list_anomaly_alerts(None, 200) {
+                // Point-in-Time: SQL 侧严格限定 [window_start_sec, as_of_sec) 避免新报警挤掉历史窗口报警
+                if let Ok(alerts) = app
+                    .engine
+                    .cache
+                    .list_anomaly_alerts_window(None, Some(window_start_sec), Some(as_of_sec), 200)
+                {
                     for a in alerts {
-                        if a.triggered_at >= as_of_sec {
-                            continue;
-                        }
                         if target_list.len() >= 30 {
                             break;
                         }
@@ -2621,16 +2700,28 @@ pub(crate) fn clusters_for_market(
                 }
             }
             "predators" => {
-                if let Some(my_addr) = app.research.config().my_addresses.first() {
-                    if let Ok(pred_val) = predators(app, market, Some(my_addr), end, days, false, 30) {
-                        if let Some(rows) = pred_val.get("rows").and_then(Value::as_array) {
-                            for r in rows {
-                                if target_list.len() >= 30 {
-                                    break;
-                                }
-                                if r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0) > 0 {
-                                    if let Some(addr) = r.get("address").and_then(Value::as_str) {
-                                        push_addr(&mut target_list, &mut seen_keys, addr, 30);
+                if let Some(pre) = precomputed_predators {
+                    for addr in pre {
+                        if target_list.len() >= 30 {
+                            break;
+                        }
+                        push_addr(&mut target_list, &mut seen_keys, addr, 30);
+                    }
+                } else {
+                    for my_addr in my_addresses.iter().take(5) {
+                        if target_list.len() >= 30 {
+                            break;
+                        }
+                        if let Ok(pred_val) = predators(app, market, Some(my_addr), end, days, false, 30) {
+                            if let Some(rows) = pred_val.get("rows").and_then(Value::as_array) {
+                                for r in rows {
+                                    if target_list.len() >= 30 {
+                                        break;
+                                    }
+                                    if r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                                        if let Some(addr) = r.get("address").and_then(Value::as_str) {
+                                            push_addr(&mut target_list, &mut seen_keys, addr, 30);
+                                        }
                                     }
                                 }
                             }
@@ -2679,31 +2770,50 @@ pub(crate) fn clusters_for_market(
                         vol_added += 1;
                     }
                 }
-                // 4) 历史异常报警(严格 < as_of_sec, 最多补 6 个)
-                if let Ok(alerts) = app.engine.cache.list_anomaly_alerts(None, 200) {
+                // 4) 历史异常报警(SQL 侧严格限定 [window_start_sec, as_of_sec), 最多补 6 个)
+                if let Ok(alerts) = app
+                    .engine
+                    .cache
+                    .list_anomaly_alerts_window(None, Some(window_start_sec), Some(as_of_sec), 200)
+                {
                     let mut al_added = 0usize;
                     for a in alerts {
-                        if a.triggered_at >= as_of_sec || al_added >= 6 {
-                            continue;
+                        if al_added >= 6 {
+                            break;
                         }
                         if push_addr(&mut target_list, &mut seen_keys, &a.address, MAX_CLUSTER_WALLETS) {
                             al_added += 1;
                         }
                     }
                 }
-                // 5) 我的亏损对手前列(最多补 4 个)
-                if let Some(my_addr) = app.research.config().my_addresses.first() {
-                    if let Ok(pred_val) = predators(app, market, Some(my_addr), end, days, false, 10) {
-                        if let Some(rows) = pred_val.get("rows").and_then(Value::as_array) {
-                            let mut pr_added = 0usize;
-                            for r in rows {
-                                if pr_added >= 4 {
-                                    break;
-                                }
-                                if r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0) > 0 {
-                                    if let Some(addr) = r.get("address").and_then(Value::as_str) {
-                                        if push_addr(&mut target_list, &mut seen_keys, addr, MAX_CLUSTER_WALLETS) {
-                                            pr_added += 1;
+                // 5) 我的亏损对手前列(最多补 4 个; 若调用方已预计算则直接复用，避免重复扫盘口与 pairs)
+                if let Some(pre) = precomputed_predators {
+                    let mut pr_added = 0usize;
+                    for addr in pre {
+                        if pr_added >= 4 {
+                            break;
+                        }
+                        if push_addr(&mut target_list, &mut seen_keys, addr, MAX_CLUSTER_WALLETS) {
+                            pr_added += 1;
+                        }
+                    }
+                } else {
+                    let mut pr_added = 0usize;
+                    for my_addr in my_addresses.iter().take(5) {
+                        if pr_added >= 4 {
+                            break;
+                        }
+                        if let Ok(pred_val) = predators(app, market, Some(my_addr), end, days, false, 10) {
+                            if let Some(rows) = pred_val.get("rows").and_then(Value::as_array) {
+                                for r in rows {
+                                    if pr_added >= 4 {
+                                        break;
+                                    }
+                                    if r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0) > 0 {
+                                        if let Some(addr) = r.get("address").and_then(Value::as_str) {
+                                            if push_addr(&mut target_list, &mut seen_keys, addr, MAX_CLUSTER_WALLETS) {
+                                                pr_added += 1;
+                                            }
                                         }
                                     }
                                 }
@@ -2818,21 +2928,31 @@ pub(crate) fn clusters_for_market(
                         t_first: vals[f::T_FIRST],
                         t_last: vals[f::T_LAST],
                         buy_usd: record_buy(vals),
+                        basis: record_basis(vals),
+                        raw_rec: vals.to_vec(),
                     },
                 );
             }
         }
     }
 
-    // 读取本地已缓存对手方(零外网请求): 同时记录直接互成交轮次、成交额与净盈亏转移, 供批量对敲/利益转移检测复用
+    // 读取本地已缓存对手方(零外网请求): 校验 basis 与轮次记录一致后再采信，防止陈旧 pairs 缓存误判对敲/利益转移
     for (idx, k) in keys.iter().enumerate() {
         let starts: Vec<i64> = wallets[idx].rounds.keys().copied().collect();
         if starts.is_empty() {
             continue;
         }
         if let Ok(pmap) = market.engine.cache.get_pairs(market.series(), k, &starts) {
-            for (st, (ok, peers, _)) in pmap {
+            for (st, (ok, peers, basis)) in pmap {
                 if !ok {
+                    continue;
+                }
+                let Some(round) = wallets[idx].rounds.get(&st) else { continue };
+                let basis_ok = match basis {
+                    Some(ref b) => *b == round.basis,
+                    None => legacy_matches(&peers, &round.raw_rec),
+                };
+                if !basis_ok {
                     continue;
                 }
                 wallets[idx].cached_pair_rounds.insert(st);
@@ -3070,28 +3190,39 @@ pub(crate) fn clusters_for_market(
                 0
             };
 
-            // --- B. 链上资金维度(已全部按 < as_of_sec 截断) ---
+            // --- B. 链上资金维度(已全部按 < as_of_sec 截断, 双向合并去重避免因钱包顺序丢转账) ---
             let mut direct_transfers: Vec<Value> = Vec::new();
-            for ev in &wa.funding_events {
-                if ev.peer == *kb {
+            let mut seen_dt: HashSet<(String, String, i64, i64)> = HashSet::new();
+            let mut push_dt = |from_sp: &str, to_sp: &str, amount_usd: f64, time: i64| {
+                let cents = (amount_usd * 100.0).round() as i64;
+                let key = (from_sp.to_ascii_lowercase(), to_sp.to_ascii_lowercase(), time, cents);
+                if seen_dt.insert(key) {
                     direct_transfers.push(json!({
-                        "from": if ev.direction == "out" { wa.spelling.as_str() } else { wb.spelling.as_str() },
-                        "to": if ev.direction == "out" { wb.spelling.as_str() } else { wa.spelling.as_str() },
-                        "amountUsd": (ev.amount_usd * 100.0).round() / 100.0,
-                        "time": ev.time,
+                        "from": from_sp,
+                        "to": to_sp,
+                        "amountUsd": cents as f64 / 100.0,
+                        "time": time,
                     }));
                 }
+            };
+            for ev in &wa.funding_events {
+                if ev.peer == *kb {
+                    let (from_sp, to_sp) = if ev.direction == "out" {
+                        (wa.spelling.as_str(), wb.spelling.as_str())
+                    } else {
+                        (wb.spelling.as_str(), wa.spelling.as_str())
+                    };
+                    push_dt(from_sp, to_sp, ev.amount_usd, ev.time);
+                }
             }
-            if direct_transfers.is_empty() {
-                for ev in &wb.funding_events {
-                    if ev.peer == *ka {
-                        direct_transfers.push(json!({
-                            "from": if ev.direction == "out" { wb.spelling.as_str() } else { wa.spelling.as_str() },
-                            "to": if ev.direction == "out" { wa.spelling.as_str() } else { wb.spelling.as_str() },
-                            "amountUsd": (ev.amount_usd * 100.0).round() / 100.0,
-                            "time": ev.time,
-                        }));
-                    }
+            for ev in &wb.funding_events {
+                if ev.peer == *ka {
+                    let (from_sp, to_sp) = if ev.direction == "out" {
+                        (wb.spelling.as_str(), wa.spelling.as_str())
+                    } else {
+                        (wa.spelling.as_str(), wb.spelling.as_str())
+                    };
+                    push_dt(from_sp, to_sp, ev.amount_usd, ev.time);
                 }
             }
 
@@ -3187,14 +3318,14 @@ pub(crate) fn clusters_for_market(
                 && opp_rate >= 0.70
                 && ((opp_side > 0 && sync15_opp * 100 >= opp_side * 40) || sync5_opp >= 2);
             let wash_confirmed = reverse_sync && (direct_rounds >= 2 || (direct_rounds >= 1 && jaccard >= 0.50));
-            // 未缓存对手明细的反向同步必须满足高重合 + 5秒紧同步 + 接近等额仓位(0.7~1.4x 且低波动)，防止常规多笔做市商被误聚
+            // 未缓存对手明细的反向同步必须满足高重合 + 5秒紧同步 + 接近等额仓位(对称比例 0.70~1.43x 且低波动)，防止常规多笔做市商被误聚
             let opp_sync_unverified = reverse_sync
                 && direct_rounds == 0
                 && direct_cached_rounds < 3
                 && dir_overlap >= 4
                 && sync5_opp >= 3
                 && jaccard >= 0.65
-                && med_ratio.is_some_and(|m| (0.70..=1.40).contains(&m))
+                && med_ratio.is_some_and(|m| m > 0.0 && m.ln().abs() <= 0.357)
                 && rel_iqr.is_some_and(|iqr| iqr <= 0.25);
             let repeat_direct = direct_rounds >= 3 && direct_usd >= 300_000_000;
             let decided_direct = direct_a_wins + direct_b_wins;
@@ -3228,11 +3359,13 @@ pub(crate) fn clusters_for_market(
             }
 
             let same_dir_ok = dir_overlap == 0 || same_rate >= 0.70;
-            if overlap >= 3 && sync_both_same_rate >= 0.50 && same_dir_ok {
+            let sync_both_cnt = if same_side > 0 { sync_both15_same } else { sync_both15_any };
+            let sync_first_cnt = if same_side > 0 { sync15_same } else { sync15_any };
+            if overlap >= 3 && sync_both_cnt >= 3 && sync_both_same_rate >= 0.50 && same_dir_ok {
                 behavior_score += 36;
                 tags.push("首尾双同步");
                 signal_codes.push("coord_sync");
-            } else if overlap >= 3 && sync15_same_rate >= 0.55 && same_dir_ok {
+            } else if overlap >= 3 && sync_first_cnt >= 3 && sync15_same_rate >= 0.55 && same_dir_ok {
                 behavior_score += 28;
                 tags.push("首笔同步");
                 signal_codes.push("coord_sync");
@@ -3296,7 +3429,7 @@ pub(crate) fn clusters_for_market(
                 "high"
             } else if opp_sync_unverified || (behavior_score >= 20 && evidence_score < 60) {
                 "needs_data"
-            } else if behavior_score >= 20 {
+            } else if behavior_score >= 34 {
                 "high"
             } else {
                 "low"

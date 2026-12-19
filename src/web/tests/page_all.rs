@@ -292,15 +292,47 @@ fn frontend_bugfix_regressions_are_in_place() {
 
     for line in [
         "function dayRankInfo(day) {",
+        "var isToday = !PB.meta.snapshot && !!(day && day.date && day.date === PB.today());",
         "title: isToday ? '今日排名' : '当日排名',",
         "function renderDayRank(item, rankMeta) {",
+        "var r = item.dayRank, profiting = item.dayPnl > 0;",
         "key: 'dayRank',",
         "state.dir = key === 'dayRank' ? 'asc' : 'desc';",
         "var rankColName = isToday ? '今日排名' : '当日排名';",
         "var rankMeta = dayRankInfo(day);",
         "function redrawEntries() {",
+        "return findDay(start, true).then(",
     ] {
-        assert!(rounds.contains(line), "rounds.js 缺少单轮地址表今日/当日盈利排名功能: {line}");
+        assert!(rounds.contains(line), "rounds.js 缺少单轮地址表今日/当日盈利排名或陈旧缓存刷新修复: {line}");
+    }
+    let versus_js = embedded("js/versus.js");
+    for line in [
+        "lastAddr: null",
+        "ui.keepFocus(ranks, function () {",
+        "var kept = new Set(all.slice(0, RANK_SHOWN)",
+        "window.getSelection().removeAllRanges()",
+    ] {
+        assert!(versus_js.contains(line), "versus.js 缺少收起清理勾选/地址锚点/聚焦保持修复: {line}");
+    }
+    let research_js = embedded("js/research.js");
+    for line in [
+        "PB.closeDrawers = closeEvidenceDrawer;",
+        "function closeDrawerIfNav(e) {",
+        "window.addEventListener('hashchange', onHash);",
+        "function applyTriageCtx(ctx) {",
+        "if (ctx.hasDays && Number(ctx.days) >= 1)",
+        "state.tr.fetchFunding = false;",
+        "repaint: function () {",
+    ] {
+        assert!(research_js.contains(line), "research.js 缺少抽屉清理/去复核参数/单次资金刷新/局部重绘修复: {line}");
+    }
+    let app_js = embedded("js/app.js");
+    for line in [
+        "if (document.querySelector('.modal-back, .res-drawer-backdrop')) return;",
+        "if (PB.closeDrawers) PB.closeDrawers();",
+        "if (route.view === 'address' || route.view === 'round') { repaint(); return; }",
+    ] {
+        assert!(app_js.contains(line), "app.js 缺少抽屉快捷键防护/切页关闭抽屉/单轮观察刷新修复: {line}");
     }
     let css = embedded("app.css");
     for line in [
@@ -308,8 +340,11 @@ fn frontend_bugfix_regressions_are_in_place() {
         ".rc-rank-badge.is-top3 {",
         ".rc-rank-badge.is-top10 {",
         ".rc-rank-pnl {",
+        ".tbl tbody tr.is-picked td { background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }",
+        ".rank-row > .addr-row > a { min-width: 0; overflow: hidden; display: flex; }",
+        "position: fixed; inset: 0; z-index: 75;",
     ] {
-        assert!(css.contains(line), "app.css 缺少单轮今日盈利排名样式: {line}");
+        assert!(css.contains(line), "app.css 缺少样式或层级修复: {line}");
     }
 }
 

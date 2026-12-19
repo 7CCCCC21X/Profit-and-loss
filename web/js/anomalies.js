@@ -916,10 +916,22 @@
     return ui.card('15 维自动策略分析', '基于近 24h(无数据则回退近 7 天)已结算轮次与逐笔成交 · 严格遵循因果约束', grid);
   }
 
+  var anomSlot = null;
   PB.views.anomalies = {
     title: '异常监控',
     usesRange: false,
     ownsRefresh: true,
+    repaint: function () {
+      if (!anomSlot || !anomSlot.root || !anomSlot.root.isConnected) return false;
+      var active = document.activeElement;
+      if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) || active.isContentEditable)) return true;
+      if (document.querySelector('.modal-back')) return true;
+      var y = window.scrollY;
+      if (anomSlot.loaded.mode === 'detail') drawDetail(anomSlot.root, anomSlot.loaded.data, anomSlot.ctx);
+      else drawList(anomSlot.root, anomSlot.loaded.data, anomSlot.ctx);
+      if (Math.abs(window.scrollY - y) > 2) window.scrollTo(0, y);
+      return true;
+    },
     load: function (ctx) {
       if (ctx.arg && PB.isAddress(ctx.arg)) {
         return PB.source.anomalyProfile(ctx.arg).then(function (profile) { return { mode: 'detail', data: profile }; });
@@ -927,6 +939,7 @@
       return PB.source.anomalies(listParams()).then(function (list) { return { mode: 'list', data: list }; });
     },
     draw: function (root, loaded, ctx) {
+      anomSlot = { root: root, loaded: loaded, ctx: ctx };
       if (loaded.mode === 'detail') drawDetail(root, loaded.data, ctx);
       else drawList(root, loaded.data, ctx);
     }

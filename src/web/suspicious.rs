@@ -6,6 +6,7 @@
 //! 所有时间判断严格受 `as_of_cutoff(zone, end, now_s)` 约束，杜绝未来信息泄露到历史回看。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use jiff::civil::Date;
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ use crate::rounds::{f, record_buy, record_volume};
 
 use super::app::{market_label, App, Market};
 use super::research::{
-    as_of_cutoff, canonical_review_id, clusters_for_market, parse_funding_events, predators, ReviewEntry,
+    as_of_cutoff, canonical_review_id, clusters_for_market_with_seeds, parse_funding_events, predators, ReviewEntry,
 };
 use super::{Fail, Out};
 
@@ -32,8 +33,8 @@ const CRITICAL_REOPEN_CODES: &[&str] = &[
     "new_cluster_member",
 ];
 
-#[derive(Default)]
-struct LateRoundWallet {
+#[derive(Default, Clone)]
+pub(crate) struct LateRoundWallet {
     spelling: String,
     total_rounds: usize,
     late_rounds: usize,
@@ -45,39 +46,24 @@ struct LateRoundWallet {
     samples: Vec<Value>,
 }
 
-/// 扫描所选时间窗口内已结算轮次缓存(纯本地 SQLite)，识别「临近结算尾盘集中大额交易」钱包。
-fn scan_late_round_anomalies(
-    market: &Market,
-    dates: &[Date],
-) -> HashMap<String, LateRoundWallet> {
-    let interval = market.engine.interval.max(60);
-    // 尾盘窗口: 最后 20% 时段(5m 市场为最后 60s; 15m 为最后 90s; 限制在 45..=90s)
-    let late_win = (interval / 5).clamp(45, 90);
-    let late_start_offset = interval - late_win;
-
-    let mut all_starts: Vec<i64> = Vec::new();
-    for &day in dates {
-        if let Ok(info) = market.engine.day_info(day) {
-            if info.settled > 0 {
-                let first_s = market.engine.zone.instant(day.at(0, 0, 0, 0)).div_euclid(1_000_000);
-                let next_s = shift_date(day, 1)
-                    .map(|d| market.engine.zone.instant(d.at(0, 0, 0, 0)).div_euclid(1_000_000))
-                    .unwrap_or(first_s + 86_400);
-                let mut s = first_s;
-                while s < next_s {
-                    all_starts.push(s);
-                    s += interval;
-                }
-            }
+fn scan_late_round_day(market: &Market, day: Date, late_start_offset: i64) -> Arc<HashMap<String, LateRoundWallet>> {
+    let Ok(info) = market.engine.day_info(day) else {
+        return Arc::new(HashMap::new());
+    };
+    if info.settled <= 0 {
+        return Arc::new(HashMap::new());
+    }
+    let cache_key = (day, info.signature.clone());
+    if let Ok(guard) = market.late_day_cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return Arc::clone(hit);
         }
     }
-    if all_starts.is_empty() {
-        return HashMap::new();
-    }
-
-    let mut agg: HashMap<String, LateRoundWallet> = HashMap::new();
-    // 分批读取避免单次 IN 子句过大
-    for chunk in all_starts.chunks(300) {
+    let Ok(slots) = market.engine.slots(day) else {
+        return Arc::new(HashMap::new());
+    };
+    let mut day_agg: HashMap<String, LateRoundWallet> = HashMap::new();
+    for chunk in slots.chunks(300) {
         let Ok(raw_rows) = market.engine.cache.raw_rounds_exact(market.series(), chunk, true) else {
             continue;
         };
@@ -99,7 +85,7 @@ fn scan_late_round_anomalies(
                 let t_first = vals[f::T_FIRST];
                 let t_last = vals[f::T_LAST];
                 let key = addr.to_ascii_lowercase();
-                let w = agg.entry(key).or_insert_with(|| LateRoundWallet {
+                let w = day_agg.entry(key).or_insert_with(|| LateRoundWallet {
                     spelling: addr.clone(),
                     ..Default::default()
                 });
@@ -131,6 +117,54 @@ fn scan_late_round_anomalies(
             }
         }
     }
+    let arc = Arc::new(day_agg);
+    if let Ok(mut guard) = market.late_day_cache.lock() {
+        // 移除同一天的旧签名缓存并限制缓存容量上限
+        guard.retain(|(d, _), _| *d != day);
+        if guard.len() >= 45 {
+            if let Some(oldest) = guard.keys().min_by_key(|(d, _)| *d).cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(cache_key, Arc::clone(&arc));
+    }
+    arc
+}
+
+/// 扫描所选时间窗口内已结算轮次缓存(纯本地 SQLite + 按日签名内存缓存)，识别「临近结算尾盘集中大额交易」钱包。
+fn scan_late_round_anomalies(
+    market: &Market,
+    dates: &[Date],
+) -> HashMap<String, LateRoundWallet> {
+    let interval = market.engine.interval.max(60);
+    // 尾盘窗口: 最后 20% 时段(5m 市场为最后 60s; 15m 为最后 90s; 限制在 45..=90s)
+    let late_win = (interval / 5).clamp(45, 90);
+    let late_start_offset = interval - late_win;
+
+    let mut agg: HashMap<String, LateRoundWallet> = HashMap::new();
+    for &day in dates {
+        let day_map = scan_late_round_day(market, day, late_start_offset);
+        for (key, dw) in day_map.iter() {
+            let w = agg.entry(key.clone()).or_insert_with(|| LateRoundWallet {
+                spelling: dw.spelling.clone(),
+                ..Default::default()
+            });
+            w.total_rounds += dw.total_rounds;
+            w.late_rounds += dw.late_rounds;
+            w.late_wins += dw.late_wins;
+            w.late_buy_usd += dw.late_buy_usd;
+            w.total_pnl += dw.total_pnl;
+            w.total_volume += dw.total_volume;
+            if dw.last_active > w.last_active {
+                w.last_active = dw.last_active;
+            }
+            for s in &dw.samples {
+                if w.samples.len() < 8 {
+                    w.samples.push(s.clone());
+                }
+            }
+        }
+    }
 
     // 仅保留满足显著尾盘集中门槛的钱包: 尾盘 >= 4 轮、占比 >= 65%、尾盘累计买额 >= 500U
     agg.retain(|_, w| {
@@ -149,8 +183,11 @@ fn scan_late_round_anomalies(
 }
 
 fn short_addr(a: &str) -> String {
-    if a.len() >= 12 {
-        format!("{}…{}", &a[..6], &a[a.len() - 4..])
+    let chars: Vec<char> = a.chars().collect();
+    if chars.len() >= 12 {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}…{tail}")
     } else {
         a.to_string()
     }
@@ -230,7 +267,7 @@ fn match_review_entry<'a>(
         return (Some(exact), false);
     }
     if kind == "cluster" && addr_lows.len() >= 2 {
-        // 查找已复核的旧集群是否是当前集群的严格子集(说明老集群出现了新成员!)
+        // 查找已复核的旧集群是否是当前集群的严格子集(说明老集群出现了新成员!); 等大子集优先保留 watching 而非 dismissed
         let mut best: Option<&ReviewEntry> = None;
         let mut best_overlap = 0usize;
         for entry in reviews.values() {
@@ -238,7 +275,12 @@ fn match_review_entry<'a>(
                 continue;
             }
             let e_set: HashSet<String> = entry.addresses.iter().map(|a| a.to_ascii_lowercase()).collect();
-            if e_set.is_subset(addr_lows) && e_set.len() > best_overlap {
+            if e_set.is_subset(addr_lows)
+                && (e_set.len() > best_overlap
+                    || (e_set.len() == best_overlap
+                        && entry.status == "watching"
+                        && best.is_none_or(|b| b.status != "watching")))
+            {
                 best_overlap = e_set.len();
                 best = Some(entry);
             }
@@ -271,38 +313,74 @@ pub fn suspicious(
     let start_day = dates[0];
     let window_start_sec = market.engine.zone.instant(start_day.at(0, 0, 0, 0)).div_euclid(1_000_000);
 
-    // 1. 扩展集群扫描(auto 选种: 盈利+亏损+高量+历史报警+亏损对手+本地一跳资金邻居, 严格 < as_of_sec)
-    let clu_val = clusters_for_market(app, market, end, days, "auto", None, fetch_funding)?;
-
-    // 2. 我的亏损对手与盘口三段骤降(若已配置 myAddresses, 纯本地缓存零外网)
+    // 1. 我的亏损对手与盘口三段骤降(只计算一次并覆盖全部已配置 myAddresses, 随后复用于集群选种避免重复扫盘口与 pairs)
     let cfg = app.research.config();
-    let pred_val = if let Some(my_addr) = cfg.my_addresses.first() {
-        predators(app, market, Some(my_addr), end, days, false, 40).ok()
-    } else {
-        None
-    };
     let mut pred_by_addr: HashMap<String, Value> = HashMap::new();
     let mut book_available = false;
     let mut book_matched_rounds = 0usize;
-    if let Some(ref pv) = pred_val {
-        book_available = pv.pointer("/book/available").and_then(Value::as_bool).unwrap_or(false);
-        book_matched_rounds = pv.pointer("/book/matchedRounds").and_then(Value::as_u64).unwrap_or(0) as usize;
-        if let Some(rows) = pv.get("rows").and_then(Value::as_array) {
-            for r in rows {
-                if let Some(a) = r.get("address").and_then(Value::as_str) {
-                    pred_by_addr.insert(a.to_ascii_lowercase(), r.clone());
+    for my_addr in cfg.my_addresses.iter().take(5) {
+        if let Ok(pv) = predators(app, market, Some(my_addr), end, days, false, 40) {
+            if pv.pointer("/book/available").and_then(Value::as_bool).unwrap_or(false) {
+                book_available = true;
+            }
+            book_matched_rounds = book_matched_rounds.max(
+                pv.pointer("/book/matchedRounds").and_then(Value::as_u64).unwrap_or(0) as usize,
+            );
+            if let Some(rows) = pv.get("rows").and_then(Value::as_array) {
+                for r in rows {
+                    if let Some(a) = r.get("address").and_then(Value::as_str) {
+                        let low = a.to_ascii_lowercase();
+                        let new_risk = r.get("riskScore").and_then(Value::as_u64).unwrap_or(0);
+                        let new_gain = r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
+                        match pred_by_addr.get(&low) {
+                            Some(prev) => {
+                                let prev_risk = prev.get("riskScore").and_then(Value::as_u64).unwrap_or(0);
+                                let prev_gain = prev.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
+                                if new_risk > prev_risk || (new_risk == prev_risk && new_gain > prev_gain) {
+                                    pred_by_addr.insert(low, r.clone());
+                                }
+                            }
+                            None => {
+                                pred_by_addr.insert(low, r.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    let mut pred_seed_pairs: Vec<(i64, String)> = pred_by_addr
+        .values()
+        .filter_map(|r| {
+            let g = r.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
+            let a = r.get("address").and_then(Value::as_str)?;
+            (g > 0).then(|| (g, a.to_string()))
+        })
+        .collect();
+    pred_seed_pairs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let pred_seeds: Vec<String> = pred_seed_pairs.into_iter().map(|(_, a)| a).collect();
 
-    // 3. 历史异常盈利报警(严格限定 window_start_sec <= triggered_at < as_of_sec, 绝不未来穿越!)
+    // 2. 扩展集群扫描(auto 选种: 盈利+亏损+高量+历史报警+已算亏损对手+本地一跳资金邻居, 严格 < as_of_sec)
+    let clu_val = clusters_for_market_with_seeds(
+        app,
+        market,
+        end,
+        days,
+        "auto",
+        None,
+        fetch_funding,
+        Some(&pred_seeds),
+    )?;
+
+    // 3. 历史异常盈利报警(SQL 侧严格限定 window_start_sec <= triggered_at < as_of_sec, 绝不未来穿越也不被新报警挤掉!)
     let mut anomaly_by_addr: HashMap<String, Vec<crate::cache::AnomalyAlertRecord>> = HashMap::new();
-    if let Ok(alerts) = app.engine.cache.list_anomaly_alerts(None, 250) {
+    if let Ok(alerts) = app
+        .engine
+        .cache
+        .list_anomaly_alerts_window(None, Some(window_start_sec), Some(as_of_sec), 250)
+    {
         for a in alerts {
-            if a.triggered_at >= window_start_sec && a.triggered_at < as_of_sec {
-                anomaly_by_addr.entry(a.address.to_ascii_lowercase()).or_default().push(a);
-            }
+            anomaly_by_addr.entry(a.address.to_ascii_lowercase()).or_default().push(a);
         }
     }
 
@@ -340,17 +418,38 @@ pub fn suspicious(
         remember_addr(&w.spelling);
     }
     let all_keys: Vec<String> = all_addrs_set.iter().cloned().collect();
-    let names_map = app.names(&all_keys).unwrap_or_default();
+    let mut names_map = app.names(&all_keys).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
     let funding_cache = app.engine.cache.load_wallet_funding_batch(&all_keys).unwrap_or_default();
     let reviews_map = app.research.reviews();
 
+    // 为历史复核台账里的窗口外地址也从本地 SQLite 补齐已缓存昵称(零外网请求)
+    let mut extra_review_addrs: Vec<String> = Vec::new();
+    for entry in reviews_map.values() {
+        for a in &entry.addresses {
+            let low = a.to_ascii_lowercase();
+            addr_spelling.entry(low.clone()).or_insert_with(|| a.clone());
+            if !names_map.contains_key(&low) {
+                extra_review_addrs.push(low);
+            }
+        }
+    }
+    if !extra_review_addrs.is_empty() {
+        if let Ok(extra_names) = app.engine.cache.names_of(&extra_review_addrs) {
+            for (k, v) in extra_names {
+                if !v.is_empty() {
+                    names_map.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
     let display_name = |low: &str| -> String {
-        if let Some(r) = remarks_map.get(low) {
+        if let Some(r) = remarks_map.get(low).filter(|s| !s.is_empty()) {
             return r.clone();
         }
-        if let Some(n) = names_map.get(low) {
+        if let Some(n) = names_map.get(low).filter(|s| !s.is_empty()) {
             return n.clone();
         }
         short_addr(addr_spelling.get(low).map(String::as_str).unwrap_or(low))
@@ -593,20 +692,35 @@ pub fn suspicious(
                 }
             }
 
-            // 归并集群成员的盘口/毒流/异常盈利/尾盘证据(防止同一批钱包拆成多条重复线索)
+            // 归并集群成员的盘口/毒流/异常盈利/尾盘证据(防止同一批钱包拆成多条重复线索，同时保留单钱包原有最高风险水位，绝不因存在资金关联反而降级为低优先)
+            let base_priority = match c.get("priority").and_then(Value::as_str) {
+                Some("high") => "high",
+                Some("needs_data") => "needs_data",
+                _ => "low",
+            };
             let mut merged_predators: Vec<Value> = Vec::new();
             let mut merged_book_samples: Vec<Value> = Vec::new();
             let mut merged_anomalies: Vec<Value> = Vec::new();
             let mut merged_late: Vec<Value> = Vec::new();
+            let mut member_standalone_floor: u32 = 0;
+            let mut merged_added_threat = false;
+            let mut merged_needs_more_book = false;
             for low in &lows {
                 if let Some(pr) = pred_by_addr.get(low) {
                     let risk = pr.get("riskScore").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    let g = pr.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
                     let pre_drops = pr.pointer("/markout/preDropEvents").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let cov_r = pr.pointer("/markout/bookCoveredRounds").and_then(Value::as_u64).unwrap_or(0) as usize;
                     if pre_drops >= 1 {
                         add_code("book_pre_drop");
+                        let standalone_s = if pre_drops >= 2 { 50 } else { 26 };
+                        member_standalone_floor = member_standalone_floor.max(standalone_s);
                         behavior_score = behavior_score.saturating_add(if pre_drops >= 2 { 24 } else { 12 }).min(100);
-                        evidence_score = evidence_score.max(70);
+                        evidence_score = evidence_score.max(if cov_r >= 3 { 70 } else { 45 });
+                        if cov_r < 3 {
+                            merged_needs_more_book = true;
+                        }
+                        merged_added_threat = true;
                         reasons_weighted.push((
                             92,
                             "book_pre_drop",
@@ -622,10 +736,15 @@ pub fn suspicious(
                             }
                         }
                     }
-                    if risk >= 45 {
+                    if risk >= 45 && g > 0 {
                         add_code("predator_toxic");
+                        let standalone_s = (risk / 2).max(24);
+                        member_standalone_floor = member_standalone_floor.max(standalone_s);
                         behavior_score = behavior_score.saturating_add(16).min(100);
-                        let g = pr.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
+                        if cov_r == 0 {
+                            merged_needs_more_book = true;
+                        }
+                        merged_added_threat = true;
                         reasons_weighted.push((
                             84,
                             "predator_toxic",
@@ -637,15 +756,30 @@ pub fn suspicious(
                 }
                 if let Some(als) = anomaly_by_addr.get(low) {
                     let max_lvl = als.iter().map(|x| x.level).max().unwrap_or(0);
-                    if max_lvl >= 3 {
-                        add_code("anomaly_t3");
-                        behavior_score = behavior_score.saturating_add(14).min(100);
+                    let (code, bonus, standalone_s) = if max_lvl >= 3 {
+                        ("anomaly_t3", 14, 46)
                     } else if max_lvl == 2 {
-                        add_code("anomaly_t2");
-                        behavior_score = behavior_score.saturating_add(10).min(100);
+                        ("anomaly_t2", 10, 34)
                     } else {
-                        add_code("anomaly_t1");
-                        behavior_score = behavior_score.saturating_add(6).min(100);
+                        ("anomaly_t1", 6, 24)
+                    };
+                    add_code(code);
+                    member_standalone_floor = member_standalone_floor.max(standalone_s);
+                    behavior_score = behavior_score.saturating_add(bonus).min(100);
+                    evidence_score = evidence_score.max(55);
+                    merged_added_threat = true;
+                    if let Some(top_a) = als.first() {
+                        let lbl = if top_a.rules.is_empty() {
+                            top_a.strategy.clone()
+                        } else {
+                            top_a.rules.clone()
+                        };
+                        reasons_weighted.push((
+                            68,
+                            "anomaly",
+                            top_a.window_pnl,
+                            format!("成员触发全站异常规则（{lbl}）"),
+                        ));
                     }
                     for a in als.iter().take(2) {
                         if a.triggered_at > last_active {
@@ -663,7 +797,11 @@ pub fn suspicious(
                 }
                 if let Some(lw) = late_by_addr.get(low) {
                     add_code("late_round");
+                    let standalone_s = if lw.late_rounds >= 8 { 48 } else { 36 };
+                    member_standalone_floor = member_standalone_floor.max(standalone_s);
                     behavior_score = behavior_score.saturating_add(16).min(100);
+                    evidence_score = evidence_score.max(55);
+                    merged_added_threat = true;
                     if lw.last_active > last_active {
                         last_active = lw.last_active;
                     }
@@ -683,6 +821,7 @@ pub fn suspicious(
                     }));
                 }
             }
+            behavior_score = behavior_score.max(member_standalone_floor).min(100);
 
             // 按信号类别去重，挑出最重要的 2~3 条不重复维度的入选原因
             reasons_weighted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
@@ -704,16 +843,24 @@ pub fn suspicious(
                 }
             }
 
-            // 重新计算融合后的复核优先级(绝不让 0 异常行为的纯资金关联排成重点复核)
-            let has_opp_pending = code_set.contains("opp_sync_pending");
-            let priority = if behavior_score >= 45 || (behavior_score >= 30 && link_score >= 45) {
-                "high"
-            } else if has_opp_pending || (behavior_score >= 20 && evidence_score < 60) {
-                "needs_data"
-            } else if behavior_score >= 20 {
-                "high"
+            // 保留集群按边聚合的基础优先级(避免不同边交叉拼分误升或被单条待补边降级)，仅当归并进来的单钱包高危信号更强时向上升级
+            let upgraded_priority = if merged_added_threat {
+                if behavior_score >= 45 && !merged_needs_more_book {
+                    "high"
+                } else if merged_needs_more_book || (behavior_score >= 24 && evidence_score < 55) {
+                    "needs_data"
+                } else if behavior_score >= 34 {
+                    "high"
+                } else {
+                    "low"
+                }
             } else {
                 "low"
+            };
+            let priority = if priority_rank(upgraded_priority) > priority_rank(base_priority) {
+                upgraded_priority
+            } else {
+                base_priority
             };
             link_score = link_score.min(100);
             let priority_score = if behavior_score > 0 {
@@ -734,16 +881,16 @@ pub fn suspicious(
                 )
             };
 
-            // 阶段 C: 集群核心/外围盈亏拆分与 Point-in-Time (< as_of_sec) 链上资金流向聚合
+            // 阶段 C: 集群核心/外围盈亏拆分(仅统计 core 与 peripheral，不把 link_only 资金关联成员混进 corePnl)
             let mut core_pnl: i64 = 0;
             let mut peripheral_pnl: i64 = 0;
             if let Some(ms) = c.get("members").and_then(Value::as_array) {
                 for m in ms {
                     let mp = m.get("pnl").and_then(Value::as_i64).unwrap_or(0);
-                    if m.get("role").and_then(Value::as_str) == Some("peripheral") {
-                        peripheral_pnl += mp;
-                    } else {
-                        core_pnl += mp;
+                    match m.get("role").and_then(Value::as_str) {
+                        Some("core") => core_pnl += mp,
+                        Some("peripheral") => peripheral_pnl += mp,
+                        _ => {}
                     }
                 }
             }
@@ -1173,8 +1320,18 @@ pub fn suspicious(
         // 已排除线索的新关键证据自动重提(严格使用当前 as_of_sec 内的证据, 不受未来数据污染!)
         if status == "dismissed" {
             if let Some(entry) = review_opt {
+                if new_member_added {
+                    new_evidence.push(if new_members.is_empty() {
+                        "老集群出现新关联成员".to_string()
+                    } else {
+                        format!("老集群新增 {} 个关联成员", new_members.len())
+                    });
+                }
                 let prev_codes: HashSet<&str> = entry.snapshot_evidence_codes.iter().map(String::as_str).collect();
                 for code in &lead.signal_codes {
+                    if code == "new_cluster_member" {
+                        continue;
+                    }
                     if CRITICAL_REOPEN_CODES.contains(&code.as_str()) && !prev_codes.contains(code.as_str()) {
                         new_evidence.push(signal_display_name(code).to_string());
                     }
