@@ -29,11 +29,14 @@ fn page_glue_for_live_layout_and_copying_is_in_place() {
             "      copy.addEventListener('click', function () { copyAddresses(all, what); });",
             "      var rows = listRows(self.merged).filter(function (item) { return !item.self; });",
             "    PB.copy(items.map(function (item) { return item.address; }).join('\\n'), '已复制 ' + fmt.int(items.length) + ' 个' + what + '的地址, 一行一个');",
+            "class: 'rank-pick-cb'",
+            "rank-copy-picked",
+            "copyAddresses(picked, '已选的' + what);",
         ],
     );
     expect("js/util.js", &["    var done = function (ok) { PB.toast(ok ? note || '已复制' : '复制失败, 请手动选中复制', ok ? '' : 'bad'); return ok; };"]);
     let style = embedded("app.css");
-    for line in [".live-status {", ".flow-row {", ".live-cols > .stack { display: contents; }", ".live-chart { order: 1; } .live-book { order: 2; }"] {
+    for line in [".live-status {", ".flow-row {", ".live-cols > .stack { display: contents; }", ".live-chart { order: 1; } .live-book { order: 2; }", ".rank-pick-cb {", ".rank-row.is-picked {"] {
         assert!(style.contains(line), "app.css 里没有 {line}");
     }
 }

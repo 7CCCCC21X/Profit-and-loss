@@ -933,11 +933,25 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .progress { display: grid; gap: 6px; }
 .progress .track { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .progress .track i { display: block; height: 100%; border-radius: 3px; background: var(--accent); transition: width 0.3s; }
-.rank-list { display: grid; gap: 8px; }
-.rank-row { display: grid; grid-template-columns: minmax(120px, 1.1fr) minmax(50px, 1fr) auto; gap: 10px; align-items: center; font-size: 13px; }
-.rank-row .track { height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; }
+.rank-list { display: grid; gap: 6px; }
+.rank-row { display: grid; grid-template-columns: auto minmax(110px, 1.15fr) minmax(44px, 1fr) auto; gap: 8px 10px; align-items: center; font-size: 13px; padding: 3px 6px; margin: 0 -6px; border-radius: 6px; transition: background 0.12s; }
+.rank-row > .addr-row { min-width: 0; overflow: hidden; }
+.rank-row .addr { min-width: 0; overflow: hidden; }
+.rank-row .addr .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.rank-row:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.rank-row.is-picked { background: color-mix(in srgb, var(--accent) 11%, transparent); }
+.rank-row .track { height: 8px; border-radius: 4px; background: var(--surface-2); overflow: hidden; cursor: pointer; }
 .rank-row .track i { display: block; height: 100%; border-radius: 4px; }
-.rank-row .figure { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.rank-row .figure { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; cursor: pointer; }
+.rank-pick-cb { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
+.rank-pick-all { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-2); cursor: pointer; user-select: none; padding: 0 4px; height: 26px; border-radius: 6px; white-space: nowrap; }
+.rank-pick-all:hover { color: var(--text); background: color-mix(in srgb, var(--text) 5%, transparent); }
+.rank-more { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+@media (max-width: 640px) {
+  .rank-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 8px; padding: 5px 6px; }
+  .rank-row .figure { grid-column: 3; grid-row: 1; }
+  .rank-row .track { grid-column: 2 / -1; grid-row: 2; height: 5px; }
+}
 
 /* ---------- 浮层 ---------- */
 .popover {
