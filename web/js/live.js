@@ -60,6 +60,7 @@
     parts.stamp.textContent = stamp.text;
     parts.stamp.title = stamp.title;
     if (parts.priceAge) parts.priceAge.textContent = round.priceAt ? ' · ' + fmt.ago(PB.now() - round.priceAt) : '';
+    if (!initial) checkCloseAlert(round, left);
   }
 
   // ---------- 各块 ----------
@@ -809,11 +810,276 @@
     drawSmart(data);
     PB.charts.flush();
     tick(initial);
+    evaluateLocalAlerts(data, !!initial);
+  }
+
+  // ---------- 本地声音 / 桌面通知 / 自定义规则提醒（仅浏览器端，不发 TG） ----------
+  var LOCAL_ALERT_DEFAULTS = {
+    enabled: false, sound: true, desktop: false,
+    watchMinUsd: 100, smartMinConsensus: 3, bigFillMinUsd: 1000, closeWarnSec: 30
+  };
+  var localAlerts = Object.assign({}, LOCAL_ALERT_DEFAULTS, PB.store.get('live-alerts', {}));
+  var alertMem = { round: 0, maxSeq: 0, consensusKey: '', closeWarned: false, lastSoundAt: 0 };
+  var alertLogs = [];
+  var audioCtx = null;
+
+  function saveLocalAlerts() { PB.store.set('live-alerts', localAlerts); }
+  function playAlertTone(kind) {
+    if (!localAlerts.sound && kind !== 'test') return;
+    var now = Date.now();
+    if (kind !== 'test' && now - alertMem.lastSoundAt < 1200) return;
+    alertMem.lastSoundAt = now;
+    try {
+      var Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === 'suspended' && audioCtx.resume) audioCtx.resume();
+      var notes = kind === 'smart' ? [587.3, 880, 1174.7]
+        : kind === 'big' ? [523.3, 784]
+        : kind === 'close' ? [659.3, 523.3]
+        : [659.3, 880];
+      var base = audioCtx.currentTime;
+      notes.forEach(function (freq, idx) {
+        var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+        osc.type = kind === 'close' ? 'triangle' : 'sine';
+        osc.frequency.setValueAtTime(freq, base + idx * 0.11);
+        gain.gain.setValueAtTime(0.0001, base + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.12, base + idx * 0.11 + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, base + idx * 0.11 + 0.22);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(base + idx * 0.11);
+        osc.stop(base + idx * 0.11 + 0.24);
+      });
+    } catch (e) { /* 无音频设备或浏览器拦截自动播放时静默跳过 */ }
+  }
+  function pushDesktopNotice(title, body, tag) {
+    if (!localAlerts.desktop) return;
+    try {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, { body: body, tag: tag || 'predict-live-local' });
+      }
+    } catch (e) { /* 忽略通知异常 */ }
+  }
+  function fireLocalAlert(kind, tagLabel, summary) {
+    var clock = fmt.clockSeconds(PB.now(), PB.meta.utcOffset || 0);
+    alertLogs.unshift({ at: clock, kind: kind, label: tagLabel, text: summary });
+    if (alertLogs.length > 12) alertLogs.length = 12;
+    playAlertTone(kind);
+    pushDesktopNotice('[' + PB.marketLabel() + '] ' + tagLabel, summary, 'live-' + kind + '-' + alertMem.round);
+    PB.toast(tagLabel + ' · ' + summary, '', 4500);
+    syncLocalAlertBtn();
+    if (activeLogPainter) activeLogPainter();
+  }
+  function evaluateLocalAlerts(data, initial) {
+    var round = data && data.round;
+    if (!round || !round.start) return;
+    var fills = round.fills || [];
+    var topSeq = 0;
+    for (var i = 0; i < fills.length; i++) if (fills[i].seq > topSeq) topSeq = fills[i].seq;
+    if (round.start !== alertMem.round) {
+      alertMem.round = round.start;
+      alertMem.maxSeq = topSeq;
+      alertMem.consensusKey = '';
+      alertMem.closeWarned = false;
+      return;
+    }
+    if (!localAlerts.enabled || initial) {
+      if (topSeq > alertMem.maxSeq) alertMem.maxSeq = topSeq;
+      return;
+    }
+    var fresh = fills.filter(function (f) { return f.seq > alertMem.maxSeq; }).sort(function (a, b) { return a.seq - b.seq; });
+    if (topSeq > alertMem.maxSeq) alertMem.maxSeq = topSeq;
+    var watchMin = Number(localAlerts.watchMinUsd) || 0;
+    var bigMin = Number(localAlerts.bigFillMinUsd) || 0;
+    fresh.forEach(function (f) {
+      var usd = (f.usd || 0) / PB.MICRO;
+      var who = PB.nameOf(f.address) || fmt.short(f.address);
+      var sideWord = f.side === 0 ? 'Up' : 'Down';
+      var actWord = f.buy ? '买入 ' : '卖出 ';
+      if (watchMin > 0 && f.group === 'watch' && usd >= watchMin) {
+        fireLocalAlert('watch', '观察钱包成交', who + ' ' + actWord + sideWord + ' ' + fmt.usd(f.usd) + ' @' + fmt.price(f.price, 3));
+      } else if (bigMin > 0 && usd >= bigMin) {
+        fireLocalAlert('big', '大单成交', who + ' ' + actWord + sideWord + ' ' + fmt.usd(f.usd) + ' @' + fmt.price(f.price, 3));
+      }
+    });
+    var minCons = Number(localAlerts.smartMinConsensus) || 0;
+    if (minCons > 0) {
+      var upCnt = 0, downCnt = 0;
+      (round.positions || []).forEach(function (p) {
+        if (p.group !== 'smart') return;
+        var net = p.sharesA - p.sharesB;
+        if (net >= PB.MICRO) upCnt++;
+        else if (net <= -PB.MICRO) downCnt++;
+      });
+      var key = '';
+      if (upCnt >= minCons && (downCnt === 0 || upCnt >= downCnt * 2)) key = 'up';
+      else if (downCnt >= minCons && (upCnt === 0 || downCnt >= upCnt * 2)) key = 'down';
+      if (key && key !== alertMem.consensusKey) {
+        alertMem.consensusKey = key;
+        fireLocalAlert('smart', '聪明钱方向一致', (key === 'up' ? '多头一致(Up) ' : '空头一致(Down) ') + upCnt + ' 涨 / ' + downCnt + ' 跌');
+      }
+    }
+  }
+  function checkCloseAlert(round, left) {
+    if (!localAlerts.enabled || !round || !round.start) return;
+    if (round.start !== alertMem.round) return;
+    var sec = Number(localAlerts.closeWarnSec) || 0;
+    if (!(sec > 0) || alertMem.closeWarned) return;
+    if (left > 0 && left <= sec && left >= 1) {
+      alertMem.closeWarned = true;
+      fireLocalAlert('close', '收盘倒计时', '当前轮次距收盘仅剩 ' + Math.ceil(left) + ' 秒');
+    }
+  }
+  function activeLocalRuleCount() {
+    var n = 0;
+    if (Number(localAlerts.watchMinUsd) > 0) n++;
+    if (Number(localAlerts.smartMinConsensus) > 0) n++;
+    if (Number(localAlerts.bigFillMinUsd) > 0) n++;
+    if (Number(localAlerts.closeWarnSec) > 0) n++;
+    return n;
+  }
+  function syncLocalAlertBtn() {
+    if (!parts || !parts.localAlertBtn || !parts.localAlertBtn.isConnected) return;
+    var on = !!localAlerts.enabled;
+    parts.localAlertBtn.classList.toggle('active', on);
+    parts.localAlertBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    PB.clear(parts.localAlertBtn);
+    if (on) parts.localAlertBtn.appendChild(h('span', { class: 'live-alert-dot', 'aria-hidden': 'true' }));
+    parts.localAlertBtn.appendChild(document.createTextNode(on ? '本地提醒 · 开(' + activeLocalRuleCount() + ') ▾' : '本地提醒 ▾'));
+  }
+  var activeLogPainter = null;
+  function buildLocalAlertPanel(panel) {
+    panel.classList.add('live-alerts-pop');
+    var box = h('div', { class: 'stack' });
+    var enCheck = h('input', { type: 'checkbox' });
+    enCheck.checked = !!localAlerts.enabled;
+    enCheck.addEventListener('change', function () {
+      localAlerts.enabled = enCheck.checked;
+      saveLocalAlerts();
+      syncLocalAlertBtn();
+    });
+    var sndCheck = h('input', { type: 'checkbox' });
+    sndCheck.checked = !!localAlerts.sound;
+    sndCheck.addEventListener('change', function () { localAlerts.sound = sndCheck.checked; saveLocalAlerts(); });
+    var testBtn = h('button', { class: 'btn small', type: 'button' }, '试听提示音');
+    testBtn.addEventListener('click', function () {
+      playAlertTone('test');
+      PB.toast('本地提示音测试完成（仅本浏览器播放，不发 TG）');
+    });
+    var deskCheck = h('input', { type: 'checkbox' });
+    deskCheck.checked = !!localAlerts.desktop;
+    var permNote = h('span', { class: 'muted small' });
+    var reqPermBtn = h('button', { class: 'btn small', type: 'button' }, '申请桌面通知权限');
+    function syncPerm() {
+      if (!('Notification' in window)) {
+        permNote.textContent = '当前浏览器不支持桌面通知';
+        deskCheck.disabled = true;
+        reqPermBtn.classList.add('hidden');
+        return;
+      }
+      var p = Notification.permission;
+      if (p === 'granted') {
+        permNote.textContent = '已授权';
+        reqPermBtn.classList.add('hidden');
+      } else if (p === 'denied') {
+        permNote.textContent = '已在浏览器中禁止';
+        reqPermBtn.classList.add('hidden');
+      } else {
+        permNote.textContent = '未授权';
+        reqPermBtn.classList.remove('hidden');
+      }
+    }
+    reqPermBtn.addEventListener('click', function () {
+      if (!('Notification' in window) || !Notification.requestPermission) return;
+      Notification.requestPermission().then(function (res) {
+        if (res === 'granted') { localAlerts.desktop = true; deskCheck.checked = true; saveLocalAlerts(); PB.toast('浏览器桌面通知已开启'); }
+        syncPerm();
+      });
+    });
+    deskCheck.addEventListener('change', function () {
+      if (deskCheck.checked && 'Notification' in window && Notification.permission === 'default' && Notification.requestPermission) {
+        Notification.requestPermission().then(function (res) {
+          localAlerts.desktop = res === 'granted';
+          deskCheck.checked = localAlerts.desktop;
+          saveLocalAlerts();
+          syncPerm();
+        });
+      } else {
+        localAlerts.desktop = deskCheck.checked;
+        saveLocalAlerts();
+      }
+    });
+    syncPerm();
+
+    function numRow(label, field, unit, tip, maxVal) {
+      var input = h('input', {
+        class: 'input live-rule-input num', type: 'number', min: 0, max: maxVal, step: 'any',
+        value: localAlerts[field] != null ? String(localAlerts[field]) : '0', 'aria-label': label
+      });
+      input.addEventListener('change', function () {
+        var v = Math.max(0, Math.min(maxVal, Number(input.value) || 0));
+        localAlerts[field] = v;
+        input.value = String(v);
+        saveLocalAlerts();
+        syncLocalAlertBtn();
+      });
+      return h('label', { class: 'live-rule-row', title: tip },
+        h('span', null, label),
+        h('span', { class: 'live-rule-ctrl' }, input, h('span', { class: 'muted small' }, unit)));
+    }
+
+    var logList = h('div', { class: 'live-alert-logs' });
+    function paintLogs(force) {
+      if (!force && !logList.isConnected) { activeLogPainter = null; return; }
+      PB.clear(logList);
+      if (!alertLogs.length) {
+        logList.appendChild(h('p', { class: 'muted small', style: { margin: '4px 0 0' } }, '暂无触发记录（仅在页面打开期间实时监测，绝不发 TG 私信）'));
+        return;
+      }
+      alertLogs.slice(0, 6).forEach(function (item) {
+        logList.appendChild(h('div', { class: 'live-alert-log-row' },
+          h('span', { class: 'num muted' }, item.at),
+          h('span', { class: 'chip' }, item.label),
+          h('span', { class: 'live-alert-log-txt' }, item.text)));
+      });
+    }
+    var clearLogsBtn = h('button', { class: 'btn small ghost', type: 'button' }, '清空记录');
+    clearLogsBtn.addEventListener('click', function () { alertLogs = []; paintLogs(true); });
+
+    box.appendChild(h('div', { class: 'live-alert-head' },
+      h('label', { class: 'check' }, enCheck, h('strong', null, '启用本地声音 / 规则提醒')),
+      testBtn));
+    box.appendChild(h('div', { class: 'live-alert-channels' },
+      h('label', { class: 'check' }, sndCheck, '声音提示'),
+      h('label', { class: 'check' }, deskCheck, '桌面通知 ', permNote),
+      reqPermBtn));
+    box.appendChild(h('div', { class: 'live-rule-grid' },
+      numRow('观察钱包单笔 ≥', 'watchMinUsd', 'USDT', '观察列表地址单笔成交达到该金额触发（填 0 关闭）', 1e7),
+      numRow('聪明钱同向 ≥', 'smartMinConsensus', '人', '聪明钱净持仓多数同向达到该人数触发（填 0 关闭）', 50),
+      numRow('全场大单 ≥', 'bigFillMinUsd', 'USDT', '任意地址单笔大单达到该金额触发（填 0 关闭）', 1e7),
+      numRow('收盘前倒计时 ≤', 'closeWarnSec', '秒', '每轮距收盘剩余该秒数时提醒一次（填 0 关闭）', 3600)));
+    box.appendChild(h('div', { class: 'live-alert-log-box' },
+      h('div', { class: 'live-alert-log-head' }, h('span', { class: 'muted small' }, '最近触发记录'), clearLogsBtn),
+      logList));
+    panel.appendChild(box);
+    activeLogPainter = paintLogs;
+    paintLogs(true);
+  }
+  function localAlertControl() {
+    var btn = h('button', { class: 'btn small live-alert-btn', type: 'button', title: '配置本地声音提示、桌面通知与触发条件（仅本浏览器生效，不发送 TG）' });
+    parts.localAlertBtn = btn;
+    syncLocalAlertBtn();
+    return ui.popover(btn, buildLocalAlertPanel);
   }
 
   PB.on('live', function (data) {
     if (!parts || !parts.box.isConnected) return;
-    if (document.querySelector('.popover, .modal-back')) { latest = data || latest; return; }    // 开着浮层时先不重画
+    if (document.querySelector('.popover, .modal-back')) {
+      latest = data || latest;
+      if (data) evaluateLocalAlerts(data, false);
+      return;
+    }    // 开着浮层时先不重画
     fill(data);
   });
   function refill() {
@@ -885,7 +1151,7 @@
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null, h('h1', null, '实时监控'),
           h('div', { class: 'sub' }, '盯着正在进行的这一轮: 成交每几秒更新一次, 订单簿每秒更新一次 · 观察列表里的地址和聪明钱会单独列出来')),
-        h('div', { class: 'addr-row' }, parts.chip, alertToggle())));
+        h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, parts.chip, localAlertControl(), alertToggle())));
       root.appendChild(parts.box);
       // 顶上一行是现在的情况; 下面左边宽的一栏是价格、钱往哪边走、观察的地址, 右边窄的一栏是盘口和逐笔成交
       parts.box.appendChild(parts.hero);

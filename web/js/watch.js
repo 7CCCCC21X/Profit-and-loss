@@ -11,7 +11,69 @@
     remarkScope: 'all', remarkQuery: '', remarkSort: 'pnl', remarkDir: 'desc', remarkPager: { page: 1, size: 100 },
     clearedRemark: null
   };
+  state.tag = '';
+  state.batchMode = false;
+  state.showOverall = true;
+  var selected = new Set(), lastPickIdx = -1;
   var activeView = null, writtenTab = null, importRefresh = null;
+
+  // 解析观察备注里的 #标签(例如 #聪明钱 #操控号), 大小写不敏感去重
+  function extractTags(note) {
+    var raw = String(note || ''), seen = Object.create(null), list = [];
+    var re = /#([\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g, m;
+    while ((m = re.exec(raw))) {
+      var low = m[1].toLowerCase();
+      if (seen[low]) continue;
+      seen[low] = true;
+      list.push({ key: low, label: '#' + m[1] });
+    }
+    return list;
+  }
+  function normalizeTagName(input) {
+    var cleaned = String(input || '').trim().replace(/^#+/, '').replace(/\s+/g, '');
+    var m = cleaned.match(/^([\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/);
+    return m ? m[1] : '';
+  }
+  function batchRemoveWatch(addresses) {
+    if (PB.watch.blocked()) return Promise.resolve(false);
+    var keys = new Set(addresses.map(function (a) { return a.toLowerCase(); }));
+    var gone = PB.watch.items.filter(function (item) { return keys.has(item.address.toLowerCase()); });
+    if (!gone.length) return Promise.resolve(false);
+    PB.watch.removed = { items: gone, at: Date.now() };
+    return PB.watch.change(function (items) {
+      return items.filter(function (entry) { return !keys.has(entry.address.toLowerCase()); });
+    });
+  }
+  function batchTagWatch(addresses, rawTag, mode) {
+    var tag = normalizeTagName(rawTag);
+    if (!tag) return Promise.resolve(false);
+    if (PB.watch.blocked()) return Promise.resolve(false);
+    var tagText = '#' + tag, lowTag = tag.toLowerCase();
+    var keys = new Set(addresses.map(function (a) { return a.toLowerCase(); }));
+    var removeRe = new RegExp('(^|\\s)#' + tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?=$|\\s|[，,。.;；/])', 'gi');
+    return PB.watch.change(function (items) {
+      return items.map(function (item) {
+        if (!keys.has(item.address.toLowerCase())) return item;
+        var note = String(item.note || '');
+        if (mode === 'remove') {
+          var stripped = note.replace(removeRe, ' ').replace(/\s{2,}/g, ' ').trim();
+          return stripped === note ? item : Object.assign({}, item, { note: stripped });
+        }
+        var exists = extractTags(note).some(function (t) { return t.key === lowTag; });
+        if (exists) return item;
+        var next = (note.trim() ? note.trim() + ' ' + tagText : tagText).slice(0, 200);
+        return Object.assign({}, item, { note: next });
+      });
+    });
+  }
+  // 跨市场全站汇总缓存(按 end|days 缓存, 不阻塞主表渲染)
+  var overallCache = { key: null, map: null, markets: [], failedAt: 0, inflight: null };
+  function overallCacheFor(range) {
+    var days = Math.max(1, (range.dates && range.dates.length) || 1);
+    var key = range.end + '|' + days;
+    if (overallCache.key !== key) overallCache = { key: key, map: null, markets: [], failedAt: 0, inflight: null };
+    return overallCache;
+  }
   PB.on('remarks', function () {
     if (importRefresh) importRefresh();
     if (!activeView || !activeView.node || !activeView.node.isConnected) return;
@@ -460,7 +522,7 @@
   // ---------- 画 ----------
   // rounds: undefined 还没取到(或没取); null 读不到(只读模式里没存过); 数组是这几天的逐轮记录。error: 上次取的时候出的错
   function buildRows(range) {
-    var jobs = roundJobsFor(range), mom = momentumCacheFor(range);
+    var jobs = roundJobsFor(range), mom = momentumCacheFor(range), ov = severalMarkets() && !PB.meta.snapshot ? overallCacheFor(range) : null;
     return PB.watch.items.map(function (item) {
       var row = range.row(item.address), key = item.address.toLowerCase();
       var standing = row ? range.standing(item.address) : null;
@@ -476,8 +538,43 @@
           cachedMom = null;
         }
       }
-      return { item: item, address: row ? row[0] : item.address, key: key, row: row, rank: standing ? standing.rank : null, standing: standing, rounds: cachedRounds, error: cachedErr, momentum: cachedMom };
+      var cachedOv = undefined;
+      if (ov) {
+        if (ov.map) cachedOv = ov.map.get(key) || null;
+        else if (ov.failedAt && Date.now() - ov.failedAt < MOMENTUM_RETRY_MS) cachedOv = null;
+      }
+      return {
+        item: item, address: row ? row[0] : item.address, key: key, row: row,
+        rank: standing ? standing.rank : null, standing: standing, rounds: cachedRounds,
+        error: cachedErr, momentum: cachedMom, tags: extractTags(item.note), overall: cachedOv
+      };
     });
+  }
+  // 表格里"全站盈亏"一格(跨全部市场汇总): 后台读到 /api/overall 后只换这一格, 不打断备注输入
+  function overallCell(entry, range) {
+    var cell = h('span', { 'data-overall': entry.key, class: 'watch-ov-cell' });
+    if (entry.overall === undefined) {
+      cell.appendChild(h('span', { class: 'muted', title: '正在读取全站跨市场汇总…' }, '…'));
+      return cell;
+    }
+    if (!entry.overall) {
+      cell.appendChild(h('span', { class: 'muted', title: '所选自然日区间内全站暂无成交' }, '–'));
+      return cell;
+    }
+    var ov = entry.overall, cache = overallCacheFor(range), mList = cache.markets || [];
+    var parts = (ov.markets || []).slice(0, 8).map(function (m) {
+      var meta = mList[m.index];
+      var name = (meta && meta.label) || ('市场#' + m.index);
+      return name + ': ' + fmt.signed(m.pnl) + ' (' + fmt.int(m.rounds || 0) + '轮)';
+    });
+    var more = (ov.markets || []).length > 8 ? ' 等共 ' + ov.markets.length + ' 个市场' : '';
+    var spanHint = range.rolling ? '按近 ' + range.dates.length + ' 个自然日汇总 · ' : '';
+    var tip = spanHint + '全站净盈亏 ' + fmt.signed(ov.pnl) + ' USDT · ' + parts.join(' · ') + more + '（点此查看全部市场明细）';
+    var link = PB.link('/all/' + entry.address, { class: 'watch-ov-link', title: tip },
+      ui.pnl(ov.pnl),
+      h('span', { class: 'ov-cnt' }, fmt.int((ov.markets || []).length) + '市'));
+    cell.appendChild(link);
+    return cell;
   }
   // 表格里"近期状态"一格(当天 vs 近 7 天基线): 后台读到 7 天基线后只换这一格, 不打断备注输入
   function momentumCell(entry) {
@@ -503,7 +600,7 @@
     return cell;
   }
 
-  function columns(range, onCompare) {
+  function columns(range, onCompare, pickOpts) {
     var R = PB.R;
     function metric(key, title, tip, value, cell) {
       return { key: key, title: title, tip: tip, sort: true, value: function (entry) { return entry.row ? value(entry.row) : null; },
@@ -569,6 +666,18 @@
     ];
     // 手机上先看净盈亏、ROI 和排名: 备注名那一栏(一个输入框, 占地方)挪到它们后面
     if (PB.narrow()) list.splice(5, 0, list.splice(2, 1)[0]);
+    if (severalMarkets() && !PB.meta.snapshot && state.showOverall) {
+      var rankPos = -1;
+      for (var ri = 0; ri < list.length; ri++) if (list[ri].key === 'rank') { rankPos = ri; break; }
+      var overallCol = {
+        key: 'overall', title: '全站盈亏', sort: true,
+        tip: '所选自然日区间内跨越看板全部市场的合计净盈亏及参与市场数(异步加载，点数值可看各市场明细)',
+        value: function (entry) { return entry.overall ? entry.overall.pnl : null; },
+        cell: function (entry) { return overallCell(entry, range); }
+      };
+      if (rankPos >= 0) list.splice(rankPos + 1, 0, overallCol);
+      else list.push(overallCol);
+    }
     if (PB.meta.online) {
       list.push({ key: 'live', title: '这一轮', align: 'left', cls: 'left', tip: '正在进行的这一轮里的净持仓, 每几秒更新一次', cell: function (entry) {
         var cell = h('span', { dataset: { live: entry.key } });
@@ -577,7 +686,24 @@
         return cell;
       } });
     }
-    list.push({ key: 'note', title: '备注', align: 'left', cls: 'left wide', cell: function (entry) { return editor(entry, 'note', '写点观察…', 200); } });
+    list.push({ key: 'note', title: '备注', align: 'left', cls: 'left wide', tip: '在备注里写 #标签(如 #聪明钱 #操控号) 可自动生成上方分组筛选胶囊', cell: function (entry) { return editor(entry, 'note', '写点观察或 #标签…', 200); } });
+    if (state.batchMode && pickOpts) {
+      var allHead = h('input', { type: 'checkbox', 'aria-label': '全选本页地址', title: '全选 / 取消全选本页' });
+      allHead.addEventListener('change', function () { pickOpts.togglePage(allHead.checked); });
+      pickOpts.setHead(allHead);
+      list.unshift({
+        key: 'pick', title: allHead, align: 'center', cls: 'center pick-col',
+        cell: function (entry, idx) {
+          var box = h('input', { type: 'checkbox', 'aria-label': '勾选 ' + (PB.nameOf(entry.address) || fmt.short(entry.address)) });
+          box.checked = selected.has(entry.key);
+          box.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            pickOpts.onToggle(entry.key, idx, box.checked, !!ev.shiftKey);
+          });
+          return h('label', { class: 'pick-hit' }, box);
+        }
+      });
+    }
     return list;
   }
 
@@ -1212,15 +1338,299 @@
           }
         });
       }
-      // 表格这一页上的(按现在的排序、搜索)
+      // 跨市场全站盈亏: 后台非阻塞加载 /api/overall, 到位后只替换 [data-overall] 单元格不打断输入
+      function fillOverall() {
+        var byKey = new Map();
+        rows.forEach(function (entry) { byKey.set(entry.key, entry); });
+        Array.prototype.forEach.call(holder.querySelectorAll('[data-overall]'), function (cell) {
+          var entry = byKey.get(cell.getAttribute('data-overall'));
+          if (entry) cell.parentNode.replaceChild(overallCell(entry, range), cell);
+        });
+      }
+      function fetchOverall() {
+        if (!severalMarkets() || PB.meta.snapshot || !state.showOverall || !rows.length) return;
+        var cache = overallCacheFor(range);
+        if (cache.map) return;
+        if (cache.failedAt && Date.now() - cache.failedAt < MOMENTUM_RETRY_MS) return;
+        if (!cache.inflight) {
+          cache.failedAt = 0;
+          var spanDays = Math.max(1, (range.dates && range.dates.length) || 1);
+          cache.inflight = PB.source.overall(range.end, spanDays).then(function (reply) {
+            var ovRows = calc.overallRows(reply);
+            var map = new Map();
+            ovRows.forEach(function (r) { map.set(r.address.toLowerCase(), r); });
+            cache.map = map;
+            cache.markets = reply.markets || [];
+            cache.inflight = null;
+            return cache;
+          }, function () {
+            cache.failedAt = Date.now();
+            cache.inflight = null;
+            return null;
+          });
+        }
+        cache.inflight.then(function (got) {
+          if (!box.isConnected) return;
+          rows.forEach(function (entry) {
+            entry.overall = got && got.map ? (got.map.get(entry.key) || null) : null;
+          });
+          if (state.sort === 'overall' && !holder.contains(document.activeElement)) {
+            drawTable();
+            fetchRounds();
+          } else {
+            fillOverall();
+          }
+        });
+      }
+      // 表格这一页上的(按现在的排序、搜索、标签)
       function pageRows() { return shown.slice((state.pager.page - 1) * state.pager.size, state.pager.page * state.pager.size); }
 
-      var cols = columns(range, fetchRounds), holder = h('div', { class: 'watch-table' }), shown = [];
+      // 清理已不在观察列表里的勾选项
+      var validKeys = new Set(rows.map(function (entry) { return entry.key; }));
+      selected.forEach(function (k) { if (!validKeys.has(k)) selected.delete(k); });
+
+      function collectTagStats() {
+        var counts = Object.create(null), labels = Object.create(null), untagged = 0;
+        rows.forEach(function (entry) {
+          if (!entry.tags.length) { untagged++; return; }
+          entry.tags.forEach(function (t) {
+            counts[t.key] = (counts[t.key] || 0) + 1;
+            if (!labels[t.key]) labels[t.key] = t.label;
+          });
+        });
+        var list = Object.keys(counts).map(function (k) { return { key: k, label: labels[k], count: counts[k] }; });
+        list.sort(function (a, b) { return b.count - a.count || a.label.localeCompare(b.label, 'zh-Hans-CN'); });
+        return { list: list, untagged: untagged };
+      }
+
+      var tagBar = h('div', { class: 'watch-tags-bar' });
+      var batchBar = h('div', { class: 'board-batch-bar' });
+      var headCheck = null;
+      var pickOpts = {
+        setHead: function (el) { headCheck = el; },
+        onToggle: function (key, idx, checked, shift) {
+          var page = pageRows();
+          if (shift && lastPickIdx >= 0 && lastPickIdx < page.length && idx >= 0 && idx < page.length) {
+            var lo = Math.min(lastPickIdx, idx), hi = Math.max(lastPickIdx, idx);
+            for (var i = lo; i <= hi; i++) {
+              if (checked) selected.add(page[i].key);
+              else selected.delete(page[i].key);
+            }
+            syncVisibleBoxes();
+          } else {
+            if (checked) selected.add(key);
+            else selected.delete(key);
+          }
+          lastPickIdx = idx;
+          syncHeadCheck();
+          paintBatchBar();
+        },
+        togglePage: function (checked) {
+          pageRows().forEach(function (entry) {
+            if (checked) selected.add(entry.key);
+            else selected.delete(entry.key);
+          });
+          syncVisibleBoxes();
+          syncHeadCheck();
+          paintBatchBar();
+        }
+      };
+      function syncVisibleBoxes() {
+        var boxes = holder.querySelectorAll('tbody .pick-col input[type="checkbox"]');
+        var page = pageRows();
+        for (var i = 0; i < boxes.length && i < page.length; i++) boxes[i].checked = selected.has(page[i].key);
+      }
+      function syncHeadCheck() {
+        if (!headCheck) return;
+        var page = pageRows();
+        if (!page.length) { headCheck.checked = false; headCheck.indeterminate = false; return; }
+        var hit = 0;
+        page.forEach(function (entry) { if (selected.has(entry.key)) hit++; });
+        headCheck.checked = hit === page.length;
+        headCheck.indeterminate = hit > 0 && hit < page.length;
+      }
+      function selectedEntries() {
+        return rows.filter(function (entry) { return selected.has(entry.key); });
+      }
+      function openBatchTagModal(entries) {
+        var tagStats = collectTagStats();
+        var mode = 'add';
+        var input = h('input', {
+          class: 'input', maxlength: 24, placeholder: '输入标签名，如 聪明钱 / 操控号 / 尾盘',
+          'aria-label': '标签名称', style: { width: '100%' }
+        });
+        var modeSeg = ui.seg([
+          { value: 'add', label: '追加 #标签' },
+          { value: 'remove', label: '移除该 #标签' }
+        ], mode, function (next) { mode = next; }, '批量标签操作');
+        var quickRow = null;
+        if (tagStats.list.length) {
+          quickRow = h('div', { class: 'watch-tag-picks' },
+            h('span', { class: 'muted', style: { 'font-size': '12px' } }, '已有标签：'),
+            tagStats.list.slice(0, 12).map(function (t) {
+              var b = h('button', { class: 'btn small ghost', type: 'button' }, t.label);
+              b.addEventListener('click', function () { input.value = t.label.slice(1); input.focus(); });
+              return b;
+            }));
+        }
+        var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+        var ok = h('button', { class: 'btn primary', type: 'button' }, '应用到 ' + entries.length + ' 个地址');
+        cancel.addEventListener('click', ui.closeModal);
+        function apply() {
+          var clean = normalizeTagName(input.value);
+          if (!clean) { PB.toast('请输入有效标签名（中英文、数字、下划线或短横线）', 'bad', 0, true); input.focus(); return; }
+          ok.disabled = true;
+          batchTagWatch(entries.map(function (e) { return e.address; }), clean, mode).then(function (saved) {
+            if (saved) {
+              ui.closeModal();
+              PB.toast((mode === 'remove' ? '已从 ' : '已为 ') + entries.length + ' 个地址' + (mode === 'remove' ? '移除 #' : '加上 #') + clean);
+            } else {
+              ok.disabled = false;
+            }
+          });
+        }
+        ok.addEventListener('click', apply);
+        input.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') apply(); });
+        ui.modal('批量打 #标签（' + entries.length + ' 个地址）', h('div', { class: 'stack', style: { gap: '10px' } },
+          h('p', { class: 'note', style: { margin: 0 } }, '标签会写入观察备注末尾（自动去重），可在观察列表上方一键按分组筛选。'),
+          modeSeg, input, quickRow), [cancel, ok]);
+        setTimeout(function () { if (input.isConnected) input.focus(); }, 30);
+      }
+      function paintBatchBar() {
+        PB.clear(batchBar);
+        if (!state.batchMode) { batchBar.classList.add('hidden'); return; }
+        batchBar.classList.remove('hidden');
+        var picked = selectedEntries();
+        if (!picked.length) {
+          var selAllEmpty = h('button', { class: 'btn small', type: 'button' }, '全选当前筛选 (' + fmt.int(shown.length) + ')');
+          selAllEmpty.disabled = !shown.length;
+          selAllEmpty.addEventListener('click', function () {
+            shown.forEach(function (entry) { selected.add(entry.key); });
+            syncVisibleBoxes(); syncHeadCheck(); paintBatchBar();
+          });
+          var exitBtn = h('button', { class: 'btn small ghost', type: 'button' }, '退出批量');
+          exitBtn.addEventListener('click', function () {
+            state.batchMode = false; selected.clear(); lastPickIdx = -1;
+            batchToggleBtn.classList.remove('primary');
+            rebuildColsAndDraw();
+          });
+          batchBar.appendChild(h('span', { class: 'muted' }, '批量管理模式：勾选左侧方框（支持 Shift 连选）进行分组打标签、对比或移除'));
+          batchBar.appendChild(h('span', { class: 'spacer' }));
+          batchBar.appendChild(selAllEmpty);
+          batchBar.appendChild(exitBtn);
+          return;
+        }
+        var selAll = h('button', { class: 'btn small ghost', type: 'button' }, '全选筛选(' + fmt.int(shown.length) + ')');
+        selAll.addEventListener('click', function () {
+          shown.forEach(function (entry) { selected.add(entry.key); });
+          syncVisibleBoxes(); syncHeadCheck(); paintBatchBar();
+        });
+        var clearSel = h('button', { class: 'btn small ghost', type: 'button' }, '清空');
+        clearSel.addEventListener('click', function () {
+          selected.clear(); lastPickIdx = -1;
+          syncVisibleBoxes(); syncHeadCheck(); paintBatchBar();
+        });
+        var tagBtn = h('button', { class: 'btn small primary', type: 'button' }, '批量打 #标签…');
+        tagBtn.addEventListener('click', function () { openBatchTagModal(picked); });
+        var copyBtn = h('button', { class: 'btn small', type: 'button' }, '复制地址');
+        copyBtn.addEventListener('click', function () {
+          PB.copy(picked.map(function (e) { return e.address; }).join('\n'), '已复制 ' + picked.length + ' 个钱包地址');
+        });
+        var curveBtn = h('button', {
+          class: 'btn small', type: 'button',
+          disabled: picked.length > SLOTS.length,
+          title: picked.length > SLOTS.length ? '最多同时画 ' + SLOTS.length + ' 条对比曲线' : '把勾选的地址设为上方对比曲线'
+        }, '设为对比曲线');
+        curveBtn.addEventListener('click', function () {
+          state.touched = true;
+          state.compare = picked.slice(0, SLOTS.length).map(function (e, i) { return { key: e.key, slot: i }; });
+          drawTable();
+          fetchRounds();
+          PB.toast('已切换对比曲线为这 ' + state.compare.length + ' 个地址');
+        });
+        var pairBtn = !PB.meta.snapshot ? h('button', {
+          class: 'btn small', type: 'button',
+          disabled: picked.length !== 2,
+          title: picked.length === 2 ? '对比这两个钱包的成交时间与集群相似度' : '勾选恰好 2 个地址即可进入集群对比'
+        }, '集群对比 →') : null;
+        if (pairBtn) {
+          pairBtn.addEventListener('click', function () {
+            if (picked.length !== 2) return;
+            PB.go('/versus?mode=pair&a=' + picked[0].address + '&b=' + picked[1].address);
+          });
+        }
+        var removeBtn = h('button', { class: 'btn small danger', type: 'button', title: '从观察列表批量移除（移除后 1 分钟内可点上方撤销）' }, '批量移除 (' + picked.length + ')');
+        removeBtn.addEventListener('click', function () {
+          var addrs = picked.map(function (e) { return e.address; });
+          selected.clear();
+          lastPickIdx = -1;
+          batchRemoveWatch(addrs).then(function (saved) {
+            if (saved) PB.toast('已移除 ' + addrs.length + ' 个地址，可点页面上方撤销');
+          });
+        });
+        batchBar.appendChild(h('strong', { class: 'batch-count' }, '已选 ' + fmt.int(picked.length) + ' 个'));
+        batchBar.appendChild(selAll);
+        batchBar.appendChild(clearSel);
+        batchBar.appendChild(h('span', { class: 'spacer' }));
+        batchBar.appendChild(tagBtn);
+        batchBar.appendChild(copyBtn);
+        batchBar.appendChild(curveBtn);
+        if (pairBtn) batchBar.appendChild(pairBtn);
+        batchBar.appendChild(removeBtn);
+      }
+
+      function drawTagsBar() {
+        PB.clear(tagBar);
+        var stats = collectTagStats();
+        var hasActiveTag = state.tag === '__none__'
+          ? stats.untagged > 0
+          : (state.tag && stats.list.some(function (t) { return t.key === state.tag; }));
+        if (state.tag && !hasActiveTag) state.tag = '';
+        if (!stats.list.length) {
+          tagBar.classList.add('hidden');
+          return;
+        }
+        tagBar.classList.remove('hidden');
+        function makePill(val, text) {
+          var activePill = state.tag === val;
+          var btn = h('button', {
+            class: 'watch-tag-pill' + (activePill ? ' on' : ''),
+            type: 'button', 'aria-pressed': activePill ? 'true' : 'false'
+          }, text);
+          btn.addEventListener('click', function () {
+            state.tag = activePill && val !== '' ? '' : val;
+            state.pager.page = 1;
+            drawTagsBar();
+            drawTable();
+            fetchRounds();
+          });
+          return btn;
+        }
+        tagBar.appendChild(h('span', { class: 'watch-tags-label muted' }, '分组'));
+        tagBar.appendChild(makePill('', '全部 (' + fmt.int(rows.length) + ')'));
+        stats.list.forEach(function (t) {
+          tagBar.appendChild(makePill(t.key, t.label + ' (' + fmt.int(t.count) + ')'));
+        });
+        if (stats.untagged > 0) tagBar.appendChild(makePill('__none__', '未分组 (' + fmt.int(stats.untagged) + ')'));
+      }
+
+      var cols = columns(range, fetchRounds, pickOpts), holder = h('div', { class: 'watch-table' }), shown = [];
+      function rebuildColsAndDraw() {
+        cols = columns(range, fetchRounds, pickOpts);
+        drawTable();
+        fetchRounds();
+        if (state.showOverall) fetchOverall();
+      }
       function drawTable() {
         var column = cols.filter(function (item) { return item.key === state.sort; })[0];
         if (!column || !column.value) { state.sort = 'pnl'; column = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
         var sign = state.dir === 'asc' ? 1 : -1, query = state.query.trim().toLowerCase();
         shown = rows.filter(function (entry) {
+          if (state.tag === '__none__') {
+            if (entry.tags.length) return false;
+          } else if (state.tag) {
+            if (!entry.tags.some(function (t) { return t.key === state.tag; })) return false;
+          }
           if (!query) return true;
           return entry.key.indexOf(query) >= 0 || PB.nameText(entry.item.address).indexOf(query) >= 0 || (entry.item.note || '').toLowerCase().indexOf(query) >= 0;
         });
@@ -1244,37 +1654,73 @@
           onRow: function (entry) { PB.go('/address/' + entry.address); }
         }) : ui.empty('列表里没有符合的地址'));
         if (shown.length > state.pager.size) holder.appendChild(ui.pager(shown.length, state.pager, function () { drawTable(); fetchRounds(); }));
+        syncHeadCheck();
+        paintBatchBar();
       }
-      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '在列表里找: 地址、名字、备注', value: state.query, 'aria-label': '在观察列表里搜索' });
+      var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '在列表里找: 地址、名字、备注、#标签', value: state.query, 'aria-label': '在观察列表里搜索' });
       search.addEventListener('input', PB.debounce(function () { state.query = search.value; state.pager.page = 1; drawTable(); fetchRounds(); }, 180));
+      var batchToggleBtn = h('button', {
+        class: 'btn' + (state.batchMode ? ' primary' : ''), type: 'button',
+        'aria-pressed': state.batchMode ? 'true' : 'false',
+        title: '开启勾选模式，批量打 #标签、复制、集群对比或移除'
+      }, '批量管理');
+      batchToggleBtn.addEventListener('click', function () {
+        state.batchMode = !state.batchMode;
+        if (!state.batchMode) { selected.clear(); lastPickIdx = -1; }
+        batchToggleBtn.classList.toggle('primary', state.batchMode);
+        batchToggleBtn.setAttribute('aria-pressed', state.batchMode ? 'true' : 'false');
+        rebuildColsAndDraw();
+      });
+      var overallToggleBtn = severalMarkets() && !PB.meta.snapshot ? h('button', {
+        class: 'btn' + (state.showOverall ? ' active' : ''), type: 'button',
+        'aria-pressed': state.showOverall ? 'true' : 'false',
+        title: '显示/隐藏跨全站所有市场的合计净盈亏列'
+      }, '跨市场盈亏') : null;
+      if (overallToggleBtn) {
+        overallToggleBtn.addEventListener('click', function () {
+          state.showOverall = !state.showOverall;
+          overallToggleBtn.classList.toggle('active', state.showOverall);
+          overallToggleBtn.setAttribute('aria-pressed', state.showOverall ? 'true' : 'false');
+          rebuildColsAndDraw();
+        });
+      }
       var csv = h('button', { class: 'btn', type: 'button' }, '导出表格 CSV');
       csv.addEventListener('click', function () {
         var usd = function (value) { return (value / PB.MICRO).toFixed(6); }, ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
+        var tagNote = state.tag === '__none__' ? ' · 仅未分组' : (state.tag ? ' · 分组 #' + state.tag : '');
         var info = PB.rangeNotes(range, [
-          ['地址数', shown.length + ' 个' + (state.query.trim() ? '(按"' + state.query.trim() + '"搜出来的)' : '') + '; 所选日期里没成交的那几列空着'],
+          ['地址数', shown.length + ' 个' + (state.query.trim() ? '(按"' + state.query.trim() + '"搜出来的)' : '') + tagNote + '; 所选日期里没成交的那几列空着'],
           ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
         ]);
         var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
+        var includeOv = severalMarkets() && !PB.meta.snapshot && state.showOverall && !!overallCacheFor(range).map;
         var header =
           ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比', '投入', 'ROI'],
           rowsOut = shown.map(function (entry) {
             var r = entry.row;
             var mom = entry.momentum ? entry.momentum.label : '';
+            var ov = entry.overall;
+            var ovTail = includeOv ? [ov ? usd(ov.pnl) : '', ov ? (ov.markets || []).length : ''] : [];
             return [entry.address, PB.remarkOf(entry.item.address), entry.item.note].concat(r ? [usd(r[R.pnl]), entry.rank, r[R.rounds], ratio(calc.winRate(r)), ratio(calc.dirRate(r)),
-              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r)), mom] : ['', '', '', '', '', '', '', '', '', '', '']);
+              usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r)), mom] : ['', '', '', '', '', '', '', '', '', '', ''], ovTail);
           });
         header.push('近期状态');
+        if (includeOv) { header.push('全站净盈亏', '活跃市场数'); }
         PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + spanTag + '.csv', info.partial), header, rowsOut, info.notes);
       });
       applyMultiMomentum();
+      drawTagsBar();
       drawTable();
       box.appendChild(h('section', { class: 'card flush' },
         h('div', { class: 'toolbar' }, search,
           PB.meta.online ? h('span', { class: 'chip ok', title: '表格里"这一轮"一列每几秒更新一次' }, h('span', { class: 'pulse' }), h('span', { dataset: { liveStamp: '1' } }, stampText(PB.liveData))) : null,
-          trendNote, h('span', { class: 'spacer' }), csv),
+          trendNote, h('span', { class: 'spacer' }), overallToggleBtn, batchToggleBtn, csv),
+        tagBar,
+        batchBar,
         holder));
       fetchRounds();
       fetchMomentum();
+      fetchOverall();
     }
   };
 })();

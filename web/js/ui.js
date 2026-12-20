@@ -829,7 +829,7 @@
       });
       if (config.onRow) {
         tr.addEventListener('click', function (event) {
-          if (event.target.closest('button, a, input, select, textarea')) return;
+          if (event.target.closest('button, a, input, select, textarea, label')) return;
           config.onRow(row);
         });
       }
@@ -1017,6 +1017,7 @@
     return anchor;
   };
   ui.closePopover = closePopover;
+  ui.repositionPopover = placePopover;
 
   var openModal = null;
   var returnFocus = null;     // 打开弹窗之前焦点在哪, 关的时候还回去

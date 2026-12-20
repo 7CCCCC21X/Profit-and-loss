@@ -78,6 +78,7 @@
   function savedView() { return PB.store.get('round-view', 'trend') === 'map' ? 'map' : 'trend'; }
   var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(), view: savedView(),
     hourDays: savedHourDays(), hour: null, wantHour: null, result: 'all', hourSort: 'hour', hourDir: 'asc', hourOpen: null };
+  mapState.pickMode = false;
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
 
   function dayStats(day) {
@@ -641,6 +642,22 @@
         dots.appendChild(bBtn);
       }
       beads.appendChild(dots);
+      var interBtn = h('button', {
+        type: 'button',
+        class: 'btn small streak-inter-btn',
+        title: '统计在这连续 ' + run.length + ' 轮里连续盈利的地址，并识别拐点反买赢家'
+      }, '本段交集赢家 →');
+      interBtn.addEventListener('click', function () {
+        var starts = [];
+        for (var st = run.from; st <= run.to; st += day.interval) starts.push(st);
+        var nextSt = run.to + day.interval, nextRound = day.roundIndex.get(nextSt);
+        var extra = null;
+        if (nextRound && nextRound[D.win] !== run.win && nextRound[D.win] !== 2) {
+          extra = { reversalStart: nextSt, reversalWin: nextRound[D.win] };
+        }
+        openIntersectionModal(day, starts, (run.win === 0 ? '连涨 ' : '连跌 ') + run.length + ' 轮交集赢家 · ' + runSpan(run, day), extra);
+      });
+      beads.appendChild(interBtn);
       info.appendChild(beads);
     }
     info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
@@ -660,6 +677,304 @@
     panel.appendChild(body);
     PB.data.wantNames([round[D.best], round[D.worst]].filter(Boolean));
     PB.charts.flush();
+  }
+
+  // =====================================================================
+  // 多轮交集赢家雷达（连涨跌段 / 任意多轮交集）
+  // =====================================================================
+  var INTER_MAX_ROUNDS = 24;
+  var pickedRounds = new Set();
+  function openIntersectionModal(day, rawStarts, title, extra) {
+    var D = PB.D, offset = day.utcOffset || (PB.meta.utcOffset || 0), interval = day.interval || PB.meta.interval;
+    var starts = Array.from(new Set((rawStarts || []).filter(function (s) { return day.roundIndex && day.roundIndex.has(s); })))
+      .sort(function (a, b) { return a - b; });
+    if (!starts.length) { PB.toast('没有可分析的已结算轮次', 'bad', 0, true); return; }
+    var truncated = starts.length > INTER_MAX_ROUNDS;
+    if (truncated) starts = starts.slice(starts.length - INTER_MAX_ROUNDS);
+    var revStart = extra && extra.reversalStart && day.roundIndex && day.roundIndex.has(extra.reversalStart) ? extra.reversalStart : null;
+    var revWin = extra && extra.reversalWin != null ? extra.reversalWin : null;
+
+    var body = h('div', { class: 'stack inter-modal' });
+    var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭');
+    closeBtn.addEventListener('click', ui.closeModal);
+    ui.modal(title || ('多轮交集赢家（' + starts.length + ' 轮）'), body, [closeBtn], 'table');
+
+    var fetchStarts = starts.slice();
+    if (revStart != null && fetchStarts.indexOf(revStart) < 0) fetchStarts.push(revStart);
+    var loaded = new Map(), failed = new Map();
+    var viewState = { filter: starts.length >= 2 ? 'multi' : 'all', minPlayed: starts.length >= 2 ? 2 : 1, sort: 'wins', dir: 'desc', query: '', page: 1, size: 50 };
+    var modalPicked = new Set();
+
+    function fetchBatch(todo) {
+      var done = 0;
+      function paintProgress() {
+        if (!body.isConnected) return;
+        PB.clear(body).appendChild(h('div', { class: 'inter-loading' },
+          h('p', { class: 'note', role: 'status' }, '正在读取多轮地址明细：' + done + ' / ' + todo.length + ' 轮…')));
+      }
+      paintProgress();
+      return PB.mapLimit(todo, 4, function (st) {
+        return PB.data.round(st).then(function (detail) {
+          loaded.set(st, detail);
+          failed.delete(st);
+          done++;
+          paintProgress();
+        }, function (err) {
+          failed.set(st, (err && err.message) || String(err));
+          done++;
+          paintProgress();
+        });
+      }).then(function () {
+        if (!body.isConnected) return;
+        renderResults();
+      });
+    }
+
+    function aggregate() {
+      var map = new Map();
+      starts.forEach(function (st, rIdx) {
+        var detail = loaded.get(st);
+        if (!detail || !Array.isArray(detail.rows)) return;
+        detail.rows.forEach(function (row) {
+          var addr = row[0], key = addr.toLowerCase();
+          var item = calc.join([st].concat(row.slice(1)), day);
+          var rec = map.get(key);
+          if (!rec) {
+            rec = {
+              address: addr, key: key, played: 0, wins: 0, losses: 0, flat: 0,
+              maxStreak: 0, curStreak: 0, totalPnl: 0, totalVolume: 0, makerVolume: 0,
+              buyA: 0, buyB: 0, perRound: new Array(starts.length), reversal: null
+            };
+            map.set(key, rec);
+          }
+          rec.played++;
+          if (item.pnl > 0) { rec.wins++; rec.curStreak++; if (rec.curStreak > rec.maxStreak) rec.maxStreak = rec.curStreak; }
+          else {
+            if (item.pnl < 0) rec.losses++; else rec.flat++;
+            rec.curStreak = 0;
+          }
+          rec.totalPnl += item.pnl;
+          rec.totalVolume += item.volume || 0;
+          rec.makerVolume += item.makerVolume || 0;
+          rec.buyA += item.buyA || 0;
+          rec.buyB += item.buyB || 0;
+          rec.perRound[rIdx] = { start: st, pnl: item.pnl, side: item.side, volume: item.volume || 0 };
+        });
+      });
+      var revHits = 0;
+      if (revStart != null && loaded.has(revStart)) {
+        var revDetail = loaded.get(revStart);
+        (revDetail && revDetail.rows || []).forEach(function (row) {
+          var key = row[0].toLowerCase(), rec = map.get(key);
+          if (!rec) return;
+          var item = calc.join([revStart].concat(row.slice(1)), day);
+          if (item.pnl > 0 && (revWin == null || item.side === revWin)) {
+            rec.reversal = { start: revStart, pnl: item.pnl, side: item.side };
+            revHits++;
+          }
+        });
+      }
+      return { list: Array.from(map.values()), revHits: revHits };
+    }
+
+    function renderResults() {
+      PB.clear(body);
+      var agg = aggregate(), allWallets = agg.list, revHits = agg.revHits;
+      var okCount = starts.filter(function (st) { return loaded.has(st); }).length;
+      if (!okCount) {
+        var retryAll = h('button', { class: 'btn primary', type: 'button' }, '重试');
+        retryAll.addEventListener('click', function () { fetchBatch(fetchStarts); });
+        body.appendChild(ui.empty('轮次明细读取失败', failed.values().next().value || '请稍后重试', retryAll));
+        return;
+      }
+      var multiWinCount = allWallets.filter(function (w) { return w.wins >= 2; }).length;
+      var perfectCount = allWallets.filter(function (w) { return w.played >= Math.min(2, okCount) && w.wins === w.played; }).length;
+      var topWinner = allWallets.slice().sort(function (a, b) { return b.totalPnl - a.totalPnl; })[0];
+
+      // 若 ≥2 轮盈利为空, 自动放宽到全部以免默认空白
+      if (viewState.filter === 'multi' && !multiWinCount) {
+        viewState.filter = 'all';
+        viewState.minPlayed = 1;
+      }
+
+      var facts = h('div', { class: 'inter-facts' },
+        h('span', null, '分析轮数 ', h('b', { class: 'num' }, fmt.int(okCount) + ' / ' + fmt.int(starts.length)),
+          '（', fmt.clock(starts[0], offset), '–', fmt.clock(starts[starts.length - 1] + interval, offset), '）'),
+        h('span', null, '参与钱包 ', h('b', { class: 'num' }, fmt.int(allWallets.length))),
+        h('span', null, '≥2 轮盈利 ', h('b', { class: 'num gain' }, fmt.int(multiWinCount))),
+        h('span', null, '参战全胜 ', h('b', { class: 'num gain' }, fmt.int(perfectCount))),
+        topWinner && topWinner.totalPnl > 0 ? h('span', null, '区间最赚 ', h('b', { class: 'num gain' }, fmt.signed(topWinner.totalPnl))) : null,
+        revHits > 0 ? h('span', null, '拐点反买命中 ', h('b', { class: 'num' }, fmt.int(revHits) + ' 人')) : null,
+        truncated ? h('span', { class: 'muted' }, '（已截取最近 ' + INTER_MAX_ROUNDS + ' 轮）') : null
+      );
+      body.appendChild(facts);
+
+      if (failed.size > 0) {
+        var retryFailed = h('button', { class: 'btn small', type: 'button' }, '重试失败轮 (' + failed.size + ')');
+        retryFailed.addEventListener('click', function () { fetchBatch(Array.from(failed.keys())); });
+        body.appendChild(h('div', { class: 'banner' }, '有 ' + failed.size + ' 轮明细读取失败，以下仅统计已成功读取的 ' + okCount + ' 轮。', retryFailed));
+      }
+
+      var filterOpts = [
+        { value: 'all', label: '全部 (' + fmt.int(allWallets.length) + ')' },
+        { value: 'multi', label: '≥2 轮盈利 (' + fmt.int(multiWinCount) + ')' },
+        { value: 'perfect', label: '全胜 (' + fmt.int(perfectCount) + ')' }
+      ];
+      if (revHits > 0) filterOpts.push({ value: 'reversal', label: '拐点反买 (' + fmt.int(revHits) + ')' });
+
+      var holder = h('div', { class: 'inter-table-wrap' });
+      var actionBar = h('div', { class: 'inter-actions hidden' });
+      var shown = [];
+      var csvBtn = h('button', { class: 'btn small', type: 'button' }, '导出 CSV');
+      csvBtn.addEventListener('click', function () {
+        var usd = function (v) { return (v / PB.MICRO).toFixed(6); };
+        PB.csv('predict-intersection-' + PB.fileTag() + day.date + '-' + starts.length + 'r.csv',
+          ['地址', '备注名', '盈利轮数', '参与轮数', '最长连赢', '区间净盈亏', '区间成交额', '挂单占比', '拐点反买'],
+          shown.map(function (w) {
+            return [w.address, PB.remarkOf(w.address), w.wins, w.played, w.maxStreak, usd(w.totalPnl),
+              usd(w.totalVolume), w.totalVolume ? (w.makerVolume / w.totalVolume).toFixed(4) : '', w.reversal ? usd(w.reversal.pnl) : ''];
+          }),
+          [['分析范围', title || ('多轮交集 ' + starts.length + ' 轮')], ['轮次', starts.map(function (s) { return fmt.clock(s, offset); }).join(', ')]]);
+      });
+
+      function paintActions() {
+        PB.clear(actionBar);
+        var picked = allWallets.filter(function (w) { return modalPicked.has(w.key); });
+        if (!picked.length) { actionBar.classList.add('hidden'); return; }
+        actionBar.classList.remove('hidden');
+        var watchBtn = h('button', { class: 'btn small primary', type: 'button' }, '加入观察 (' + picked.length + ')');
+        watchBtn.addEventListener('click', function () {
+          var res = PB.watch.merge(picked.map(function (w) { return { address: w.address, label: '', note: '' }; }));
+          if (res && res.saved) res.saved.then(function (ok) { if (ok) PB.toast('已加入观察列表：新增 ' + res.added + ' 个'); });
+        });
+        var copyBtn = h('button', { class: 'btn small', type: 'button' }, '复制地址');
+        copyBtn.addEventListener('click', function () {
+          PB.copy(picked.map(function (w) { return w.address; }).join('\n'), '已复制 ' + picked.length + ' 个钱包地址');
+        });
+        var pairBtn = !PB.meta.snapshot ? h('button', {
+          class: 'btn small', type: 'button', disabled: picked.length !== 2,
+          title: picked.length === 2 ? '跳转双钱包集群对比' : '勾选恰好 2 个钱包即可集群对比'
+        }, '集群对比 →') : null;
+        if (pairBtn) pairBtn.addEventListener('click', function () {
+          if (picked.length !== 2) return;
+          ui.closeModal();
+          PB.go('/versus?mode=pair&a=' + picked[0].address + '&b=' + picked[1].address);
+        });
+        var clearBtn = h('button', { class: 'btn small ghost', type: 'button' }, '清空勾选');
+        clearBtn.addEventListener('click', function () { modalPicked.clear(); paintTable(); });
+        actionBar.appendChild(h('span', { class: 'muted small' }, '已选 ' + picked.length + ' 个：'));
+        actionBar.appendChild(watchBtn);
+        actionBar.appendChild(copyBtn);
+        if (pairBtn) actionBar.appendChild(pairBtn);
+        actionBar.appendChild(clearBtn);
+      }
+
+      var cols = [
+        { key: 'pick', title: '', align: 'center', cls: 'center pick-col', cell: function (w) {
+          var box = h('input', { type: 'checkbox', 'aria-label': '勾选 ' + (PB.nameOf(w.address) || fmt.short(w.address)) });
+          box.checked = modalPicked.has(w.key);
+          box.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (box.checked) modalPicked.add(w.key); else modalPicked.delete(w.key);
+            paintActions();
+          });
+          return h('label', { class: 'pick-hit' }, box);
+        } },
+        { key: 'address', title: '钱包', align: 'left', cls: 'left', cell: function (w) {
+          return h('span', { class: 'inter-addr-cell' },
+            ui.address(w.address),
+            w.reversal ? h('span', { class: 'chip inter-rev-tag', title: '在连涨跌结束后的下一轮（' + fmt.clock(w.reversal.start, offset) + '）顺势反买盈利 ' + fmt.signed(w.reversal.pnl) }, '拐点反买') : null);
+        } },
+        { key: 'wins', title: '盈利/参与', sort: true, value: function (w) { return w.wins * 1000 + w.played; }, cell: function (w) {
+          var perfect = w.played >= 2 && w.wins === w.played;
+          return h('span', { class: 'num' + (perfect ? ' gain' : '') }, fmt.int(w.wins) + ' / ' + fmt.int(w.played));
+        } },
+        { key: 'maxStreak', title: '连赢', sort: true, value: function (w) { return w.maxStreak; }, cell: function (w) {
+          return h('span', { class: 'num' + (w.maxStreak >= 3 ? ' gain' : '') }, fmt.int(w.maxStreak));
+        } },
+        { key: 'totalPnl', title: '区间净盈亏', sort: true, value: function (w) { return w.totalPnl; }, cell: function (w) { return ui.pnl(w.totalPnl); } },
+        { key: 'totalVolume', title: '区间成交额', sort: true, value: function (w) { return w.totalVolume; }, cell: function (w) { return fmt.usd(w.totalVolume); } },
+        { key: 'maker', title: '挂单占比', sort: true, value: function (w) { return w.totalVolume ? w.makerVolume / w.totalVolume : null; }, cell: function (w) { return fmt.pct(w.totalVolume ? w.makerVolume / w.totalVolume : null, 0); } },
+        { key: 'dots', title: '逐轮战绩（点圆点跳单轮）', align: 'left', cls: 'left', cell: function (w) {
+          var rowDots = h('span', { class: 'inter-dots' });
+          starts.forEach(function (st, idx) {
+            var r = w.perRound[idx];
+            var rd = day.roundIndex.get(st), resLabel = rd ? sideName(rd[D.win]) : '';
+            var cls = !r ? 'skip' : r.pnl > 0 ? 'win' : r.pnl < 0 ? 'loss' : 'flat';
+            var dotTip = fmt.clock(st, offset) + '（' + resLabel + '）· ' + (r ? fmt.signed(r.pnl) + ' USDT' : '未参与');
+            var dot = h('button', { type: 'button', class: 'inter-dot ' + cls, title: dotTip, 'aria-label': dotTip });
+            dot.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              ui.closeModal();
+              PB.go('/round/' + st);
+            });
+            rowDots.appendChild(dot);
+          });
+          return rowDots;
+        } }
+      ];
+
+      function paintTable() {
+        var q = viewState.query.trim().toLowerCase();
+        shown = allWallets.filter(function (w) {
+          if (w.played < viewState.minPlayed) return false;
+          if (viewState.filter === 'multi' && w.wins < 2) return false;
+          if (viewState.filter === 'perfect' && !(w.played >= Math.min(2, okCount) && w.wins === w.played)) return false;
+          if (viewState.filter === 'reversal' && !w.reversal) return false;
+          if (q && w.key.indexOf(q) < 0 && PB.nameText(w.address).indexOf(q) < 0) return false;
+          return true;
+        });
+        var col = cols.filter(function (c) { return c.key === viewState.sort; })[0] || cols[2];
+        var sign = viewState.dir === 'asc' ? 1 : -1;
+        shown.sort(function (a, b) {
+          var x = col.value ? col.value(a) : null, y = col.value ? col.value(b) : null;
+          if (x == null) return y == null ? 0 : 1;
+          if (y == null) return -1;
+          return x === y ? b.totalPnl - a.totalPnl : (x < y ? -sign : sign);
+        });
+        var pages = Math.max(1, Math.ceil(shown.length / viewState.size));
+        if (viewState.page > pages) viewState.page = pages;
+        var slice = shown.slice((viewState.page - 1) * viewState.size, viewState.page * viewState.size);
+        PB.data.wantNames(slice.map(function (w) { return w.address; }));
+        PB.clear(holder).appendChild(shown.length ? ui.table({
+          columns: cols, rows: slice, sort: { key: viewState.sort, dir: viewState.dir }, stickyHead: true,
+          onSort: function (key) {
+            if (viewState.sort === key) viewState.dir = viewState.dir === 'desc' ? 'asc' : 'desc';
+            else { viewState.sort = key; viewState.dir = 'desc'; }
+            viewState.page = 1;
+            paintTable();
+          },
+          onRow: function (w) { ui.closeModal(); PB.go('/address/' + w.address); }
+        }) : ui.empty('没有符合筛选条件的钱包', '放宽筛选或最低参与轮数试试。'));
+        if (shown.length > viewState.size) holder.appendChild(ui.pager(shown.length, viewState, paintTable));
+        paintActions();
+      }
+
+      var filterSeg = ui.seg(filterOpts, viewState.filter, function (val) {
+        viewState.filter = val;
+        if (val === 'all' && viewState.minPlayed > 1) viewState.minPlayed = 1;
+        viewState.page = 1;
+        paintTable();
+      }, '筛选交集钱包');
+      var minOpts = [{ value: '1', label: '参与≥1轮' }];
+      if (okCount >= 2) minOpts.push({ value: '2', label: '参与≥2轮' });
+      if (okCount >= 3) minOpts.push({ value: '3', label: '参与≥3轮' });
+      if (okCount >= 2) minOpts.push({ value: String(okCount), label: '全勤 (' + okCount + '轮)' });
+      var minSel = ui.select(minOpts, String(Math.min(viewState.minPlayed, okCount)), function (v) {
+        viewState.minPlayed = Math.max(1, parseInt(v, 10) || 1);
+        viewState.page = 1;
+        paintTable();
+      }, '最低参与轮数');
+      var searchIn = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址、备注名、昵称', value: viewState.query, 'aria-label': '在交集结果里搜索' });
+      searchIn.addEventListener('input', PB.debounce(function () { viewState.query = searchIn.value; viewState.page = 1; paintTable(); }, 160));
+
+      body.appendChild(h('div', { class: 'toolbar inter-toolbar' }, filterSeg, minSel, searchIn, h('span', { class: 'spacer' }), csvBtn));
+      body.appendChild(actionBar);
+      body.appendChild(holder);
+      paintTable();
+    }
+
+    fetchBatch(fetchStarts);
   }
 
   // =====================================================================
@@ -934,7 +1249,7 @@
     if (changed && changed.some(function (date) { return hourCard.dates.indexOf(date) >= 0; })) hourCard.show();
   });
 
-  function drawRoundsTable(holder, day, mine, onReset, runs) {
+  function drawRoundsTable(holder, day, mine, onReset, runs, onPickChange) {
     var D = PB.D, state = mapState;
     var columns = [
       { key: 'start', title: '时间', align: 'left', cls: 'left num', sort: true, value: function (r) { return r[D.start]; }, cell: function (r) {
@@ -984,8 +1299,33 @@
         value: function (r) { var own = mine.get(r[D.start]); return own ? own.pnl : null; },
         cell: function (r) { var own = mine.get(r[D.start]); return own ? ui.pnl(own.pnl) : h('span', { class: 'muted' }, '–'); } });
     }
+    if (state.pickMode) {
+      columns.unshift({
+        key: 'pick', title: '选', align: 'center', cls: 'center pick-col',
+        cell: function (r) {
+          var st = r[D.start];
+          var box = h('input', { type: 'checkbox', 'aria-label': '选择 ' + span(st, day.utcOffset, day.interval) + ' 用于多轮交集分析' });
+          box.checked = pickedRounds.has(st);
+          box.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (box.checked) {
+              if (pickedRounds.size >= INTER_MAX_ROUNDS) {
+                box.checked = false;
+                PB.toast('一次最多勾选 ' + INTER_MAX_ROUNDS + ' 轮进行交集分析', 'bad', 0, true);
+                return;
+              }
+              pickedRounds.add(st);
+            } else {
+              pickedRounds.delete(st);
+            }
+            if (onPickChange) onPickChange();
+          });
+          return h('label', { class: 'pick-hit' }, box);
+        }
+      });
+    }
     var column = columns.filter(function (item) { return item.key === state.sort; })[0];
-    if (!column || !column.value) { state.sort = 'start'; column = columns[0]; }
+    if (!column || !column.value) { state.sort = 'start'; column = columns.filter(function (item) { return item.key === 'start'; })[0] || columns[0]; }
     var sign = state.dir === 'asc' ? 1 : -1, rows = day.rounds.filter(function (r) {
       return state.hour == null || calc.hourOf(r[D.start], day.utcOffset) === state.hour;
     });
@@ -1019,11 +1359,11 @@
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;
-        drawRoundsTable(holder, day, mine, onReset, runs);
+        drawRoundsTable(holder, day, mine, onReset, runs, onPickChange);
       },
       onRow: function (r) { PB.go('/round/' + r[D.start]); }
     }));
-    holder.appendChild(ui.pager(rows.length, state, function () { drawRoundsTable(holder, day, mine, onReset, runs); }));
+    holder.appendChild(ui.pager(rows.length, state, function () { drawRoundsTable(holder, day, mine, onReset, runs, onPickChange); }));
   }
 
   PB.views.rounds = {
@@ -1071,6 +1411,7 @@
         mapState.hour = want && want.date === day.date ? want.hour : null;
         mapState.result = 'all';
         mapState.wantHour = null;
+        pickedRounds.clear();
       }
       if (mapState.selected == null || !day.roundIndex.has(mapState.selected)) {
         mapState.selected = day.rounds.length ? day.rounds[day.rounds.length - 1][D.start] : null;
@@ -1182,7 +1523,49 @@
         noteRuns(mapState.runs);
         drawSelected(panel, day, mapState.selected, mine, runs, select);
       }
-      var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), tableCard = h('section', { class: 'card flush' }, tableHead, holder);
+      var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), pickBar = h('div', { class: 'board-batch-bar hidden' });
+      var tableCard = h('section', { class: 'card flush' }, tableHead, pickBar, holder);
+      function paintPickBar() {
+        PB.clear(pickBar);
+        if (!mapState.pickMode) { pickBar.classList.add('hidden'); return; }
+        pickBar.classList.remove('hidden');
+        // 清理已不在当前日期的轮次
+        pickedRounds.forEach(function (st) { if (!day.roundIndex.has(st)) pickedRounds.delete(st); });
+        function runRecent(n) {
+          var sorted = day.rounds.slice().sort(function (a, b) { return a[D.start] - b[D.start]; });
+          var slice = sorted.slice(Math.max(0, sorted.length - n));
+          if (!slice.length) return;
+          openIntersectionModal(day, slice.map(function (r) { return r[D.start]; }), '最近 ' + slice.length + ' 轮交集赢家');
+        }
+        var quickBtns = [3, 5, 10].filter(function (n) { return day.rounds.length >= Math.min(2, n); }).map(function (n) {
+          var count = Math.min(n, day.rounds.length);
+          var btn = h('button', { class: 'btn small', type: 'button', title: '一键统计最近 ' + count + ' 轮的交集赢家' }, '最近 ' + count + ' 轮');
+          btn.addEventListener('click', function () { runRecent(count); });
+          return btn;
+        });
+        var runPicked = h('button', {
+          class: 'btn small primary', type: 'button',
+          disabled: pickedRounds.size < 2,
+          title: pickedRounds.size < 2 ? '请至少勾选 2 轮（最多 ' + INTER_MAX_ROUNDS + ' 轮）' : '分析已勾选的 ' + pickedRounds.size + ' 轮里的交集赢家'
+        }, '分析已选 (' + pickedRounds.size + ' 轮) →');
+        runPicked.addEventListener('click', function () {
+          if (pickedRounds.size < 2) return;
+          openIntersectionModal(day, Array.from(pickedRounds), '自选 ' + pickedRounds.size + ' 轮交集赢家');
+        });
+        var clearPicked = pickedRounds.size ? h('button', { class: 'btn small ghost', type: 'button' }, '清空已选') : null;
+        if (clearPicked) clearPicked.addEventListener('click', function () { pickedRounds.clear(); paintPickBar(); redrawRoundsTable(); });
+        var exitBtn = h('button', { class: 'btn small ghost', type: 'button' }, '退出');
+        exitBtn.addEventListener('click', function () { mapState.pickMode = false; pickedRounds.clear(); drawTableHead(); paintPickBar(); redrawRoundsTable(); });
+        pickBar.appendChild(h('span', { class: 'muted' }, '勾选任意轮次（≤' + INTER_MAX_ROUNDS + ' 轮）或快捷分析：'));
+        quickBtns.forEach(function (b) { pickBar.appendChild(b); });
+        pickBar.appendChild(h('span', { class: 'spacer' }));
+        if (clearPicked) pickBar.appendChild(clearPicked);
+        pickBar.appendChild(runPicked);
+        pickBar.appendChild(exitBtn);
+      }
+      function redrawRoundsTable() {
+        drawRoundsTable(holder, day, mine, resetTableFilters, runs, paintPickBar);
+      }
       function scrollToTable() {
         if (tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
           var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1196,14 +1579,14 @@
         mapState.page = 1;
         if (hadHour) { view.pickHour(null); hours.show(); }
         drawTableHead();
-        drawRoundsTable(holder, day, mine, resetTableFilters, runs);
+        redrawRoundsTable();
       }
       function setResult(value) {
         var keep = tableHead.contains(document.activeElement);
         mapState.result = value;
         mapState.page = 1;
         drawTableHead();
-        drawRoundsTable(holder, day, mine, resetTableFilters, runs);
+        redrawRoundsTable();
         if (keep) {
           var again = tableHead.querySelector('.result-seg button[data-value="' + value + '"]');
           if (again) again.focus({ preventScroll: true });
@@ -1224,7 +1607,7 @@
         mapState.page = 1;
         if (hadHour) { view.pickHour(null); hours.show(); }
         drawTableHead();
-        drawRoundsTable(holder, day, mine, resetTableFilters, runs);
+        redrawRoundsTable();
         scrollToTable();
       }));
       box.appendChild(area);
@@ -1253,17 +1636,34 @@
         tableHead.appendChild(seg);
         if (mapState.hour == null) {
           tableHead.appendChild(h('span', { class: 'muted' }, '点一行看那一轮'));
-          return;
+        } else {
+          var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(day.rounds.length) + ' 轮');
+          all.addEventListener('click', function () {
+            pickHour(mapState.hour);
+            var title = tableHead.querySelector('h2');
+            title.setAttribute('tabindex', '-1');
+            title.focus({ preventScroll: true });
+          });
+          tableHead.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + hourSpan(mapState.hour) + ' · ' + base.length + ' 轮'));
+          tableHead.appendChild(all);
         }
-        var all = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(day.rounds.length) + ' 轮');
-        all.addEventListener('click', function () {
-          pickHour(mapState.hour);
-          var title = tableHead.querySelector('h2');
-          title.setAttribute('tabindex', '-1');
-          title.focus({ preventScroll: true });
-        });
-        tableHead.appendChild(h('span', { class: 'chip hour-pick' }, '只看 ' + hourSpan(mapState.hour) + ' · ' + base.length + ' 轮'));
-        tableHead.appendChild(all);
+        if (day.rounds.length >= 2) {
+          var interToggle = h('button', {
+            class: 'btn small' + (mapState.pickMode ? ' primary' : ''),
+            type: 'button',
+            'aria-pressed': mapState.pickMode ? 'true' : 'false',
+            title: '勾选任意多轮或一键分析最近 3/5/10 轮的交集持续盈利钱包'
+          }, '多轮交集分析');
+          interToggle.addEventListener('click', function () {
+            mapState.pickMode = !mapState.pickMode;
+            if (!mapState.pickMode) pickedRounds.clear();
+            drawTableHead();
+            paintPickBar();
+            redrawRoundsTable();
+          });
+          tableHead.appendChild(h('span', { class: 'spacer' }));
+          tableHead.appendChild(interToggle);
+        }
       }
       // 只看某个钟点(再点一次同一个是看全部; only: 一定只看它): 表、表头、柱子的底色、地图上那一行的钟点跟着变;
       // 表在屏幕下面看不到的话, 滚过去
@@ -1272,7 +1672,7 @@
         mapState.page = 1;
         view.pickHour(mapState.hour);
         drawTableHead();
-        drawRoundsTable(holder, day, mine, resetTableFilters, runs);
+        redrawRoundsTable();
         hours.show();
         if (mapState.hour != null) scrollToTable();
       }
@@ -1287,7 +1687,8 @@
       box.appendChild(tableCard);
       view.pickHour(mapState.hour);
       drawTableHead();
-      drawRoundsTable(holder, day, mine, resetTableFilters, runs);
+      paintPickBar();
+      redrawRoundsTable();
     }
   };
 

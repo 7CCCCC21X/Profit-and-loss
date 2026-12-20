@@ -482,5 +482,97 @@ fn custom_rounds_range_filter_glue_and_safety() {
     }
 }
 
+/// 8 项核心功能与体验升级回归检查:
+/// 1) 排行榜行多选 + 批量操作条  2) 自定义常用筛选方案  3) 高级数值区间筛选
+/// 4) 观察列表 #标签分组 + 批量管理 + 跨市场总盈亏列  5) 轮次连涨跌/多轮交集赢家雷达
+/// 6) 实时监控本地声音/桌面通知/自定义规则(绝不发 TG)  7) 地址跨市场速览胶囊条 + 清理一/二/三级文案
+/// 8) 顶栏全局搜索快速跳转(Ctrl+K / 市场 / 时间轮次 / 双地址集群对比 / >页面)
+#[test]
+fn eight_ux_upgrades_glue_and_safety() {
+    let board = embedded("js/board.js");
+    for needle in [
+        "PB.store.get('board-views'",
+        "function openSaveViewModal(",
+        "function advFilterControl(",
+        "out.maxvol = state.maxVolume",
+        "out.minpnl = state.minPnl",
+        "out.minbuy = state.minAvgBuy",
+        "out.minmk = state.minMaker",
+        "board-batch-bar",
+        "mobile-pick-toggle",
+        "PB.watchCompare(",
+    ] {
+        assert!(board.contains(needle), "board.js 缺少升级逻辑: {needle}");
+    }
 
+    let watch = embedded("js/watch.js");
+    for needle in [
+        "function extractTags(note)",
+        "function batchRemoveWatch(addresses)",
+        "function batchTagWatch(addresses, rawTag, mode)",
+        "function overallCell(entry, range)",
+        "function fetchOverall()",
+        "watch-tags-bar",
+        "批量打 #标签…",
+        "跨市场盈亏",
+    ] {
+        assert!(watch.contains(needle), "watch.js 缺少升级逻辑: {needle}");
+    }
 
+    let rounds = embedded("js/rounds.js");
+    for needle in [
+        "function openIntersectionModal(day, rawStarts, title, extra)",
+        "本段交集赢家 →",
+        "多轮交集分析",
+        "拐点反买",
+        "inter-dots",
+    ] {
+        assert!(rounds.contains(needle), "rounds.js 缺少多轮交集赢家雷达逻辑: {needle}");
+    }
+
+    let live = embedded("js/live.js");
+    for needle in [
+        "PB.store.get('live-alerts'",
+        "function playAlertTone(kind)",
+        "function evaluateLocalAlerts(data, initial)",
+        "function checkCloseAlert(round, left)",
+        "function localAlertControl()",
+        "试听提示音",
+    ] {
+        assert!(live.contains(needle), "live.js 缺少本地声音/桌面通知规则逻辑: {needle}");
+    }
+
+    let address = embedded("js/address.js");
+    assert!(address.contains("markets-strip"), "address.js 缺少跨市场活跃速览胶囊条");
+    assert!(address.contains("market-pill is-cur"), "address.js 缺少当前市场胶囊态");
+    for banned in ["一级预警", "二级预警", "三级预警"] {
+        assert!(!address.contains(banned) || address.contains("ruleAlias"), "address.js 不应直接展示 {banned} 标题");
+    }
+    assert!(!address.contains("'🔴 三级预警'") && !address.contains("'🟠 二级预警'") && !address.contains("'🟡 一级预警'"));
+
+    let research = embedded("js/research.js");
+    assert!(!research.contains("🔴 三级预警") && !research.contains("🟠 二级预警") && !research.contains("🟡 一级预警"));
+
+    let app = embedded("js/app.js");
+    for needle in [
+        "function matchMarketScore(",
+        "function parseTimeRound(text)",
+        "search-cmd-row",
+        "(event.metaKey || event.ctrlKey)",
+        "event.key === 'k' || event.key === 'K'",
+        "'集群对比'",
+    ] {
+        assert!(app.contains(needle), "app.js 缺少全站快速跳转/Ctrl+K 逻辑: {needle}");
+    }
+
+    for file in [
+        "js/ui.js", "js/board.js", "js/watch.js", "js/rounds.js",
+        "js/live.js", "js/address.js", "js/research.js", "js/app.js",
+    ] {
+        let src = embedded(file);
+        assert!(
+            !src.contains("innerHTML") && !src.contains("outerHTML") && !src.contains("insertAdjacentHTML"),
+            "{file} 不应出现 unsafe HTML 写入"
+        );
+    }
+}

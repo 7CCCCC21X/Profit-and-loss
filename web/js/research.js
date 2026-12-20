@@ -1605,11 +1605,11 @@
           onclick: function () { state.pa.days = d; drawControls(); loadPa(); }
         }, '近' + d + '天'));
       });
-      var lvlSel = h('select', { 'aria-label': '报警等级筛选' },
-        h('option', { value: '', selected: state.pa.level === '' ? true : null }, '全部等级'),
-        h('option', { value: '3', selected: state.pa.level === '3' ? true : null }, '🔴 三级预警'),
-        h('option', { value: '2', selected: state.pa.level === '2' ? true : null }, '🟠 二级预警'),
-        h('option', { value: '1', selected: state.pa.level === '1' ? true : null }, '🟡 一级预警')
+      var lvlSel = h('select', { 'aria-label': '触发强度筛选' },
+        h('option', { value: '', selected: state.pa.level === '' ? true : null }, '全部触发'),
+        h('option', { value: '3', selected: state.pa.level === '3' ? true : null }, '高优先 (24h 持续)'),
+        h('option', { value: '2', selected: state.pa.level === '2' ? true : null }, '中优先 (6h 异动)'),
+        h('option', { value: '1', selected: state.pa.level === '1' ? true : null }, '低优先 (1h 初现)')
       );
       lvlSel.addEventListener('change', function () { state.pa.level = lvlSel.value; loadPa(); });
 

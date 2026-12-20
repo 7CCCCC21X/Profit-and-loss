@@ -185,9 +185,10 @@
       var info = PB.anomalyBadges && PB.anomalyBadges[key];
       if (!info) return;
       var lvl = info.level || 0;
-      var icon = lvl >= 3 ? '🔴 三级预警' : lvl === 2 ? '🟠 二级预警' : lvl === 1 ? '🟡 一级预警' : '★ 重点追踪';
+      var icon = lvl >= 3 ? '高优先异动' : lvl === 2 ? '持续异动' : lvl === 1 ? '异动关注' : '★ 重点追踪';
       var cls = 'anom-banner ' + (lvl >= 3 ? 'lvl-3' : lvl === 2 ? 'lvl-2' : lvl === 1 ? 'lvl-1' : 'lvl-pin');
-      var rules = (info.rules || []).slice(0, 4).map(function (r) { return h('span', { class: 'chip' }, r); });
+      var ruleAlias = { '一级预警': '1h 持续盈利', '二级预警': '6h 持续盈利', '三级预警': '24h 持续盈利' };
+      var rules = (info.rules || []).slice(0, 4).map(function (r) { return h('span', { class: 'chip' }, ruleAlias[r] || r); });
       slot.appendChild(h('section', { class: 'card ' + cls },
         h('div', { class: 'anom-banner-row' },
           h('div', { class: 'anom-banner-main' },
@@ -1122,6 +1123,31 @@
         ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
         (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里总盈亏排第 ' + fmt.int(reply.rank) + (reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '') : '') +
         (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
+      // 跨市场活跃速览胶囊条: 1 秒看清它在哪些市场赚亏，点任意市场直接切换过去看该市场画像
+      var strip = h('div', { class: 'markets-strip', role: 'list', 'aria-label': '各市场盈亏快捷切换' });
+      person.markets.forEach(function (item) {
+        var cur = item.series === PB.meta.series;
+        var tone = item.pnl > 0 ? 'gain' : item.pnl < 0 ? 'loss' : 'muted';
+        var pillContent = [
+          h('span', { class: 'mp-name' }, item.label),
+          h('span', { class: 'mp-pnl num ' + tone }, fmt.compact(item.pnl, true)),
+          h('span', { class: 'mp-meta muted num' }, fmt.int(item.rounds) + '轮')
+        ];
+        if (cur) {
+          pillContent.push(h('span', { class: 'mp-cur' }, '当前'));
+          strip.appendChild(h('span', {
+            class: 'market-pill is-cur ' + tone, role: 'listitem',
+            title: item.label + '（正在查看）· 净盈亏 ' + fmt.signed(item.pnl) + ' USDT · ' + fmt.int(item.rounds) + ' 轮'
+          }, pillContent));
+        } else {
+          strip.appendChild(h('a', {
+            class: 'market-pill ' + tone, role: 'listitem',
+            href: PB.marketHref(item.series, '/address/' + address + query()),
+            title: '切换到 ' + item.label + ' 查看该地址明细 · 净盈亏 ' + fmt.signed(item.pnl) + ' USDT · ' + fmt.int(item.rounds) + ' 轮'
+          }, pillContent));
+        }
+      });
+      body.appendChild(strip);
       var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
       body.appendChild(ui.table({
         columns: [
