@@ -445,6 +445,190 @@
     return select;
   };
 
+  // 自定义轮数区间筛选器: 支持任意整数下限(至少 ≥)、上限(以下/最多 ≤)、快捷档位和常用组合
+  ui.roundsFilter = function (config) {
+    config = config || {};
+    var minPresets = config.minPresets || [0, 5, 10, 30, 50, 100, 200];
+    var maxPresets = config.maxPresets || [0, 5, 10, 20, 50, 100];
+    var combos = config.combos || [
+      { label: '低频 1–10 轮', min: 1, max: 10, tip: '适合筛选低频狙击、精选出手的地址' },
+      { label: '中频 10–50 轮', min: 10, max: 50, tip: '排除偶发小号与高频做市地址' },
+      { label: '排除高频 ≤80 轮', min: 0, max: 80, tip: '过滤全天高频刷单与做市机器人' }
+    ];
+    var curMin = parseBound(config.min), curMax = parseBound(config.max);
+    if (curMin > 0 && curMax > 0 && curMin > curMax) { var tmp = curMin; curMin = curMax; curMax = tmp; }
+
+    function parseBound(raw) {
+      if (raw == null || raw === '') return 0;
+      var text = String(raw).trim();
+      if (!text) return 0;
+      var num = parseInt(text, 10);
+      if (!isFinite(num) || num <= 0) return 0;
+      return Math.min(num, 99999);
+    }
+    function labelText(min, max) {
+      if (min > 0 && max > 0) return min === max ? '正好 ' + min + ' 轮' : min + '–' + max + ' 轮';
+      if (min > 0) return '轮数 ≥ ' + min;
+      if (max > 0) return '轮数 ≤ ' + max;
+      return '轮数不限';
+    }
+    function titleText(min, max) {
+      var base = config.label || '轮数范围筛选';
+      if (min > 0 && max > 0) return base + '：' + (min === max ? '正好 ' + min + ' 轮' : '至少 ' + min + ' 轮且最多 ' + max + ' 轮') + '（点击自定义）';
+      if (min > 0) return base + '：至少 ' + min + ' 轮（点击可自定义或设上限）';
+      if (max > 0) return base + '：最多 ' + max + ' 轮（点击可自定义或设下限）';
+      return base + '：当前不限，点击自定义最少/最多轮数';
+    }
+
+    var textSpan = h('span', { class: 'rounds-trigger-txt' }, labelText(curMin, curMax));
+    var caret = h('span', { class: 'rounds-trigger-caret', 'aria-hidden': 'true' }, '▾');
+    var button = h('button', {
+      type: 'button',
+      class: 'input rounds-trigger' + (curMin || curMax ? ' is-active' : ''),
+      'aria-label': titleText(curMin, curMax),
+      title: titleText(curMin, curMax)
+    }, textSpan, caret);
+
+    function paintTrigger() {
+      textSpan.textContent = labelText(curMin, curMax);
+      var tip = titleText(curMin, curMax);
+      button.title = tip;
+      button.setAttribute('aria-label', tip);
+      button.classList.toggle('is-active', !!(curMin || curMax));
+    }
+
+    var anchor = ui.popover(button, function (panel, close) {
+      panel.classList.add('rounds-pop');
+      var dirty = false;
+
+      var minIn = h('input', {
+        class: 'input num rounds-in', type: 'number', min: 0, max: 99999, step: 1, inputmode: 'numeric',
+        placeholder: '最少(不限)', value: curMin || '', 'aria-label': '最少轮数'
+      });
+      var maxIn = h('input', {
+        class: 'input num rounds-in', type: 'number', min: 0, max: 99999, step: 1, inputmode: 'numeric',
+        placeholder: '最多/以下', value: curMax || '', 'aria-label': '最多轮数(含该轮数)'
+      });
+      var applyBtn = h('button', { class: 'btn primary small', type: 'button' }, '应用');
+      var preview = h('div', { class: 'rounds-hint muted' });
+      var minBtns = [], maxBtns = [];
+      var countSpan = h('span', { class: 'rounds-count muted' });
+      var resetBtn = h('button', { class: 'btn small ghost', type: 'button' }, '重置不限');
+      var doneBtn = h('button', { class: 'btn small', type: 'button' }, '完成');
+
+      function readInputs() {
+        var lo = parseBound(minIn.value), hi = parseBound(maxIn.value);
+        var swapped = false;
+        if (lo > 0 && hi > 0 && lo > hi) { var t = lo; lo = hi; hi = t; swapped = true; }
+        return { min: lo, max: hi, swapped: swapped };
+      }
+      function refreshPanel() {
+        var r = readInputs();
+        if (r.swapped) {
+          preview.textContent = '最少大于最多，应用时将自动互换为 ' + r.min + '–' + r.max + ' 轮';
+          preview.classList.add('warn');
+        } else {
+          preview.classList.remove('warn');
+          if (r.min > 0 && r.max > 0) preview.textContent = '区间：' + (r.min === r.max ? '正好 ' + r.min + ' 轮' : r.min + '–' + r.max + ' 轮（含边界）') + ' · 按回车或点应用生效';
+          else if (r.min > 0) preview.textContent = '筛选：至少 ' + r.min + ' 轮（≥ ' + r.min + '） · 留空右侧表示不设上限';
+          else if (r.max > 0) preview.textContent = '筛选：最多 ' + r.max + ' 轮（≤ ' + r.max + '，含 ' + r.max + ' 轮）';
+          else preview.textContent = '输入任意整数自定义区间，留空或填 0 表示不限';
+        }
+        minBtns.forEach(function (item) { item.btn.setAttribute('aria-pressed', item.val === curMin ? 'true' : 'false'); });
+        maxBtns.forEach(function (item) { item.btn.setAttribute('aria-pressed', item.val === curMax ? 'true' : 'false'); });
+        resetBtn.disabled = !(curMin || curMax || minIn.value.trim() || maxIn.value.trim());
+        countSpan.textContent = typeof config.countText === 'function' ? (config.countText() || '') : '';
+      }
+      function commit(nextMin, nextMax, closeAfter) {
+        if (nextMin > 0 && nextMax > 0 && nextMin > nextMax) { var t = nextMin; nextMin = nextMax; nextMax = t; }
+        var changed = nextMin !== curMin || nextMax !== curMax;
+        curMin = nextMin;
+        curMax = nextMax;
+        dirty = false;
+        minIn.value = curMin || '';
+        maxIn.value = curMax || '';
+        paintTrigger();
+        if (changed && typeof config.onChange === 'function') config.onChange(curMin, curMax);
+        refreshPanel();
+        if (closeAfter) close();
+        else {
+          placePopover();
+          if (window.requestAnimationFrame) window.requestAnimationFrame(placePopover);
+        }
+      }
+      function commitInputs(closeAfter) {
+        var r = readInputs();
+        commit(r.min, r.max, closeAfter);
+      }
+
+      minIn.addEventListener('input', function () { dirty = true; refreshPanel(); });
+      maxIn.addEventListener('input', function () { dirty = true; refreshPanel(); });
+      minIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); commitInputs(true); } });
+      maxIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); commitInputs(true); } });
+      applyBtn.addEventListener('click', function () { commitInputs(true); });
+      resetBtn.addEventListener('click', function () { commit(0, 0, true); });
+      doneBtn.addEventListener('click', function () {
+        if (dirty) commitInputs(true);
+        else close();
+      });
+
+      var minRow = h('div', { class: 'rounds-pills' });
+      minPresets.forEach(function (val) {
+        var b = h('button', { type: 'button', class: 'rounds-pill', 'aria-pressed': val === curMin ? 'true' : 'false' }, val ? '≥' + val : '不限');
+        b.addEventListener('click', function () {
+          var nextMax = curMax > 0 && val > curMax ? 0 : curMax;
+          commit(val, nextMax, false);
+        });
+        minBtns.push({ val: val, btn: b });
+        minRow.appendChild(b);
+      });
+
+      var maxRow = h('div', { class: 'rounds-pills' });
+      maxPresets.forEach(function (val) {
+        var b = h('button', { type: 'button', class: 'rounds-pill', 'aria-pressed': val === curMax ? 'true' : 'false' }, val ? '≤' + val : '不限');
+        b.addEventListener('click', function () {
+          var nextMin = val > 0 && curMin > val ? 0 : curMin;
+          commit(nextMin, val, false);
+        });
+        maxBtns.push({ val: val, btn: b });
+        maxRow.appendChild(b);
+      });
+
+      var comboRow = h('div', { class: 'rounds-combos' });
+      combos.forEach(function (c) {
+        var b = h('button', { type: 'button', class: 'rounds-combo-btn', title: c.tip || null }, c.label);
+        b.addEventListener('click', function () { commit(c.min, c.max, true); });
+        comboRow.appendChild(b);
+      });
+
+      panel.appendChild(h('h3', null, '自定义轮数区间'));
+      panel.appendChild(h('div', { class: 'rounds-inputs' }, minIn, h('span', { class: 'rounds-sep' }, '–'), maxIn, applyBtn));
+      panel.appendChild(preview);
+      panel.appendChild(h('h3', null, '快捷下限（至少多少轮）'));
+      panel.appendChild(minRow);
+      panel.appendChild(h('h3', null, '快捷上限（多少轮以下 / 最多）'));
+      panel.appendChild(maxRow);
+      if (combos.length) {
+        panel.appendChild(h('h3', null, '常用场景'));
+        panel.appendChild(comboRow);
+      }
+      panel.appendChild(h('div', { class: 'rounds-foot' }, countSpan, h('span', { class: 'spacer' }), resetBtn, doneBtn));
+      refreshPanel();
+    }, 'left');
+
+    anchor.classList.add('rounds-anchor');
+    return {
+      node: anchor,
+      button: button,
+      sync: function (min, max) {
+        curMin = parseBound(min);
+        curMax = parseBound(max);
+        if (curMin > 0 && curMax > 0 && curMin > curMax) { var t = curMin; curMin = curMax; curMax = t; }
+        paintTrigger();
+      }
+    };
+  };
+
   ui.empty = function (title, text, action) {
     return h('div', { class: 'empty' }, h('h3', null, title), text ? h('p', null, text) : null, action || null);
   };

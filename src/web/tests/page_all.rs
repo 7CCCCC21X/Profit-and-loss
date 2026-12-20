@@ -439,5 +439,48 @@ fn leaderboard_last_trade_time_format_sort_and_glue() {
     }
 }
 
+/// 自定义轮数上下限筛选(至少 ≥ / 以下·最多 ≤ / 自定义区间): 排行榜、全部市场、Top N 提取与离线快照全链路保持一致。
+#[test]
+fn custom_rounds_range_filter_glue_and_safety() {
+    let ui = embedded("js/ui.js");
+    for line in [
+        "ui.roundsFilter = function (config) {",
+        "panel.classList.add('rounds-pop');",
+        "快捷下限（至少多少轮）",
+        "快捷上限（多少轮以下 / 最多）",
+    ] {
+        assert!(ui.contains(line), "ui.js 缺少自定义轮数区间控件: {line}");
+    }
+    let board = embedded("js/board.js");
+    for line in [
+        "if (state.maxRounds) out.maxrounds = state.maxRounds;",
+        "if (params.rounds != null && /^\\d{1,5}$/.test(String(params.rounds))) state.minRounds = +params.rounds;",
+        "if (params.maxrounds != null && /^[1-9]\\d{0,4}$/.test(String(params.maxrounds))) state.maxRounds = +params.maxrounds;",
+        "if (state.maxRounds) key += '~mx:' + state.maxRounds;",
+        "if (state.maxRounds && row[R.rounds] > state.maxRounds) return false;",
+        "if (state.maxRounds) list.push({ text: '最多 ' + state.maxRounds + ' 轮', clear: { maxRounds: 0 } });",
+        "rounds: ui.roundsFilter({",
+    ] {
+        assert!(board.contains(line), "board.js 缺少自定义轮数区间逻辑: {line}");
+    }
+    let all = embedded("js/all.js");
+    for line in [
+        "var roundsPick = ui.roundsFilter({",
+        "if (state.minRounds && row.rounds < state.minRounds) return false;",
+        "if (state.maxRounds && row.rounds > state.maxRounds) return false;",
+    ] {
+        assert!(all.contains(line), "all.js 缺少自定义轮数区间逻辑: {line}");
+    }
+    let topn = embedded("js/topn.js");
+    assert!(topn.contains("maxRounds: cfg.maxRounds,"));
+    assert!(topn.contains("meta.maxRounds > 0 ? '轮数≤' + meta.maxRounds : null,"));
+    let data = embedded("js/data.js");
+    assert!(data.contains("var maxRounds = Math.max(0, +(params.maxRounds || 0));"));
+    for file in ["js/ui.js", "js/board.js", "js/all.js", "js/topn.js", "js/data.js"] {
+        let src = embedded(file);
+        assert!(!src.contains("innerHTML") && !src.contains("outerHTML") && !src.contains("insertAdjacentHTML"), "{file} 不应出现 unsafe HTML 写入");
+    }
+}
+
 
 

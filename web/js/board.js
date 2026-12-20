@@ -14,7 +14,7 @@
   if (!PB.store.get('board-cols-v3', false)) hiddenColumns = hiddenColumns.filter(function (key) { return key !== 'last'; });
   var state = {
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
-    quick: 'all', query: '', minRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
+    quick: 'all', query: '', minRounds: 0, maxRounds: 0, minDir: 0, minVolume: 0, role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
     hidden: hiddenColumns
   };
   // "市场概况"展开着没有, 记在本机。手机上默认收起(打开就先看到榜单), 宽一点的屏幕默认展开; 两种屏幕各记各的
@@ -47,10 +47,10 @@
     if (key === 'margin') key = 'roi';
     return PRESETS.filter(function (preset) { return preset.key === key; })[0] || null;
   }
-  var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, minDir: 0, minVolume: 0 };
+  var NO_PRESET = { sort: 'pnl', dir: 'desc', minRounds: 0, maxRounds: 0, minDir: 0, minVolume: 0 };
   var QUICKS = ['all', 'watch', 'win', 'lose'], ROLES = ['all', 'taker', 'mixed', 'maker', 'pure'];
   var QUICK_ALL = ['all', 'watch', 'remark', 'anomaly', 'win', 'lose'];
-  var ROUNDS = [0, 5, 10, 30, 50, 100, 200], VOLUMES = [0, 100, 1000, 10000, 100000], DIRS = [0, 10, 30, 50, 100];
+  var ROUNDS = [0, 5, 10, 30, 50, 100, 200], MAX_ROUNDS = [0, 5, 10, 20, 50, 100], VOLUMES = [0, 100, 1000, 10000, 100000], DIRS = [0, 10, 30, 50, 100];
   var QUICK_NAMES = { watch: '只看观察列表', remark: '只看已备注', anomaly: '只看异常异动', win: '只看盈利的', lose: '只看亏损的' };
   var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
@@ -58,7 +58,7 @@
 
   // ---------- 榜单和筛选写进网址 ----------
   // 刷新页面不丢, 链接发给别人打开是同一张榜; 看完一个地址后退回来还是原来的那一页。
-  // 只写和默认不一样的: list 榜单(自己点表头排过序、改过条件的写 -), sort / dir 排序和 rounds 至少几轮、vol 最低成交额
+  // 只写和默认不一样的: list 榜单(自己点表头排过序、改过条件的写 -), sort / dir 排序和 rounds 至少几轮、maxrounds 最多几轮、vol 最低成交额
   // (和榜单本身的不一样时才写), show 快速筛选, kind 交易类型, role 成交方式, pnl 盈亏分布的哪一档, api 是不是 API 用户(yes / no),
   // page 第几页。搜的字只留在这个页面里, 不写进网址
   function boardParams() {
@@ -66,6 +66,7 @@
     if (state.preset !== 'profit') out.list = state.preset || '-';
     if (state.sort !== base.sort || state.dir !== base.dir) { out.sort = state.sort; out.dir = state.dir; }
     if (state.minRounds !== base.minRounds) out.rounds = state.minRounds;
+    if (state.maxRounds) out.maxrounds = state.maxRounds;
     if (state.minDir !== (base.minDir || 0)) out.dirs = state.minDir;
     if (state.minVolume !== base.minVolume) out.vol = state.minVolume;
     if (state.quick !== 'all') out.show = state.quick;
@@ -80,10 +81,14 @@
   // 网址里的(认不得的值不管, 当没写)
   function readParams(params) {
     var preset = params.list === '-' ? null : presetOf(params.list || 'profit') || presetOf('profit'), base = preset || NO_PRESET;
-    Object.assign(state, { preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, minDir: base.minDir || 0, minVolume: base.minVolume,
+    Object.assign(state, { preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, maxRounds: 0, minDir: base.minDir || 0, minVolume: base.minVolume,
       quick: 'all', kind: 'all', role: 'all', band: -1, api: 'all', page: 1 });
     if (/^[a-zA-Z]{1,12}$/.test(params.sort || '')) { state.sort = params.sort; state.dir = params.dir === 'asc' ? 'asc' : 'desc'; }
-    if (params.rounds != null && ROUNDS.indexOf(+params.rounds) >= 0) state.minRounds = +params.rounds;
+    if (params.rounds != null && /^\d{1,5}$/.test(String(params.rounds))) state.minRounds = +params.rounds;
+    if (params.maxrounds != null && /^[1-9]\d{0,4}$/.test(String(params.maxrounds))) state.maxRounds = +params.maxrounds;
+    if (state.minRounds > 0 && state.maxRounds > 0 && state.minRounds > state.maxRounds) {
+      var swap = state.minRounds; state.minRounds = state.maxRounds; state.maxRounds = swap;
+    }
     if (params.dirs != null && DIRS.indexOf(+params.dirs) >= 0) state.minDir = +params.dirs;
     if (params.vol != null && VOLUMES.indexOf(+params.vol) >= 0) state.minVolume = +params.vol;
     if (QUICK_ALL.indexOf(params.show) >= 0) state.quick = params.show;
@@ -183,10 +188,11 @@
       state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');
     if (state.quick === 'remark') key += '~r:' + namesSeen + '/' + watchSeen;
     if (state.quick === 'anomaly') key += '~a:' + anomSeen;
+    if (state.maxRounds) key += '~mx:' + state.maxRounds;
     if (listCache.key === key) return listCache.rows;
     var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
     var minVolume = state.minVolume * PB.MICRO;
-    if (state.quick !== 'all' || query || state.minRounds || state.minDir || minVolume || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
+    if (state.quick !== 'all' || query || state.minRounds || state.maxRounds || state.minDir || minVolume || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
         if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;
@@ -194,6 +200,7 @@
         if (state.quick === 'win' && !(row[R.pnl] > 0)) return false;
         if (state.quick === 'lose' && !(row[R.pnl] < 0)) return false;
         if (state.minRounds && row[R.rounds] < state.minRounds) return false;
+        if (state.maxRounds && row[R.rounds] > state.maxRounds) return false;
         if (state.minDir && !(row[R.dir_rounds] >= state.minDir)) return false;
         if (state.kind !== 'all' && kindOf(range, row) !== state.kind) return false;
         if (state.band >= 0 && calc.bucketOf(row[R.pnl]) !== state.band) return false;
@@ -740,20 +747,21 @@
     if (state.band >= 0) list.push({ text: '盈亏: ' + calc.BUCKETS[state.band].label, clear: { band: -1 } });
     if (state.api !== 'all') list.push({ text: API_NAMES[state.api] + '(已查明的)', clear: { api: 'all' } });
     if (state.minRounds) list.push({ text: '至少 ' + state.minRounds + ' 轮', clear: lift({ minRounds: 0 }, 'minRounds') });
+    if (state.maxRounds) list.push({ text: '最多 ' + state.maxRounds + ' 轮', clear: { maxRounds: 0 } });
     if (state.minDir) list.push({ text: '有效方向 ≥ ' + state.minDir + ' 次', clear: lift({ minDir: 0 }, 'minDir') });
     if (state.minVolume) list.push({ text: '成交额 ≥ ' + fmt.int(state.minVolume), clear: lift({ minVolume: 0 }, 'minVolume') });
     return list;
   }
   function clearAll() {
     var preset = presetOf(state.preset);
-    change(Object.assign({ quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all', minRounds: 0, minDir: 0, minVolume: 0 },
+    change(Object.assign({ quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all', minRounds: 0, maxRounds: 0, minDir: 0, minVolume: 0 },
       preset && (preset.minRounds || preset.minDir || preset.minVolume) ? { preset: '' } : {}));
     if (live()) page.controls.search.focus();
   }
   // 手机上"筛选"按钮: 写着那一行里有几个条件在生效
   var filtersOpen = false;
   function paintFold() {
-    var count = [state.quick !== 'all', state.minRounds, state.minDir, state.minVolume, state.kind !== 'all', state.role !== 'all', state.api !== 'all'].filter(Boolean).length;
+    var count = [state.quick !== 'all', state.minRounds, state.maxRounds, state.minDir, state.minVolume, state.kind !== 'all', state.role !== 'all', state.api !== 'all'].filter(Boolean).length;
     page.fold.textContent = '筛选' + (count ? ' ' + count : '') + (filtersOpen ? ' ▴' : ' ▾');
     page.fold.setAttribute('aria-expanded', String(filtersOpen));
     page.fold.title = filtersOpen ? '收起筛选条件' : '展开筛选条件' + (count ? '(' + count + ' 个在生效)' : '');
@@ -787,7 +795,7 @@
     var controls = page.controls;
     ui.segSet(controls.preset, state.preset);
     ui.segSet(controls.quick, state.quick);
-    controls.rounds.value = String(state.minRounds);
+    controls.rounds.sync(state.minRounds, state.maxRounds);
     controls.dirs.value = String(state.minDir);
     // "有效方向"的门槛只在按方向胜率排、或者已经设了它的时候摆出来(别的榜用不上, 工具栏不多一个)
     controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
@@ -829,7 +837,7 @@
       if (key !== written) { readParams(params); written = key; }
       var all = columns(range);
       if (!all.some(function (column) { return column.key === state.sort && column.value && !column.fixed; })) {
-        Object.assign(state, { sort: 'pnl', dir: 'desc', preset: 'profit', minRounds: 0, minVolume: 0 });
+        Object.assign(state, { sort: 'pnl', dir: 'desc', preset: 'profit', minRounds: 0, maxRounds: 0, minVolume: 0 });
       }
       var sum = range.summary();
       var empty = emptyNotice(range);
@@ -874,14 +882,17 @@
         search: search,
         preset: ui.seg(PRESETS.filter(function (preset) { return !preset.multi || range.multi; }).map(function (preset) { return { value: preset.key, label: preset.label, title: preset.tip }; }), state.preset, function (key) {
           var preset = presetOf(key);
-          change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, minDir: preset.minDir || 0, minVolume: preset.minVolume });
+          change({ preset: key, sort: preset.sort, dir: preset.dir, minRounds: preset.minRounds, maxRounds: 0, minDir: preset.minDir || 0, minVolume: preset.minVolume });
         }, '榜单'),
         quick: ui.seg(([{ value: 'all', label: '全部' }, { value: 'watch', label: '只看观察' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }]
           .concat(PB.meta.snapshot ? [] : [{ value: 'anomaly', label: '异动', title: '只看全站异常盈利监控已触发或永久关注的钱包' }])
           .concat([{ value: 'win', label: '盈利' }, { value: 'lose', label: '亏损' }])),
           state.quick, function (value) { change({ quick: value }); }, '快速筛选'),
-        rounds: ui.select(ROUNDS.map(function (value) { return { value: value, label: value ? '至少 ' + value + ' 轮' : '轮数不限' }; }),
-          state.minRounds, function (value) { change({ minRounds: +value, preset: '' }); }, '最少轮数'),
+        rounds: ui.roundsFilter({
+          min: state.minRounds, max: state.maxRounds, minPresets: ROUNDS, maxPresets: MAX_ROUNDS, label: '轮数范围筛选',
+          countText: function () { return live() ? '符合 ' + fmt.int(listRows(page.range, page.all).length) + ' / ' + fmt.int(page.range.rows.length) + ' 个地址' : ''; },
+          onChange: function (min, max) { change({ minRounds: min, maxRounds: max, preset: '' }); }
+        }),
         dirs: ui.select(DIRS.map(function (value) { return { value: value, label: value ? '有效方向 ≥ ' + value + ' 次' : '有效方向不限' }; }),
           state.minDir, function (value) { change({ minDir: +value, preset: '' }); }, '至少押过几次方向(买得多的那一边)'),
         volume: ui.select(VOLUMES.map(function (value) { return { value: value, label: value ? '成交额 ≥ ' + fmt.int(value) : '成交额不限' }; }),
@@ -911,12 +922,12 @@
         if (!PB.openTopExtractor) return;
         var end = range.dates && range.dates.length ? range.dates[range.dates.length - 1] : PB.today();
         var days = range.dates && range.dates.length > 1 ? range.dates.length : 10;
-        PB.openTopExtractor({ scope: (PB.meta && PB.meta.series) || '', end: end, days: days });
+        PB.openTopExtractor({ scope: (PB.meta && PB.meta.series) || '', end: end, days: days, minRounds: state.minRounds, maxRounds: state.maxRounds });
       });
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 生效中的条件(有才显示)
       var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, foldButton, h('span', { class: 'spacer' }), topNButton, columnMenu, everyoneButton, exportButton);
       var filters = h('div', { class: 'toolbar filters', id: 'board-filters', role: 'group', 'aria-label': '筛选条件' },
-        controls.quick, controls.rounds, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
+        controls.quick, controls.rounds.node, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
       controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
       var chips = h('div', { class: 'filter-chips hidden' });
       // "跳到榜单"跳到这里(焦点也放过来, 键盘接着 Tab 就是榜单的工具栏)

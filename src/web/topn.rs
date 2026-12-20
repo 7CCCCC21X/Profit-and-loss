@@ -148,6 +148,7 @@ pub struct TopRequest {
     pub metric: TopMetric,
     pub only_profit: bool,
     pub min_rounds: i64,
+    pub max_rounds: i64,
     pub min_volume: i64,
     pub api: ApiFilter,
     pub role: RoleFilter,
@@ -353,7 +354,7 @@ pub fn resolve_scope<'a>(app: &'a App, raw: &str) -> Out<ResolvedScope<'a>> {
 }
 
 fn passes_filter(acc: &Acc, req: &TopRequest, flag: Option<i64>) -> bool {
-    if acc.rounds < req.min_rounds || acc.volume < req.min_volume {
+    if acc.rounds < req.min_rounds || (req.max_rounds > 0 && acc.rounds > req.max_rounds) || acc.volume < req.min_volume {
         return false;
     }
     match req.metric {
@@ -883,6 +884,7 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
             "top": req.top,
             "onlyProfit": req.only_profit,
             "minRounds": req.min_rounds,
+            "maxRounds": req.max_rounds,
             "minVolume": req.min_volume,
             "api": req.api.as_str(),
             "role": req.role.as_str(),

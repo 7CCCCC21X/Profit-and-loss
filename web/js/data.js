@@ -284,6 +284,7 @@
           var onlyProfit = params.onlyProfit != null ? (params.onlyProfit === 1 || params.onlyProfit === '1' || params.onlyProfit === true)
             : (metric === 'pnl' || metric === 'loss');
           var minRounds = Math.max(0, +(params.minRounds || 0));
+          var maxRounds = Math.max(0, +(params.maxRounds || 0));
           var minVol = Math.max(0, +(params.minVolume || 0)) * PB.MICRO;
           var apiF = params.api || 'all', roleF = params.role || 'all';
           var end = params.end || (blob.status && blob.status.today) || Object.keys(blob.days || {}).sort().pop() || '';
@@ -307,7 +308,7 @@
             };
           }
           function pass(acc, key) {
-            if (acc.rounds < minRounds || acc.volume < minVol) return false;
+            if (acc.rounds < minRounds || (maxRounds > 0 && acc.rounds > maxRounds) || acc.volume < minVol) return false;
             if (metric === 'pnl' && onlyProfit && acc.pnl <= 0) return false;
             if (metric === 'loss' && onlyProfit && acc.pnl >= 0) return false;
             if (metric === 'roi' && (acc.invested <= 0 || (onlyProfit && acc.pnl <= 0))) return false;
@@ -434,7 +435,7 @@
               scope: blob.meta.series, scopeLabel: (blob.meta.market && blob.meta.market.label) || blob.meta.series, scopeKind: 'market',
               markets: blob.meta.market ? [blob.meta.market] : [], start: start, end: end, days: dates.length, countedDays: countedDays,
               emptyDays: emptyDays, incompleteDays: incompleteDays, failedDays: [], mode: mode, metric: metric, top: top,
-              onlyProfit: onlyProfit, minRounds: minRounds, minVolume: minVol, api: apiF, role: roleF,
+              onlyProfit: onlyProfit, minRounds: minRounds, maxRounds: maxRounds, minVolume: minVol, api: apiF, role: roleF,
               utcOffset: blob.meta.utcOffset || 0, timezone: blob.meta.timezone || '', uniqueCount: summary.length, dailyRowCount: daily.length
             },
             dayStats: dayStats, summary: summary, daily: daily

@@ -184,6 +184,7 @@
       ['筛选条件', [
         meta.onlyProfit ? (meta.metric === 'loss' ? '仅含亏损<0' : '仅含盈利>0') : '不限盈亏正负',
         meta.minRounds > 0 ? '轮数≥' + meta.minRounds : null,
+        meta.maxRounds > 0 ? '轮数≤' + meta.maxRounds : null,
         meta.minVolume > 0 ? '成交额≥' + fmt.usd(meta.minVolume, 0) : null,
         meta.api !== 'all' ? API_LABELS[meta.api] : null,
         meta.role !== 'all' ? ROLE_LABELS[meta.role] : null
@@ -222,12 +223,18 @@
       ];
     });
     var partial = (meta.emptyDays && meta.emptyDays.length > 0) || (meta.incompleteDays && meta.incompleteDays.length > 0) || (meta.failedDays && meta.failedDays.length > 0);
+    var baseFilters = [
+      meta.minRounds > 0 ? '轮数≥' + meta.minRounds : null,
+      meta.maxRounds > 0 ? '轮数≤' + meta.maxRounds : null,
+      meta.minVolume > 0 ? '成交额≥' + fmt.usd(meta.minVolume, 0) : null
+    ].filter(Boolean).join('; ');
     var notes = [
       ['提取范围', (meta.scopeLabel || meta.scope) + ' (' + meta.start + ' ~ ' + meta.end + ', 共 ' + meta.days + ' 天)'],
       ['提取模式', (meta.mode === 'daily' ? '每天各取前 ' + meta.top + ' 名 (去重高频汇总)' : '区间合并总榜前 ' + meta.top + ' 名') + ' · ' + (METRIC_LABELS[meta.metric] || meta.metric)],
       ['有效天数', meta.countedDays + ' / ' + meta.days + ' 天'],
       meta.emptyDays && meta.emptyDays.length ? ['无数据日期', meta.emptyDays.join(', ')] : null,
       meta.incompleteDays && meta.incompleteDays.length ? ['未收齐日期', meta.incompleteDays.join(', ')] : null,
+      baseFilters ? ['基础筛选', baseFilters] : null,
       extraFilterText ? ['二次筛选', extraFilterText] : null,
       ['地址数', list.length + ' 个去重地址'],
       ['时区', meta.timezone || (PB.meta && PB.meta.timezone) || ''],
@@ -258,6 +265,7 @@
       top: opts.top || 10,
       onlyProfit: opts.onlyProfit != null ? !!opts.onlyProfit : true,
       minRounds: opts.minRounds || 0,
+      maxRounds: opts.maxRounds || 0,
       minVolume: opts.minVolume || 0,
       api: opts.api || 'all',
       role: opts.role || 'all'
@@ -367,9 +375,33 @@
       { value: 'pure', label: '纯挂单' }
     ], cfg.role, function (v) { cfg.role = v; }, '成交方式筛选');
 
-    var roundsSel = ui.select([0, 3, 5, 10, 20].map(function (n) {
-      return { value: n, label: n ? '轮数 ≥ ' + n : '轮数不限' };
-    }), cfg.minRounds, function (v) { cfg.minRounds = +v; }, '最少轮数');
+    function parseRoundsIn(el) {
+      var n = parseInt((el.value || '').trim(), 10);
+      return isFinite(n) && n > 0 ? Math.min(n, 100000) : 0;
+    }
+    var minRoundsIn = h('input', {
+      class: 'input num topn-rounds-in', type: 'number', min: 0, max: 100000, step: 1, inputmode: 'numeric',
+      placeholder: '最少', value: cfg.minRounds || '', 'aria-label': '最少轮数(留空不限)', title: '最少参与轮数，留空表示不限'
+    });
+    var maxRoundsIn = h('input', {
+      class: 'input num topn-rounds-in', type: 'number', min: 0, max: 100000, step: 1, inputmode: 'numeric',
+      placeholder: '最多/以下', value: cfg.maxRounds || '', 'aria-label': '最多轮数(留空不限)', title: '最多参与轮数（含该轮数），留空表示不限'
+    });
+    function syncRoundsFromInputs() {
+      cfg.minRounds = parseRoundsIn(minRoundsIn);
+      cfg.maxRounds = parseRoundsIn(maxRoundsIn);
+      if (cfg.minRounds > 0 && cfg.maxRounds > 0 && cfg.minRounds > cfg.maxRounds) {
+        var t = cfg.minRounds; cfg.minRounds = cfg.maxRounds; cfg.maxRounds = t;
+      }
+      minRoundsIn.value = cfg.minRounds || '';
+      maxRoundsIn.value = cfg.maxRounds || '';
+    }
+    minRoundsIn.addEventListener('change', syncRoundsFromInputs);
+    maxRoundsIn.addEventListener('change', syncRoundsFromInputs);
+    minRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(); } });
+    maxRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(); } });
+    var roundsBox = h('span', { class: 'topn-rounds-box' },
+      h('span', { class: 'topn-lbl' }, '轮数'), minRoundsIn, h('span', { class: 'muted' }, '–'), maxRoundsIn);
 
     var volSel = ui.select([0, 500, 1000, 5000, 10000].map(function (n) {
       return { value: n, label: n ? '成交额 ≥ ' + fmt.int(n) : '成交额不限' };
@@ -445,7 +477,8 @@
       endIn.value = cfg.end;
       apiSel.value = cfg.api;
       roleSel.value = cfg.role;
-      roundsSel.value = String(cfg.minRounds);
+      minRoundsIn.value = cfg.minRounds || '';
+      maxRoundsIn.value = cfg.maxRounds || '';
       volSel.value = String(cfg.minVolume);
       onlyProfitBox.checked = cfg.onlyProfit;
       updateProfitLabel();
@@ -482,7 +515,7 @@
         h('span', { class: 'spacer' }), fetchBtn
       ),
       h('div', { class: 'topn-ctrl-row topn-ctrl-sub' },
-        apiSel, roleSel, roundsSel, volSel, onlyProfitLbl
+        apiSel, roleSel, roundsBox, volSel, onlyProfitLbl
       )
     );
 
@@ -955,6 +988,7 @@
       cfg.end = endIn.value;
       cfg.top = PB.clamp(parseInt(topInput.value, 10) || 10, 1, 200);
       topInput.value = cfg.top;
+      syncRoundsFromInputs();
       if (!PB.dates.valid(cfg.start) || !PB.dates.valid(cfg.end)) {
         PB.toast('请选择有效的开始和结束日期', 'bad');
         return;
@@ -978,6 +1012,7 @@
         top: cfg.top,
         onlyProfit: cfg.onlyProfit ? 1 : 0,
         minRounds: cfg.minRounds,
+        maxRounds: cfg.maxRounds,
         minVolume: cfg.minVolume,
         api: cfg.api,
         role: cfg.role

@@ -8,6 +8,8 @@
   // minVolume: 榜单只排成交额至少这么多(USDT)的地址; autoVolume: 这个门槛是按 ROI 排时自动加的(换回别的排法就撤掉)
   var state = { sort: { key: 'pnl', dir: 'desc' }, pager: { page: 1, size: 50 }, query: '', scope: 'all', market: '', quiet: false,
     marketSort: { key: 'volume', dir: 'desc' }, marketsAll: false, minVolume: 0, autoVolume: false };
+  state.minRounds = 0;
+  state.maxRounds = 0;
   var marketFilter = { interval: '', group: '' };
   var MARKETS_SHOWN = 8;
   var VOLUME_STEPS = [0, 100, 1000, 10000, 100000];
@@ -460,6 +462,11 @@
     var least = ui.select(VOLUME_STEPS.map(function (amount) {
       return { value: amount, label: amount ? '成交额 ≥ ' + (amount >= 10000 ? amount / 10000 + ' 万' : fmt.int(amount)) : '成交额不限' };
     }), state.minVolume, function (value) { state.minVolume = +value; state.autoVolume = false; state.pager.page = 1; paint(); }, '成交额至少多少才排进来');
+    var roundsPick = ui.roundsFilter({
+      min: state.minRounds, max: state.maxRounds, label: '轮数范围筛选',
+      countText: function () { return '符合 ' + fmt.int(lastList.length) + ' / ' + fmt.int(rows.length) + ' 个地址'; },
+      onChange: function (min, max) { state.minRounds = min; state.maxRounds = max; state.pager.page = 1; paint(); }
+    });
     // 换排法: 从别的排法换成按 ROI 排、而且门槛不到 1,000 的, 自动加上门槛(右边的下拉框跟着变); 再换成别的排法就撤掉自动加的。
     // 已经在按 ROI 排的时候(换升降序、再点一次"按 ROI")不动门槛: 人自己改成"不限"的就一直是不限
     function setSort(key, dir) {
@@ -496,6 +503,8 @@
         var pickedMarket = markets[+state.market];
         if (pickedMarket) filters.push('市场: ' + pickedMarket.label);
       }
+      if (state.minRounds > 0) filters.push('至少 ' + state.minRounds + ' 轮');
+      if (state.maxRounds > 0) filters.push('最多 ' + state.maxRounds + ' 轮');
       if (state.minVolume > 0) filters.push('成交额 ≥ ' + fmt.int(state.minVolume) + ' USDT');
       if (state.query) filters.push('搜索: ' + state.query);
       var pending = markets.filter(function (m) { return m.pending > 0; }).length;
@@ -529,6 +538,8 @@
         if (state.scope === 'watch' && !PB.watch.has(row.address)) return false;
         if (state.scope === 'remark' && !PB.hasRemark(row.address)) return false;
         if (state.scope === 'anomaly' && !(PB.anomalyBadges && PB.anomalyBadges[row.address.toLowerCase()])) return false;
+        if (state.minRounds && row.rounds < state.minRounds) return false;
+        if (state.maxRounds && row.rounds > state.maxRounds) return false;
         if (market != null && !row.markets.some(function (item) { return item.index === market; })) return false;
         if (!text) return true;
         // 备注名和平台昵称都参与搜索, 不因起了备注名就搜不到原昵称
@@ -570,7 +581,7 @@
         var noMarketMatch = (marketFilter.interval || marketFilter.group) && !markets.length;
         box.appendChild(ui.empty(
           noMarketMatch ? '当前周期 / 大类筛选下没有匹配的市场' : (rows.length ? '没有对得上的地址' : '所选日期还没有成交'),
-          noMarketMatch ? '点上方的"重置范围"恢复查看全部市场。' : (rows.length ? '换个搜索词, 或者把上面的筛选' + (floor ? '、成交额的门槛' : '') + '放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。')));
+          noMarketMatch ? '点上方的"重置范围"恢复查看全部市场。' : (rows.length ? '换个搜索词, 或者把上面的筛选' + (floor || state.minRounds || state.maxRounds ? '、轮数或成交额门槛' : '') + '放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。')));
         return;
       }
       var top = Math.max.apply(null, page.map(function (row) { return Math.abs(row.pnl); }).concat([1]));
@@ -635,11 +646,11 @@
       var pickedScope = 'all';
       if (state.market !== '' && markets[+state.market]) pickedScope = markets[+state.market].series;
       else if (marketFilter.group) pickedScope = 'group:' + marketFilter.group;
-      PB.openTopExtractor({ scope: pickedScope, end: end, days: days });
+      PB.openTopExtractor({ scope: pickedScope, end: end, days: days, minRounds: state.minRounds, maxRounds: state.maxRounds });
     });
     var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
     card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
-      h('div', { class: 'toolbar' }, order, search, scope, only, least, h('span', { class: 'spacer' }), topNBtn, exportBtn), box);
+      h('div', { class: 'toolbar' }, order, search, scope, only, roundsPick.node, least, h('span', { class: 'spacer' }), topNBtn, exportBtn), box);
     paint();
     return card;
   }

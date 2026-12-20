@@ -558,6 +558,15 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|n| (0..=100_000).contains(n))
                     .ok_or_else(|| Fail::bad("minRounds 应当是 0 ~ 100000 的整数"))?,
             };
+            let max_rounds = match given(query, "maxRounds") {
+                "" => 0,
+                text => py::parse_int(text)
+                    .filter(|n| (0..=100_000).contains(n))
+                    .ok_or_else(|| Fail::bad("maxRounds 应当是 0 ~ 100000 的整数"))?,
+            };
+            if min_rounds > 0 && max_rounds > 0 && min_rounds > max_rounds {
+                return Err(Fail::bad("minRounds 不能大于 maxRounds"));
+            }
             let min_volume = match given(query, "minVolume") {
                 "" => 0,
                 text => text
@@ -572,7 +581,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let Some(_slot) = site.analytics.enter() else {
                 return Err(Fail::bad("提取请求较多, 请稍后再试"));
             };
-            let req = super::topn::TopRequest { scope, start, end, top, mode, metric, only_profit, min_rounds, min_volume, api, role };
+            let req = super::topn::TopRequest { scope, start, end, top, mode, metric, only_profit, min_rounds, max_rounds, min_volume, api, role };
             super::topn::daily_top(app, &req)?
         }
         // 一个地址在 Predict 上的第一笔成交(接口不给注册日期, 拿它当"注册了多久"的近似): 缓存里没有的当场去查

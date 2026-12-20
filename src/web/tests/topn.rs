@@ -244,6 +244,20 @@ fn dailytop_multi_day_daily_and_summary_dedup_exact() {
     let roi = board.get_json("/api/dailytop?scope=btc-updown-5m&start=2026-12-03&end=2026-12-05&mode=range&metric=roi&onlyProfit=1&top=5");
     assert_eq!(roi["summary"][0]["address"], json!(W_STEADY));
     assert!(roi["summary"][0]["roi"].as_f64().unwrap() > 0.5);
+
+    // 8. 自定义轮数上下限 (minRounds / maxRounds, 含边界)
+    let range_all = board.get_json("/api/dailytop?scope=btc-updown-5m&start=2026-12-03&end=2026-12-05&mode=range&metric=volume&onlyProfit=0&top=10");
+    let rounds_vals: Vec<i64> = range_all["summary"].as_array().unwrap().iter().map(|r| r["rounds"].as_i64().unwrap()).collect();
+    let max_r = *rounds_vals.iter().max().unwrap();
+    let min_r = *rounds_vals.iter().min().unwrap();
+    assert!(max_r > min_r, "测试样本应具备不同轮数以验证上下限筛选: {rounds_vals:?}");
+    let cap_low = board.get_json(&format!("/api/dailytop?scope=btc-updown-5m&start=2026-12-03&end=2026-12-05&mode=range&metric=volume&onlyProfit=0&top=10&maxRounds={min_r}"));
+    assert_eq!(cap_low["meta"]["maxRounds"], json!(min_r));
+    let low_rows = cap_low["summary"].as_array().unwrap();
+    assert!(!low_rows.is_empty());
+    assert!(low_rows.iter().all(|r| r["rounds"].as_i64().unwrap() <= min_r), "maxRounds 应过滤掉高于上限的地址: {low_rows:?}");
+    let band = board.get_json(&format!("/api/dailytop?scope=btc-updown-5m&start=2026-12-03&end=2026-12-05&mode=range&metric=volume&onlyProfit=0&top=10&minRounds={min_r}&maxRounds={min_r}"));
+    assert!(band["summary"].as_array().unwrap().iter().all(|r| r["rounds"].as_i64().unwrap() == min_r));
 }
 
 #[test]
@@ -262,6 +276,9 @@ fn dailytop_validation_and_auth_guards() {
         "/api/dailytop?role=bogus&days=3",
         "/api/dailytop?start=2026-09-01&end=2026-12-05",
         "/api/dailytop?end=2099-01-01&days=1",
+        "/api/dailytop?days=1&maxRounds=-1",
+        "/api/dailytop?days=1&maxRounds=100001",
+        "/api/dailytop?days=1&minRounds=20&maxRounds=10",
     ] {
         let resp = board.get(bad);
         assert_eq!(resp.status, 400, "应拒绝 {bad}, 实际: {} {}", resp.status, resp.text());
