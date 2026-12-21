@@ -556,6 +556,12 @@
         candleAt[index] = svg.appendChild(s('rect', { class: cls, x: (mid(index) - bodyW / 2).toFixed(2), y: y.toFixed(2), width: bodyW.toFixed(2), height: tall.toFixed(2) }));
         if (isTie) {
           svg.appendChild(s('circle', { class: 'tie-pin', cx: mid(index).toFixed(2), cy: y1.toFixed(2), r: Math.max(2.4, Math.min(3.4, bodyW * 0.65)).toFixed(2) }));
+        } else if (item.tight) {
+          candleAt[index].classList.add('tight');
+          var tcx = mid(index), tcy = (y1 + y2) / 2, tr = Math.max(3.2, Math.min(4.4, bodyW * 0.85));
+          var tpts = tcx.toFixed(2) + ',' + (tcy - tr).toFixed(2) + ' ' + (tcx + tr).toFixed(2) + ',' + tcy.toFixed(2) + ' ' +
+            tcx.toFixed(2) + ',' + (tcy + tr).toFixed(2) + ' ' + (tcx - tr).toFixed(2) + ',' + tcy.toFixed(2);
+          svg.appendChild(s('polygon', { class: 'tight-pin', points: tpts }));
         }
       });
       // 下面一条: 标记的地址每一轮的盈亏

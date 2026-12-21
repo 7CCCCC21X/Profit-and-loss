@@ -79,7 +79,63 @@
   var mapState = { selected: null, date: null, sort: 'start', dir: 'desc', page: 1, size: 50, runs: savedRuns(), view: savedView(),
     hourDays: savedHourDays(), hour: null, wantHour: null, result: 'all', hourSort: 'hour', hourDir: 'asc', hourOpen: null };
   mapState.pickMode = false;
+  mapState.tightOnly = false;
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
+
+  // 微差/窄幅轮次重点标注(|收盘价 - 开盘价| <= 阈值): 方便在复盘里一眼找出差价极小的险胜轮以排查尾盘操控钱包
+  function tightScale(day) {
+    var D = PB.D, sample = null;
+    if (day && Array.isArray(day.rounds)) {
+      for (var i = 0; i < day.rounds.length; i++) {
+        var sp = day.rounds[i][D.startPrice];
+        if (sp != null && isFinite(sp) && sp > 0) { sample = sp; break; }
+      }
+    }
+    var ser = String((PB.meta && PB.meta.series) || '').toLowerCase();
+    if (ser.indexOf('btc') === 0 || (sample != null && sample >= 10000)) return { def: 5, presets: [2, 5, 10, 20, 50], step: 1 };
+    if (sample != null && sample >= 1000) return { def: 2, presets: [0.5, 1, 2, 5, 10], step: 0.5 };
+    if (sample != null && sample >= 100) return { def: 0.5, presets: [0.1, 0.2, 0.5, 1, 2], step: 0.1 };
+    if (sample != null && sample > 0) return { def: 0.1, presets: [0.02, 0.05, 0.1, 0.2, 0.5], step: 0.01 };
+    return { def: 5, presets: [2, 5, 10, 20, 50], step: 1 };
+  }
+  function tightStoreKey() { return 'round-tight:' + String((PB.meta && PB.meta.series) || 'default'); }
+  function savedTight(day) {
+    var scale = tightScale(day);
+    var raw = PB.store.get(tightStoreKey(), null);
+    if (raw === null || raw === undefined || raw === '') return scale.def;
+    var num = Number(raw);
+    return isFinite(num) && num >= 0 ? num : scale.def;
+  }
+  function saveTight(val) {
+    var num = Math.max(0, Number(val) || 0);
+    PB.store.set(tightStoreKey(), num);
+    return num;
+  }
+  function tightLabel(limit) {
+    if (!(limit > 0)) return '关闭';
+    if (limit >= 1 && Math.abs(limit - Math.round(limit)) < 1e-9) return String(Math.round(limit));
+    var digits = limit < 0.1 ? 3 : limit < 1 ? 2 : 1;
+    return fmt.num(limit, digits).replace(/\.?0+$/, '');
+  }
+  function isTightRound(round, limit) {
+    if (!(limit > 0) || !round) return false;
+    var d = change(round);
+    return d != null && Math.abs(d) <= limit + 1e-9;
+  }
+  function tightSummary(day, limit) {
+    var D = PB.D, list = [], starts = [], minAbs = null, nonTie = 0;
+    if (limit > 0 && day && Array.isArray(day.rounds)) {
+      day.rounds.forEach(function (r) {
+        if (!isTightRound(r, limit)) return;
+        var d = change(r), abs = Math.abs(d);
+        list.push({ round: r, start: r[D.start], delta: d, abs: abs, win: r[D.win] });
+        starts.push(r[D.start]);
+        if (r[D.win] !== 2) nonTie++;
+        if (minAbs == null || abs < minAbs) minAbs = abs;
+      });
+    }
+    return { limit: limit, list: list, starts: starts, count: list.length, nonTie: nonTie, minAbs: minAbs };
+  }
 
   function dayStats(day) {
     var D = PB.D, out = { up: 0, down: 0, tie: 0, ties: [], maxTieRun: 0, volume: 0, accounts: 0, first: null, last: null, pre: calc.preSum(day.rounds) };
@@ -179,7 +235,7 @@
     var pre = calc.preOf(round), volume = PB.D ? round[PB.D.volume] : 0;
     return pre == null ? null : fmt.usd(pre) + (volume > 0 ? '(' + fmt.pct(pre / volume, 1) + ')' : '');
   }
-  function drawDayKpis(day, stats, runs, onRun, onTie) {
+  function drawDayKpis(day, stats, runs, onRun, onTie, tightInfo, onTight) {
     var count = day.rounds.length, decided = stats.up + stats.down;
     var move = stats.first != null && stats.last != null ? stats.last - stats.first : null;
     var tiePart = stats.tie > 0 && onTie
@@ -190,6 +246,24 @@
     var tieNote = 'Up 占 ' + fmt.pct(decided ? stats.up / decided : null, 0) + ' · ' +
       (stats.tie ? (stats.maxTieRun >= 2 ? '平 ' + fmt.pct(count ? stats.tie / count : null, 1) + ' · 连平 ' + stats.maxTieRun
         : '平局占 ' + fmt.pct(count ? stats.tie / count : null, 1)) : '平局 0 轮');
+    var tightKpi = null;
+    if (tightInfo && tightInfo.limit > 0) {
+      var tLbl = tightLabel(tightInfo.limit);
+      var tightVal = tightInfo.count > 0 && onTight
+        ? h('button', {
+          type: 'button', class: 'jump tight-jump',
+          title: '筛选 |涨跌| ≤ ' + tLbl + ' 的这 ' + fmt.int(tightInfo.count) + ' 轮并定位到最接近平局的一轮'
+        }, fmt.int(tightInfo.count) + ' 轮')
+        : h('span', { class: tightInfo.count > 0 ? 'tight-num' : 'muted' }, fmt.int(tightInfo.count) + ' 轮');
+      if (tightInfo.count > 0 && onTight) tightVal.addEventListener('click', onTight);
+      var tightNote = tightInfo.count > 0
+        ? '最小 ±' + fmt.num(tightInfo.minAbs, 2) + ' · 占 ' + fmt.pct(count ? tightInfo.count / count : null, 1)
+        : '暂无 |涨跌| ≤ ' + tLbl + ' 轮次';
+      tightKpi = ui.kpi('微差轮 (≤' + tLbl + ')', tightVal, tightNote, {
+        cls: tightInfo.count > 0 ? 'kpi-tight' : null,
+        title: '开盘价与收盘价之差绝对值 ≤ ' + tLbl + ' 的高敏感微差轮次，适合重点排查尾盘拉砸与疑似操控钱包'
+      });
+    }
     return h('div', { class: 'kpis' },
       ui.kpi('已结算', fmt.int(count) + ' / ' + fmt.int(day.slots), day.complete ? (day.rolling ? '近 ' + (day.hours || 24) + ' 小时收齐了' : '这一天收齐了') : '还在进行或没拉完'),
       ui.kpi('Up : Down · 平局', outcomeValue, tieNote, {
@@ -197,6 +271,7 @@
         title: 'Up 赢 ' + fmt.int(stats.up) + ' 轮 · Down 赢 ' + fmt.int(stats.down) + ' 轮 · 平局 ' + fmt.int(stats.tie) + ' 轮' +
           (stats.tie ? '(点击"平 ' + fmt.int(stats.tie) + '"筛选查看全部平局轮次)' : '')
       }),
+      tightKpi,
       streakKpi(runs, onRun),
       ui.kpi(PB.marketSymbol() + (day.rolling ? ' 近 ' + (day.hours || 24) + 'H' : ' 这一天'), move == null ? '–' : (move > 0 ? '+' : '') + fmt.num(move, 2), stats.first == null ? '' : btc(stats.first) + ' → ' + btc(stats.last),
         { tone: move == null ? '' : ui.tone(move), title: '第一轮的开盘价到最后一轮的收盘价' }),
@@ -205,7 +280,7 @@
       ui.kpi('平均每轮地址数', count ? fmt.int(stats.accounts / count) : '–', '每一轮有多少个地址参与'));
   }
 
-  function roundHint(day, round, mine, run) {
+  function roundHint(day, round, mine, run, tightLimit) {
     var D = PB.D, delta = change(round), rows = [
       { label: '结果', value: sideName(round[D.win]) },
       { label: PB.marketSymbol(), value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + (delta > 0 ? '+' : '') + fmt.num(delta, 2) + ')') },
@@ -213,6 +288,13 @@
       preText(round) ? { label: '其中盘前', value: preText(round) } : null,
       { label: '地址数', value: fmt.int(round[D.accounts]) }
     ].filter(Boolean);
+    if (isTightRound(round, tightLimit)) {
+      rows.splice(2, 0, {
+        label: '微差提示',
+        value: '|涨跌| ' + fmt.num(Math.abs(delta), 2) + ' ≤ ' + tightLabel(tightLimit) + '（重点排查操控）',
+        tone: 'loss'
+      });
+    }
     var streak = runText(run, round[D.start], day.interval);
     if (streak) rows.splice(1, 0, { label: '连续', value: streak });
     if (mine) rows.push({ label: '这个地址', value: fmt.signed(mine.pnl), tone: ui.tone(mine.pnl) });
@@ -221,7 +303,7 @@
 
   // 一天的轮次地图: 一行一个小时, 右边是这个小时涨、跌(有平局时连平局一起)各几轮。
   // 返回 { node, cells(开始时间 -> 格子), states(有哪几种没结果的格子), mark(mode)(标出连续, 返回标出的那几段), tick()(更新没结果的格子) }
-  function drawMap(day, mine, runs, onSelect, stats) {
+  function drawMap(day, mine, runs, onSelect, stats, tightLimit) {
     var D = PB.D, interval = day.interval, hasTie = !!(stats && stats.tie > 0);
     var perHour = 3600 % interval === 0 ? 3600 / interval : 12, map = h('div', { class: 'daymap' + (hasTie ? ' has-tie' : ''), role: 'grid', 'aria-label': '轮次地图' });
     map.style.setProperty('--per-hour', String(perHour));
@@ -273,13 +355,17 @@
         cell = h('span', { class: 'cell wait gone', title: '不在滚动近 24 小时窗口内' });
       } else if (round) {
         var win = round[D.win], own = mine ? mine.get(start) : null, run = runs.of.get(start) || null;
+        var tight = isTightRound(round, tightLimit);
         if (win === 0) row.up++; else if (win === 1) row.down++; else row.tie++;
         var said = runText(run, start, interval);
-        cell = h('button', { type: 'button', tabindex: '-1', class: 'cell ' + (win === 0 ? 'up' : win === 1 ? 'down' : 'tie'),
-          'aria-label': span(start, day.utcOffset, interval) + ' ' + sideName(win) + (said ? ', ' + said : '') },
-          own ? h('span', { class: 'mark' + (own.pnl < 0 ? ' neg' : '') }) : null);
+        var dVal = change(round);
+        var tightSaid = tight && dVal != null ? ', 微差 ' + (dVal > 0 ? '+' : '') + fmt.num(dVal, 2) : '';
+        cell = h('button', { type: 'button', tabindex: '-1', class: 'cell ' + (win === 0 ? 'up' : win === 1 ? 'down' : 'tie') + (tight ? ' is-tight' : ''),
+          'aria-label': span(start, day.utcOffset, interval) + ' ' + sideName(win) + (said ? ', ' + said : '') + tightSaid },
+          own ? h('span', { class: 'mark' + (own.pnl < 0 ? ' neg' : '') }) : null,
+          tight ? h('span', { class: 'tight-dot', 'aria-hidden': 'true' }) : null);
         (function (roundRow, ownRecord, runOf, node) {
-          PB.hint(node, function () { return roundHint(day, roundRow, ownRecord, runOf); });
+          PB.hint(node, function () { return roundHint(day, roundRow, ownRecord, runOf, tightLimit); });
           node.addEventListener('click', function () { roam(node); onSelect(roundRow[D.start]); });
           node.addEventListener('dblclick', function () { PB.go('/round/' + roundRow[D.start]); });
         })(round, own, run, cell);
@@ -398,14 +484,18 @@
   // 只看某个钟点时那一个小时垫浅底色; 标记了地址的话, 下面一条是它每一轮的盈亏。没有价格的轮次(或还没结果的)空着。
   // 整张图只占一个 Tab 位: 左右键前后一轮, 上下键前后一小时, Home / End 第一轮、最后一轮, 回车打开那一轮。
   // 和地图一样返回 { node, kind, states, pick(start), reveal(start), mark(mode), pickHour(hour), tick() }; 一轮价格都没有时 empty 为 true
-  function drawTrend(day, mine, runs, onSelect) {
+  function drawTrend(day, mine, runs, onSelect, tightLimit) {
     var D = PB.D, interval = day.interval, perHour = 3600 % interval === 0 ? 3600 / interval : 12;
     var items = [], starts = [], priced = 0;
     for (var index = 0; index < day.slots; index++) {
       var start = day.first + index * interval, round = day.roundIndex.get(start);
       starts.push(round ? start : null);
       if (round && round[D.startPrice] != null && round[D.endPrice] != null) {
-        items.push({ open: round[D.startPrice], close: round[D.endPrice], cls: round[D.win] === 0 ? 'up' : round[D.win] === 1 ? 'down' : 'tie' });
+        items.push({
+          open: round[D.startPrice], close: round[D.endPrice],
+          cls: round[D.win] === 0 ? 'up' : round[D.win] === 1 ? 'down' : 'tie',
+          tight: isTightRound(round, tightLimit) && round[D.win] !== 2
+        });
         priced++;
       } else items.push(null);
     }
@@ -418,7 +508,7 @@
       lane: mine ? { label: '它的盈亏', values: starts.map(function (start) { var own = start != null ? mine.get(start) : null; return own ? own.pnl : null; }) } : null,
       hint: function (at) {
         var start = day.first + at * interval, round = day.roundIndex.get(start);
-        if (round) return roundHint(day, round, mine ? mine.get(start) : null, runs.of.get(start) || null);
+        if (round) return roundHint(day, round, mine ? mine.get(start) : null, runs.of.get(start) || null, tightLimit);
         var now = PB.now(), state = missing.has(start) ? 'gone' : start + interval <= now ? 'late' : start <= now ? 'now' : 'later';
         return { head: span(start, day.utcOffset, interval), rows: [{ label: WAIT_TEXT[state], value: '' }] };
       },
@@ -601,17 +691,149 @@
     syncActive(opts.selected);
   }
 
-  function drawSelected(panel, day, start, mine, runs, onSelect) {
+  // 微差重点轮快捷条: 集中展示当天 |涨跌| <= 阈值 的高敏感轮次(点击定位、双击进单轮、一键交集查操控钱包)
+  function drawTightNote(node, day, tightInfo, onPick, onAnalyze, selectedStart) {
+    PB.clear(node);
+    node._syncActive = null;
+    if (!tightInfo || !(tightInfo.limit > 0) || !tightInfo.count) return;
+    var tLbl = tightLabel(tightInfo.limit), chipPairs = [];
+    function makeChip(item) {
+      var dir = item.win === 0 ? 'up' : item.win === 1 ? 'down' : 'tie';
+      var arrow = item.win === 0 ? '▲' : item.win === 1 ? '▼' : '＝';
+      var dTxt = (item.delta > 0 ? '+' : '') + fmt.num(item.delta, 2);
+      var clk = day.rolling ? fmt.dateTime(item.start, day.utcOffset) : fmt.clock(item.start, day.utcOffset);
+      var btn = h('button', {
+        type: 'button',
+        class: 'tight-chip ' + dir + (item.start === selectedStart ? ' is-active' : ''),
+        title: span(item.start, day.utcOffset, day.interval) + ' · ' + sideResult(item.win) + ' · 涨跌 ' + dTxt + '（单击在图上定位，双击打开这一轮查钱包）'
+      },
+        h('span', { class: 'tc-clock num' }, clk),
+        h('span', { class: 'tc-delta num' }, arrow + ' ' + dTxt));
+      btn.addEventListener('click', function () { if (onPick) onPick(item.start); });
+      btn.addEventListener('dblclick', function () { PB.go('/round/' + item.start); });
+      chipPairs.push({ start: item.start, node: btn });
+      return btn;
+    }
+    function syncActive(start) {
+      chipPairs.forEach(function (pair) { pair.node.classList.toggle('is-active', pair.start === start); });
+    }
+    node._syncActive = syncActive;
+    var headLeft = h('div', { class: 'tight-head-left' },
+      h('span', { class: 'tight-head-title' }, '微差重点轮（|涨跌| ≤ ' + tLbl + '）'),
+      h('span', { class: 'tight-count-pill num' }, fmt.int(tightInfo.count) + ' 轮'),
+      h('span', { class: 'muted small' }, '最小 ±' + fmt.num(tightInfo.minAbs, 2) + ' · 单击定位 / 双击查单轮'));
+    var headRight = h('div', { class: 'tight-head-right' });
+    if (tightInfo.count >= 2 && onAnalyze) {
+      var interBtn = h('button', {
+        type: 'button', class: 'btn small tight-inter-btn',
+        title: '把当天这 ' + fmt.int(tightInfo.count) + ' 轮微差险胜轮一起做交集分析，快速揪出在微差局里反复赢钱的疑似操控钱包'
+      }, '查这 ' + fmt.int(tightInfo.count) + ' 轮交集赢家 →');
+      interBtn.addEventListener('click', onAnalyze);
+      headRight.appendChild(interBtn);
+    }
+    var ordered = tightInfo.list.slice().sort(function (a, b) { return a.abs - b.abs || b.start - a.start; });
+    var bodyEl;
+    if (ordered.length <= 12) {
+      bodyEl = h('div', { class: 'tight-chips' }, ordered.map(makeChip));
+    } else {
+      var topChips = h('div', { class: 'tight-chips' }, ordered.slice(0, 10).map(makeChip));
+      var restChips = h('div', { class: 'tight-chips hidden' }, ordered.slice(10).map(makeChip));
+      var moreBtn = h('button', { type: 'button', class: 'btn small', 'aria-expanded': 'false' }, '展开其余 ' + (ordered.length - 10) + ' 轮');
+      moreBtn.addEventListener('click', function () {
+        var open = restChips.classList.toggle('hidden') === false;
+        moreBtn.textContent = open ? '收起' : '展开其余 ' + (ordered.length - 10) + ' 轮';
+        moreBtn.setAttribute('aria-expanded', String(open));
+      });
+      headRight.insertBefore(moreBtn, headRight.firstChild);
+      bodyEl = h('div', { class: 'tight-chips-wrap' }, topChips, restChips);
+    }
+    node.appendChild(h('div', { class: 'tight-strip' }, h('div', { class: 'tight-strip-head' }, headLeft, headRight), bodyEl));
+    syncActive(selectedStart);
+  }
+
+  // 微差阈值设置浮层(标在走势图/地图工具栏里, 支持快捷档位 + 自定义输入 + 关闭)
+  function tightControl(day, getLimit, onChange) {
+    var scale = tightScale(day);
+    var dot = h('span', { class: 'tight-btn-dot', 'aria-hidden': 'true' });
+    var txt = h('span', { class: 'tight-btn-txt num' });
+    var btn = h('button', {
+      type: 'button', class: 'btn small tight-cfg-btn',
+      title: '设置微差轮次的 |涨跌| 标注阈值（默认 ' + PB.marketSymbol() + ' ≤ ' + tightLabel(scale.def) + '），方便发现极小差价险胜局'
+    }, dot, txt, ' ▾');
+    function syncBtn() {
+      var lim = getLimit();
+      var on = lim > 0;
+      btn.classList.toggle('is-on', on);
+      dot.classList.toggle('hidden', !on);
+      txt.textContent = on ? '微差 ≤' + tightLabel(lim) : '微差标注: 关';
+    }
+    syncBtn();
+    var wrap = ui.popover(btn, function (panel, close) {
+      panel.classList.add('rounds-pop', 'tight-pop');
+      var cur = getLimit();
+      var input = h('input', {
+        class: 'input num rounds-in', type: 'number', min: 0, step: scale.step,
+        value: cur > 0 ? String(cur) : '', placeholder: '例如 ' + scale.def, 'aria-label': '自定义微差阈值'
+      });
+      var countSpan = h('span', { class: 'rounds-count muted' });
+      function previewCount(val) {
+        var lim = Number(val);
+        if (!(lim > 0)) { countSpan.textContent = '已关闭微差重点标注'; return; }
+        var hit = tightSummary(day, lim).count;
+        countSpan.textContent = '当前命中 ' + fmt.int(hit) + ' / ' + fmt.int(day.rounds.length) + ' 轮';
+      }
+      function commit(val, shouldClose) {
+        var next = saveTight(val);
+        onChange(next);
+        syncBtn();
+        if (shouldClose) close();
+        else { input.value = next > 0 ? String(next) : ''; previewCount(next); }
+      }
+      input.addEventListener('input', function () { previewCount(input.value); });
+      input.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') { ev.preventDefault(); commit(input.value, true); }
+      });
+      var applyBtn = h('button', { type: 'button', class: 'btn primary small' }, '应用');
+      applyBtn.addEventListener('click', function () { commit(input.value, true); });
+      var pills = h('div', { class: 'rounds-pills' });
+      [0].concat(scale.presets).forEach(function (val) {
+        var active = Math.abs(cur - val) < 1e-9;
+        var b = h('button', {
+          type: 'button', class: 'rounds-pill', 'aria-pressed': active ? 'true' : 'false'
+        }, val === 0 ? '关闭' : '≤' + tightLabel(val));
+        b.addEventListener('click', function () { commit(val, true); });
+        pills.appendChild(b);
+      });
+      panel.appendChild(h('h3', null, '重点标注微差轮（|收盘 − 开盘| ≤ 阈值）'));
+      panel.appendChild(h('div', { class: 'rounds-inputs' }, input, applyBtn));
+      panel.appendChild(h('h3', null, PB.marketSymbol() + ' 快捷阈值'));
+      panel.appendChild(pills);
+      panel.appendChild(h('div', { class: 'rounds-foot' }, countSpan, h('span', { class: 'spacer' }),
+        h('span', { class: 'muted small' }, '按当前市场记住')));
+      previewCount(cur);
+    });
+    return { node: wrap, sync: syncBtn };
+  }
+
+  function drawSelected(panel, day, start, mine, runs, onSelect, tightLimit) {
     var D = PB.D, round = day.roundIndex.get(start);
     PB.clear(panel);
     if (!round) { panel.appendChild(ui.empty('点一轮看它的详情', '蓝色是 Up, 橙色是 Down, 灰色是平局。双击直接打开那一轮的全部地址。')); return; }
     var delta = change(round), own = mine ? mine.get(start) : null, chart = h('div');
     var run = runs && runs.of ? runs.of.get(start) : null;
+    var tight = isTightRound(round, tightLimit);
     pathChart(chart, round[D.path], day.interval, 150);
     function who(label, address, pnl) {
       return address ? h('div', { class: 'addr-row' }, h('span', { class: 'muted' }, label), ui.address(address, { star: false }), ui.pnl(pnl)) : null;
     }
     var headRight = h('div', { class: 'round-head-badges' }, ui.side(round[D.win], sideResult(round[D.win])));
+    if (tight && delta != null) {
+      var dTxt = (delta > 0 ? '+' : '') + fmt.num(delta, 2);
+      headRight.insertBefore(h('span', {
+        class: 'round-tight-badge num',
+        title: '这一轮开收盘价差仅 ' + fmt.num(Math.abs(delta), 2) + '（≤ ' + tightLabel(tightLimit) + '），属于高敏感微差轮，建议重点排查尾盘拉砸与同集群操控钱包'
+      }, '⚡ 微差 ' + dTxt + ' (≤' + tightLabel(tightLimit) + ')'), headRight.firstChild);
+    }
     if (run && run.length >= 2) {
       var pos = Math.round((start - run.from) / day.interval) + 1;
       var mvTxt = runMoveText(runMove(run, day));
@@ -620,6 +842,7 @@
         title: '这一轮处于 ' + runSpan(run, day) + ' 的' + (run.win === 0 ? '连涨' : '连跌') + '区段'
       }, (run.win === 0 ? '▲ 连涨 ' : '▼ 连跌 ') + run.length + ' 轮 · 第 ' + pos + '/' + run.length + (mvTxt ? ' · ' + mvTxt : '')), headRight.firstChild);
     }
+    panel.classList.toggle('is-tight-panel', tight);
     panel.appendChild(h('div', { class: 'card-head' },
       h('h2', null, span(start, day.utcOffset, day.interval)), headRight));
     var info = h('div', { class: 'round-info' }), body = h('div', { class: 'round-body' }, info,
@@ -1249,7 +1472,7 @@
     if (changed && changed.some(function (date) { return hourCard.dates.indexOf(date) >= 0; })) hourCard.show();
   });
 
-  function drawRoundsTable(holder, day, mine, onReset, runs, onPickChange) {
+  function drawRoundsTable(holder, day, mine, onReset, runs, onPickChange, tightLimit) {
     var D = PB.D, state = mapState;
     var columns = [
       { key: 'start', title: '时间', align: 'left', cls: 'left num', sort: true, value: function (r) { return r[D.start]; }, cell: function (r) {
@@ -1271,7 +1494,18 @@
       } },
       { key: 'open', title: PB.marketSymbol() + ' 开盘', cell: function (r) { return btc(r[D.startPrice]); } },
       { key: 'close', title: PB.marketSymbol() + ' 收盘', cell: function (r) { return btc(r[D.endPrice]); } },
-      { key: 'change', title: '涨跌', sort: true, value: change, cell: function (r) { return changeNode(change(r)); } },
+      { key: 'change', title: '涨跌', sort: true, value: change, cell: function (r) {
+        var d = change(r);
+        if (isTightRound(r, tightLimit)) {
+          return h('span', { class: 'round-res-cell' },
+            changeNode(d),
+            h('span', {
+              class: 'tbl-tight-tag',
+              title: '|涨跌| = ' + fmt.num(Math.abs(d), 2) + ' ≤ ' + tightLabel(tightLimit) + '，高敏感微差轮（建议重点排查尾盘操控）'
+            }, '微差'));
+        }
+        return changeNode(d);
+      } },
       { key: 'volume', title: '成交额', sort: true, tip: '每笔成交只按吃单一侧算一次', value: function (r) { return r[D.volume]; }, cell: function (r) { return fmt.usd(r[D.volume]); } },
       { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这一轮成交额的多少',
         value: function (r) { return calc.preOf(r); }, cell: function (r) {
@@ -1332,6 +1566,7 @@
     if (state.result === 'up') rows = rows.filter(function (r) { return r[D.win] === 0; });
     else if (state.result === 'down') rows = rows.filter(function (r) { return r[D.win] === 1; });
     else if (state.result === 'tie') rows = rows.filter(function (r) { return r[D.win] === 2; });
+    if (state.tightOnly && tightLimit > 0) rows = rows.filter(function (r) { return isTightRound(r, tightLimit); });
     rows.sort(function (a, b) {
       var x = column.value(a), y = column.value(b);
       if (x == null) return y == null ? 0 : 1;
@@ -1346,24 +1581,27 @@
     PB.clear(holder);
     if (!rows.length) {
       var emptyBtn = null;
-      if (onReset && (state.result !== 'all' || state.hour != null)) {
+      if (onReset && (state.result !== 'all' || state.hour != null || state.tightOnly)) {
         emptyBtn = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(day.rounds.length) + ' 轮');
         emptyBtn.addEventListener('click', onReset);
       }
-      var emptyTitle = state.result === 'tie' ? '这一范围内没有平局轮次' : '这一筛选下没有轮次';
+      var emptyTitle = state.tightOnly && tightLimit > 0
+        ? '这一范围内没有 |涨跌| ≤ ' + tightLabel(tightLimit) + ' 的微差轮次'
+        : (state.result === 'tie' ? '这一范围内没有平局轮次' : '这一筛选下没有轮次');
       holder.appendChild(ui.empty(emptyTitle, '', emptyBtn));
       return;
     }
     holder.appendChild(ui.table({
       columns: columns, rows: slice, sort: { key: state.sort, dir: state.dir }, stickyHead: true,
+      rowClass: function (r) { return isTightRound(r, tightLimit) ? 'is-tight-row' : ''; },
       onSort: function (key) {
         if (state.sort === key) state.dir = state.dir === 'desc' ? 'asc' : 'desc'; else { state.sort = key; state.dir = 'desc'; }
         state.page = 1;
-        drawRoundsTable(holder, day, mine, onReset, runs, onPickChange);
+        drawRoundsTable(holder, day, mine, onReset, runs, onPickChange, tightLimit);
       },
       onRow: function (r) { PB.go('/round/' + r[D.start]); }
     }));
-    holder.appendChild(ui.pager(rows.length, state, function () { drawRoundsTable(holder, day, mine, onReset, runs, onPickChange); }));
+    holder.appendChild(ui.pager(rows.length, state, function () { drawRoundsTable(holder, day, mine, onReset, runs, onPickChange, tightLimit); }));
   }
 
   PB.views.rounds = {
@@ -1410,6 +1648,7 @@
         mapState.date = scopeTag; mapState.selected = null; mapState.page = 1;
         mapState.hour = want && want.date === day.date ? want.hour : null;
         mapState.result = 'all';
+        mapState.tightOnly = false;
         mapState.wantHour = null;
         pickedRounds.clear();
       }
@@ -1445,13 +1684,27 @@
         return;
       }
       var stats = dayStats(day), runs = calc.runs(day);
+      var tightLimit = savedTight(day), tightInfo = tightSummary(day, tightLimit);
+      var kpiSlot = h('div'), tightNote = h('div', { class: 'tight-note' });
       var panel = h('section', { class: 'card round-panel' }), note = h('div', { class: 'run-note' }), area = h('div', { class: 'stack' });
       var view = null;
       function select(start) {
         mapState.selected = start;
         view.pick(start);
         if (note._syncActive) note._syncActive(start);
-        drawSelected(panel, day, start, mine, runs, select);
+        if (tightNote._syncActive) tightNote._syncActive(start);
+        drawSelected(panel, day, start, mine, runs, select, tightLimit);
+      }
+      function analyzeTightRounds() {
+        if (!tightInfo.starts.length) return;
+        var scopeLabel = range.rolling ? ('近 ' + range.rolling + 'H') : day.date;
+        openIntersectionModal(day, tightInfo.starts, '微差轮(|涨跌| ≤ ' + tightLabel(tightLimit) + ') 交集赢家 · ' + scopeLabel);
+      }
+      function syncTightNote() {
+        drawTightNote(tightNote, day, view && view.empty ? null : tightInfo, function (st) {
+          select(st);
+          if (view && view.reveal) view.reveal(st);
+        }, analyzeTightRounds, mapState.selected);
       }
       // 选中一段连续的第一轮, 让它看得见; 键盘焦点也放过去(提示里写着是连涨/连跌几轮的第几轮)
       function pickRun(run) {
@@ -1473,6 +1726,17 @@
         });
       }
       var runsSeg = ui.seg(RUN_MODES, mapState.runs, setRuns, '标出连续');
+      var tightCtrl = tightControl(day, function () { return tightLimit; }, function (next) {
+        tightLimit = next;
+        tightInfo = tightSummary(day, tightLimit);
+        if (!(tightLimit > 0)) mapState.tightOnly = false;
+        paintKpis();
+        buildView();
+        drawTableHead();
+        paintPickBar();
+        redrawRoundsTable();
+        PB.charts.flush();
+      });
       var viewSeg = ui.seg(VIEWS, mapState.view, function (value) {
         mapState.view = value;
         PB.store.set('round-view', value);
@@ -1486,7 +1750,7 @@
       function buildView() {
         PB.clear(area);
         var trend = mapState.view !== 'map';
-        view = trend ? drawTrend(day, mine, runs, select) : drawMap(day, mine, runs, select, stats);
+        view = trend ? drawTrend(day, mine, runs, select, tightLimit) : drawMap(day, mine, runs, select, stats, tightLimit);
         if (trend && view.empty) {
           var toMap = h('button', { class: 'btn', type: 'button' }, '换成地图看');
           toMap.addEventListener('click', function () { viewSeg.querySelector('button[data-value="map"]').click(); });
@@ -1497,6 +1761,9 @@
           { cls: 'bg-down', label: 'Down 赢 ' + fmt.int(stats.down) },
           { cls: 'bg-neutral', label: '平局 ' + fmt.int(stats.tie) }
         ];
+        if (tightLimit > 0 && tightInfo.count > 0) {
+          legend.push({ cls: 'bg-tight', label: '微差 ≤' + tightLabel(tightLimit) + ' (' + fmt.int(tightInfo.count) + ')' });
+        }
         if (view.states.now) legend.push({ cls: 'wait-now', label: '正在进行' });
         if (view.states.late) legend.push({ cls: 'wait-late', label: '还没结算或还没拉到' });
         if (view.states.gone) legend.push({ cls: 'wait-gone', label: '没开出来' });
@@ -1510,18 +1777,19 @@
           mineNote = h('p', { class: 'note mine-note' }, data.records === null ? '快照里没有带这个地址的逐轮明细。' : (failSuffix ? '标记的地址明细读取失败' + failSuffix : (range.rolling ? '标记的地址近 ' + range.rolling + ' 小时没有成交。' : '标记的地址这一天没有成交。')));
         }
         var card = ui.card(trend ? PB.marketSymbol() + ' 走势' : '轮次地图', trend ? '每一轮一根: 从开盘价到收盘价' : null,
-          view.node, note,
+          view.node, note, view.empty ? null : tightNote,
           view.empty ? null : h('div', { class: 'map-foot' }, ui.legend(legend), h('span', { class: 'muted' }, trend ? '点一根或顶部胶囊定位, 双击打开全部地址; 选中后 ← → 换一轮' : '点一格看这一轮, 双击打开全部地址')),
           view.empty ? null : mineNote);
         card.classList.add(trend ? 'trend-card-rounds' : 'map-card');
-        card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, viewSeg, h('span', { class: 'tool' }, h('span', { class: 'muted' }, '标出连续'), runsSeg)));
+        card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, viewSeg, tightCtrl.node, h('span', { class: 'tool' }, h('span', { class: 'muted' }, '标出连续'), runsSeg)));
         panel.classList.toggle('wide', trend);
         if (trend) { area.appendChild(card); area.appendChild(panel); }
         else area.appendChild(h('div', { class: 'cols-2' }, card, panel));
         view.pick(mapState.selected);
         view.pickHour(mapState.hour);
         noteRuns(mapState.runs);
-        drawSelected(panel, day, mapState.selected, mine, runs, select);
+        syncTightNote();
+        drawSelected(panel, day, mapState.selected, mine, runs, select, tightLimit);
       }
       var holder = h('div'), tableHead = h('div', { class: 'toolbar' }), pickBar = h('div', { class: 'board-batch-bar hidden' });
       var tableCard = h('section', { class: 'card flush' }, tableHead, pickBar, holder);
@@ -1543,6 +1811,13 @@
           btn.addEventListener('click', function () { runRecent(count); });
           return btn;
         });
+        var tightQuickBtn = tightLimit > 0 && tightInfo.count >= 2
+          ? h('button', {
+            class: 'btn small tight-pick-btn', type: 'button',
+            title: '一键分析当天全部 |涨跌| ≤ ' + tightLabel(tightLimit) + ' 的微差轮交集赢家'
+          }, '微差轮 ≤' + tightLabel(tightLimit) + ' (' + fmt.int(tightInfo.count) + ' 轮)')
+          : null;
+        if (tightQuickBtn) tightQuickBtn.addEventListener('click', analyzeTightRounds);
         var runPicked = h('button', {
           class: 'btn small primary', type: 'button',
           disabled: pickedRounds.size < 2,
@@ -1558,13 +1833,14 @@
         exitBtn.addEventListener('click', function () { mapState.pickMode = false; pickedRounds.clear(); drawTableHead(); paintPickBar(); redrawRoundsTable(); });
         pickBar.appendChild(h('span', { class: 'muted' }, '勾选任意轮次（≤' + INTER_MAX_ROUNDS + ' 轮）或快捷分析：'));
         quickBtns.forEach(function (b) { pickBar.appendChild(b); });
+        if (tightQuickBtn) pickBar.appendChild(tightQuickBtn);
         pickBar.appendChild(h('span', { class: 'spacer' }));
         if (clearPicked) pickBar.appendChild(clearPicked);
         pickBar.appendChild(runPicked);
         pickBar.appendChild(exitBtn);
       }
       function redrawRoundsTable() {
-        drawRoundsTable(holder, day, mine, resetTableFilters, runs, paintPickBar);
+        drawRoundsTable(holder, day, mine, resetTableFilters, runs, paintPickBar, tightLimit);
       }
       function scrollToTable() {
         if (tableCard.getBoundingClientRect().top > window.innerHeight - 80) {
@@ -1576,6 +1852,7 @@
         var hadHour = mapState.hour != null;
         mapState.hour = null;
         mapState.result = 'all';
+        mapState.tightOnly = false;
         mapState.page = 1;
         if (hadHour) { view.pickHour(null); hours.show(); }
         drawTableHead();
@@ -1593,23 +1870,41 @@
         }
       }
       // "最长连续"的数字: 一样长的有好几段时找最近的那一段; 现在标的里面没有它, 就改成标"最长"
-      box.appendChild(drawDayKpis(day, stats, runs, function (win) {
-        var longest = calc.markedRuns(runs, 'longest').filter(function (run) { return run.win === win; }), run = longest[longest.length - 1];
-        if (!run) return;
-        if (calc.markedRuns(runs, mapState.runs).indexOf(run) < 0) setRuns('longest');
-        pickRun(run);
-      }, function () {
-        if (!stats.ties.length) return;
-        select(stats.ties[stats.ties.length - 1]);
-        var hadHour = mapState.hour != null;
-        mapState.hour = null;
-        mapState.result = 'tie';
-        mapState.page = 1;
-        if (hadHour) { view.pickHour(null); hours.show(); }
-        drawTableHead();
-        redrawRoundsTable();
-        scrollToTable();
-      }));
+      function paintKpis() {
+        PB.clear(kpiSlot).appendChild(drawDayKpis(day, stats, runs, function (win) {
+          var longest = calc.markedRuns(runs, 'longest').filter(function (run) { return run.win === win; }), run = longest[longest.length - 1];
+          if (!run) return;
+          if (calc.markedRuns(runs, mapState.runs).indexOf(run) < 0) setRuns('longest');
+          pickRun(run);
+        }, function () {
+          if (!stats.ties.length) return;
+          select(stats.ties[stats.ties.length - 1]);
+          var hadHour = mapState.hour != null;
+          mapState.hour = null;
+          mapState.result = 'tie';
+          mapState.tightOnly = false;
+          mapState.page = 1;
+          if (hadHour) { view.pickHour(null); hours.show(); }
+          drawTableHead();
+          redrawRoundsTable();
+          scrollToTable();
+        }, tightInfo, function () {
+          if (!tightInfo.list.length) return;
+          var tightest = tightInfo.list.slice().sort(function (a, b) { return a.abs - b.abs || b.start - a.start; })[0];
+          if (tightest) { select(tightest.start); if (view && view.reveal) view.reveal(tightest.start); }
+          var hadHour = mapState.hour != null;
+          mapState.hour = null;
+          mapState.result = 'all';
+          mapState.tightOnly = true;
+          mapState.page = 1;
+          if (hadHour) { view.pickHour(null); hours.show(); }
+          drawTableHead();
+          redrawRoundsTable();
+          scrollToTable();
+        }));
+      }
+      box.appendChild(kpiSlot);
+      paintKpis();
       box.appendChild(area);
       buildView();
       // 还在进行、还没开始的轮次过一会儿会变(地图上的格子、走势图上"现在"那条线): 每 5 秒看一次(这一页换掉了就停)
@@ -1634,6 +1929,32 @@
         ], mapState.result, setResult, '按结果筛选轮次');
         seg.classList.add('result-seg');
         tableHead.appendChild(seg);
+        if (tightLimit > 0) {
+          var tightScope = mapState.result === 'up' ? base.filter(function (r) { return r[D.win] === 0; })
+            : mapState.result === 'down' ? base.filter(function (r) { return r[D.win] === 1; })
+            : mapState.result === 'tie' ? base.filter(function (r) { return r[D.win] === 2; })
+            : base;
+          var tightCnt = 0;
+          tightScope.forEach(function (r) { if (isTightRound(r, tightLimit)) tightCnt++; });
+          var tightToggle = h('button', {
+            class: 'btn small tight-toggle-btn' + (mapState.tightOnly ? ' primary' : ''),
+            type: 'button',
+            'aria-pressed': mapState.tightOnly ? 'true' : 'false',
+            title: '只看 |涨跌| ≤ ' + tightLabel(tightLimit) + ' 的微差轮次（可与 Up/Down 及钟点筛选叠加）'
+          }, '微差 ≤' + tightLabel(tightLimit) + ' (' + fmt.int(tightCnt) + ')');
+          tightToggle.addEventListener('click', function () {
+            var keep = tableHead.contains(document.activeElement);
+            mapState.tightOnly = !mapState.tightOnly;
+            mapState.page = 1;
+            drawTableHead();
+            redrawRoundsTable();
+            if (keep) {
+              var again = tableHead.querySelector('.tight-toggle-btn');
+              if (again) again.focus({ preventScroll: true });
+            }
+          });
+          tableHead.appendChild(tightToggle);
+        }
         if (mapState.hour == null) {
           tableHead.appendChild(h('span', { class: 'muted' }, '点一行看那一轮'));
         } else {
@@ -2295,12 +2616,22 @@
       if (roundState.start !== start) roundState = { start: start, sort: 'pnl', dir: 'desc', page: 1, size: roundState.size, quick: 'all', query: '', picked: [] };
       if (!Array.isArray(roundState.picked)) roundState.picked = [];
 
+      var roundTightLim = savedTight(day), roundTight = !!(round && isTightRound(round, roundTightLim));
+      var roundDelta = round ? change(round) : null;
+      var subItems = round ? ['结果: ', ui.side(round[D.win], sideResult(round[D.win]))] : ['还没有结算'];
+      if (roundTight && roundDelta != null) {
+        var rdTxt = (roundDelta > 0 ? '+' : '') + fmt.num(roundDelta, 2);
+        subItems.push(' ', h('span', {
+          class: 'round-tight-badge num',
+          title: '本轮开收盘价差绝对值仅 ' + fmt.num(Math.abs(roundDelta), 2) + '（≤ ' + tightLabel(roundTightLim) + '），属于高敏感微差轮，建议重点排查尾盘拉砸与同集群钱包'
+        }, '⚡ 微差 ' + rdTxt + ' (≤' + tightLabel(roundTightLim) + ')'));
+      }
       var back = h('button', { class: 'btn', type: 'button' }, '这一天的轮次地图');
       back.addEventListener('click', function () { PB.go('/rounds', day ? { end: day.date } : null); });
       root.appendChild(h('div', { class: 'page-head' },
         h('div', null,
           h('h1', null, (day ? day.date + ' ' : '') + span(start, offset, interval) + ' 这一轮'),
-          h('div', { class: 'sub' }, round ? ['结果: ', ui.side(round[D.win], sideResult(round[D.win]))] : '还没有结算')),
+          h('div', { class: 'sub' }, subItems)),
         h('div', { class: 'addr-row' },
           PB.link('/round/' + (start - interval), { class: 'btn', title: '上一轮 (←)' }, '‹ 上一轮'),
           PB.link('/round/' + (start + interval), { class: 'btn', title: '下一轮 (→)' }, '下一轮 ›'),
@@ -2312,9 +2643,23 @@
       root.appendChild(box);
       var chartsRow = null;
       if (round) {
-        var delta = change(round), sharesA = round[D.sharesA], sharesB = round[D.sharesB];
+        var delta = roundDelta, sharesA = round[D.sharesA], sharesB = round[D.sharesB];
+        if (roundTight && delta != null) {
+          var absTxt = fmt.num(Math.abs(delta), 2);
+          box.appendChild(h('div', { class: 'banner tight-banner' },
+            h('span', null,
+              h('b', null, '⚡ 高敏感微差轮：'),
+              PB.marketSymbol() + ' 开收盘仅相差 ', h('b', { class: 'num' }, absTxt),
+              '（≤ 阈值 ' + tightLabel(roundTightLim) + '）。建议重点检查下方高盈利地址的尾盘成交时间、同向重仓以及「本轮疑似同集群钱包」。')));
+        }
         box.appendChild(h('div', { class: 'kpis' },
-          ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2), btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]), { tone: delta == null ? '' : ui.tone(delta) }),
+          ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2),
+            btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]),
+            {
+              tone: delta == null ? '' : ui.tone(delta),
+              cls: roundTight ? 'kpi-tight' : null,
+              title: roundTight && delta != null ? ('微差轮: |涨跌| = ' + fmt.num(Math.abs(delta), 2) + ' ≤ ' + tightLabel(roundTightLim)) : null
+            }),
           ui.kpi('成交额', fmt.compact(round[D.volume]), calc.preOf(round) == null ? '每笔成交只算一次' : '盘前 ' + fmt.compact(calc.preOf(round)) +
             (round[D.volume] > 0 ? ' · 占 ' + fmt.pct(calc.preOf(round) / round[D.volume], 1) : ''), {
             title: fmt.usd(round[D.volume]) + ' USDT, 每笔成交只算一次' + (calc.preOf(round) == null ? '' : '。其中开盘前成交的 ' + fmt.usd(calc.preOf(round)) + ' USDT')

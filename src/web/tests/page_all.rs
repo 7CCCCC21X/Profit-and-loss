@@ -576,3 +576,51 @@ fn eight_ux_upgrades_glue_and_safety() {
         );
     }
 }
+
+/// 轮次复盘「微差重点轮」(|涨跌| <= 阈值，BTC 默认 5，按市场记忆可自定义) 回归检查:
+/// 覆盖 KPI 卡片、走势图菱形标记、地图角标、快捷轮次条、一键交集赢家、轮次表筛选与行高亮、单轮详情警示条。
+#[test]
+fn rounds_tight_margin_highlight_glue_and_safety() {
+    let charts = embedded("js/charts.js");
+    assert!(charts.contains("tight-pin"), "charts.js 缺少微差轮菱形标记 tight-pin");
+    assert!(charts.contains("candleAt[index].classList.add('tight');"), "charts.js 缺少紧贴微差轮 class");
+    assert!(
+        !charts.contains("innerHTML") && !charts.contains("outerHTML") && !charts.contains("insertAdjacentHTML"),
+        "charts.js 不应出现 unsafe HTML 写入"
+    );
+
+    let rounds = embedded("js/rounds.js");
+    for needle in [
+        "function tightScale(day)",
+        "function tightStoreKey()",
+        "function savedTight(day)",
+        "function isTightRound(round, limit)",
+        "function tightSummary(day, limit)",
+        "function drawTightNote(",
+        "function tightControl(",
+        "mapState.tightOnly = false;",
+        "微差轮 (≤",
+        "微差重点轮（|涨跌| ≤ ",
+        "tbl-tight-tag",
+        "is-tight-row",
+        "round-tight-badge",
+        "tight-banner",
+        "analyzeTightRounds()",
+        "tight-toggle-btn",
+    ] {
+        assert!(rounds.contains(needle), "rounds.js 缺少微差重点轮逻辑: {needle}");
+    }
+
+    let css = embedded("app.css");
+    for sel in [
+        ".chart .tight-pin",
+        ".daymap .cell.is-tight",
+        ".tight-strip",
+        ".round-tight-badge",
+        "tr.is-tight-row",
+        ".banner.tight-banner",
+    ] {
+        assert!(css.contains(sel), "app.css 缺少微差重点轮样式: {sel}");
+    }
+}
+
