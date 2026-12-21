@@ -727,10 +727,10 @@
       clearIdle.addEventListener('click', onClear);
     }
     if (!chosen.length) {
-      if (loading) return ui.card('对比', '累计盈亏曲线', h('p', { class: 'note', role: 'status' }, '正在读取要对比的 ' + loading + ' 个地址的逐轮记录…'));
-      if (failed) return ui.card('对比', '累计盈亏曲线', ui.empty('逐轮记录没读出来', failed, again));
-      if (inactive) return ui.card('对比', '累计盈亏曲线', ui.empty('已选的 ' + inactive + ' 个对比地址在所选日期没有成交', '可在下表取消勾选或清空后重新选择(最多 ' + SLOTS.length + ' 个)。', clearIdle));
-      return ui.card('对比', '累计盈亏曲线', ui.empty('勾选要对比的地址', '在下面的表格里勾上"对比", 最多 ' + SLOTS.length + ' 个。'));
+      if (loading) return ui.card('对比', '累计盈亏曲线', h('div', { class: 'compare-empty', role: 'status' }, '正在读取要对比的 ' + loading + ' 个地址的逐轮记录…'));
+      if (failed) return ui.card('对比', '累计盈亏曲线', h('div', { class: 'compare-empty is-err' }, h('span', null, '逐轮记录没读出来：' + failed), again));
+      if (inactive) return ui.card('对比', '累计盈亏曲线', h('div', { class: 'compare-empty' }, h('span', null, '已选的 ' + inactive + ' 个对比地址在所选日期没有成交（可在下表取消勾选或清空，最多 ' + SLOTS.length + ' 个）'), clearIdle));
+      return ui.card('对比', '累计盈亏曲线', h('div', { class: 'compare-empty' }, h('span', null, '在下表勾选「对比」（最多 ' + SLOTS.length + ' 个）即可叠加展示累计盈亏曲线。')));
     }
     var offset = range.offsetFor(range.days.length ? range.days[range.days.length - 1].first : 0);
     var series = chosen.map(function (pick) {

@@ -671,5 +671,16 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
         assert!(inter_fn.contains(needle), "openIntersectionModal 缺少排名展示/排序/导出逻辑: {needle}");
     }
     assert!(rounds.contains("info.title = '近 ' + (day.hours || 24) + 'H 排名';"), "dayRankInfo 缺少滚动近24H排名标题");
+
+    // 视觉减噪与布局层次回归: 7 卡 KPI 对齐、地图次级工具条、吸顶结构化详情面板、全部市场顶部合并、观察列表紧凑空对比条
+    assert!(rounds.contains("'kpis' + (tightKpi ? ' kpis-7' : '')"), "rounds.js 缺少 7 卡 KPI 均衡栅格");
+    assert!(rounds.contains("class: 'map-subbar'"), "rounds.js 地图模式缺少次级工具条防顶栏拥挤");
+    assert!(rounds.contains("class: 'cols-2 rounds-split'"), "rounds.js 地图与详情并排缺少 rounds-split");
+    assert!(rounds.contains("class: 'rp-metrics'"), "rounds.js 选中轮次面板缺少结构化指标栅格");
+    assert!(css.contains(".kpis.kpis-7"), "app.css 缺少 .kpis.kpis-7 样式");
+    assert!(css.contains(".map-subbar"), "app.css 缺少 .map-subbar 样式");
+    assert!(css.contains(".rounds-split > .round-panel:not(.wide) { position: sticky;"), "app.css 缺少右侧详情吸顶样式");
+    assert!(embedded("js/all.js").contains("class: 'card all-top-card'"), "all.js 缺少合并后的顶部单卡工具条");
+    assert!(embedded("js/watch.js").contains("class: 'compare-empty'"), "watch.js 缺少紧凑空对比条");
 }
 

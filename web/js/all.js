@@ -120,7 +120,7 @@
       });
       parts.push(reset);
     }
-    return h('div', { class: 'card all-filters' }, h('div', { class: 'toolbar' }, parts));
+    return h('div', { class: 'all-filters' }, parts);
   }
 
   // 市场的短名字: "BTC 5m"、"黄金 15m"、"BTC 日"(榜单里一行要写好几个)
@@ -326,7 +326,7 @@
     }
     button.addEventListener('click', submit);
     picker.input.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); });
-    picker.input.style.width = '420px';
+    picker.input.style.width = '280px';
     picker.input.style.maxWidth = '100%';
     return h('div', { class: 'toolbar finder' }, picker.input, picker.list, button);
   }
@@ -635,7 +635,7 @@
       return '地址排行' + tag;
     }
     var topNBtn = h('button', {
-      class: 'btn', type: 'button',
+      class: 'btn small', type: 'button',
       title: '按指定市场/标的与自定义日期批量提取每天前 N 名，支持导出多日 Top N CSV 或导入观察列表'
     }, '按日 Top N 提取…');
     topNBtn.addEventListener('click', function () {
@@ -648,9 +648,11 @@
       else if (marketFilter.group) pickedScope = 'group:' + marketFilter.group;
       PB.openTopExtractor({ scope: pickedScope, end: end, days: days, minRounds: state.minRounds, maxRounds: state.maxRounds });
     });
+    exportBtn.classList.add('small');
     var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
     card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
-      h('div', { class: 'toolbar' }, order, search, scope, only, roundsPick.node, least, h('span', { class: 'spacer' }), topNBtn, exportBtn), box);
+      h('div', { class: 'toolbar all-board-bar' }, order, search, scope, only, roundsPick.node, least), box);
+    card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, topNBtn, exportBtn));
     paint();
     return card;
   }
@@ -699,9 +701,9 @@
         h('div', { class: 'sub' }, scopeNote + rangeText(rawReply) + ' 每个地址赚了多少、玩过哪几个市场'))));
       var stack = h('div', { class: 'stack' });
       root.appendChild(stack);
-      stack.appendChild(h('div', { class: 'card' }, finder(ctx, address),
+      var topRow = h('div', { class: 'all-top-row' }, filterBar, finder(ctx, address));
+      stack.appendChild(h('div', { class: 'card all-top-card' }, topRow,
         waiting ? h('p', { class: 'note', role: 'status' }, '还有 ' + waiting + ' 个市场的数据看板正在整理, 好了自动补上…') : null));
-      if (filterBar) stack.appendChild(filterBar);
       if (address) {
         var place = 0, person = null;
         rows.some(function (row, index) {

@@ -285,11 +285,16 @@
   function drawDayKpis(day, stats, runs, onRun, onTie, tightInfo, onTight) {
     var count = day.rounds.length, decided = stats.up + stats.down;
     var move = stats.first != null && stats.last != null ? stats.last - stats.first : null;
-    var tiePart = stats.tie > 0 && onTie
-      ? h('button', { type: 'button', class: 'jump tie-jump', title: '只看这 ' + fmt.int(stats.tie) + ' 轮平局, 并定位到最近一轮平局' }, '平 ' + fmt.int(stats.tie))
-      : h('small', null, '平 ' + fmt.int(stats.tie));
-    if (stats.tie > 0 && onTie) tiePart.addEventListener('click', onTie);
-    var outcomeValue = h('span', null, stats.up + ' : ' + stats.down + ' · ', tiePart);
+    var outcomeValue;
+    if (stats.tie > 0) {
+      var tiePart = onTie
+        ? h('button', { type: 'button', class: 'jump tie-jump', title: '只看这 ' + fmt.int(stats.tie) + ' 轮平局, 并定位到最近一轮平局' }, '平 ' + fmt.int(stats.tie))
+        : h('small', null, '平 ' + fmt.int(stats.tie));
+      if (onTie) tiePart.addEventListener('click', onTie);
+      outcomeValue = h('span', null, stats.up + ' : ' + stats.down + ' · ', tiePart);
+    } else {
+      outcomeValue = stats.up + ' : ' + stats.down;
+    }
     var tieNote = 'Up 占 ' + fmt.pct(decided ? stats.up / decided : null, 0) + ' · ' +
       (stats.tie ? (stats.maxTieRun >= 2 ? '平 ' + fmt.pct(count ? stats.tie / count : null, 1) + ' · 连平 ' + stats.maxTieRun
         : '平局占 ' + fmt.pct(count ? stats.tie / count : null, 1)) : '平局 0 轮');
@@ -312,7 +317,7 @@
         title: '开盘价与收盘价之差绝对值 ≤ ' + tLbl + noTieTag + ' 的高敏感微差轮次，适合重点排查尾盘拉砸与疑似操控钱包'
       });
     }
-    return h('div', { class: 'kpis' },
+    return h('div', { class: 'kpis' + (tightKpi ? ' kpis-7' : '') },
       ui.kpi('已结算', fmt.int(count) + ' / ' + fmt.int(day.slots), day.complete ? (day.rolling ? '近 ' + (day.hours || 24) + ' 小时收齐了' : '这一天收齐了') : '还在进行或没拉完'),
       ui.kpi('Up : Down · 平局', outcomeValue, tieNote, {
         cls: stats.tie ? 'kpi-tie' : null,
@@ -960,7 +965,10 @@
     var tightLim = tightActiveLimit(tightCfg), tight = isTightRound(round, tightCfg);
     pathChart(chart, round[D.path], day.interval, 150);
     function who(label, address, pnl) {
-      return address ? h('div', { class: 'addr-row' }, h('span', { class: 'muted' }, label), ui.address(address, { star: false }), ui.pnl(pnl)) : null;
+      return address ? h('div', { class: 'rp-leader-row' },
+        h('span', { class: 'rp-leader-lbl muted' }, label),
+        h('div', { class: 'rp-leader-addr' }, ui.address(address, { star: false })),
+        h('div', { class: 'rp-leader-pnl' }, ui.pnl(pnl))) : null;
     }
     var headRight = h('div', { class: 'round-head-badges' }, ui.side(round[D.win], sideResult(round[D.win])));
     if (tight && delta != null) {
@@ -981,8 +989,10 @@
     panel.classList.toggle('is-tight-panel', tight);
     panel.appendChild(h('div', { class: 'card-head' },
       h('h2', null, span(start, day.utcOffset, day.interval)), headRight));
-    var info = h('div', { class: 'round-info' }), body = h('div', { class: 'round-body' }, info,
-      h('div', { class: 'round-path' }, h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + PB.spanText(day.interval / 10) + '一格)'), chart));
+    var info = h('div', { class: 'round-info' });
+    var pathBox = h('div', { class: 'round-path' },
+      h('div', { class: 'note' }, 'Up 的成交均价(开盘前 + 每 ' + PB.spanText(day.interval / 10) + '一格)'), chart);
+    var body = h('div', { class: 'round-body' }, info, pathBox);
     // 所选轮次位于连涨/连跌区段内时, 展示可一键切换的连续圆点轨
     if (run && run.length >= 2) {
       var beads = h('div', { class: 'streak-beads ' + (run.win === 0 ? 'up' : 'down'), 'aria-label': '连涨跌区段内各轮快捷切换' });
@@ -1019,21 +1029,35 @@
       beads.appendChild(interBtn);
       info.appendChild(beads);
     }
-    info.appendChild(h('div', { class: 'hero' }, h('div', { class: 'facts' },
-      h('span', null, PB.marketSymbol() + ' ', h('b', { class: 'num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice])), ' ', changeNode(delta)),
-      h('span', null, '成交额 ', h('b', { class: 'num' }, fmt.usd(round[D.volume]))),
-      preText(round) ? h('span', null, '其中盘前 ', h('b', { class: 'num' }, preText(round))) : null,
-      h('span', null, '地址 ', h('b', { class: 'num' }, fmt.int(round[D.accounts]))),
-      h('span', null, '笔数 ', h('b', { class: 'num' }, fmt.int(round[D.events]))))));
-    info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '买入'), ui.leanBar(round[D.buyA], round[D.buyB])));
-    if (own) info.appendChild(h('div', { class: 'addr-row line' }, h('span', { class: 'muted' }, '标记的地址'), ui.pnl(own.pnl),
-      h('span', { class: 'muted' }, own.side == null ? '' : '净买 ' + sideName(own.side) + (own.sidePrice ? ' @' + fmt.price(own.sidePrice) : ''))));
+    var preVal = preText(round);
+    var metrics = h('div', { class: 'rp-metrics' },
+      h('div', { class: 'rp-stat' },
+        h('span', { class: 'rp-lbl' }, PB.marketSymbol() + ' 涨跌'),
+        h('div', { class: 'rp-val num' }, changeNode(delta)),
+        h('div', { class: 'rp-sub num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]))),
+      h('div', { class: 'rp-stat' },
+        h('span', { class: 'rp-lbl' }, '成交额'),
+        h('div', { class: 'rp-val num' }, fmt.usd(round[D.volume])),
+        h('div', { class: 'rp-sub num' }, preVal ? '盘前 ' + preVal : '本轮总成交')),
+      h('div', { class: 'rp-stat' },
+        h('span', { class: 'rp-lbl' }, '地址 · 笔数'),
+        h('div', { class: 'rp-val num' }, fmt.int(round[D.accounts]) + ' 人'),
+        h('div', { class: 'rp-sub num' }, fmt.int(round[D.events]) + ' 笔成交')),
+      h('div', { class: 'rp-stat rp-stat-lean' },
+        h('span', { class: 'rp-lbl' }, '买入偏向'),
+        h('div', { class: 'rp-lean' }, ui.leanBar(round[D.buyA], round[D.buyB]))));
+    info.appendChild(metrics);
+    if (own) {
+      info.appendChild(h('div', { class: 'rp-own addr-row' },
+        h('span', { class: 'muted' }, '标记的地址'), ui.pnl(own.pnl),
+        h('span', { class: 'muted' }, own.side == null ? '' : '净买 ' + sideName(own.side) + (own.sidePrice ? ' @' + fmt.price(own.sidePrice) : ''))));
+    }
     var best = round[D.bestPnl] > 0 ? who('最赚', round[D.best], round[D.bestPnl]) : null;
     var worst = round[D.worstPnl] < 0 ? who('最亏', round[D.worst], round[D.worstPnl]) : null;
-    if (best) info.appendChild(h('div', { class: 'line' }, best));
-    if (worst) info.appendChild(h('div', { class: 'line tight' }, worst));
-    info.appendChild(h('div', { class: 'line wide-gap' }, PB.link('/round/' + start, { class: 'btn primary' }, '看这一轮的全部地址 →')));
+    if (best || worst) info.appendChild(h('div', { class: 'rp-leaders' }, best, worst));
     panel.appendChild(body);
+    panel.appendChild(h('div', { class: 'rp-foot' },
+      PB.link('/round/' + start, { class: 'btn primary' }, '看这一轮的全部地址 →')));
     PB.data.wantNames([round[D.best], round[D.worst]].filter(Boolean));
     PB.charts.flush();
   }
@@ -1422,7 +1446,7 @@
     if (multi && view.counted) box.appendChild(h('span', { title: fmt.usd(view.total) + ' USDT' }, '合计 ', h('b', null, shortMoney(view.total))));
     if (view.hasPre && view.pre > 0 && view.total > 0) {
       box.appendChild(h('span', { title: '开盘前成交的 ' + fmt.usd(view.pre) + ' USDT(柱子底下青绿色那一段): 每一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了' },
-        '其中盘前 ', h('b', null, shortMoney(view.pre)), '(' + fmt.pct(view.pre / view.total, 1) + ')'));
+        '其中盘前 ', h('b', null, shortMoney(view.pre)), ' (' + fmt.pct(view.pre / view.total, 1) + ')'));
     }
     if (view.counted) {
       box.appendChild(h('span', { title: (multi ? '这 ' + view.counted + ' 天' : '这一天') + '收盘价与开盘价相同的平局轮数' },
@@ -1944,15 +1968,28 @@
         } else if (data.overlay) {
           mineNote = h('p', { class: 'note mine-note' }, data.records === null ? '快照里没有带这个地址的逐轮明细。' : (failSuffix ? '标记的地址明细读取失败' + failSuffix : (range.rolling ? '标记的地址近 ' + range.rolling + ' 小时没有成交。' : '标记的地址这一天没有成交。')));
         }
+        var runTool = h('span', { class: 'tool' }, h('span', { class: 'muted' }, '连续'), runsSeg);
+        var mapSub = !trend ? h('div', { class: 'map-subbar' },
+          tightCtrl.node,
+          runTool) : null;
         var card = ui.card(trend ? PB.marketSymbol() + ' 走势' : '轮次地图', trend ? '每一轮一根: 从开盘价到收盘价' : null,
-          view.node, note, view.empty ? null : tightNote,
+          mapSub, view.node, note, view.empty ? null : tightNote,
           view.empty ? null : h('div', { class: 'map-foot' }, ui.legend(legend), h('span', { class: 'muted' }, trend ? '点一根或顶部胶囊定位, 双击打开全部地址; 选中后 ← → 换一轮' : '点一格看这一轮, 双击打开全部地址')),
           view.empty ? null : mineNote);
         card.classList.add(trend ? 'trend-card-rounds' : 'map-card');
-        card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, viewSeg, tightCtrl.node, h('span', { class: 'tool' }, h('span', { class: 'muted' }, '标出连续'), runsSeg)));
+        if (trend) {
+          card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' },
+            viewSeg,
+            h('span', { class: 'map-tools-sep', 'aria-hidden': 'true' }),
+            tightCtrl.node,
+            h('span', { class: 'map-tools-sep', 'aria-hidden': 'true' }),
+            runTool));
+        } else {
+          card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, viewSeg));
+        }
         panel.classList.toggle('wide', trend);
         if (trend) { area.appendChild(card); area.appendChild(panel); }
-        else area.appendChild(h('div', { class: 'cols-2' }, card, panel));
+        else area.appendChild(h('div', { class: 'cols-2 rounds-split' }, card, panel));
         view.pick(mapState.selected);
         view.pickHour(mapState.hour);
         noteRuns(mapState.runs);
