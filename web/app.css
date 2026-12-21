@@ -2803,6 +2803,11 @@ html.flow-max .back-top { display: none; }
   border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text-2);
   line-height: 1.5;
 }
+.ov-cnt.is-pending {
+  color: var(--tie-text);
+  border-color: color-mix(in srgb, var(--series-4) 45%, var(--border));
+  background: color-mix(in srgb, var(--series-4) 12%, var(--surface));
+}
 
 /* ---------- 轮次复盘：连涨跌段 / 多轮交集赢家雷达 ---------- */
 .streak-inter-btn { margin-left: auto; white-space: nowrap; }

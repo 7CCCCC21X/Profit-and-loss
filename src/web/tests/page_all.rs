@@ -682,5 +682,25 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
     assert!(css.contains(".rounds-split > .round-panel:not(.wide) { position: sticky;"), "app.css 缺少右侧详情吸顶样式");
     assert!(embedded("js/all.js").contains("class: 'card all-top-card'"), "all.js 缺少合并后的顶部单卡工具条");
     assert!(embedded("js/watch.js").contains("class: 'compare-empty'"), "watch.js 缺少紧凑空对比条");
+
+    // 观察列表「净盈亏」与「全站盈亏」一致性回归:
+    // 1) overallCacheFor 必须含 range.key 数据签名, 防止新轮结算后永远展示几小时前旧数
+    // 2) fetchOverall 必须识别 reply.pending 与当前市场 settled 滞后并自动轮询补齐
+    // 3) 当前市场 pending 时不得误把别的市场局部数当全站数显示; 近 24H 须显式标为「今日全站」
+    let watch = embedded("js/watch.js");
+    for needle in [
+        "var key = (range.key || '') + '|' + range.end + '|' + days;",
+        "var curBehind = !range.rolling && curMarket && !curMarket.failed && curSettled > 0 && (curMarket.settled || 0) < curSettled;",
+        "var curPending = !!(curMarket && curMarket.pending > 0) || !!curBehind;",
+        "if (entry.overall === undefined || (cache.curPending && entry.row)) {",
+        "title: range.rolling ? '今日全站' : '全站盈亏',",
+        "if (got.pending > 0 && got.tries < OVERALL_MAX_TRIES && !got.timer) {",
+        "header.push(range.rolling ? '今日全站净盈亏' : '全站净盈亏', '活跃市场数');",
+    ] {
+        assert!(watch.contains(needle), "watch.js 缺少全站盈亏一致性与 pending 自动补齐逻辑: {needle}");
+    }
+    let address = embedded("js/address.js");
+    assert!(address.contains("var sig = (PB.currentRange && PB.currentRange.key) || '';"), "address.js 跨市场缓存键应带当前 range.key 签名");
+    assert!(address.contains("var key = address.toLowerCase() + '|' + end + '|' + days + '|' + sig;"), "address.js 跨市场缓存键应拼入签名");
 }
 

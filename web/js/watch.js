@@ -66,12 +66,15 @@
       });
     });
   }
-  // 跨市场全站汇总缓存(按 end|days 缓存, 不阻塞主表渲染)
-  var overallCache = { key: null, map: null, markets: [], failedAt: 0, inflight: null };
+  // 跨市场全站汇总缓存(带 range.key 数据签名防新轮结算后陈旧, 并跟踪 pending 状态支持自动补齐)
+  var OVERALL_POLL_MS = 1200, OVERALL_MAX_TRIES = 30, OVERALL_LIVE_TTL_MS = 30000;
+  var overallCache = { key: null, map: null, markets: [], pending: 0, curPending: false, fetchedAt: 0, failedAt: 0, inflight: null, tries: 0 };
   function overallCacheFor(range) {
     var days = Math.max(1, (range.dates && range.dates.length) || 1);
-    var key = range.end + '|' + days;
-    if (overallCache.key !== key) overallCache = { key: key, map: null, markets: [], failedAt: 0, inflight: null };
+    var key = (range.key || '') + '|' + range.end + '|' + days;
+    if (overallCache.key !== key) {
+      overallCache = { key: key, map: null, markets: [], pending: 0, curPending: false, fetchedAt: 0, failedAt: 0, inflight: null, tries: 0 };
+    }
     return overallCache;
   }
   PB.on('remarks', function () {
@@ -553,26 +556,38 @@
   // 表格里"全站盈亏"一格(跨全部市场汇总): 后台读到 /api/overall 后只换这一格, 不打断备注输入
   function overallCell(entry, range) {
     var cell = h('span', { 'data-overall': entry.key, class: 'watch-ov-cell' });
-    if (entry.overall === undefined) {
-      cell.appendChild(h('span', { class: 'muted', title: '正在读取全站跨市场汇总…' }, '…'));
+    var cache = overallCacheFor(range);
+    if (entry.overall === undefined || (cache.curPending && entry.row)) {
+      cell.appendChild(h('span', { class: 'muted', title: '正在同步全站跨市场汇总（当前市场结算更新中，稍后自动补齐）…' }, cache.curPending ? '整理中…' : '…'));
       return cell;
     }
     if (!entry.overall) {
-      cell.appendChild(h('span', { class: 'muted', title: '所选自然日区间内全站暂无成交' }, '–'));
+      if (cache.pending > 0) {
+        cell.appendChild(h('span', { class: 'muted', title: '还有 ' + fmt.int(cache.pending) + ' 个市场正在整理，稍后自动补齐…' }, '整理中…'));
+      } else {
+        cell.appendChild(h('span', { class: 'muted', title: '所选自然日区间内全站暂无成交' }, '–'));
+      }
       return cell;
     }
-    var ov = entry.overall, cache = overallCacheFor(range), mList = cache.markets || [];
+    var ov = entry.overall, mList = cache.markets || [];
     var parts = (ov.markets || []).slice(0, 8).map(function (m) {
       var meta = mList[m.index];
       var name = (meta && meta.label) || ('市场#' + m.index);
       return name + ': ' + fmt.signed(m.pnl) + ' (' + fmt.int(m.rounds || 0) + '轮)';
     });
     var more = (ov.markets || []).length > 8 ? ' 等共 ' + ov.markets.length + ' 个市场' : '';
-    var spanHint = range.rolling ? '按近 ' + range.dates.length + ' 个自然日汇总 · ' : '';
-    var tip = spanHint + '全站净盈亏 ' + fmt.signed(ov.pnl) + ' USDT · ' + parts.join(' · ') + more + '（点此查看全部市场明细）';
-    var link = PB.link('/all/' + entry.address, { class: 'watch-ov-link', title: tip },
+    var spanHint = range.rolling ? '按今日自然日(' + range.end + ')跨全站汇总（与左侧近 ' + range.rolling + 'H 口径不同）· ' : '';
+    var pendHint = cache.pending > 0 ? ' · 另有 ' + fmt.int(cache.pending) + ' 个市场整理中，稍后自动补齐' : '';
+    var tip = spanHint + '全站净盈亏 ' + fmt.signed(ov.pnl) + ' USDT · ' + parts.join(' · ') + more + pendHint + '（点此查看全部市场明细）';
+    var qParts = [];
+    var spanDays = Math.max(1, (range.dates && range.dates.length) || 1);
+    if (range.end && range.end !== PB.today()) qParts.push('end=' + range.end);
+    if (spanDays !== 1) qParts.push('days=' + spanDays);
+    var href = '/all/' + entry.address + (qParts.length ? '?' + qParts.join('&') : '');
+    var cntText = fmt.int((ov.markets || []).length) + '市' + (cache.pending > 0 ? '·整理中' : '');
+    var link = PB.link(href, { class: 'watch-ov-link', title: tip },
       ui.pnl(ov.pnl),
-      h('span', { class: 'ov-cnt' }, fmt.int((ov.markets || []).length) + '市'));
+      h('span', { class: 'ov-cnt' + (cache.pending > 0 ? ' is-pending' : '') }, cntText));
     cell.appendChild(link);
     return cell;
   }
@@ -670,8 +685,12 @@
       var rankPos = -1;
       for (var ri = 0; ri < list.length; ri++) if (list[ri].key === 'rank') { rankPos = ri; break; }
       var overallCol = {
-        key: 'overall', title: '全站盈亏', sort: true,
-        tip: '所选自然日区间内跨越看板全部市场的合计净盈亏及参与市场数(异步加载，点数值可看各市场明细)',
+        key: 'overall',
+        title: range.rolling ? '今日全站' : '全站盈亏',
+        sort: true,
+        tip: range.rolling
+          ? '当前页为滚动近 ' + range.rolling + 'H；此列按今日自然日(' + range.end + ')跨全部市场汇总，与左侧滚动窗口口径不同，切到「当天」可逐项核对'
+          : '所选自然日区间内跨越看板全部市场的合计净盈亏及参与市场数(异步加载，点数值可看各市场明细)',
         value: function (entry) { return entry.overall ? entry.overall.pnl : null; },
         cell: function (entry) { return overallCell(entry, range); }
       };
@@ -1350,35 +1369,60 @@
       function fetchOverall() {
         if (!severalMarkets() || PB.meta.snapshot || !state.showOverall || !rows.length) return;
         var cache = overallCacheFor(range);
-        if (cache.map) return;
+        var includesToday = !!(range.rolling || (range.dates && range.dates.indexOf(PB.today()) >= 0));
+        var staleLive = includesToday && cache.fetchedAt > 0 && (Date.now() - cache.fetchedAt > OVERALL_LIVE_TTL_MS);
+        if (cache.map && !cache.pending && !staleLive) return;
         if (cache.failedAt && Date.now() - cache.failedAt < MOMENTUM_RETRY_MS) return;
         if (!cache.inflight) {
           cache.failedAt = 0;
           var spanDays = Math.max(1, (range.dates && range.dates.length) || 1);
+          var curSettled = !range.rolling && range.days
+            ? range.days.reduce(function (sum, d) { return sum + ((d && d.rounds) ? d.rounds.length : 0); }, 0)
+            : 0;
           cache.inflight = PB.source.overall(range.end, spanDays).then(function (reply) {
             var ovRows = calc.overallRows(reply);
             var map = new Map();
             ovRows.forEach(function (r) { map.set(r.address.toLowerCase(), r); });
-            cache.map = map;
-            cache.markets = reply.markets || [];
+            var mList = reply.markets || [];
+            var pendingMarkets = mList.filter(function (m) { return m && m.pending > 0; }).length;
+            var curMarket = mList.filter(function (m) { return m && m.series === PB.meta.series; })[0] || null;
+            var curBehind = !range.rolling && curMarket && !curMarket.failed && curSettled > 0 && (curMarket.settled || 0) < curSettled;
+            var curPending = !!(curMarket && curMarket.pending > 0) || !!curBehind;
+            var pending = Math.max(reply.pending || 0, pendingMarkets, curPending ? 1 : 0);
+            if (overallCache === cache) {
+              cache.map = map;
+              cache.markets = mList;
+              cache.pending = pending;
+              cache.curPending = curPending;
+              cache.fetchedAt = Date.now();
+            }
             cache.inflight = null;
-            return cache;
+            return overallCache === cache ? cache : null;
           }, function () {
-            cache.failedAt = Date.now();
+            if (overallCache === cache) cache.failedAt = Date.now();
             cache.inflight = null;
             return null;
           });
         }
         cache.inflight.then(function (got) {
-          if (!box.isConnected) return;
+          if (!box.isConnected || !got || overallCache !== cache) return;
           rows.forEach(function (entry) {
-            entry.overall = got && got.map ? (got.map.get(entry.key) || null) : null;
+            entry.overall = got.map ? (got.map.get(entry.key) || null) : null;
           });
           if (state.sort === 'overall' && !holder.contains(document.activeElement)) {
             drawTable();
             fetchRounds();
           } else {
             fillOverall();
+          }
+          if (got.pending > 0 && got.tries < OVERALL_MAX_TRIES && !got.timer) {
+            got.tries++;
+            got.timer = setTimeout(function retryOverall() {
+              got.timer = null;
+              if (!box.isConnected || overallCache !== got) return;
+              if (document.hidden) { got.timer = setTimeout(retryOverall, 2000); return; }
+              fetchOverall();
+            }, OVERALL_POLL_MS);
           }
         });
       }
@@ -1693,7 +1737,8 @@
           ['注意', '这份表带着你的备注名和备注(私人的), 发给别人之前先看一眼']
         ]);
         var spanTag = range.rolling ? range.dates[0] + '-' + range.rolling + 'h' : range.dates[0] + (range.multi ? '_' + range.dates[range.dates.length - 1] : '');
-        var includeOv = severalMarkets() && !PB.meta.snapshot && state.showOverall && !!overallCacheFor(range).map;
+        var ovCache = overallCacheFor(range);
+        var includeOv = severalMarkets() && !PB.meta.snapshot && state.showOverall && !!ovCache.map && !ovCache.curPending;
         var header =
           ['地址', '备注名', '备注', '净盈亏', '排名', '轮数', '胜率', '方向胜率', '成交额', '均买价', '挂单占比', '投入', 'ROI'],
           rowsOut = shown.map(function (entry) {
@@ -1705,8 +1750,8 @@
               usd(calc.volume(r)), ratio(calc.avgBuy(r)), ratio(calc.makerShare(r)), usd(range.stakeOf(r).invested), ratio(range.roi(r)), mom] : ['', '', '', '', '', '', '', '', '', '', ''], ovTail);
           });
         header.push('近期状态');
-        if (includeOv) { header.push('全站净盈亏', '活跃市场数'); }
-        PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + spanTag + '.csv', info.partial), header, rowsOut, info.notes);
+        if (includeOv) { header.push(range.rolling ? '今日全站净盈亏' : '全站净盈亏', '活跃市场数'); }
+        PB.csv(PB.partialName('predict-watch-' + PB.fileTag() + spanTag + '.csv', info.partial || (includeOv && ovCache.pending > 0)), header, rowsOut, info.notes);
       });
       applyMultiMomentum();
       drawTagsBar();

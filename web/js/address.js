@@ -1061,7 +1061,8 @@
   var marketReqCache = new Map();
   function severalMarkets() { return !PB.meta.snapshot && (PB.meta.markets || []).length > 1; }
   function fetchAddressOverall(address, end, days) {
-    var key = address.toLowerCase() + '|' + end + '|' + days;
+    var sig = (PB.currentRange && PB.currentRange.key) || '';
+    var key = address.toLowerCase() + '|' + end + '|' + days + '|' + sig;
     var cached = marketReqCache.get(key), now = Date.now();
     if (cached && cached.promise) return cached.promise;
     if (cached && cached.reply && !cached.reply.pending && now - cached.at < 5000) return Promise.resolve(cached.reply);
