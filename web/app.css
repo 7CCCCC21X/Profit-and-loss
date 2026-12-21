@@ -2853,8 +2853,10 @@ a.market-pill:hover {
 }
 
 /* ---------- 轮次复盘：微差重点轮标注 ---------- */
-.chart .tight-pin { fill: var(--red); stroke: var(--surface); stroke-width: 1.25; pointer-events: none; }
+.chart .tight-pin { fill: var(--red); stroke: var(--surface); stroke-width: 1.25; pointer-events: none; transition: transform .12s, stroke-width .12s; transform-box: fill-box; transform-origin: center; }
+.chart .tight-pin.is-hover, .chart .tie-pin.is-hover { stroke: var(--text); stroke-width: 2; transform: scale(1.45); }
 .chart .candle.tight { opacity: 1 !important; }
+.chart .candle.is-hover { stroke: var(--text); stroke-width: 1.5; opacity: 1 !important; }
 .legend i.bg-tight { background: var(--red); transform: rotate(45deg) scale(0.78); border-radius: 1.5px; }
 .daymap .cell.is-tight {
   box-shadow: inset 0 0 0 1.5px var(--red), 0 0 0 1px color-mix(in srgb, var(--red) 45%, transparent);
@@ -2864,6 +2866,7 @@ a.market-pill:hover {
   filter: none;
   box-shadow: inset 0 0 0 1.5px var(--red), 0 0 0 1px color-mix(in srgb, var(--red) 55%, transparent);
 }
+.daymap .cell.is-hover { outline: 2px solid var(--red); outline-offset: 1px; z-index: 5; filter: brightness(1.12); }
 .daymap .cell .tight-dot {
   position: absolute; top: 1.5px; right: 1.5px; width: 6px; height: 6px; border-radius: 50%;
   background: var(--red); border: 1px solid var(--surface); pointer-events: none; z-index: 4;
@@ -2916,18 +2919,52 @@ a.market-pill:hover {
 .tight-chip.down .tc-delta { color: var(--down-text); }
 .tight-chip.tie .tc-delta { color: var(--tie-text); }
 
-.tight-cfg-btn { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; font-size: 12px; }
-.tight-cfg-btn.is-on {
+/* 工具栏微差拆分开关: 左侧一键开/关(不丢自定义阈值), 右侧打开阈值与平局选项浮层 */
+.tight-split {
+  display: inline-flex; align-items: stretch; height: 26px; border-radius: 7px;
+  border: 1px solid var(--border-strong); background: var(--surface); overflow: visible;
+  transition: border-color .14s, background .14s;
+}
+.tight-split.is-on {
   border-color: color-mix(in srgb, var(--red) 48%, var(--border-strong));
-  color: var(--red-text);
-  background: color-mix(in srgb, var(--red) 9%, var(--surface));
-  font-weight: 600;
+  background: color-mix(in srgb, var(--red) 7%, var(--surface));
 }
-.tight-btn-dot {
-  width: 6px; height: 6px; background: var(--red); border-radius: 1px;
-  transform: rotate(45deg); flex: none;
+.tight-split > .anchor { display: inline-flex; align-items: stretch; }
+.tight-sw-btn, .tight-cfg-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 100%; padding: 0 8px;
+  border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 12px;
+  cursor: pointer; white-space: nowrap; transition: background .12s, color .12s;
 }
-.popover.tight-pop { width: 290px; }
+.tight-sw-btn { border-radius: 6px 0 0 6px; padding-right: 7px; }
+.tight-cfg-btn {
+  border-radius: 0 6px 6px 0; border-left: 1px solid var(--border); padding: 0 7px;
+  font-variant-numeric: tabular-nums;
+}
+.tight-split.is-on .tight-cfg-btn { border-left-color: color-mix(in srgb, var(--red) 30%, var(--border)); }
+.tight-sw-btn.is-on, .tight-cfg-btn.is-on { color: var(--red-text); font-weight: 600; }
+.tight-sw-btn:hover, .tight-cfg-btn:hover { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.tight-split.is-on .tight-sw-btn:hover, .tight-split.is-on .tight-cfg-btn:hover {
+  background: color-mix(in srgb, var(--red) 13%, transparent);
+}
+.tight-sw-track {
+  position: relative; display: inline-flex; align-items: center; width: 22px; height: 13px;
+  border-radius: 999px; background: var(--border-strong); transition: background .14s; flex: none;
+}
+.tight-sw-track i {
+  display: block; width: 9px; height: 9px; margin-left: 2px; border-radius: 50%;
+  background: var(--surface); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform .14s;
+}
+.tight-sw-btn.is-on .tight-sw-track { background: var(--red); }
+.tight-sw-btn.is-on .tight-sw-track i { transform: translateX(9px); }
+.popover.tight-pop { width: 300px; }
+.popover.tight-pop .tight-pop-sw {
+  font-weight: 650; color: var(--text); padding: 6px 6px;
+  border-radius: 7px; background: color-mix(in srgb, var(--surface-2) 65%, var(--surface));
+  margin-bottom: 4px;
+}
+.popover.tight-pop .tight-pop-opt { font-size: 12.5px; color: var(--text-2); padding: 4px 6px; margin-bottom: 4px; }
+.tight-pop-err { margin: 4px 2px 0; font-size: 11.5px; color: var(--red-text); font-weight: 600; }
 .tight-toggle-btn { font-variant-numeric: tabular-nums; }
 .tight-toggle-btn:not(.primary) {
   border-color: color-mix(in srgb, var(--red) 42%, var(--border-strong));
@@ -2966,12 +3003,14 @@ a.market-pill:hover {
   box-shadow: inset 3px 0 0 var(--red);
 }
 .banner.tight-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
   border-color: color-mix(in srgb, var(--red) 42%, var(--border));
   border-left: 3px solid var(--red);
   background: color-mix(in srgb, var(--red) 8%, var(--surface));
   color: var(--text);
 }
 .banner.tight-banner b:first-child { color: var(--red-text); }
+.tight-mute-btn { flex: none; white-space: nowrap; }
 
 @media (max-width: 760px) {
   .mobile-pick-toggle { display: inline-flex; }

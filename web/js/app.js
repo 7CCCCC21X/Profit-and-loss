@@ -978,6 +978,21 @@
       left.appendChild(h('h3', null, '操作'));
       left.appendChild(h('div', { class: 'row' }, keysButton));
     }
+    if (PB.tightRounds) {
+      var tCfg = PB.tightRounds.get();
+      left.appendChild(h('h3', null, '轮次复盘 · 微差标注'));
+      var tBox = h('input', { type: 'checkbox' });
+      tBox.checked = !!tCfg.on;
+      var tDesc = h('span', null, '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(tCfg.limit) + '）');
+      tBox.addEventListener('change', function () {
+        var next = PB.tightRounds.save({ on: tBox.checked });
+        tDesc.textContent = '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(next.limit) + '）';
+        if (route.view === 'rounds' || route.view === 'round') redraw();
+        PB.toast(next.on ? ('已开启 ' + PB.marketSymbol() + ' 微差重点标注（≤' + PB.tightRounds.label(next.limit) + '）')
+          : ('已关闭 ' + PB.marketSymbol() + ' 微差重点标注（阈值已保留）'));
+      });
+      left.appendChild(h('label', { title: '在轮次复盘与单轮详情里重点标注 |收盘 − 开盘| 极小的险胜轮（按当前市场独立开关，关闭不丢阈值）' }, tBox, tDesc));
+    }
     if (!PB.meta.snapshot) {
       right.appendChild(h('h3', null, 'API 用户标记'));
       var flagText = h('p', { class: 'note', style: { margin: '0 4px 6px' } }, flagStatus());

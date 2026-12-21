@@ -577,13 +577,14 @@ fn eight_ux_upgrades_glue_and_safety() {
     }
 }
 
-/// 轮次复盘「微差重点轮」(|涨跌| <= 阈值，BTC 默认 5，按市场记忆可自定义) 回归检查:
-/// 覆盖 KPI 卡片、走势图菱形标记、地图角标、快捷轮次条、一键交集赢家、轮次表筛选与行高亮、单轮详情警示条。
+/// 轮次复盘「微差重点轮」(|涨跌| <= 阈值，BTC 默认 5，支持按市场独立开关、不含平局选项与自定义阈值) 回归检查:
+/// 覆盖 KPI 卡片、走势图菱形标记与悬停联动、地图角标、快捷轮次条、一键交集赢家、轮次表筛选与行高亮、单轮详情警示条及设置开关。
 #[test]
 fn rounds_tight_margin_highlight_glue_and_safety() {
     let charts = embedded("js/charts.js");
     assert!(charts.contains("tight-pin"), "charts.js 缺少微差轮菱形标记 tight-pin");
     assert!(charts.contains("candleAt[index].classList.add('tight');"), "charts.js 缺少紧贴微差轮 class");
+    assert!(charts.contains("root.hoverSlot = function (index)"), "charts.js 缺少 hoverSlot 悬停联动");
     assert!(
         !charts.contains("innerHTML") && !charts.contains("outerHTML") && !charts.contains("insertAdjacentHTML"),
         "charts.js 不应出现 unsafe HTML 写入"
@@ -593,12 +594,23 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
     for needle in [
         "function tightScale(day)",
         "function tightStoreKey()",
+        "function savedTightCfg(day)",
+        "function saveTightCfg(day, patch)",
         "function savedTight(day)",
         "function isTightRound(round, limit)",
         "function tightSummary(day, limit)",
+        "PB.tightRounds = {",
         "function drawTightNote(",
         "function tightControl(",
+        "tight-split",
+        "tight-sw-btn",
+        "tight-pop-sw",
+        "tight-pop-opt",
+        "tight-pop-err",
+        "tight-mute-btn",
+        "tightestStarts",
         "mapState.tightOnly = false;",
+        "String((PB.meta && PB.meta.series) || '') + '|'",
         "微差轮 (≤",
         "微差重点轮（|涨跌| ≤ ",
         "tbl-tight-tag",
@@ -611,10 +623,19 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
         assert!(rounds.contains(needle), "rounds.js 缺少微差重点轮逻辑: {needle}");
     }
 
+    let app = embedded("js/app.js");
+    assert!(app.contains("PB.tightRounds"), "app.js 设置浮层缺少微差标注同步开关");
+    assert!(app.contains("轮次复盘 · 微差标注"), "app.js 设置浮层缺少微差标注标题");
+
     let css = embedded("app.css");
     for sel in [
         ".chart .tight-pin",
+        ".chart .tight-pin.is-hover",
         ".daymap .cell.is-tight",
+        ".daymap .cell.is-hover",
+        ".tight-split",
+        ".tight-sw-btn",
+        ".tight-sw-track",
         ".tight-strip",
         ".round-tight-badge",
         "tr.is-tight-row",

@@ -546,7 +546,7 @@
         svg.appendChild(s('text', { x: x, y: height - 6, 'text-anchor': 'middle' }, text));
       });
       // 每一轮一根: 开盘价到收盘价(平局开收盘同价时画加粗横杠并加圆点标出, 避免淹没在 288 根里); 标出了几段时, 别的轮次淡下去
-      var candleAt = {};
+      var candleAt = {}, pinAt = {};
       options.items.forEach(function (item, index) {
         if (!item) return;
         var y1 = py(item.open), y2 = py(item.close), spanY = Math.abs(y2 - y1), isTie = item.cls === 'tie';
@@ -555,13 +555,13 @@
         var cls = 'candle ' + item.cls + (bands.length && !faint && !inBand.has(index) ? ' dim' : '');
         candleAt[index] = svg.appendChild(s('rect', { class: cls, x: (mid(index) - bodyW / 2).toFixed(2), y: y.toFixed(2), width: bodyW.toFixed(2), height: tall.toFixed(2) }));
         if (isTie) {
-          svg.appendChild(s('circle', { class: 'tie-pin', cx: mid(index).toFixed(2), cy: y1.toFixed(2), r: Math.max(2.4, Math.min(3.4, bodyW * 0.65)).toFixed(2) }));
+          pinAt[index] = svg.appendChild(s('circle', { class: 'tie-pin', cx: mid(index).toFixed(2), cy: y1.toFixed(2), r: Math.max(2.4, Math.min(3.4, bodyW * 0.65)).toFixed(2) }));
         } else if (item.tight) {
           candleAt[index].classList.add('tight');
           var tcx = mid(index), tcy = (y1 + y2) / 2, tr = Math.max(3.2, Math.min(4.4, bodyW * 0.85));
           var tpts = tcx.toFixed(2) + ',' + (tcy - tr).toFixed(2) + ' ' + (tcx + tr).toFixed(2) + ',' + tcy.toFixed(2) + ' ' +
             tcx.toFixed(2) + ',' + (tcy + tr).toFixed(2) + ' ' + (tcx - tr).toFixed(2) + ',' + tcy.toFixed(2);
-          svg.appendChild(s('polygon', { class: 'tight-pin', points: tpts }));
+          pinAt[index] = svg.appendChild(s('polygon', { class: 'tight-pin', points: tpts }));
         }
       });
       // 下面一条: 标记的地址每一轮的盈亏
@@ -599,6 +599,19 @@
       };
       root.hoverBand = function (from, to) {
         markBandState('is-hover', function (ref) { return from != null && ref.from === from && ref.to === to; });
+      };
+      var hoveredSlot = null;
+      root.hoverSlot = function (index) {
+        if (hoveredSlot === index) return;
+        if (hoveredSlot != null) {
+          if (candleAt[hoveredSlot]) candleAt[hoveredSlot].classList.remove('is-hover');
+          if (pinAt[hoveredSlot]) pinAt[hoveredSlot].classList.remove('is-hover');
+        }
+        hoveredSlot = index != null ? index : null;
+        if (hoveredSlot != null) {
+          if (candleAt[hoveredSlot]) candleAt[hoveredSlot].classList.add('is-hover');
+          if (pinAt[hoveredSlot]) pinAt[hoveredSlot].classList.add('is-hover');
+        }
       };
       // "现在"那条线: 一直放着, 不在这一天里就藏起来; 时间走了只挪它(root.moveNow), 不用整张重画
       var nowLine = s('line', { class: 'now-line', y1: top, y2: bottomY }), nowText = s('text', { class: 'now-text', y: bottomY - 4 }, '现在');
