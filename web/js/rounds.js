@@ -1088,6 +1088,8 @@
       });
     }
 
+    var rankMeta = dayRankInfo(day);
+
     function aggregate() {
       var map = new Map();
       starts.forEach(function (st, rIdx) {
@@ -1098,10 +1100,15 @@
           var item = calc.join([st].concat(row.slice(1)), day);
           var rec = map.get(key);
           if (!rec) {
+            var dr = rankMeta.map.get(key);
             rec = {
               address: addr, key: key, played: 0, wins: 0, losses: 0, flat: 0,
               maxStreak: 0, curStreak: 0, totalPnl: 0, totalVolume: 0, makerVolume: 0,
-              buyA: 0, buyB: 0, perRound: new Array(starts.length), reversal: null
+              buyA: 0, buyB: 0, perRound: new Array(starts.length), reversal: null,
+              dayRank: dr ? dr.rank : null,
+              dayPnl: dr ? dr.pnl : null,
+              dayRounds: dr ? dr.rounds : null,
+              dayTotal: rankMeta.total
             };
             map.set(key, rec);
           }
@@ -1185,11 +1192,13 @@
       var shown = [];
       var csvBtn = h('button', { class: 'btn small', type: 'button' }, '导出 CSV');
       csvBtn.addEventListener('click', function () {
-        var usd = function (v) { return (v / PB.MICRO).toFixed(6); };
+        var usd = function (v) { return v == null ? '' : (v / PB.MICRO).toFixed(6); };
+        var dayPnlTitle = (day && day.rolling) ? ('近 ' + (day.hours || 24) + 'H 净盈亏') : (rankMeta.isToday ? '今日净盈亏' : '当日净盈亏');
         PB.csv('predict-intersection-' + PB.fileTag() + day.date + '-' + starts.length + 'r.csv',
-          ['地址', '备注名', '盈利轮数', '参与轮数', '最长连赢', '区间净盈亏', '区间成交额', '挂单占比', '拐点反买'],
-          shown.map(function (w) {
-            return [w.address, PB.remarkOf(w.address), w.wins, w.played, w.maxStreak, usd(w.totalPnl),
+          ['序号', '地址', '备注名', rankMeta.title, dayPnlTitle, '盈利轮数', '参与轮数', '最长连赢', '区间净盈亏', '区间成交额', '挂单占比', '拐点反买'],
+          shown.map(function (w, idx) {
+            return [idx + 1, w.address, PB.remarkOf(w.address), w.dayRank == null ? '' : w.dayRank, usd(w.dayPnl),
+              w.wins, w.played, w.maxStreak, usd(w.totalPnl),
               usd(w.totalVolume), w.totalVolume ? (w.makerVolume / w.totalVolume).toFixed(4) : '', w.reversal ? usd(w.reversal.pnl) : ''];
           }),
           [['分析范围', title || ('多轮交集 ' + starts.length + ' 轮')], ['轮次', starts.map(function (s) { return fmt.clock(s, offset); }).join(', ')]]);
@@ -1238,11 +1247,26 @@
           });
           return h('label', { class: 'pick-hit' }, box);
         } },
+        { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (w, idx) { return String(idx + 1); } },
         { key: 'address', title: '钱包', align: 'left', cls: 'left', cell: function (w) {
           return h('span', { class: 'inter-addr-cell' },
             ui.address(w.address),
             w.reversal ? h('span', { class: 'chip inter-rev-tag', title: '在连涨跌结束后的下一轮（' + fmt.clock(w.reversal.start, offset) + '）顺势反买盈利 ' + fmt.signed(w.reversal.pnl) }, '拐点反买') : null);
-        } },
+        } }
+      ];
+      if (rankMeta.total > 0) {
+        cols.push({
+          key: 'dayRank',
+          title: rankMeta.title,
+          align: 'right',
+          cls: 'right',
+          sort: true,
+          tip: '该地址在' + rankMeta.dateLabel + '净盈亏排行榜中的名次与累计净盈亏（点表头可按排名排序）',
+          value: function (w) { return w.dayRank; },
+          cell: function (w) { return renderDayRank(w, rankMeta); }
+        });
+      }
+      cols.push(
         { key: 'wins', title: '盈利/参与', sort: true, value: function (w) { return w.wins * 1000 + w.played; }, cell: function (w) {
           var perfect = w.played >= 2 && w.wins === w.played;
           return h('span', { class: 'num' + (perfect ? ' gain' : '') }, fmt.int(w.wins) + ' / ' + fmt.int(w.played));
@@ -1270,7 +1294,7 @@
           });
           return rowDots;
         } }
-      ];
+      );
 
       function paintTable() {
         var q = viewState.query.trim().toLowerCase();
@@ -1282,7 +1306,9 @@
           if (q && w.key.indexOf(q) < 0 && PB.nameText(w.address).indexOf(q) < 0) return false;
           return true;
         });
-        var col = cols.filter(function (c) { return c.key === viewState.sort; })[0] || cols[2];
+        var col = cols.filter(function (c) { return c.key === viewState.sort; })[0]
+          || cols.filter(function (c) { return c.key === 'wins'; })[0]
+          || cols[2];
         var sign = viewState.dir === 'asc' ? 1 : -1;
         shown.sort(function (a, b) {
           var x = col.value ? col.value(a) : null, y = col.value ? col.value(b) : null;
@@ -1292,13 +1318,14 @@
         });
         var pages = Math.max(1, Math.ceil(shown.length / viewState.size));
         if (viewState.page > pages) viewState.page = pages;
-        var slice = shown.slice((viewState.page - 1) * viewState.size, viewState.page * viewState.size);
+        var from = (viewState.page - 1) * viewState.size;
+        var slice = shown.slice(from, from + viewState.size);
         PB.data.wantNames(slice.map(function (w) { return w.address; }));
         PB.clear(holder).appendChild(shown.length ? ui.table({
-          columns: cols, rows: slice, sort: { key: viewState.sort, dir: viewState.dir }, stickyHead: true,
+          columns: cols, rows: slice, offset: from, sort: { key: viewState.sort, dir: viewState.dir }, stickyHead: true,
           onSort: function (key) {
             if (viewState.sort === key) viewState.dir = viewState.dir === 'desc' ? 'asc' : 'desc';
-            else { viewState.sort = key; viewState.dir = 'desc'; }
+            else { viewState.sort = key; viewState.dir = key === 'dayRank' ? 'asc' : 'desc'; }
             viewState.page = 1;
             paintTable();
           },
@@ -1308,9 +1335,13 @@
         paintActions();
       }
 
+      var minSel = null;
       var filterSeg = ui.seg(filterOpts, viewState.filter, function (val) {
         viewState.filter = val;
-        if (val === 'all' && viewState.minPlayed > 1) viewState.minPlayed = 1;
+        if (val === 'all' && viewState.minPlayed > 1) {
+          viewState.minPlayed = 1;
+          if (minSel) minSel.value = '1';
+        }
         viewState.page = 1;
         paintTable();
       }, '筛选交集钱包');
@@ -1318,7 +1349,7 @@
       if (okCount >= 2) minOpts.push({ value: '2', label: '参与≥2轮' });
       if (okCount >= 3) minOpts.push({ value: '3', label: '参与≥3轮' });
       if (okCount >= 2) minOpts.push({ value: String(okCount), label: '全勤 (' + okCount + '轮)' });
-      var minSel = ui.select(minOpts, String(Math.min(viewState.minPlayed, okCount)), function (v) {
+      minSel = ui.select(minOpts, String(Math.min(viewState.minPlayed, okCount)), function (v) {
         viewState.minPlayed = Math.max(1, parseInt(v, 10) || 1);
         viewState.page = 1;
         paintTable();
@@ -2192,13 +2223,18 @@
       }
     }
     var isToday = !PB.meta.snapshot && !!(day && day.date && day.date === PB.today());
-    return {
+    var info = {
       map: map,
       total: total,
       isToday: isToday,
       title: isToday ? '今日排名' : '当日排名',
       dateLabel: day && day.date ? (isToday ? '今日(' + day.date + ')' : day.date + ' 当日') : '当日'
     };
+    if (day && day.rolling) {
+      info.title = '近 ' + (day.hours || 24) + 'H 排名';
+      info.dateLabel = '近 ' + (day.hours || 24) + ' 小时';
+    }
+    return info;
   }
 
   function renderDayRank(item, rankMeta) {

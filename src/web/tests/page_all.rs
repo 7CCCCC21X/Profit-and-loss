@@ -654,5 +654,22 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
     assert!(!topn.contains("card: false"), "topn.js 弹窗钱包列应支持悬停地址卡片与 Predict 主页入口");
     let research = embedded("js/research.js");
     assert!(research.contains("ui.bindAddressCard"), "research.js 钱包名称应支持悬停地址卡片");
+
+    // 多轮/微差轮交集赢家弹窗需显示序号排名(#)与今日/当日/近24H 排名列，并支持升序默认排序与分页偏移
+    let inter_start = rounds.find("function openIntersectionModal(").unwrap();
+    let inter_end = rounds[inter_start..].find("function hourlyVolumeCard(").map(|n| inter_start + n).unwrap_or(rounds.len());
+    let inter_fn = &rounds[inter_start..inter_end];
+    for needle in [
+        "var rankMeta = dayRankInfo(day);",
+        "key: 'rank', title: '#'",
+        "key: 'dayRank',",
+        "renderDayRank(w, rankMeta)",
+        "offset: from,",
+        "viewState.dir = key === 'dayRank' ? 'asc' : 'desc';",
+        "['序号', '地址', '备注名', rankMeta.title, dayPnlTitle,",
+    ] {
+        assert!(inter_fn.contains(needle), "openIntersectionModal 缺少排名展示/排序/导出逻辑: {needle}");
+    }
+    assert!(rounds.contains("info.title = '近 ' + (day.hours || 24) + 'H 排名';"), "dayRankInfo 缺少滚动近24H排名标题");
 }
 
