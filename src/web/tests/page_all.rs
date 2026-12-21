@@ -640,8 +640,19 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
         ".round-tight-badge",
         "tr.is-tight-row",
         ".banner.tight-banner",
+        "z-index: 105",
+        "html.flow-max .addr-card { z-index: 105; }",
     ] {
-        assert!(css.contains(sel), "app.css 缺少微差重点轮样式: {sel}");
+        assert!(css.contains(sel), "app.css 缺少样式: {sel}");
     }
+
+    // 弹窗内钱包名称悬停卡片(含 Predict 主页入口)需正常弹出并压在弹窗之上
+    let ui = embedded("js/ui.js");
+    assert!(ui.contains("if (!anchor.isConnected || (modalBack && !modalBack.contains(anchor))) return;"));
+    assert!(ui.contains("ui.bindAddressCard = cardFor;"));
+    let topn = embedded("js/topn.js");
+    assert!(!topn.contains("card: false"), "topn.js 弹窗钱包列应支持悬停地址卡片与 Predict 主页入口");
+    let research = embedded("js/research.js");
+    assert!(research.contains("ui.bindAddressCard"), "research.js 钱包名称应支持悬停地址卡片");
 }
 

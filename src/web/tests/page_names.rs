@@ -288,9 +288,9 @@ fn page_glue_for_names_and_the_address_card_is_in_place() {
     expect(
         "js/ui.js",
         &[
-            // 地址卡片: 只给鼠标用; 地址已经不在页面上、开着弹窗时不弹; 搜索框的下拉里不弹
+            // 地址卡片: 只给鼠标用; 地址已经不在页面上、或在弹窗背后的背景元素上时不弹(弹窗内的地址允许弹出); 搜索框的下拉里不弹
             "if (event.pointerType !== 'mouse') return;",
-            "if (!anchor.isConnected || document.querySelector('.modal-back')) return;",
+            "if (!anchor.isConnected || (modalBack && !modalBack.contains(anchor))) return;",
             "if (options.card !== false) cardFor(link, address);",
             "title: options.card === false ? address : null",
             // 滚动、换页、按 Esc、点别处都收起来

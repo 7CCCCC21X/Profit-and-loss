@@ -313,7 +313,7 @@ textarea.input { height: auto; padding: 8px 10px; width: 100%; resize: vertical;
 .star:hover { color: var(--text-2); }
 .star.on { color: var(--series-4); }
 /* 取消收藏先问一声: 贴着星标的小框(挂在页面最外层, 不会被能横着滑的表格裁掉) */
-.popover.star-ask { position: fixed; z-index: 60; min-width: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); padding: 10px 12px; }
+.popover.star-ask { position: fixed; z-index: 106; min-width: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); padding: 10px 12px; }
 .star-ask .ask-title { margin: 0 0 4px; font-size: 13.5px; }
 .star-ask .note { margin: 0 0 4px; }
 .star-ask .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
@@ -980,16 +980,17 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .popover label:hover { background: var(--surface-2); }
 .popover .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px; }
 .anchor { position: relative; display: inline-block; }
-/* 鼠标停在地址上弹出的小卡片: 完整地址、Predict 主页、备注名、复制 */
+/* 鼠标停在地址上弹出的小卡片: 完整地址、Predict 主页、备注名、复制(需高于弹窗与证据抽屉) */
 .addr-card {
-  position: fixed; z-index: 60; width: max-content; min-width: 200px; max-width: min(360px, calc(100vw - 16px));
+  position: fixed; z-index: 105; width: max-content; min-width: 200px; max-width: min(360px, calc(100vw - 16px));
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); padding: 6px; font-size: 13px;
 }
 .addr-card .who { padding: 4px 8px 6px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
 .addr-card .who b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .addr-card .who .also { color: var(--text-2); font-size: 12px; }
 .addr-card .who .full { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--text-2); word-break: break-all; }
-.addr-card .act { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); }
+.addr-card .act { display: block; width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: none; text-align: left; color: var(--text); text-decoration: none; }
+.addr-card a.act[target="_blank"] { color: var(--accent); font-weight: 600; }
 .addr-card .act:hover, .addr-card .act:focus-visible { background: var(--surface-2); }
 .rename .note { margin-bottom: 8px; }
 .rename .note:last-child { margin-bottom: 0; }
@@ -1491,6 +1492,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
 html.flow-max { overflow: hidden; }
 html.flow-max .addr-card, html.flow-max .popover { z-index: 96; }
 html.flow-max .modal-back { z-index: 97; }
+html.flow-max .addr-card { z-index: 105; }
+html.flow-max .popover.star-ask { z-index: 106; }
 .flow-card .card-head .btn { flex: none; }
 @media (max-width: 560px) {
   .flow-stage { height: 440px; }

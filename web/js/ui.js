@@ -296,7 +296,7 @@
   // 卡片挂在 body 上(表格外面套着可以横着滚动的框, 挂在格子里会被裁掉), 滚动、点别处、按 Esc、换页都会收起来。
   var card = null;          // 开着的卡片: { node, anchor }
   var cardTimer = 0;        // 等着弹出或者等着收起的那一个
-  var CARD_WAIT = 350, CARD_SWITCH = 120, CARD_LINGER = 220;
+  var CARD_WAIT = 240, CARD_SWITCH = 120, CARD_LINGER = 220;
   function hideCard() {
     clearTimeout(cardTimer);
     cardTimer = 0;
@@ -308,7 +308,8 @@
   }
   function showCard(anchor, address) {
     hideCard();
-    if (!anchor.isConnected || document.querySelector('.modal-back')) return;
+    var modalBack = document.querySelector('.modal-back');
+    if (!anchor.isConnected || (modalBack && !modalBack.contains(anchor))) return;
     var name = PB.remarkOf(address), nick = PB.names.get(address.toLowerCase()) || '';
     var link = ui.profileLink(address, { class: 'act' });
     // 离线快照里没有对手方页
@@ -356,6 +357,7 @@
   window.addEventListener('blur', hideCard);
   document.addEventListener('click', function (event) { if (card && !card.node.contains(event.target)) hideCard(); });
   ui.hideCard = hideCard;
+  ui.bindAddressCard = cardFor;
 
   // 页内跳转(排行榜的"跳到榜单"、策略页顶上的直达、地址页的定位条): 滚到 node, 上边正好露在顶栏下面(顶栏是停在上面的),
   // 焦点也放过去(键盘接着 Tab 就是那一块里的东西)
@@ -1044,6 +1046,8 @@
   ui.closeModal = function (force) {
     if (!openModal) return;
     if (!force && modalGuard && modalGuard() === false) return;
+    hideCard();
+    closeStarAsk(false);
     openModal.remove();
     openModal = null;
     modalGuard = null;

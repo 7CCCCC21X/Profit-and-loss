@@ -861,7 +861,7 @@
             { key: 'address', title: '钱包地址', align: 'left', cls: 'left', cell: function (r) {
               var watched = PB.watch.has(r.address);
               var name = PB.nameOf(r.address) || r.name || '';
-              var addrNode = ui.address(r.address, { star: false, name: name || undefined, card: false });
+              var addrNode = ui.address(r.address, { star: false, name: name || undefined });
               addrNode.addEventListener('click', function () { ui.closeModal(); });
               return h('span', { class: 'addr-row' }, addrNode, watched ? h('span', { class: 'tag topn-watched-tag' }, '已观察') : null);
             } },
@@ -954,7 +954,7 @@
             { key: 'rank', title: '当日名次', align: 'center', cls: 'center rank', cell: function (r) { return '#' + r.rank; } },
             { key: 'address', title: '钱包地址', align: 'left', cls: 'left', cell: function (r) {
               var name = PB.nameOf(r.address) || r.name || '';
-              var node = ui.address(r.address, { star: false, name: name || undefined, card: false });
+              var node = ui.address(r.address, { star: false, name: name || undefined });
               node.addEventListener('click', function () { ui.closeModal(); });
               return node;
             } },

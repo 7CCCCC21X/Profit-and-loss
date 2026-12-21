@@ -205,11 +205,18 @@
 
   function marketLink(series, path, attrs) {
     var children = Array.prototype.slice.call(arguments, 3);
+    var node;
     if (series && PB.meta && PB.meta.series && series !== PB.meta.series) {
       var merged = Object.assign({ href: '?market=' + encodeURIComponent(series) + '#' + path }, attrs || {});
-      return h.apply(null, ['a', merged].concat(children));
+      node = h.apply(null, ['a', merged].concat(children));
+    } else {
+      node = PB.link.apply(null, [path, attrs || {}].concat(children));
     }
-    return PB.link.apply(null, [path, attrs || {}].concat(children));
+    if (ui.bindAddressCard && attrs && attrs.class && String(attrs.class).indexOf('res-peer-name') >= 0 && String(path).indexOf('/address/') === 0) {
+      var addr = String(path).slice(9).split(/[?#]/)[0];
+      if (PB.isAddress && PB.isAddress(addr)) ui.bindAddressCard(node, addr);
+    }
+    return node;
   }
 
   function goMarket(series, path) {
@@ -1855,9 +1862,11 @@
             title: '钱包与触发原因',
             align: 'left',
             cell: function (r) {
+              var nameLink = PB.link('/anomalies/' + r.address, { class: 'res-peer-name' }, displayName(r));
+              if (ui.bindAddressCard && r.address) ui.bindAddressCard(nameLink, r.address);
               return h('div', { class: 'res-peer-cell' },
                 h('div', { class: 'res-peer-main' },
-                  PB.link('/anomalies/' + r.address, { class: 'res-peer-name' }, displayName(r)),
+                  nameLink,
                   r.watched ? h('span', { class: 'topn-watched-tag' }, '已观察') : null
                 ),
                 h('div', { class: 'muted small' }, r.rules || r.strategy || shortAddr(r.address))
