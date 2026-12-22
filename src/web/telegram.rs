@@ -604,7 +604,8 @@ fn probe_tries(mark: Option<&ProbeMark>) -> u32 {
     }
 }
 
-enum ProbeOutcome {
+#[derive(Debug)]
+pub(crate) enum ProbeOutcome {
     Tie(Option<f64>, Option<f64>),
     SettledOther,
     Missing,
@@ -613,7 +614,7 @@ enum ProbeOutcome {
     AuthError(String),
 }
 
-fn probe_category(api: &dyn crate::client::Api, series: &str, start: i64) -> ProbeOutcome {
+pub(crate) fn probe_category(api: &dyn crate::client::Api, series: &str, start: i64) -> ProbeOutcome {
     let slug = round_slug(series, start);
     let path = format!("/categories/{slug}");
     let reply = match api.get(&path, &Query::new()) {
@@ -930,6 +931,7 @@ impl TelegramNotifier {
             "sent": state.sent,
             "lastSentAt": state.last_sent_at,
             "lastError": state.last_error,
+            "lastTestAt": state.last_test_at,
         })
     }
 

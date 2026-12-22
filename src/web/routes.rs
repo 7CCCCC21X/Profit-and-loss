@@ -715,6 +715,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         }
         "anomalysettings" => app.anomaly.status_summary(),
         "researchconfig" => app.research.config_json(),
+        // 联网自检: Predict 接口、Telegram 机器人、Etherscan Key 连不连得上(15 秒内再问给上次的)
+        "selfcheck" => super::selfcheck::run(app),
         "suspicious" => {
             let market = market()?;
             let end = match given(query, "end") {

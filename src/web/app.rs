@@ -511,6 +511,8 @@ pub struct App {
     pub memo: super::memo::Memo,
     /// 页面上改过东西的次数(观察列表、备注名、研究设置、复核、链上资金查询等): 结果缓存据此作废
     pub edits: std::sync::atomic::AtomicU64,
+    /// 上一次联网自检的时间和结果(见 selfcheck.rs)
+    pub selfcheck: Mutex<Option<(f64, Value)>>,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -581,6 +583,7 @@ impl App {
             research,
             memo: super::memo::Memo::default(),
             edits: std::sync::atomic::AtomicU64::new(0),
+            selfcheck: Mutex::new(None),
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }

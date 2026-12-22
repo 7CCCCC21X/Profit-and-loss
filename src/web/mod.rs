@@ -30,6 +30,7 @@ pub mod remarks;
 pub mod research;
 pub mod routes;
 pub mod run;
+pub mod selfcheck;
 pub mod snapshot;
 pub mod suspicious;
 pub mod sync;

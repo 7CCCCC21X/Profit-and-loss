@@ -91,6 +91,8 @@
       telegram: function () { return request('/api/telegram'); },
       setTelegram: function (patch) { return post('/api/telegram', patch); },
       testTelegram: function () { return post('/api/telegram', { action: 'test' }); },
+      // 联网自检: Predict 接口、Telegram、Etherscan Key(服务端 15 秒内再问给上次的结果)
+      selfcheck: function () { return request('/api/selfcheck'); },
       // 全站异常盈利钱包检测: 排行榜、轻量徽章表、15 维深度策略分析、参数配置持久化、重点追踪
       anomalies: function (params) {
         var qs = Object.keys(params || {}).filter(function (k) { return params[k] != null && params[k] !== ''; })

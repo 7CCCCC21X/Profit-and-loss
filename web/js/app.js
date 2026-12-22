@@ -838,6 +838,43 @@
   function severalMarkets() { return (PB.meta.markets || []).length > 1; }
   // 下单提醒只盯这个页面正在看的市场(几个市场时写明, 别以为别的市场也在盯)
   PB.alertScope = function () { return severalMarkets() ? '只提醒当前选中的市场(' + PB.marketLabel() + ')' : ''; };
+  // 联网自检: Predict 接口、Telegram 机器人、Etherscan Key 连不连得上(部署以后点一下就知道配得对不对)
+  function selfCheckBox() {
+    var box = h('div', { class: 'tg-settings selfcheck' }), list = h('ul', { class: 'selfcheck-list' }), token = 0;
+    var btn = h('button', { class: 'btn small', type: 'button', title: '问一次 Predict 接口(刚收盘的一轮)和 Etherscan(用配置的 Key 查 BNB 链), 看看 Telegram 配置; 不会发 Telegram 消息' }, '联网自检');
+    var MARK = { ok: '✓', bad: '✗', off: '–' }, TONE = { ok: 'gain', bad: 'loss', off: 'muted' };
+    function draw(reply) {
+      PB.clear(list);
+      (reply.items || []).forEach(function (row) {
+        var result = row.result || {}, state = MARK[result.state] ? result.state : 'off';
+        list.appendChild(h('li', { class: 'selfcheck-item' },
+          h('span', { class: 'selfcheck-mark ' + TONE[state], 'aria-hidden': 'true' }, MARK[state]),
+          h('div', { class: 'selfcheck-body' },
+            h('div', null, h('b', { class: 'selfcheck-name' }, row.name + ': '), h('span', { class: state === 'bad' ? 'loss' : '' }, result.text || '')),
+            result.detail ? h('div', { class: 'note selfcheck-detail' }, result.detail) : null)));
+      });
+    }
+    btn.addEventListener('click', function () {
+      var mine = ++token;
+      btn.disabled = true;
+      btn.textContent = '检查中…';
+      PB.source.selfcheck().then(function (reply) {
+        if (mine !== token || !box.isConnected) return;
+        btn.disabled = false;
+        btn.textContent = '再检查一遍';
+        draw(reply || {});
+      }, function (error) {
+        if (mine !== token || !box.isConnected) return;
+        btn.disabled = false;
+        btn.textContent = '联网自检';
+        PB.toast('自检失败: ' + ((error && error.message) || '请求失败'), 'bad');
+      });
+    });
+    box.appendChild(h('div', { class: 'row tg-actions' }, btn, h('span', { class: 'note tg-meta' }, '看 Predict 接口、Telegram、Etherscan 配得对不对')));
+    box.appendChild(list);
+    return box;
+  }
+
   function buildSettings(panel, close) {
     // 宽屏上两栏: 左边主题、配色、提醒、登录, 右边 API 用户标记、导出(以前一栏到底, 要在浮层里往下滚才看得到退出登录和版本)
     var left = h('div', { class: 'settings-col' }), right = h('div', { class: 'settings-col' });
@@ -931,6 +968,7 @@
       var initTg = ++tgToken;
       PB.source.telegram().then(function (fresh) { if (initTg === tgToken && tgBox.isConnected) { PB.meta.telegram = fresh; drawTg(fresh); } }, function () {});
       left.appendChild(tgBox);
+      left.appendChild(selfCheckBox());
     }
     if (!PB.meta.snapshot) {
       right.appendChild(h('h3', null, '异常盈利监控'));

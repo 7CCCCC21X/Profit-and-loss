@@ -249,6 +249,12 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .tg-settings .tg-actions { justify-content: flex-start; flex-wrap: wrap; gap: 6px 10px; }
 .tg-settings .tg-meta { margin: 0 4px 2px; line-height: 1.4; }
 .tg-settings .tg-hint { margin: 2px 4px 4px; }
+.selfcheck-list { list-style: none; margin: 4px 4px 2px; padding: 0; }
+.selfcheck-item { display: flex; gap: 6px; align-items: baseline; margin: 4px 0; line-height: 1.45; font-size: 13px; }
+.selfcheck-mark { flex: none; width: 1em; text-align: center; font-weight: 600; }
+.selfcheck-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.selfcheck-name { font-weight: 600; }
+.selfcheck-detail { margin-top: 1px; font-size: 12px; }
 .rangebar { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .rangebar .group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rangebar .spacer { flex: 1; }

@@ -3523,6 +3523,21 @@ impl AnomalyEngine {
         )
     }
 
+    /// 联网自检: 配置的 Etherscan Key 能不能查 BNB 链(问一次)。
+    pub fn etherscan_selfcheck(&self) -> Value {
+        let Some(key) = self.bscscan_key.as_deref() else {
+            return json!({"state": "off", "text": "没配置 Etherscan Key(PREDICT_ETHERSCAN_API_KEY): 钱包画像里的链上资金一栏不会有数据"});
+        };
+        if self.api.is_none() {
+            return json!({"state": "off", "text": "离线模式: 不连外部接口"});
+        }
+        let Some(agent) = self.shared_agent() else {
+            return json!({"state": "bad", "text": "建不了 HTTP 客户端"});
+        };
+        let (ok, text, detail) = etherscan_check(&agent, &self.etherscan_v2_url, key);
+        json!({"state": if ok { "ok" } else { "bad" }, "text": text, "detail": detail})
+    }
+
     /// 是否已配置 Etherscan V2 / BscScan API Key。
     pub fn has_etherscan_key(&self) -> bool {
         self.bscscan_key.is_some()
@@ -3726,7 +3741,7 @@ fn metrics_to_json(code: &str, label: &str, m: &WindowMetrics) -> Value {
     Value::Object(obj)
 }
 
-fn extract_wallet_fill(event: &Value, addr_lower: &str) -> Option<Value> {
+pub(crate) fn extract_wallet_fill(event: &Value, addr_lower: &str) -> Option<Value> {
     let executed_us = crate::rounds::event_micros(&event["executedAt"]).ok()?;
     let executed_s = executed_us.div_euclid(1_000_000);
     let tx_hash = text_or_empty(&event["transactionHash"]);
@@ -3868,6 +3883,52 @@ struct RawTokenTx {
 }
 
 
+/// Etherscan 常见的英文出错说明换成看得懂的中文(连同该怎么办); 认不出来的回答 None。
+pub(crate) fn etherscan_hint(detail: &str) -> Option<&'static str> {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("not supported for this chain") || lower.contains("upgrade your api plan") {
+        Some("Etherscan 免费版的 Key 查不了 BNB 链(chainid 56), 链上资金一栏没有数据; 要 Etherscan 付费套餐(Lite 及以上)的 Key")
+    } else if lower.contains("invalid api key") || lower.contains("missing/invalid") || lower.contains("missing or invalid") {
+        Some("Etherscan API Key 无效(检查 PREDICT_ETHERSCAN_API_KEY 有没有抄错、是不是已经删掉)")
+    } else if lower.contains("rate limit") || lower.contains("too many") {
+        Some("Etherscan 限流了(调用太频繁或当天额度用完), 过一会儿再试")
+    } else {
+        None
+    }
+}
+
+/// 用这个 Key 问 Etherscan 一次(BNB 链上 USDT 合约自己的转账, 只要 1 条): (能不能用, 中文说明, Etherscan 的原话)。
+/// "没有转账"也算能用 —— 要看的只是这个 Key 能不能查 BNB 链。
+pub(crate) fn etherscan_check(agent: &ureq::Agent, base_url: &str, api_key: &str) -> (bool, String, Option<String>) {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{base_url}{sep}chainid=56&module=account&action=tokentx&contractaddress={BSC_USDT_CONTRACT}&address={BSC_USDT_CONTRACT}&page=1&offset=1&sort=desc&apikey={api_key}"
+    );
+    let mut resp = match agent.get(&url).config().timeout_global(Some(Duration::from_millis(6000))).build().call() {
+        Ok(resp) => resp,
+        Err(err) => return (false, "连不上 Etherscan".into(), Some(redact_api_key(&err.to_string(), api_key))),
+    };
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return (false, format!("Etherscan 回答 HTTP {status}"), None);
+    }
+    let parsed: Value = match resp.body_mut().read_to_string().ok().and_then(|text| serde_json::from_str(&text).ok()) {
+        Some(parsed) => parsed,
+        None => return (false, "Etherscan 的回答读不懂(不是 JSON)".into(), None),
+    };
+    let message = parsed["message"].as_str().unwrap_or("");
+    let result_text = parsed["result"].as_str().unwrap_or("");
+    if parsed["result"].is_array() || message.eq_ignore_ascii_case("No transactions found") || result_text.eq_ignore_ascii_case("No transactions found") {
+        return (true, "Key 能用, BNB 链查得到".into(), None);
+    }
+    let detail = redact_api_key(if result_text.is_empty() { message } else { result_text }, api_key);
+    let detail: String = detail.chars().take(160).collect();
+    match etherscan_hint(&detail) {
+        Some(hint) => (false, hint.to_string(), Some(detail)),
+        None => (false, "Etherscan 拒绝了这次查询".into(), Some(detail)),
+    }
+}
+
 /// 把出错信息里的 API Key 抹掉: `apikey=…` 这一段和 Key 本身都换成 `***`。
 pub(crate) fn redact_api_key(text: &str, api_key: &str) -> String {
     let mut out = if api_key.is_empty() { text.to_string() } else { text.replace(api_key, "***") };
@@ -3979,7 +4040,11 @@ pub(crate) fn fetch_etherscan_v2_funding(
             } else {
                 "未知错误(result 非数组)"
             };
-            err_msg = Some(detail.chars().take(160).collect());
+            let detail: String = redact_api_key(detail, api_key).chars().take(160).collect();
+            err_msg = Some(match etherscan_hint(&detail) {
+                Some(hint) => format!("{hint}(Etherscan: {detail})"),
+                None => detail,
+            });
             break;
         }
     }

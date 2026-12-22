@@ -246,6 +246,8 @@ predict web --export board.html --days 3   # 不启动服务, 导出一个可以
 - 平局是从看板后台同步下来的结果里数的(一轮收盘后一两分钟内结果到), 不另外问 predict.fun, 不占接口额度。
   页面每 20 秒问一次看板, 每一轮收盘后结果陆续到的那一两分钟里 5 秒一次。
 - **Telegram 机器人提醒(后台 24 小时推送)**: 关掉网页也能收到平局告警。收盘 1 秒后直接轻量探测 Predict `/categories/{slug}` 结算结果(不等待成交同步或历史补拉, 未出结果时每 1.5 秒重试), 一旦判平立即推送; 同时与本地缓存同步去重, 确保不漏不重。在 `.env` 或环境变量中配置 `PREDICT_TG_BOT_TOKEN`(@BotFather 申请)与 `PREDICT_TG_CHAT_ID`(私聊数字 ID、群组负数 ID 或 `@频道名`, 多个用逗号分隔, 群组话题写 `chat_id:thread_id`), 也可通过 `--tg-bot-token` / `--tg-chat-id` 指定。可选 `PREDICT_TG_TIE_SCOPE=crypto|all`(默认仅加密货币)和 `PREDICT_TG_API_BASE`(自定义代理地址)。每条推送自动附带对应 Predict.fun 轮次可点击直达链接与快捷按钮；配置 `--public-url` / `PREDICT_PUBLIC_URL`(或 Railway 公开域名)时还会一并附带看板轮次复盘跳转链接。推过哪些平局记在同目录的 `telegram_sent.json`(只存市场、轮次和接收会话的指纹), 重启以后接着用: 推过的不重推, 重启前后刚出、还没推的照常推; 第一次启动(或新加的会话、换了范围)时自动建立基线不补发历史平局, 超过 30 分钟前的补拉平局不发; 连续平局或多市场同刻收盘平局自动升级为价格源异常告警。网页右上角"设置"里可随时暂停/恢复、切换范围、发送测试消息并查看推送状态(开关与监控范围自动保存在观察列表同目录的 `telegram.json`, 容器重启或重新部署后自动沿用; Bot Token 只留在服务端, 绝不暴露给浏览器、设置文件或日志)。
+- **钱包画像的链上资金(可选)**: 设 `PREDICT_ETHERSCAN_API_KEY`(或 `PREDICT_BSCSCAN_API_KEY`)后, 异常监控的钱包画像会通过 Etherscan V2 查这个钱包在 BNB 链上的 USDT 外部充提和转账(`chainid=56`); 可选 `PREDICT_ETHERSCAN_V2_URL` 换成别的地址。注意: 据 Etherscan 文档, 免费版的 Key 已经查不了 BNB 链(会答 "Free API access is not supported for this chain"), 要付费套餐(Lite 及以上)的 Key; 免费 Key 时画像里会写明原因。离线模式不查。
+- **联网自检**: 网页右上角"设置"里点"联网自检", 问一次 Predict 接口(刚收盘的一轮)、用配置的 Key 问一次 Etherscan, 并看 Telegram 的配置和最近一次发送, 每一项写明能不能用、为什么(15 秒内再点给上次的结果; 不会发 Telegram 消息, 要真发一条用旁边的"发测试消息")。部署以后点一下就知道几样东西配得对不对。
 - 接口: `GET /api/ties?days=N`(N 是 1 ~ 30, 不给是 2: 今天和昨天), 回答看板管的每个市场: `latest`(这几天里最近结算的那一轮的开始时间)、
   `days`(和 `dates` 一一对应, 每天 `[结算了几轮, 平局几轮]`)、`ties`(平局的每一轮 `[开始时间, 开始价, 结束价]`, 从早到晚), 还有 `group`
   (标的的分组, `crypto` 是加密货币)。`GET /api/telegram` 查看 Telegram 提醒非敏感状态; `POST /api/telegram` 支持 `{"action": "test"}` 测试发送或 `{"enabled": bool, "scope": "crypto"|"all"}` 切换配置。
@@ -1953,5 +1955,18 @@ cargo audit                    # 对照 RustSec 通告库查依赖有没有已�
   和 Bot Token): 重启以后接着用, 推过的不再推, 重启前后刚出、还没推的(收盘 30 分钟内)照常推。第一次启动、新加的会话、
   换了监控范围、文件坏了的, 照旧把现有的平局当作推过了, 不刷历史。
 - 版本号 1.13.0。缓存不用动(第一次启动会多出一个 telegram_sent.json)。
+
+之后又加的(联网验证和自检):
+- 用真实的 Predict 接口核对了这几次改到的地方(一共十来个请求): 平局快探测读刚收盘的几轮都读得出结果, 以前真判了平局的
+  5 轮(12-02 连着平的 3 轮也在内)都读成平局、起止价也对; 昵称接口有回答; 一个活跃地址近 7 天的成交第一页 50 条全部读得懂。
+  这几项写成了默认不跑的测试(`PREDICT_LIVE=1 cargo test -- --ignored real_api`, 见 src/web/tests/real_api.rs)。
+- Telegram 和 Etherscan 在这里连不上、也没有它们的 Key, 用本地假的 Telegram / Etherscan / Predict 服务跑了真正的看板程序:
+  测试消息的请求(Token 在路径里、chat_id、HTML 格式)、429 限流和 401 拒绝的说明、Etherscan 请求(chainid=56、Key)都对,
+  看板日志和页面里都没有 Token 和 Key。
+- 新加"联网自检"(设置里): Predict 接口、Telegram 机器人、Etherscan 各一行, 写明能不能用、为什么。新接口 `GET /api/selfcheck`。
+- Etherscan 常见的英文出错(免费版查不了这条链、Key 无效、限流)在钱包画像和自检里换成中文说明, 原话放在下面一行。
+  查资料时看到: Etherscan 免费版的 Key 已经查不了 BNB 链(链上资金一栏要付费套餐的 Key), 自检会直接写出来。
+- `/api/telegram` 多回一个 `lastTestAt`(上次发测试消息的时间)。原来的各项不变。
+- 版本号 1.14.0。缓存不用动。
 
 Python 版留在 git 历史里: 最后一个带着它的提交是 `77fe609`。
