@@ -253,8 +253,12 @@ fn retry_on_transient_error_partial_multichat_and_secret_redaction() {
     assert!(board.lines.all().iter().all(|line| !line.contains(SECRET_TOKEN)), "日志绝不能包含 Token");
     assert_eq!(redact_token(&format!("url/bot{SECRET_TOKEN}/send"), SECRET_TOKEN), "url/bot***/send");
 
-    // 下一次检查只给失败的 222 补发, 不再重复发给已成功的 111
+    // 紧接着的下一次检查: 失败以后先等 30 秒再试, 这次不发(以前每次检查都连发三遍, 回答超时的话群里会收到一堆一样的)
     let before = tg.calls().len();
+    assert_eq!(board.app.telegram.check_now(&sources).unwrap(), 0);
+    assert_eq!(tg.calls().len(), before);
+    // 过了 30 秒: 只给失败的 222 补发(只发一次), 不再重复发给已成功的 111
+    board.bench.clock.advance(31.0);
     assert_eq!(board.app.telegram.check_now(&sources).unwrap(), 1);
     let after_calls = tg.calls();
     assert_eq!(after_calls.len(), before + 1);
@@ -663,6 +667,25 @@ fn fast_category_probe_pushes_ties_without_trade_records_and_dedups_with_sync() 
     assert_eq!(tg.check_now(&sources).unwrap(), 0);
     assert_eq!(api.path_count(&btc_next_path), 1, "404 round should stop fast polling");
     assert_eq!(api.path_count(&eth_next_path), 1, "401 should cool down for 60s");
+
+    // 7) 再下一轮(收盘于 MIDNIGHT + 900)一直没结算: 收盘后两分钟里每 0.5 秒检查一次, 这一轮最多只探 8 次,
+    //    间隔越来越长(以前固定 1.5 / 3 秒, 要探四十多次)
+    let btc_slow_path = format!("/categories/{}", round_slug(SERIES, MIDNIGHT + 600));
+    api.set_category(SERIES, MIDNIGHT + 600, vec![make_market(2003, MIDNIGHT + 600, None)]);
+    let mut asked_at = Vec::new();
+    for step in 0..=240 {
+        let at = MIDNIGHT as f64 + 900.0 + f64::from(step) * 0.5;
+        clock.set(at);
+        let before = api.path_count(&btc_slow_path);
+        assert_eq!(tg.check_now(&sources).unwrap(), 0);
+        if api.path_count(&btc_slow_path) > before {
+            asked_at.push(at - (MIDNIGHT + 900) as f64);
+        }
+    }
+    assert!((6..=8).contains(&asked_at.len()), "unresolved round should be probed at most 8 times: {asked_at:?}");
+    let gaps: Vec<f64> = asked_at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(gaps.windows(2).all(|pair| pair[1] + 0.01 >= pair[0]), "gaps should not shrink: {gaps:?}");
+    assert!(gaps.last().copied().unwrap_or(0.0) >= 6.0, "later gaps should be long: {gaps:?}");
 }
 
 #[test]

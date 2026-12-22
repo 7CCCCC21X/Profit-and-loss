@@ -217,7 +217,15 @@ fn data_error(what: &str, err: impl std::fmt::Display) -> Error {
     Error::usage(format!("缓存里的{what}读不出来: {err}"))
 }
 
+/// 一轮的胜负方向(0 = Up, 1 = Down, 2 = 平局)。result 一列写着 Up / Down / 平局 的直接用(查询里这时也不读 meta ——
+/// meta 存在几十 KB 的明细后面, 读它要把明细整块翻过去, 以前看几十天的胜负要读几百 MB); 别的写法再看 meta 里的 win。
 fn parse_win_cell(result: &str, win_val: &rusqlite::types::Value, raw_meta: Option<&str>) -> Option<i64> {
+    match result {
+        "Up" => return Some(0),
+        "Down" => return Some(1),
+        "平局" => return Some(2),
+        _ => {}
+    }
     let from_json = match win_val {
         rusqlite::types::Value::Integer(n) if (0..=2).contains(n) => Some(*n),
         rusqlite::types::Value::Real(x) if x.is_finite() => {
@@ -832,8 +840,8 @@ impl Cache {
             let mut query = db
                 .prepare_cached(
                     "SELECT start, result,
-                            CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
-                            CASE WHEN json_valid(meta) THEN NULL ELSE meta END
+                            CASE WHEN result IN ('Up', 'Down', '平局') THEN NULL WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
+                            CASE WHEN result IN ('Up', 'Down', '平局') THEN NULL WHEN json_valid(meta) THEN NULL ELSE meta END
                      FROM rounds
                      WHERE series = ? AND version = ? AND state = ? AND start BETWEEN ? AND ?
                      ORDER BY start",
@@ -875,8 +883,8 @@ impl Cache {
                 let mut query = db
                     .prepare(&format!(
                         "SELECT start, result,
-                                CASE WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
-                                CASE WHEN json_valid(meta) THEN NULL ELSE meta END
+                                CASE WHEN result IN ('Up', 'Down', '平局') THEN NULL WHEN json_valid(meta) THEN json_extract(meta, '$.win') ELSE NULL END,
+                                CASE WHEN result IN ('Up', 'Down', '平局') THEN NULL WHEN json_valid(meta) THEN NULL ELSE meta END
                          FROM rounds
                          WHERE series = ? AND version = ? AND state = ? AND start IN ({marks})
                          ORDER BY start"

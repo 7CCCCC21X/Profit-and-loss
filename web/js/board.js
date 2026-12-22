@@ -67,10 +67,20 @@
   var ROLE_NAMES = { taker: '吃单为主', mixed: '两种都有', maker: '挂单为主(也主动吃过单)', pure: '只挂单(一笔主动吃单都没有)' };
   var API_NAMES = { api: '只看 API 用户', human: '只看非 API 用户' }, API_PARAMS = { api: 'yes', human: 'no' };
   function bandOf(key) { for (var i = 0; i < calc.BUCKETS.length; i++) if (calc.BUCKETS[i].key === key) return i; return -1; }
+  // 备注里是不是已经有这段话了。填的是一个 #标签 时整个标签对上才算(有 #低频狙击 不等于有 #低频; 不分大小写);
+  // 填的是一句话的照旧看包含不包含
+  function hasNoteTag(note, text) {
+    text = String(text);
+    if (!/^#[\u4e00-\u9fa5A-Za-z0-9_-]{1,20}$/.test(text)) return String(note || '').indexOf(text) >= 0;
+    var want = text.slice(1).toLowerCase(), re = /#([\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g, m;
+    while ((m = re.exec(String(note || '')))) if (m[1].toLowerCase() === want) return true;
+    return false;
+  }
   function parseOptNum(raw, min, max) {
     if (raw == null || raw === '') return null;
     var text = String(raw).trim();
-    if (!text || !/^-?\d+(?:\.\d+)?$/.test(text)) return null;
+    // 数字输入框给的可能是 .35、5.、1e3 这样的写法, 都算数(以前只认 0.35 这种, 别的当成没填, 筛选悄悄没了)
+    if (!text) return null;
     var num = Number(text);
     if (!isFinite(num)) return null;
     if (min != null && num < min) num = min;
@@ -788,6 +798,7 @@
     var save = h('button', { class: 'btn primary', type: 'button' }, '应用到 ' + addrs.length + ' 个地址');
     cancel.addEventListener('click', ui.closeModal);
     function apply() {
+      var tooLong = 0;      // 有几个地址的备注太长、没加上标签
       var tag = tagIn.value.trim();
       var prefix = PB.data.tidyName(namePrefix.value);
       var wantWatch = !!joinWatch.checked && !PB.watch.pending && !PB.watch.failed;
@@ -818,7 +829,11 @@
             var nextNote = curNote;
             if (tag) {
               if (!curNote) nextNote = tag;
-              else if (curNote.indexOf(tag) < 0) nextNote = (tag + ' ' + curNote).slice(0, 200);
+              else if (!hasNoteTag(curNote, tag)) {
+                // 备注最多 200 字: 放不下就不加(以前加在前面再截断, 原来备注的末尾被截掉了)
+                if ((tag + ' ' + curNote).length <= 200) nextNote = tag + ' ' + curNote;
+                else tooLong++;
+              }
             }
             return { address: addr, label: '', note: nextNote };
           });
@@ -832,7 +847,8 @@
         if (watchRes && watchRes.added) parts.push('新增观察 ' + watchRes.added + ' 个');
         if (watchRes && watchRes.updated) parts.push('更新备注 ' + watchRes.updated + ' 个');
         if (namedCount) parts.push('设置备注名 ' + namedCount + ' 个');
-        PB.toast(parts.length ? parts.join('，') : '已应用到所选地址');
+        if (tooLong) parts.push(tooLong + ' 个地址的观察备注快满 200 字了, 没加上标签');
+        PB.toast(parts.length ? parts.join('，') : '已应用到所选地址', tooLong ? 'bad' : '', tooLong ? 6000 : 0);
         if (live()) { drawTable(); drawBatchBar(); }
       }, function (err) {
         PB.toast('保存失败: ' + ((err && err.message) || String(err)), 'bad');

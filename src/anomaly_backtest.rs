@@ -226,7 +226,7 @@ pub fn replay_entries(
     target_address: Option<&str>,
     settings: &AnomalySettings,
 ) -> BacktestReport {
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.start.cmp(&b.2.start)).then_with(|| a.2.series.cmp(&b.2.series)));
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.start.cmp(&b.2.start)).then_with(|| a.2.series().cmp(b.2.series())));
 
     // 供事后统计 +1h / +6h / +24h 新增盈亏用(绝不参与回放过程中的决策)
     let mut future_lookup: HashMap<String, Vec<(i64, i64)>> = HashMap::new();

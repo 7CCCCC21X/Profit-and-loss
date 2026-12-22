@@ -11,9 +11,8 @@ use std::time::Instant;
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
-use crate::cache::find_records;
 use crate::clock::shift_date;
-use crate::rounds::{f, State};
+use crate::rounds::f;
 
 use super::app::{market_asset, market_symbol, App, Market};
 use super::engine::PersonDay;
@@ -899,49 +898,40 @@ pub fn daily_top(app: &App, req: &TopRequest) -> Out<Value> {
     }))
 }
 
-/// 快速统计入围钱包在选定日期内「最赚的 3 轮盈利合计」(用于计算剔除最赚 3 轮后是否仍盈利)。
-/// 仅对匹配到的钱包键做增量扫描(`find_records`), 不反序列化其余地址; 超过时间预算(1.5s)或跨全站超长区间时优雅降级返回 None。
+/// 一次提取最多把多少个(地址, 天)放进地址的逐轮记录缓存(见 [`Engine::address_days`](super::engine::Engine::address_days),
+/// 那边一共留 2048 个): 再多就不算"最赚的 3 轮", 免得把地址页正在用的记录挤掉。
+const TOP3_MAX_ENTRIES: usize = 1200;
+/// 算"最赚的 3 轮"最多花几秒; 超过了这次先不给(已经算过的日子记在缓存里, 下一次提取接着用)
+const TOP3_BUDGET: f64 = 1.5;
+
+/// 入围钱包在选定日期内「最赚的 3 轮盈利合计」和有几轮赚了(最多记 3), 用于看剔除最赚 3 轮后是否仍盈利。
+///
+/// 逐轮记录走 [`Engine::address_days`](super::engine::Engine::address_days) 的缓存: 一天的轮次只在第一次解压一遍,
+/// 之后同一批钱包再提取(换个排法、换个指标、改一下前 N 名)直接用记着的; 当天一笔没成交的钱包不用扫库。
+/// 钱包太多(超过 250 个, 或 钱包数 × 天数 × 市场数超过 [`TOP3_MAX_ENTRIES`])、或这次超过 [`TOP3_BUDGET`] 秒时返回 None,
+/// 页面上这一列写 –。
 fn collect_top3_round_gains(markets: &[&Market], dates: &[Date], keys: &[String]) -> Option<HashMap<String, (i64, usize)>> {
-    if keys.is_empty() || keys.len() > 250 || markets.len().saturating_mul(dates.len()) > 60 {
+    let cells = keys.len().saturating_mul(dates.len()).saturating_mul(markets.len());
+    if keys.is_empty() || keys.len() > 250 || cells > TOP3_MAX_ENTRIES {
         return None;
     }
     let began = Instant::now();
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     // 每个钱包保留最高 3 个单轮正盈利(降序)及命中正盈利轮数
     let mut best: HashMap<String, ([i64; 3], usize)> = HashMap::with_capacity(keys.len());
-
     for market in markets {
-        let engine = &market.engine;
-        let mut all_starts: Vec<i64> = Vec::new();
         for &day in dates {
-            let slots = engine.slots(day).ok()?;
-            let (Some(&first), Some(&last)) = (slots.first(), slots.last()) else { continue };
-            let stamps = engine.cache.round_stamps(&engine.series, first, last).ok()?;
-            for (start, (_, state, _)) in stamps {
-                if state == State::Settled.as_str() {
-                    all_starts.push(start);
-                }
-            }
-        }
-        all_starts.sort_unstable();
-        all_starts.dedup();
-        for chunk in all_starts.chunks(100) {
-            if began.elapsed().as_secs_f64() > 1.5 {
+            if began.elapsed().as_secs_f64() > TOP3_BUDGET {
                 return None;
             }
-            let rows = engine.cache.raw_rounds(&engine.series, chunk, true).ok()?;
-            for row in rows {
-                if row.state != State::Settled.as_str() {
-                    continue;
-                }
-                let Some(blob) = row.data.as_deref().filter(|b| !b.is_empty()) else { continue };
-                let found = find_records(blob, &key_refs).ok()?;
-                for (k, vals) in found {
-                    let pnl = vals.get(f::PNL).copied().unwrap_or(0);
+            // 每一行是 [开始时间, 各项...]: 盈亏在 1 + f::PNL
+            let found = market.engine.address_days(day, keys).ok()?;
+            for (key, rows) in found {
+                for row in rows {
+                    let pnl = row.get(1 + f::PNL).copied().unwrap_or(0);
                     if pnl <= 0 {
                         continue;
                     }
-                    let slot = best.entry(k).or_insert(([0; 3], 0));
+                    let slot = best.entry(key.clone()).or_insert(([0; 3], 0));
                     slot.1 = slot.1.saturating_add(1).min(3);
                     if pnl > slot.0[2] {
                         slot.0[2] = pnl;

@@ -104,7 +104,12 @@ fn fresh_ties_and_how_the_alert_reads() {
         const apart = { dates: ['2026-12-03'], markets: [Object.assign({ latest: base + 3300, days: [[12, 2]], ties: [[base + 2400, null, null], [base + 3000, 5, 6]] }, markets[0])] };
         const two = calc.tieView(apart, 'crypto', now);
         const both = calc.tieAlert(two, calc.freshTies(two, {}, now));
-        output({ fresh: fresh.map(brief), loud, one, both, none: calc.tieAlert(view, []),
+        // 一小时内早些时候连着平过两轮(00:00、00:05), 现在单独又平了一轮(00:45): 只是普通提醒(和 Telegram 一样), 不喊"先别下单"
+        const earlier = { dates: ['2026-12-03'], markets: [Object.assign({ latest: base + 3300, days: [[12, 3]],
+          ties: [[base, 1, 1], [base + 300, 1, 1], [base + 2700, 1, 1]] }, markets[0])] };
+        const lone = calc.tieView(earlier, 'crypto', now);
+        const loneAlert = calc.tieAlert(lone, lone.markets[0].ties.filter((tie) => tie.start === base + 2700));
+        output({ fresh: fresh.map(brief), loud, one, both, none: calc.tieAlert(view, []), lone: [loneAlert.bad, loneAlert.title],
           prices: [59938.365, 3001.5, 100, 0.25, null].map(calc.tiePrice),
           notes: [{ startPrice: 1.5, endPrice: 1.5 }, { startPrice: 1, endPrice: 2 }, { startPrice: null, endPrice: 2 }].map(calc.tiePriceNote),
           dated: calc.tieSpan(view.markets[0].ties[0], true) });
@@ -131,6 +136,7 @@ fn fresh_ties_and_how_the_alert_reads() {
         json!({"bad": false, "title": "有 2 轮判了平局", "text": "BTC 5 分钟 00:40–00:45、00:50–00:55 这 2 轮判了平局(起止价 5 → 6)。平局时两边每份各兑 0.5。"})
     );
     assert_eq!(found["none"], json!(null));
+    assert_eq!(found["lone"], json!([false, "有一轮判了平局"]), "单独的一轮平局不加重, 哪怕一小时内早些时候连着平过");
     assert_eq!(found["prices"], json!(["59,938.365", "3,001.5", "100", "0.25", "–"]));
     assert_eq!(found["notes"], json!(["起止价都是 1.5, 价格没变", "起止价 1 → 2", ""]));
     assert_eq!(found["dated"], "12-02 23:55–00:00", "平局记录里的时间带日期");

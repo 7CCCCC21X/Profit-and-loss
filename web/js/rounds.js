@@ -121,15 +121,19 @@
     return { on: true, limit: num, ties: true };
   }
   function saveTightCfg(day, patch) {
-    var cur = savedTightCfg(day), scale = tightScale(day);
-    var nextLim = patch && patch.limit != null ? Number(patch.limit) : cur.limit;
+    var cur = savedTightCfg(day), raw = PB.store.get(tightStoreKey(), null);
+    // 自己设过的门槛(旧版只存一个数); 没设过是 null —— 只开关一下时不把默认门槛写死: 设置里打开时手上没有当天的价格,
+    // 默认值是按 BTC 算的 5, 写进去以后黄金、个股这些市场几乎每一轮都成了"微差"
+    var stored = raw && typeof raw === 'object' ? Number(raw.limit) : Number(raw);
+    if (!(isFinite(stored) && stored > 0)) stored = null;
+    var nextLim = patch && patch.limit != null ? Number(patch.limit) : stored;
     var next = {
       on: patch && typeof patch.on === 'boolean' ? patch.on : cur.on,
-      limit: isFinite(nextLim) && nextLim > 0 ? nextLim : (cur.limit || scale.def),
+      limit: isFinite(nextLim) && nextLim > 0 ? nextLim : null,
       ties: patch && typeof patch.ties === 'boolean' ? patch.ties : cur.ties
     };
     PB.store.set(tightStoreKey(), next);
-    return next;
+    return { on: next.on, limit: next.limit || cur.limit, ties: next.ties };
   }
   function savedTight(day) {
     var cfg = savedTightCfg(day);

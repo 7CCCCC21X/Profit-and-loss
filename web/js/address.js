@@ -176,6 +176,7 @@
         PB.backLink('board', { class: 'btn ghost' }, '← 返回排行榜')));
   }
 
+  var bannerOff = null;        // 地址页异动横幅对 'anomalybadges' 的监听(取消用)
   function drawAnomalyBanner(address) {
     var slot = h('div', { class: 'anom-diag-slot' });
     if (PB.meta && PB.meta.snapshot) return slot;
@@ -198,8 +199,14 @@
           PB.link('/anomalies/' + address, { class: 'btn small primary' }, '查看 15 维策略分析 →'))));
     }
     paint();
-    var off = PB.on('anomalybadges', function () {
-      if (!slot.isConnected) { if (off) off(); return; }
+    // 只留最新画的那一块的监听: 先摘掉上一次画的(地址页每次重画都会再画一块); 这一块不在页面上了也自己摘掉
+    if (bannerOff) bannerOff();
+    var off = bannerOff = PB.on('anomalybadges', function () {
+      if (!slot.isConnected) {
+        off();
+        if (bannerOff === off) bannerOff = null;
+        return;
+      }
       paint();
     });
     if (PB.data && PB.data.refreshAnomalyBadges) PB.data.refreshAnomalyBadges();

@@ -305,6 +305,12 @@
     PB.toast('已导出亏损对手 CSV（' + rows.length + ' 条）');
   }
 
+  // 截止日期: 在这一页里自己选过的就一直用它; 没选过的每次都跟着看板现在的日期走(以前第一次进来时定下就不变了:
+  // 页面开过零点、或者第一次进来时排行榜停在以前某一天, 之后一直查那一天)
+  function autoEnd(holder, ctx) {
+    if (!holder.endPicked) holder.end = (ctx && ctx.end) || PB.today();
+  }
+
   function batchWatchSelected(addresses, noteText, itemLabel, onDone) {
     if (!addresses.length) return Promise.resolve(false);
     var noun = itemLabel || '钱包';
@@ -468,7 +474,7 @@
     var lastData = (initial && initial.data) || null;
     if (ctx && ctx.params && ctx.params.series) state.series = ctx.params.series;
     if (!state.series) state.series = (lastData && lastData.series) || configData.defaultSeries || PB.meta.series || (markets[0] && markets[0].series) || '';
-    if (!state.end) state.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+    autoEnd(state, ctx);
     if (ctx && ctx.params && ctx.params.address && PB.isAddress(ctx.params.address)) state.address = ctx.params.address;
     if (!state.address && lastData && lastData.address) state.address = lastData.address;
     if (!state.address && configData.myAddresses && configData.myAddresses.length) state.address = configData.myAddresses[0];
@@ -608,7 +614,7 @@
 
       var endInput = h('input', { type: 'date', value: state.end, 'aria-label': '截止日期' });
       endInput.addEventListener('change', function () {
-        if (endInput.value) { state.end = endInput.value; loadData(false); }
+        if (endInput.value) { state.end = endInput.value; state.endPicked = true; loadData(false); }
       });
 
       var dayBtns = h('span', { class: 'res-day-pills' });
@@ -650,7 +656,8 @@
       rows.sort(function (a, b) {
         var val = function (r) {
           if (key === 'preOpenShare') return (r.timing && r.timing.preOpenShare) || 0;
-          if (key === 'drift5s') return (r.markout && r.markout.drift5s != null) ? r.markout.drift5s : -999;
+          // 这一列显示的是 +3 秒 / +10 秒, 按 +3 秒排(以前按表里没显示的 +5 秒排, 看着像没排好)
+          if (key === 'drift5s') return (r.markout && r.markout.drift3s != null) ? r.markout.drift3s : -999;
           if (key === 'depthDropEvents') return (r.markout && r.markout.depthDropEvents) || 0;
           if (key === 'shareOfPeerPnl') return r.shareOfPeerPnl != null ? r.shareOfPeerPnl : -1;
           return r[key] != null ? r[key] : -1e18;
@@ -755,7 +762,7 @@
           h('button', {
             type: 'button', class: 'btn small',
             disabled: selectedList.length === 0 ? true : null,
-            onclick: function () { batchWatchSelected(selectedList, '亏损对手反查 · ' + (data.marketLabel || data.series), '对手', function () { loadData(false); }); }
+            onclick: function () { batchWatchSelected(selectedList, '亏损对手反查 · ' + (data.marketLabel || data.series), '对手', function () { if (lastData) drawResult(lastData); }); }
           }, '勾选加入观察 (' + selectedList.length + ')'),
           h('button', {
             type: 'button', class: 'btn small',
@@ -870,6 +877,7 @@
           {
             key: 'drift5s',
             title: '吃单后+3/+10s',
+            tip: '按 +3 秒的漂移排序',
             sort: true,
             align: 'right',
             cell: function (r) {
@@ -1138,7 +1146,7 @@
     if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
       if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
     }
-    if (!state.sm.end) state.sm.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+    autoEnd(state.sm, ctx);
 
     var ctrlSlot = h('div', { class: 'card res-ctrl-card' });
     var bodySlot = h('div', { class: 'res-body' });
@@ -1195,7 +1203,7 @@
       scopeSel.addEventListener('change', function () { state.sm.scope = scopeSel.value; loadSm(); });
 
       var endIn = h('input', { type: 'date', value: state.sm.end, 'aria-label': '截止日期' });
-      endIn.addEventListener('change', function () { if (endIn.value) { state.sm.end = endIn.value; loadSm(); } });
+      endIn.addEventListener('change', function () { if (endIn.value) { state.sm.end = endIn.value; state.sm.endPicked = true; loadSm(); } });
 
       var dayPills = h('span', { class: 'res-day-pills' });
       [7, 14, 30].forEach(function (d) {
@@ -1279,6 +1287,8 @@
         ),
         data.exTop3TimedOut
           ? h('span', { class: 'warn small' }, '全站跨期轮次过多，「剔除最赚3轮」本次超时未核算（可缩小范围或天数）')
+          : data.exTop3Unchecked > 0
+          ? h('span', { class: 'muted small' }, '「剔除最赚3轮」只核算了盈利最多的前 200 个，另外 ' + fmt.int(data.exTop3Unchecked) + ' 个没核算（表里写 –，没有因此去掉）')
           : (data.type === 'newburst' && ageCov.ageUnknown > 0
               ? h('span', { class: 'muted small' }, '账龄已缓存 ' + ageCov.ageKnown + ' / ' + ageCov.candidates + ' 个候选（未查账龄的不会误判为新号）')
               : null)
@@ -1681,8 +1691,8 @@
           cell: function (r) {
             var paD = Number(state.pa.days) || 14;
             var tDays = paD >= 30 ? 30 : paD >= 14 ? 14 : 7;
-            var q = '/research?tab=triage&status=pending&signal=' + encodeURIComponent(r.code)
-              + '&days=' + tDays + '&end=' + encodeURIComponent(PB.today());
+            // 天数用这一页自己的参数(tdays): 写成 days / end 的话会被当成全站的日期范围, 回到排行榜时天数就变了
+            var q = '/research?tab=triage&status=pending&signal=' + encodeURIComponent(r.code) + '&tdays=' + tDays;
             if (state.tr.series) q += '&series=' + encodeURIComponent(state.tr.series);
             return PB.link(q, { class: 'btn small res-act-btn' }, '去复核 →');
           }
@@ -2025,7 +2035,7 @@
     var markets = (PB.meta && PB.meta.markets) || [{ series: PB.meta.series, label: PB.meta.label || PB.meta.series }];
     var lastData = (initial && initial.data) || null;
     if (!state.clu.series) state.clu.series = (lastData && lastData.series) || PB.meta.series || (markets[0] && markets[0].series) || '';
-    if (!state.clu.end) state.clu.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+    autoEnd(state.clu, ctx);
 
     var ctrlSlot = h('div', { class: 'card res-ctrl-card' });
     var bodySlot = h('div', { class: 'res-body' });
@@ -2078,7 +2088,7 @@
       marketSel.addEventListener('change', function () { state.clu.series = marketSel.value; triggerScan(true); });
 
       var endIn = h('input', { type: 'date', value: state.clu.end, 'aria-label': '截止日期' });
-      endIn.addEventListener('change', function () { if (endIn.value) { state.clu.end = endIn.value; triggerScan(true); } });
+      endIn.addEventListener('change', function () { if (endIn.value) { state.clu.end = endIn.value; state.clu.endPicked = true; triggerScan(true); } });
 
       var dayPills = h('span', { class: 'res-day-pills' });
       [7, 14, 30].forEach(function (d) {
@@ -2160,7 +2170,7 @@
         h('div', { class: 'res-detail-ops' },
           h('button', {
             type: 'button', class: 'btn small',
-            onclick: function () { batchWatchSelected(memberAddrs, '集群' + clu.id + ' · ' + (data.marketLabel || data.series), '集群钱包', function () { loadClu(); }); }
+            onclick: function () { batchWatchSelected(memberAddrs, '集群' + clu.id + ' · ' + (data.marketLabel || data.series), '集群钱包', function () { if (lastData) drawResult(lastData); }); }
           }, '整组加入观察 (' + memberAddrs.length + ')'),
           members.length >= 2
             ? marketLink(data.series, '/versus?mode=pair&a=' + encodeURIComponent(members[0].address) + '&b=' + encodeURIComponent(members[1].address) + '&end=' + encodeURIComponent(data.end) + '&days=' + data.days,
@@ -2336,15 +2346,22 @@
       if (data.note) bodySlot.appendChild(h('p', { class: 'muted small res-disclaimer' }, '判定口径：' + data.note));
     }
 
+    // 正在扫的那一次的条件: 一模一样的再点一次(连点两下)不再发第二个请求(N×N 扫描很重, 勾着链上充提时还会重复去查 Etherscan)
+    var cluInFlight = null;
     function loadClu() {
+      var payload = cluPayload(), sig = JSON.stringify(payload);
+      if (cluInFlight === sig) return;
+      cluInFlight = sig;
       var seq = ++reqSeq;
       PB.clear(bodySlot);
       bodySlot.appendChild(h('p', { class: 'empty' }, state.clu.fetchFunding ? '正在刷新链上充提并计算 N×N 钱包集群关联…' : '正在计算 N×N 行为同步与链上资金集群关联…'));
-      PB.source.clusters(cluPayload()).then(function (res) {
+      PB.source.clusters(payload).then(function (res) {
+        if (cluInFlight === sig) cluInFlight = null;
         if (!bodySlot.isConnected || seq !== reqSeq) return;
         lastData = res;
         drawResult(res);
       }, function (err) {
+        if (cluInFlight === sig) cluInFlight = null;
         if (!bodySlot.isConnected || seq !== reqSeq) return;
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
@@ -2951,7 +2968,8 @@
       }
       if (ctx.params.signal) state.tr.signal = ctx.params.signal;
     }
-    if (ctx.hasDays && Number(ctx.days) >= 1) state.tr.days = Math.min(30, Number(ctx.days));
+    if (ctx.params && Number(ctx.params.tdays) >= 1) state.tr.days = Math.min(30, Math.floor(Number(ctx.params.tdays)));
+    else if (ctx.hasDays && Number(ctx.days) >= 1) state.tr.days = Math.min(30, Number(ctx.days));
     if (ctx.hasEnd && ctx.end) state.tr.end = ctx.end;
   }
 
@@ -2964,7 +2982,7 @@
     var lastData = (initial && initial.data) || null;
     applyTriageCtx(ctx);
     if (!state.tr.series) state.tr.series = (lastData && lastData.series) || PB.meta.series || (markets[0] && markets[0].series) || '';
-    if (!state.tr.end) state.tr.end = (lastData && lastData.end) || (ctx && ctx.end) || PB.today();
+    autoEnd(state.tr, ctx);
 
     var topSlot = h('div', { class: 'res-triage-head' });
     var bodySlot = h('div', { class: 'res-body' });
@@ -3067,7 +3085,7 @@
       var advPanel = null;
       if (state.tr.showAdv) {
         var endIn = h('input', { type: 'date', value: state.tr.end, 'aria-label': '历史回看截止日期' });
-        endIn.addEventListener('change', function () { if (endIn.value) { state.tr.end = endIn.value; resetAndReload(false); } });
+        endIn.addEventListener('change', function () { if (endIn.value) { state.tr.end = endIn.value; state.tr.endPicked = true; resetAndReload(false); } });
 
         var online = !!(PB.meta && PB.meta.online);
         var fundCb = h('input', {
@@ -3425,7 +3443,7 @@
       }
       if (tab === 'clusters') {
         if (!state.clu.series) state.clu.series = (ctx && ctx.params && ctx.params.series) || PB.meta.series || '';
-        if (!state.clu.end) state.clu.end = (ctx && ctx.end) || PB.today();
+        autoEnd(state.clu, ctx);
         return PB.source.clusters(cluPayload()).then(function (data) {
           return { tab: 'clusters', data: data };
         });
@@ -3437,7 +3455,8 @@
         return PB.source.researchConfig().then(function (cfg) {
           var addr = state.address || (cfg && cfg.myAddresses && cfg.myAddresses[0]) || '';
           var series = (ctx && ctx.params && ctx.params.series) || state.series || (cfg && cfg.defaultSeries) || PB.meta.series || '';
-          var end = state.end || (ctx && ctx.end) || PB.today();
+          autoEnd(state, ctx);
+          var end = state.end;
           var days = state.days || (cfg && cfg.defaultDays) || 14;
           return PB.source.predators({ address: addr, series: series, end: end, days: days, fetch: 0 }).then(function (data) {
             return { tab: 'predators', config: cfg, data: data };
@@ -3448,7 +3467,7 @@
         if (ctx && ctx.params && ctx.params.type && ['steady', 'direction', 'reversal', 'newburst'].indexOf(ctx.params.type) >= 0) {
           if (state.sm.type !== ctx.params.type) resetSmDefaults(ctx.params.type);
         }
-        if (!state.sm.end) state.sm.end = (ctx && ctx.end) || PB.today();
+        autoEnd(state.sm, ctx);
         return PB.source.smartMoney(smQueryParams()).then(function (data) {
           return { tab: 'smartmoney', data: data };
         });
@@ -3456,7 +3475,7 @@
       // 默认首页: 疑似操控钱包发现中心 (triage)
       applyTriageCtx(ctx);
       if (!state.tr.series) state.tr.series = PB.meta.series || '';
-      if (!state.tr.end) state.tr.end = (ctx && ctx.end) || PB.today();
+      autoEnd(state.tr, ctx);
       return PB.source.suspicious(triageQueryParams(false)).then(function (data) {
         return { tab: 'triage', data: data };
       });

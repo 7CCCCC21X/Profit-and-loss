@@ -418,7 +418,7 @@ pub fn suspicious(
         remember_addr(&w.spelling);
     }
     let all_keys: Vec<String> = all_addrs_set.iter().cloned().collect();
-    let mut names_map = app.names(&all_keys).unwrap_or_default();
+    let mut names_map = app.names_limited(&all_keys, super::research::RESEARCH_NAME_FETCH).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
     let funding_cache = app.engine.cache.load_wallet_funding_batch(&all_keys).unwrap_or_default();

@@ -884,11 +884,20 @@
     if (!float) {
       var head = plan.head;
       float = h('div', { class: 'float-head', 'aria-hidden': 'true' }, h('table', { class: 'tbl' }, head.cloneNode(true)));
-      Array.prototype.forEach.call(float.querySelectorAll('button'), function (button) { button.tabIndex = -1; });
+      Array.prototype.forEach.call(float.querySelectorAll('button, input, select, a'), function (node) { node.tabIndex = -1; });
+      // 点停住的表头 = 点原来的那个(排序按钮; 还有"全选本页"的勾选框 —— 以前只转按钮, 勾的是这份复制品, 什么都没选上)
       float.addEventListener('click', function (event) {
         var th = event.target.closest('th');
         if (!th) return;
         var real = head.rows[0].cells[Array.prototype.indexOf.call(th.parentNode.children, th)];
+        var box = real && real.querySelector('input[type="checkbox"]');
+        if (box && event.target.closest('input, label')) {
+          event.preventDefault();            // 复制品自己不变, 跟着原来的那个走
+          box.click();
+          var copy = th.querySelector('input[type="checkbox"]');
+          if (copy && copy.isConnected) { copy.checked = box.checked; copy.indeterminate = box.indeterminate; }
+          return;
+        }
         var button = real && real.querySelector('button');
         if (button) button.click();
       });

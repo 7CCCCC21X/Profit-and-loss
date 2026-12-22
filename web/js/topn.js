@@ -528,12 +528,16 @@
       importBar
     );
 
+    // 这一次的结果里有没有"剔除最赚 3 轮"(钱包太多、天数太长时看板不算): 没有的话那个勾选不出来, 也不按它筛
+    // (以前勾着的还会把整张表筛空, 又找不到地方取消)
+    function hasExTop3() { return !!(latest && (latest.summary || []).some(function (r) { return r.exTop3RoundsPnl != null; })); }
     function visibleSummary() {
       if (!latest || !latest.summary) return [];
+      var exTop3 = view.onlyPosExTop3 && hasExTop3();
       var list = latest.summary.filter(function (r) {
         if (view.minAppear > 1 && r.appearances < view.minAppear) return false;
         if (view.onlyPosRange && !(r.totalRangePnl > 0)) return false;
-        if (view.onlyPosExTop3 && !(r.exTop3RoundsPnl != null && r.exTop3RoundsPnl > 0)) return false;
+        if (exTop3 && !(r.exTop3RoundsPnl != null && r.exTop3RoundsPnl > 0)) return false;
         if (view.hideWatched && PB.watch.has(r.address)) return false;
         return true;
       });
@@ -792,8 +796,7 @@
           tabSlot.appendChild(h('label', { class: 'topn-check', title: '排除单日偶然暴利但整个区间总盈亏为负的钱包' }, posBox, '仅区间总盈利 > 0'));
         }
 
-        var hasExTop3 = (latest.summary || []).some(function (r) { return r.exTop3RoundsPnl != null; });
-        if (hasExTop3) {
+        if (hasExTop3()) {
           var ex3Box = h('input', { type: 'checkbox' });
           ex3Box.checked = view.onlyPosExTop3;
           ex3Box.addEventListener('change', function () { view.onlyPosExTop3 = ex3Box.checked; paintResults(); });
@@ -887,7 +890,7 @@
                 var v = r.nonTopDaysPnl != null ? r.nonTopDaysPnl : (r.totalRangePnl - r.topDaysPnl);
                 return ui.pnl(v);
               } } : null,
-            hasExTop3 ? { key: 'exTop3RoundsPnl', title: '剔除最赚3轮', sort: true,
+            hasExTop3() ? { key: 'exTop3RoundsPnl', title: '剔除最赚3轮', sort: true,
               tip: '剔除该区间最赚钱的 3 轮后剩余总盈亏：验证盈利是否分散稳健，而非靠 1~3 轮碰运气',
               cell: function (r) {
                 if (r.exTop3RoundsPnl == null) return h('span', { class: 'muted' }, '–');
@@ -1064,7 +1067,7 @@
       var extras = [];
       if (view.minAppear > 1) extras.push('上榜 ≥ ' + view.minAppear + ' 天');
       if (view.onlyPosRange) extras.push('仅区间总盈利 > 0');
-      if (view.onlyPosExTop3) extras.push('剔除最赚3轮仍盈利');
+      if (view.onlyPosExTop3 && hasExTop3()) extras.push('剔除最赚3轮仍盈利');
       if (view.hideWatched) extras.push('隐藏已在观察列表');
       exportSummaryCsv(latest, visibleSummary(), extras.join('; '));
     });

@@ -45,6 +45,7 @@
     });
   }
   function batchTagWatch(addresses, rawTag, mode) {
+    batchTagWatch.tooLong = 0;          // 这一次有几个备注太长、没加上标签(给提示用)
     var tag = normalizeTagName(rawTag);
     if (!tag) return Promise.resolve(false);
     if (PB.watch.blocked()) return Promise.resolve(false);
@@ -61,7 +62,9 @@
         }
         var exists = extractTags(note).some(function (t) { return t.key === lowTag; });
         if (exists) return item;
-        var next = (note.trim() ? note.trim() + ' ' + tagText : tagText).slice(0, 200);
+        var next = note.trim() ? note.trim() + ' ' + tagText : tagText;
+        // 备注最多 200 字: 放不下就不加(以前加在末尾再截断, 标签被截掉了, 提示里还说加上了)
+        if (next.length > 200) { batchTagWatch.tooLong++; return item; }
         return Object.assign({}, item, { note: next });
       });
     });
@@ -1406,6 +1409,9 @@
         }
         cache.inflight.then(function (got) {
           if (!box.isConnected || !got || overallCache !== cache) return;
+          // 计时器到点时用现在这一版页面去问(这期间页面重画过的话, 定计时器的那一版已经不在了, 以前就停在"整理中…")
+          got.retry = fetchOverall;
+          got.retryBox = box;
           rows.forEach(function (entry) {
             entry.overall = got.map ? (got.map.get(entry.key) || null) : null;
           });
@@ -1419,9 +1425,9 @@
             got.tries++;
             got.timer = setTimeout(function retryOverall() {
               got.timer = null;
-              if (!box.isConnected || overallCache !== got) return;
+              if (overallCache !== got || !got.retryBox || !got.retryBox.isConnected) return;
               if (document.hidden) { got.timer = setTimeout(retryOverall, 2000); return; }
-              fetchOverall();
+              got.retry();
             }, OVERALL_POLL_MS);
           }
         });
@@ -1527,7 +1533,9 @@
           batchTagWatch(entries.map(function (e) { return e.address; }), clean, mode).then(function (saved) {
             if (saved) {
               ui.closeModal();
-              PB.toast((mode === 'remove' ? '已从 ' : '已为 ') + entries.length + ' 个地址' + (mode === 'remove' ? '移除 #' : '加上 #') + clean);
+              var skipped = mode === 'remove' ? 0 : batchTagWatch.tooLong;
+              PB.toast((mode === 'remove' ? '已从 ' : '已为 ') + (entries.length - skipped) + ' 个地址' + (mode === 'remove' ? '移除 #' : '加上 #') + clean +
+                (skipped ? '; ' + skipped + ' 个地址的观察备注快满 200 字了, 没加上' : ''), skipped ? 'bad' : '', skipped ? 6000 : 0);
             } else {
               ok.disabled = false;
             }

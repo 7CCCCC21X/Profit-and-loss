@@ -1840,7 +1840,11 @@
         added++;
       } else if (entry.label || entry.note) {
         var old = merged[index[key]];
-        merged[index[key]] = Object.assign({}, old, { label: entry.label || old.label, note: entry.note || old.note });
+        // keepNote: 已经在观察的地址, 自己写过的观察备注不换掉(钱包研究里批量加的, 只给还没写备注的补一条)
+        var note = entry.note && !(entry.keepNote && old.note) ? entry.note : old.note;
+        var label = entry.label || old.label;
+        if (note === old.note && label === old.label) return;
+        merged[index[key]] = Object.assign({}, old, { label: label, note: note });
         updated++;
       }
     });
@@ -3361,7 +3365,13 @@
     var together = [];
     ends.forEach(function (count) { if (count > 1) together.push(count); });
     var withEarlier = ((view && view.together) || []).some(function (group) { return ends.has(group.end); });
-    var bad = together.length > 0 || withEarlier || groups.some(function (group) { return group.market.streak >= 2 || group.market.run >= 2; });
+    // 加重(可能是价格源断了)和 Telegram 一样: 新出来的这一轮挨着另一轮平局、这个市场最近几轮连着平、或者几个市场同一时刻收盘都平。
+    // 以前看的是最近一小时里有没有连着两轮: 一小时前连着平过、现在又单独平了一轮, 页面喊"先别下单", Telegram 只是普通提醒
+    function adjacent(group) {
+      var interval = group.market.interval, starts = new Set(group.market.ties.map(function (tie) { return tie.start; }));
+      return group.ties.some(function (tie) { return starts.has(tie.start - interval) || starts.has(tie.start + interval); });
+    }
+    var bad = together.length > 0 || withEarlier || groups.some(function (group) { return group.market.streak >= 2 || adjacent(group); });
     var parts = groups.map(function (group) {
       var market = group.market, ties = group.ties, last = ties[ties.length - 1];
       if (market.streak >= 2) return market.label + '连着 ' + market.streak + ' 轮平局(最近一轮 ' + calc.tieSpan(last) + ')';

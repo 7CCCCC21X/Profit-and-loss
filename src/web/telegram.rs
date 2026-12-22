@@ -42,6 +42,9 @@ const SEEN_KEEP: i64 = 48 * 3600;
 const TG_TIMEOUT: f64 = 12.0;
 /// 临时网络错误 / 429 / 5xx 最多尝试次数
 const TG_ATTEMPTS: usize = 3;
+/// 一条平局提醒暂时发不出去时, 最多再试几轮检查(每轮之间等 30 秒、1、2、4、8 分钟), 之后放弃并记一笔。
+/// 以前每轮检查(5 ~ 15 秒一次)都重试三遍、一直到收盘后 30 分钟: Telegram 其实收到了只是回答超时的话, 群里会收到几十上百条一样的
+const TG_MAX_CYCLES: u32 = 5;
 /// 页面上"发测试消息"的冷却时间(秒), 防止连点刷屏
 const TEST_COOLDOWN: f64 = 3.0;
 /// 一次最多推送几个接收会话
@@ -56,6 +59,10 @@ const FAST_RETRY_LATE: f64 = 3.0;
 const FAST_PROBE_WINDOW: f64 = 120.0;
 /// 网络错误或 5xx 后的快探测退避间隔(秒)
 const FAST_ERR_RETRY: f64 = 5.0;
+/// 一个刚收盘的轮次最多快探测几次: 间隔逐次加大(1.5、3、3、6、6、12、12 秒…), 探满了交给后台同步
+/// (它收盘后一两分钟内也会把结果写进来)。以前固定 1.5 / 3 秒一直探到 120 秒, 结算慢的时候一轮一个市场就要四十多次请求,
+/// 和录订单簿共用同一份接口额度
+const FAST_MAX_PROBES: u32 = 8;
 /// 401/403 鉴权失败时的快探测冷却时间(秒)
 const FAST_AUTH_COOL: f64 = 60.0;
 /// 同刻多市场同时收盘时并发探测的最大工作线程数
@@ -581,8 +588,17 @@ fn price_f64(value: &Value) -> Option<f64> {
 
 #[derive(Clone, Copy, Debug)]
 enum ProbeMark {
-    Retry(f64),
+    /// (下一次什么时候探, 已经探了几次)
+    Retry(f64, u32),
     Done,
+}
+
+/// 这个轮次已经快探测了几次(没探过是 0)。
+fn probe_tries(mark: Option<&ProbeMark>) -> u32 {
+    match mark {
+        Some(ProbeMark::Retry(_, tries)) => *tries,
+        _ => 0,
+    }
 }
 
 enum ProbeOutcome {
@@ -641,6 +657,8 @@ struct TgState {
     delivered: HashMap<(String, i64, usize), i64>,
     /// 后台同步在 peek_round 或快探测阶段抢先看到的平局(整轮明细尚未写完 SQLite 时就先唤醒推送)
     early_ties: EarlyTieMap,
+    /// (series, start, chat_index) -> (暂时发送失败了几轮, 下一次什么时候再试, end_ts)
+    send_backoff: HashMap<(String, i64, usize), (u32, f64, i64)>,
     sent: u64,
     last_sent_at: Option<f64>,
     last_error: Option<String>,
@@ -749,6 +767,7 @@ impl TelegramNotifier {
                 probe_blocked_until: 0.0,
                 delivered: HashMap::new(),
                 early_ties: HashMap::new(),
+                send_backoff: HashMap::new(),
                 sent: 0,
                 last_sent_at: None,
                 last_error: None,
@@ -967,7 +986,7 @@ impl TelegramNotifier {
                     }
                     match state.probed.get(&(series.clone(), start)) {
                         None => due_soon(end_f + FAST_FIRST_DELAY),
-                        Some(ProbeMark::Retry(at)) => due_soon(*at),
+                        Some(ProbeMark::Retry(at, _)) => due_soon(*at),
                         Some(ProbeMark::Done) => {}
                     }
                 }
@@ -1019,7 +1038,7 @@ impl TelegramNotifier {
                         } else if seen_keys.insert(key.clone()) {
                             let should_run = match state.probed.get(&key).copied() {
                                 None => now >= end_f + FAST_FIRST_DELAY,
-                                Some(ProbeMark::Retry(at)) => now >= at,
+                                Some(ProbeMark::Retry(at, _)) => now >= at,
                                 Some(ProbeMark::Done) => false,
                             };
                             if should_run {
@@ -1087,28 +1106,32 @@ impl TelegramNotifier {
                         state.probed.insert(key, ProbeMark::Done);
                     }
                     ProbeOutcome::Retry => {
-                        if age >= FAST_PROBE_WINDOW {
+                        let tries = probe_tries(state.probed.get(&key)) + 1;
+                        if age >= FAST_PROBE_WINDOW || tries >= FAST_MAX_PROBES {
                             state.probed.insert(key, ProbeMark::Done);
                         } else {
                             let step = if age < 30.0 { FAST_RETRY_EARLY } else { FAST_RETRY_LATE };
-                            state.probed.insert(key, ProbeMark::Retry(finished + step));
+                            let step = step.max(FAST_RETRY_EARLY * f64::from(1u32 << (tries / 2).min(4)));
+                            state.probed.insert(key, ProbeMark::Retry(finished + step, tries));
                         }
                     }
                     ProbeOutcome::Transient(msg) => {
                         if first_err.is_none() {
                             first_err = Some(msg);
                         }
-                        if age >= FAST_PROBE_WINDOW {
+                        let tries = probe_tries(state.probed.get(&key)) + 1;
+                        if age >= FAST_PROBE_WINDOW || tries >= FAST_MAX_PROBES {
                             state.probed.insert(key, ProbeMark::Done);
                         } else {
-                            state.probed.insert(key, ProbeMark::Retry(finished + FAST_ERR_RETRY));
+                            state.probed.insert(key, ProbeMark::Retry(finished + FAST_ERR_RETRY, tries));
                         }
                     }
                     ProbeOutcome::AuthError(msg) => {
                         if hit_auth.is_none() {
                             hit_auth = Some(msg);
                         }
-                        state.probed.insert(key, ProbeMark::Retry(finished + FAST_AUTH_COOL));
+                        let tries = probe_tries(state.probed.get(&key));
+                        state.probed.insert(key, ProbeMark::Retry(finished + FAST_AUTH_COOL, tries));
                     }
                 }
             }
@@ -1137,15 +1160,31 @@ impl TelegramNotifier {
                 Ok(Err(err)) => (me.log)(&format!("[注意] Telegram 平局提醒初始化失败: {err}")),
                 Err(detail) => (me.log)(&format!("[注意] Telegram 平局提醒初始化异常: {detail}")),
             }
+            // 连着出错几次了: 读缓存出错时这一轮没走到快探测, next_wait 会一直给 0.05 秒, 以前就变成每秒二十次重试、
+            // 每次一行日志。出错以后至少等 5、10、20、40 秒(最多 60 秒), 日志只记前几次和之后每 20 次一次
+            let mut failures = 0u32;
             while !me.signal.stopped() {
-                if me.signal.wait(me.next_wait(&sources)) {
+                let mut wait = me.next_wait(&sources);
+                if failures > 0 {
+                    wait = wait.max((5.0 * f64::from(1u32 << (failures - 1).min(4))).min(60.0));
+                }
+                if me.signal.wait(wait) {
                     break;
                 }
                 me.signal.clear();
-                match guarded(|| me.check_now(&sources)) {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => (me.log)(&format!("[注意] Telegram 平局提醒检查失败: {err}")),
-                    Err(detail) => (me.log)(&format!("[注意] Telegram 平局提醒线程异常恢复: {detail}")),
+                let problem = match guarded(|| me.check_now(&sources)) {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(err)) => Some(format!("[注意] Telegram 平局提醒检查失败: {err}")),
+                    Err(detail) => Some(format!("[注意] Telegram 平局提醒线程异常恢复: {detail}")),
+                };
+                match problem {
+                    None => failures = 0,
+                    Some(line) => {
+                        failures = failures.saturating_add(1);
+                        if failures <= 3 || failures.is_multiple_of(20) {
+                            (me.log)(&format!("{line}(连着第 {failures} 次)"));
+                        }
+                    }
                 }
             }
         };
@@ -1178,6 +1217,7 @@ impl TelegramNotifier {
             let mut state = locked(&self.state);
             // 定期清理 48 小时以前的去重/快探测记录与已过期/已入库的早鸟平局
             state.delivered.retain(|_, end_ts| *end_ts >= now_i64 - SEEN_KEEP);
+            state.send_backoff.retain(|_, (_, _, end_ts)| *end_ts >= now_i64 - SEEN_KEEP);
             state.probed.retain(|(_, start), _| *start >= now_i64 - SEEN_KEEP);
             state.early_ties.retain(|key, (_, _, end_ts)| *end_ts >= fresh_floor && !in_db.contains(key));
             let was_primed = state.primed;
@@ -1209,12 +1249,26 @@ impl TelegramNotifier {
         if should_probe {
             self.probe_closed(sources, snap.now, &in_db, run_epoch);
         }
-        let (early_snapshot, scope, delivered_snapshot) = {
+        let (early_snapshot, scope, mut delivered_snapshot, backoff) = {
             let state = locked(&self.state);
             if state.epoch != run_epoch || !state.primed || !state.enabled {
                 return Ok(0);
             }
-            (state.early_ties.clone(), state.scope, state.delivered.clone())
+            (state.early_ties.clone(), state.scope, state.delivered.clone(), state.send_backoff.clone())
+        };
+        // 上次没发出去、还没到再试时候的, 这一轮先当作发过了(不进这次的消息)
+        for (key, (_, not_before, end_ts)) in &backoff {
+            if *not_before > snap.now {
+                delivered_snapshot.insert(key.clone(), *end_ts);
+            }
+        }
+        // 重试过的消息只发一次(不在一轮里连发三遍): 上次可能其实发到了, 只是回答超时
+        let attempts_for = |chat_idx: usize, keys: &[(String, i64, i64)]| -> usize {
+            if keys.iter().any(|(series, start, _)| backoff.contains_key(&(series.clone(), *start, chat_idx))) {
+                1
+            } else {
+                TG_ATTEMPTS
+            }
         };
 
         // 把还没写进 SQLite 的早鸟平局并入当前视图
@@ -1259,8 +1313,9 @@ impl TelegramNotifier {
                         .into_iter()
                         .map(|(chat_idx, alert)| {
                             let target = &config.chats[chat_idx];
+                            let attempts = attempts_for(chat_idx, &alert.keys);
                             thread_scope.spawn(move || {
-                                let outcome = guarded(|| self.deliver(config, target, &alert.text, &alert.buttons, TG_ATTEMPTS))
+                                let outcome = guarded(|| self.deliver(config, target, &alert.text, &alert.buttons, attempts))
                                     .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}")));
                                 (chat_idx, alert.keys, alert.bad, outcome)
                             })
@@ -1276,7 +1331,7 @@ impl TelegramNotifier {
                     .into_iter()
                     .map(|(chat_idx, alert)| {
                         let target = &config.chats[chat_idx];
-                        let outcome = self.deliver(config, target, &alert.text, &alert.buttons, TG_ATTEMPTS);
+                        let outcome = self.deliver(config, target, &alert.text, &alert.buttons, attempts_for(chat_idx, &alert.keys));
                         (chat_idx, alert.keys, alert.bad, outcome)
                     })
                     .collect()
@@ -1292,6 +1347,7 @@ impl TelegramNotifier {
                     (self.log)(&format!("[Telegram] 已推送{kind}({} 轮)", keys.len()));
                     let mut state = locked(&self.state);
                     for (series, start, end) in keys {
+                        state.send_backoff.remove(&(series.clone(), start, chat_idx));
                         state.delivered.insert((series, start, chat_idx), end);
                     }
                     state.sent += 1;
@@ -1301,6 +1357,7 @@ impl TelegramNotifier {
                     (self.log)(&format!("[注意] Telegram 平局提醒发送失败(不再重试该轮): {err}"));
                     let mut state = locked(&self.state);
                     for (series, start, end) in keys {
+                        state.send_backoff.remove(&(series.clone(), start, chat_idx));
                         state.delivered.insert((series, start, chat_idx), end);
                     }
                     if batch_error.is_none() {
@@ -1308,7 +1365,26 @@ impl TelegramNotifier {
                     }
                 }
                 SendOutcome::Transient(err) => {
-                    (self.log)(&format!("[注意] Telegram 平局提醒暂时发送失败(稍后重试): {err}"));
+                    let mut state = locked(&self.state);
+                    let mut gave_up = false;
+                    for (series, start, end) in keys {
+                        let key = (series, start, chat_idx);
+                        let tries = state.send_backoff.get(&key).map_or(0, |entry| entry.0) + 1;
+                        if tries >= TG_MAX_CYCLES {
+                            gave_up = true;
+                            state.send_backoff.remove(&key);
+                            state.delivered.insert(key, end);
+                        } else {
+                            let wait = (30.0 * f64::from(1u32 << (tries - 1))).min(600.0);
+                            state.send_backoff.insert(key, (tries, snap.now + wait, end));
+                        }
+                    }
+                    drop(state);
+                    if gave_up {
+                        (self.log)(&format!("[注意] Telegram 平局提醒试了 {TG_MAX_CYCLES} 轮都没发出去, 不再重试: {err}"));
+                    } else {
+                        (self.log)(&format!("[注意] Telegram 平局提醒暂时发送失败(过一会儿再试): {err}"));
+                    }
                     if batch_error.is_none() {
                         batch_error = Some(err);
                     }
@@ -1449,8 +1525,14 @@ impl TelegramNotifier {
                         }
                         return SendOutcome::Transient(last_err);
                     }
-                    if (400..500).contains(&reply.status) {
+                    // Telegram 自己明确拒绝的(参数不对、Token 无效、被拉黑、会话不存在、消息太长)不再重试;
+                    // 别的 4xx 多半是中转服务临时出问题(408 超时、重启时的 404 页面等), 按暂时失败处理(有次数上限)
+                    if matches!(reply.status, 400 | 401 | 403 | 413) || (reply.status == 404 && parsed.is_some()) {
                         return SendOutcome::Permanent(format!("Telegram 拒绝({}): {desc}", reply.status));
+                    }
+                    if (400..500).contains(&reply.status) {
+                        last_err = format!("Telegram 中转暂时出错({}): {desc}", reply.status);
+                        return SendOutcome::Transient(last_err);
                     }
                     last_err = format!("Telegram 服务端出错({}): {desc}", reply.status);
                 }

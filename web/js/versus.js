@@ -362,6 +362,9 @@
 
     var limit = Math.max(RANK_SHOWN, store.limit || RANK_SHOWN);
     var items = all.slice(0, limit), top = items.length ? Math.abs(items[0].edge) : 0;
+    // 勾选只留这里列出来的: 逐天读到数据后榜单会重排, 勾过的对手可能排到列出的范围外面去了, "复制已选"不能复制看不见的
+    var shownKeys = new Set(items.map(function (item) { return item.address.toLowerCase(); }));
+    store.picked.forEach(function (key) { if (!shownKeys.has(key)) store.picked.delete(key); });
     var rowRefs = [];
     var allCb = null, copyPicked = null;
 

@@ -1196,6 +1196,12 @@ impl App {
 
     /// 这些地址的昵称(小写地址 -> 昵称, 没有昵称的是空字符串); 缓存里没有的去接口查。
     pub fn names(&self, addresses: &[String]) -> Out<IndexMap<String, String>> {
+        self.names_limited(addresses, usize::MAX)
+    }
+
+    /// 同 [`App::names`], 但这一次最多去网上查 `max_fetch` 个(按给的先后): 钱包研究这些一次列几百个地址的接口用,
+    /// 不然几百个新地址要在这个请求里查上二三十秒(接口出问题时每次都重查)。没查的照旧用缓存里有的, 下一次再补。
+    pub fn names_limited(&self, addresses: &[String], max_fetch: usize) -> Out<IndexMap<String, String>> {
         let cache = &self.engine.cache;
         let now = self.engine.now();
         let cached = cache.get_names(addresses, now)?;
@@ -1208,6 +1214,13 @@ impl App {
                     known.insert(key, name.clone());
                 }
                 None => unknown.push(address.clone()),
+            }
+        }
+        if unknown.len() > max_fetch {
+            // 这次不去查的: 缓存里有旧昵称(过期了)的照样先用着
+            let rest = unknown.split_off(max_fetch);
+            for (key, name) in cache.names_of(&rest)? {
+                known.entry(key).or_insert(name);
             }
         }
         if let (false, Some(api)) = (unknown.is_empty(), &self.api) {

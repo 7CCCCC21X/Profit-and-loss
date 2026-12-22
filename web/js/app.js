@@ -587,7 +587,7 @@
       var tsMatch = text.match(/^1[6-9]\d{8}$/);
       if (tsMatch) {
         var rawTs = parseInt(text, 10), iv0 = (PB.meta && PB.meta.interval) || 300;
-        var aligned0 = Math.floor(rawTs / iv0) * iv0;
+        var aligned0 = alignStart(rawTs, iv0);
         return { start: aligned0, iv: iv0, offset: PB.offsetAt(aligned0, (PB.meta && PB.meta.utcOffset) || 0) };
       }
       var m = text.match(/^(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2})[:：](\d{2})$/);
@@ -602,8 +602,14 @@
       var exactOffset = PB.offsetAt(utcSec, offset);
       if (exactOffset !== offset) utcSec = Math.floor(Date.UTC(+ymd[0], +ymd[1] - 1, +ymd[2], hh, mm, 0) / 1000) - exactOffset;
       var iv = (PB.meta && PB.meta.interval) || 300;
-      var start = Math.floor(utcSec / iv) * iv;
+      var start = alignStart(utcSec, iv);
       return { start: start, iv: iv, offset: exactOffset, dateStr: dateStr };
+    }
+    // 某个时刻所在那一轮的开始时间: 轮次是从 roundOffset 起每 iv 秒一轮(日涨跌、整点半开始的小时盘 offset 不是 0;
+    // 以前没算 offset, 跳过去的是一个不存在的轮次)
+    function alignStart(seconds, iv) {
+      var off = (PB.meta && PB.meta.roundOffset) || 0;
+      return Math.floor((seconds - off) / iv) * iv + off;
     }
     function renderPicks(label, headNode, footText) {
       list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': label });
@@ -1294,6 +1300,8 @@
   }
   function redraw() {
     if (!current || current.route !== route.view + '/' + route.arg) return;
+    // 页面整个重画了, 旧页面弹出来的小框(它的按钮已经不在了, 改了也改不到新页面上)一起收起来
+    ui.closePopover();
     try { place(current.view, current.data, current.ctx); } catch (error) { showError(error, renderToken); }
   }
   // 名字、标记变了: 页面能自己只重画受影响的那一块(比如排行榜只重画榜单), 就交给它; 不能的话整页原样重画
@@ -1302,9 +1310,12 @@
     if (current.view.repaint && current.view.repaint()) return;
     redraw();
   }
+  // 正在输入: 焦点在页面里的输入框上, 或者在页面弹出来的小框(轮数 / 数值区间、微差门槛……)里 —— 这些小框挂在页面最外层,
+  // 不在 #view 里, 以前没算进来: 一轮结算后页面自动刷新, 正填了一半的数就没了
   function typing() {
     var element = document.activeElement;
-    return !!(element && nodes.view.contains(element) && /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName));
+    if (!element || !/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return false;
+    return nodes.view.contains(element) || !!(element.closest && element.closest('.popover'));
   }
   // 数据更新后静悄悄地重画; 用户正在输入时先不动
   function softRefresh() {
@@ -1333,16 +1344,22 @@
     // 只重画受影响那一块的页面(排行榜、研究页等)不会碰到输入框/抽屉, 优先走局部 repaint
     if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('names')) { namesLater = false; return; }
     if (view && view.ownsRefresh) return;        // 这个视图自己会更新, 不整页重画
-    if (typing()) { namesLater = true; return; }
+    // 正在输入, 或者开着弹窗(多轮交集分析这些): 先不整页重画(后面的页面重画了, 弹窗是打开它的那个按钮也换掉了), 收起再画
+    if (typing() || document.querySelector('.modal-back')) { namesLater = true; return; }
     namesLater = false;
     redraw();
   }, 400));
+  PB.on('overlay', function () {
+    if (!namesLater || typing() || document.querySelector('.modal-back')) return;
+    namesLater = false;
+    repaint();
+  });
   // 查到了新的 API 用户标记: 把"API"补到地址后面。标记是一个个陆续查到的, 所以隔一会儿才重画一次
   PB.on('flags', PB.throttle(function () {
     var view = PB.views[route.view];
     if (current && current.route === route.view + '/' + route.arg && current.view.repaint && current.view.repaint('flags')) return;
     if (view && view.ownsRefresh) return;
-    if (!typing() && !document.querySelector('.popover')) repaint();
+    if (!typing() && !document.querySelector('.popover') && !document.querySelector('.modal-back')) repaint();
   }, 2000));
   // 看板服务和这个页面都查不了"是不是 API 用户"(predict.fun 拒绝了): 提醒一下可以照引导自己查, 一天最多提醒一次
   PB.on('flagstate', function () {

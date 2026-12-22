@@ -473,13 +473,19 @@ pub type IndexedRoundBundle = (IndexedRound, Vec<(String, String, WalletRound)>)
 type KlineCache = HashMap<(String, i64), Vec<(i64, f64)>>;
 type ProfileExtCache = HashMap<String, (i64, Value, Value, Value)>;
 
-/// 一个钱包在单轮里的紧凑数据。
-#[derive(Clone, Debug)]
-pub struct WalletRound {
+/// 一轮所在的市场(同一轮的几百上千条钱包记录共用一份, 每条只存一个指针)。
+#[derive(Debug)]
+pub struct RoundMarket {
     pub series: Arc<str>,
     pub asset: Arc<str>,
     pub label: Arc<str>,
     pub interval: i64,
+}
+
+/// 一个钱包在单轮里的紧凑数据(索引里 8 天的 BTC 5 分钟就有两百多万条, 每条都要省着用)。
+#[derive(Clone, Debug)]
+pub struct WalletRound {
+    pub market: Arc<RoundMarket>,
     pub start: i64,
     pub close_at: i64,
     pub win: Option<i64>,
@@ -504,6 +510,22 @@ pub struct WalletRound {
 }
 
 impl WalletRound {
+    pub fn series(&self) -> &Arc<str> {
+        &self.market.series
+    }
+
+    pub fn asset(&self) -> &Arc<str> {
+        &self.market.asset
+    }
+
+    pub fn label(&self) -> &Arc<str> {
+        &self.market.label
+    }
+
+    pub fn interval(&self) -> i64 {
+        self.market.interval
+    }
+
     pub fn buy_total(&self) -> i64 {
         self.buy_a + self.buy_b
     }
@@ -774,11 +796,11 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
         *open_group_pnl.entry(r.start).or_insert(0) += r.pnl;
 
         if with_by_market {
-            let mb = by_series.entry(r.series.as_ref()).or_insert_with(|| MarketBreakdown {
-                series: r.series.to_string(),
-                asset: r.asset.to_string(),
-                label: r.label.to_string(),
-                interval: r.interval,
+            let mb = by_series.entry(r.series().as_ref()).or_insert_with(|| MarketBreakdown {
+                series: r.series().to_string(),
+                asset: r.asset().to_string(),
+                label: r.label().to_string(),
+                interval: r.interval(),
                 pnl: 0,
                 invested: 0,
                 volume: 0,
@@ -797,7 +819,7 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
             }
         }
 
-        let ss = series_streak.entry(r.series.as_ref()).or_insert((0, 0, 0, 0, r.label.as_ref()));
+        let ss = series_streak.entry(r.series().as_ref()).or_insert((0, 0, 0, 0, r.label().as_ref()));
         if r.pnl > 0 {
             ss.0 += 1;
             ss.1 += r.pnl;
@@ -998,12 +1020,24 @@ pub fn evaluate_wallet(
     now: i64,
     settings: &AnomalySettings,
 ) -> WalletEvaluation {
+    evaluate_wallet_with_history(all_rounds, first_trade_ms, now, settings, None)
+}
+
+/// 同 [`evaluate_wallet`]; `history_from` 是手上的数据从什么时候开始有(最早一轮的收盘时间, 不知道是 None):
+/// "老账户突然异常"拿前 7 天当基线, 实际只有一两天数据时(看板刚部署、只补拉了一两天)按实际有的天数算平均。
+pub fn evaluate_wallet_with_history(
+    all_rounds: &[&WalletRound],
+    first_trade_ms: Option<i64>,
+    now: i64,
+    settings: &AnomalySettings,
+    history_from: Option<i64>,
+) -> WalletEvaluation {
     if all_rounds.windows(2).all(|w| w[0].close_at <= w[1].close_at) {
-        return evaluate_wallet_sorted(all_rounds, first_trade_ms, now, settings);
+        return evaluate_wallet_sorted(all_rounds, first_trade_ms, now, settings, history_from);
     }
     let mut sorted: Vec<&WalletRound> = all_rounds.to_vec();
-    sorted.sort_by(|a, b| (a.close_at, a.start, a.series.as_ref()).cmp(&(b.close_at, b.start, b.series.as_ref())));
-    evaluate_wallet_sorted(&sorted, first_trade_ms, now, settings)
+    sorted.sort_by(|a, b| (a.close_at, a.start, a.series().as_ref()).cmp(&(b.close_at, b.start, b.series().as_ref())));
+    evaluate_wallet_sorted(&sorted, first_trade_ms, now, settings, history_from)
 }
 
 /// 针对已按 `(close_at, start, series)` 排序切片的零分配快速评估(数学口径与全量扫描 100% 等价)。
@@ -1012,6 +1046,7 @@ fn evaluate_wallet_sorted<R: Borrow<WalletRound>>(
     first_trade_ms: Option<i64>,
     now: i64,
     settings: &AnomalySettings,
+    history_from: Option<i64>,
 ) -> WalletEvaluation {
     let slice_win = |secs: i64| -> &[R] { slice_sorted_between(all_rounds, now.saturating_sub(secs), now) };
 
@@ -1258,8 +1293,12 @@ fn evaluate_wallet_sorted<R: Borrow<WalletRound>>(
                 first_trade_ms.is_some_and(|ft| now.saturating_sub(ft.div_euclid(1000)) > settings.new_wallet.max_age_hours * 3600);
             let prior_rounds = slice_sorted_between(all_rounds, now.saturating_sub(8 * 86400), now.saturating_sub(86400));
             let base = compute_metrics_impl(prior_rounds, settings, false);
-            if base.rounds >= settings.old_shift.min_baseline_rounds {
-                let base_daily_pnl = (base.pnl as f64 / MICRO / 7.0).max(50.0);
+            // 基线实际有几天的数据(最多 7 天; 不知道按 7 天): 以前不管有没有都除以 7, 只有一天数据时平时水平被算小了 7 倍,
+            // 稳定赚钱的钱包几乎都会被当成"突然异常"
+            let base_days = history_from.map_or(7.0, |from| ((now.saturating_sub(86400) - from) as f64 / 86400.0).clamp(0.0, 7.0));
+            let days_text = if base_days >= 6.95 { "7".to_string() } else { format!("{base_days:.1}") };
+            if base_days >= 1.0 && base.rounds >= settings.old_shift.min_baseline_rounds {
+                let base_daily_pnl = (base.pnl as f64 / MICRO / base_days).max(50.0);
                 if pnl_24_u / base_daily_pnl >= settings.old_shift.speed_ratio {
                     shift_metrics.push(format!("盈利速度 {:.1}×", pnl_24_u / base_daily_pnl));
                 }
@@ -1268,7 +1307,7 @@ fn evaluate_wallet_sorted<R: Borrow<WalletRound>>(
                         shift_metrics.push(format!("单笔金额 {:.1}×", cur_sz / base_sz));
                     }
                 }
-                let base_daily_rounds = (base.rounds as f64 / 7.0).max(1.0);
+                let base_daily_rounds = (base.rounds as f64 / base_days).max(1.0);
                 if w_24.rounds as f64 / base_daily_rounds >= settings.old_shift.freq_ratio {
                     shift_metrics.push(format!("交易频率 {:.1}×", w_24.rounds as f64 / base_daily_rounds));
                 }
@@ -1288,12 +1327,13 @@ fn evaluate_wallet_sorted<R: Borrow<WalletRound>>(
                     rules.push(RuleHit {
                         code: "old_account_shift".into(),
                         label: "老账户突然异常".into(),
-                        detail: format!("对比前 7 天基线: {}", shift_metrics.join("、")),
+                        detail: format!("对比前 {days_text} 天基线: {}", shift_metrics.join("、")),
                         tier: 0,
                     });
                 }
-            } else if is_old_account || !prior_rounds.is_empty() {
-                // 休眠老号(如沉睡多日只有几笔历史甚至亏损, 当日突然暴赚)
+            } else if base_days >= 3.0 && (is_old_account || !prior_rounds.is_empty()) {
+                // 休眠老号(如沉睡多日只有几笔历史甚至亏损, 当日突然暴赚)。至少要有 3 天数据才说得上"休眠":
+                // 刚部署时手上没有之前的数据, 不能把每个老号都当成刚醒过来
                 let roi_pct = w_24.roi.unwrap_or(0.0) * 100.0;
                 if roi_pct >= 12.0 {
                     shift_insufficient_history = true;
@@ -1302,8 +1342,8 @@ fn evaluate_wallet_sorted<R: Borrow<WalletRound>>(
                         code: "old_account_shift".into(),
                         label: "老账户突然异常(历史样本不足)".into(),
                         detail: format!(
-                            "前 7 天仅 {} 场基线 · 当日 {} 场净利 {:+.0} U · ROI {:.1}%",
-                            base.rounds, w_24.rounds, pnl_24_u, roi_pct
+                            "前 {} 天仅 {} 场基线 · 当日 {} 场净利 {:+.0} U · ROI {:.1}%",
+                            days_text, base.rounds, w_24.rounds, pnl_24_u, roi_pct
                         ),
                         tier: 0,
                     });
@@ -1354,6 +1394,7 @@ pub fn index_round_from_raw(
     let series_arc = intern_str(series);
     let asset_arc = intern_str(&asset_str);
     let label_arc = intern_str(&label_str);
+    let market_arc = Arc::new(RoundMarket { series: Arc::clone(&series_arc), asset: Arc::clone(&asset_arc), label: label_arc, interval });
     let path_early = meta
         .get("path")
         .and_then(Value::as_array)
@@ -1397,10 +1438,7 @@ pub fn index_round_from_raw(
             key,
             spelling,
             WalletRound {
-                series: Arc::clone(&series_arc),
-                asset: Arc::clone(&asset_arc),
-                label: Arc::clone(&label_arc),
-                interval,
+                market: Arc::clone(&market_arc),
                 start,
                 close_at: start + interval,
                 win,
@@ -1432,8 +1470,6 @@ pub fn index_round_from_raw(
 struct IndexState {
     /// `(series, start)` -> `IndexedRound`
     rounds: HashMap<(Arc<str>, i64), IndexedRound>,
-    /// `(series, start)` -> 参与该轮的小写钱包列表(重拉核对时只清理相关钱包, 从 O(全部轮次) 降为 O(本轮参与者))
-    round_wallets: HashMap<(Arc<str>, i64), Vec<String>>,
     /// 小写地址 -> 原始大小写拼写
     spellings: HashMap<String, String>,
     /// 小写地址 -> 按 `(close_at, start, series)` 排序的近 8 天轮次记录
@@ -1461,66 +1497,60 @@ impl IndexState {
         let key = (Arc::clone(&round.series), round.start);
         let existed = self.rounds.insert(key.clone(), round).is_some();
         if existed {
-            if let Some(old_addrs) = self.round_wallets.remove(&key) {
-                for addr in old_addrs {
-                    if let Some(list) = self.by_wallet.get_mut(&addr) {
-                        list.retain(|r| !(r.start == key.1 && r.series.as_ref() == key.0.as_ref()));
-                        if list.is_empty() {
-                            self.by_wallet.remove(&addr);
-                        }
-                    }
-                }
-            }
+            // 这一轮重拉过(核对、补拉): 先去掉旧的记录。以前另存了一份"每一轮有哪些钱包"(每条记录多一个地址字符串,
+            // 8 天的 BTC 5 分钟就是几百万条), 重拉不常有, 直接把各个钱包的记录过一遍
+            self.by_wallet.retain(|_, list| {
+                list.retain(|r| !(r.start == key.1 && r.series().as_ref() == key.0.as_ref()));
+                !list.is_empty()
+            });
         }
-        let mut participants = Vec::with_capacity(rows.len());
         for (addr, spelling, row) in rows {
-            participants.push(addr.clone());
-            self.spellings.entry(addr.clone()).or_insert(spelling);
+            if !self.spellings.contains_key(&addr) {
+                self.spellings.insert(addr.clone(), spelling);
+            }
             let list = self.by_wallet.entry(addr).or_default();
+            // 一个钱包 8 天可能有上千条, 每条约 300 字节: 满了只多留八分之一(默认是翻倍, 空着的能占到一半)
+            if list.len() == list.capacity() {
+                list.reserve_exact(list.len() / 8 + 4);
+            }
             // 常规冷启动与增量拉取均按时间升序到达, O(1) 尾插快路径
             let append = list.last().is_none_or(|x| {
-                (x.close_at, x.start, x.series.as_ref()) <= (row.close_at, row.start, row.series.as_ref())
+                (x.close_at, x.start, x.series().as_ref()) <= (row.close_at, row.start, row.series().as_ref())
             });
             if append {
                 list.push(row);
             } else {
                 let pos = list.partition_point(|x| {
-                    (x.close_at, x.start, x.series.as_ref()) <= (row.close_at, row.start, row.series.as_ref())
+                    (x.close_at, x.start, x.series().as_ref()) <= (row.close_at, row.start, row.series().as_ref())
                 });
                 list.insert(pos, row);
             }
         }
-        if !participants.is_empty() {
-            self.round_wallets.insert(key, participants);
-        }
     }
 
     fn evict_before(&mut self, cutoff: i64) -> bool {
-        let mut dropped_keys: Vec<(Arc<str>, i64)> = Vec::new();
-        self.rounds.retain(|k, r| {
-            let keep = r.close_at >= cutoff;
-            if !keep {
-                dropped_keys.push(k.clone());
-            }
-            keep
-        });
-        if dropped_keys.is_empty() {
+        let before = self.rounds.len();
+        self.rounds.retain(|_, r| r.close_at >= cutoff);
+        if self.rounds.len() == before {
             return false;
         }
-        let mut touched_addrs: HashSet<String> = HashSet::new();
-        for k in dropped_keys {
-            if let Some(addrs) = self.round_wallets.remove(&k) {
-                touched_addrs.extend(addrs);
-            }
-        }
-        for addr in touched_addrs {
-            if let Some(list) = self.by_wallet.get_mut(&addr) {
-                list.retain(|r| r.close_at >= cutoff);
-                if list.is_empty() {
-                    self.by_wallet.remove(&addr);
+        // 每个钱包的记录按收盘时间从早到晚排着: 去掉前面过期的那一段; 一条都不剩的钱包连同它的拼写一起去掉
+        // (以前拼写表只进不出, 见过的钱包越攒越多)
+        let spellings = &mut self.spellings;
+        self.by_wallet.retain(|addr, list| {
+            let stale = list.partition_point(|r| r.close_at < cutoff);
+            if stale > 0 {
+                list.drain(..stale);
+                if list.capacity() > 2 * list.len() + 8 {
+                    list.shrink_to_fit();
                 }
             }
-        }
+            if list.is_empty() {
+                spellings.remove(addr);
+                return false;
+            }
+            true
+        });
         true
     }
 }
@@ -1777,24 +1807,37 @@ impl AnomalyEngine {
         // 启动时先建立基线(把历史已有触发记入 watch 而不对旧轮刷屏发 TG)
         let now = clock() as i64;
         let _ = guarded(|| self.sync_and_scan(now, true));
+        // 连着出错几次了: 出错以后等得越来越久(1、2、4 分钟, 最多 5 分钟), 不一直重试、不刷屏
+        let mut failures = 0u32;
         while !self.signal.stopped() {
-            if !self.signal.wait(SWEEP_SECS) {
-                if self.signal.stopped() {
-                    break;
-                }
-            } else {
-                // 防抖: 整点常有多个市场同时结算, 稍等 3 秒合并一次增量扫描
-                if self.signal.pause(DEBOUNCE_SECS) {
-                    break;
-                }
+            let wait = if failures == 0 { SWEEP_SECS } else { (SWEEP_SECS * f64::from(1u32 << failures.min(3))).min(300.0) };
+            if self.signal.wait(wait) {
+                break;
             }
+            // 被叫醒(有轮次结算了): 整点常有几个市场同时结算, 稍等 3 秒合并成一次增量扫描。
+            // 叫醒的记号要清掉 —— 以前没清, 第一次被叫醒以后每一次等待都立刻返回, 这个线程就一直空转、占满一个核
+            if self.signal.woken() && self.signal.pause(DEBOUNCE_SECS) {
+                break;
+            }
+            self.signal.clear();
             if self.signal.stopped() {
                 break;
             }
             let now = clock() as i64;
-            if let Err(err) = guarded(|| self.sync_and_scan(now, false)) {
-                (self.log)(&format!("[注意] 异常盈利检测后台线程出错: {err}"));
-                locked(&self.status_meta).last_error = Some(err);
+            let outcome = match guarded(|| self.sync_and_scan(now, false)) {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(fail)) => Err(fail.to_string()),
+                Err(panic) => Err(panic),
+            };
+            match outcome {
+                Ok(()) => failures = 0,
+                Err(err) => {
+                    failures = failures.saturating_add(1);
+                    if failures <= 3 || failures.is_multiple_of(10) {
+                        (self.log)(&format!("[注意] 异常盈利检测后台线程出错(连着第 {failures} 次): {err}"));
+                    }
+                    locked(&self.status_meta).last_error = Some(err);
+                }
             }
         }
     }
@@ -2003,6 +2046,7 @@ impl AnomalyEngine {
         }
         let st = locked(&self.state);
         let cur_index_gen = st.index_gen;
+        let history_from = st.rounds.values().map(|round| round.close_at).min();
         let mut evals = HashMap::with_capacity(st.by_wallet.len());
         let mut tier1 = 0usize;
         let mut tier2 = 0usize;
@@ -2011,7 +2055,7 @@ impl AnomalyEngine {
         let mut active = 0usize;
         for (addr, rounds) in &st.by_wallet {
             let ft = st.first_trades.get(addr).copied();
-            let eval = evaluate_wallet_sorted(rounds, ft, now, cfg);
+            let eval = evaluate_wallet_sorted(rounds, ft, now, cfg, history_from);
             if eval.level == 3 {
                 tier3 += 1;
             } else if eval.level == 2 {
@@ -2315,9 +2359,9 @@ impl AnomalyEngine {
                     filtered_buf.clear();
                     for r in win_slice {
                         if (filter.asset.is_empty()
-                            || r.asset.eq_ignore_ascii_case(&filter.asset)
-                            || market_symbol(&r.series).eq_ignore_ascii_case(&filter.asset))
-                            && filter.interval.is_none_or(|iv| r.interval == iv)
+                            || r.asset().eq_ignore_ascii_case(&filter.asset)
+                            || market_symbol(r.series()).eq_ignore_ascii_case(&filter.asset))
+                            && filter.interval.is_none_or(|iv| r.interval() == iv)
                         {
                             filtered_buf.push(r);
                         }
@@ -2410,20 +2454,20 @@ impl AnomalyEngine {
                     for wr in win_slice {
                         if has_market_filter {
                             if !filter.asset.is_empty()
-                                && !wr.asset.eq_ignore_ascii_case(&filter.asset)
-                                && !market_symbol(&wr.series).eq_ignore_ascii_case(&filter.asset)
+                                && !wr.asset().eq_ignore_ascii_case(&filter.asset)
+                                && !market_symbol(wr.series()).eq_ignore_ascii_case(&filter.asset)
                             {
                                 continue;
                             }
-                            if filter.interval.is_some_and(|iv| wr.interval != iv) {
+                            if filter.interval.is_some_and(|iv| wr.interval() != iv) {
                                 continue;
                             }
                         }
-                        let mb = by_s.entry(wr.series.as_ref()).or_insert_with(|| MarketBreakdown {
-                            series: wr.series.to_string(),
-                            asset: wr.asset.to_string(),
-                            label: wr.label.to_string(),
-                            interval: wr.interval,
+                        let mb = by_s.entry(wr.series().as_ref()).or_insert_with(|| MarketBreakdown {
+                            series: wr.series().to_string(),
+                            asset: wr.asset().to_string(),
+                            label: wr.label().to_string(),
+                            interval: wr.interval(),
                             pnl: 0,
                             invested: 0,
                             volume: 0,
@@ -2598,8 +2642,9 @@ impl AnomalyEngine {
         let cfg = self.settings();
         let name = self.cache.names_of(&[key.as_str()]).ok().and_then(|mut m| m.remove(&key)).unwrap_or_default();
 
-        let (spelling, wallet_rounds, skipped_stats, first_trade_ms, watch) = {
+        let (spelling, wallet_rounds, skipped_stats, first_trade_ms, watch, history_from) = {
             let st = locked(&self.state);
+            let history_from = st.rounds.values().map(|round| round.close_at).min();
             let spelling = st.spellings.get(&key).cloned().unwrap_or_else(|| address.to_string());
             let wr = st.by_wallet.get(&key).cloned().unwrap_or_default();
             let ft = st.first_trades.get(&key).copied();
@@ -2608,8 +2653,8 @@ impl AnomalyEngine {
             // 直接在读锁内统计"同条件未买入场次"(不克隆全站 IndexedRound)
             let r24_slice = slice_sorted_between(&wr, now.saturating_sub(86400), now);
             let target_rounds: &[WalletRound] = if !r24_slice.is_empty() { r24_slice } else { &wr };
-            let active_series: HashSet<&str> = wr.iter().map(|r| r.series.as_ref()).collect();
-            let traded_keys: HashSet<(&str, i64)> = target_rounds.iter().map(|r| (r.series.as_ref(), r.start)).collect();
+            let active_series: HashSet<&str> = wr.iter().map(|r| r.series().as_ref()).collect();
+            let traded_keys: HashSet<(&str, i64)> = target_rounds.iter().map(|r| (r.series().as_ref(), r.start)).collect();
             let mut skipped_low_rounds = 0usize;
             let mut skipped_low_reversals = 0usize;
             if !active_series.is_empty() {
@@ -2621,7 +2666,7 @@ impl AnomalyEngine {
                         continue;
                     }
                     if let Some(p1) = ir.path_early {
-                        if p1 < 0.48 || p1 > 0.52 {
+                        if !p1.is_nan() && !(0.48..=0.52).contains(&p1) {
                             skipped_low_rounds += 1;
                             let underdog_won = (p1 < 0.48 && ir.win == Some(0)) || (p1 > 0.52 && ir.win == Some(1));
                             if underdog_won {
@@ -2631,10 +2676,10 @@ impl AnomalyEngine {
                     }
                 }
             }
-            (spelling, wr, (skipped_low_rounds, skipped_low_reversals), ft, watch)
+            (spelling, wr, (skipped_low_rounds, skipped_low_reversals), ft, watch, history_from)
         };
 
-        let eval = evaluate_wallet_sorted(&wallet_rounds, first_trade_ms, now, &cfg);
+        let eval = evaluate_wallet_sorted(&wallet_rounds, first_trade_ms, now, &cfg, history_from);
 
         // 10 个滚动窗口全量指标(零分配二分截取)
         let mut windows_map = serde_json::Map::new();
@@ -2747,8 +2792,10 @@ impl AnomalyEngine {
             .with("first", PAGE_SIZE);
         let mut out: Vec<Value> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut failed = false;
         for _ in 0..FILL_MAX_PAGES {
             let Ok(payload) = api.get("/orders/matches", &query) else {
+                failed = true;
                 break;
             };
             let events = payload["data"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -2774,6 +2821,16 @@ impl AnomalyEngine {
             }
         }
         out.sort_by(|a, b| b["executedAt"].as_i64().cmp(&a["executedAt"].as_i64()));
+        // 接口出错、没拉全的不存: 以前一次出错就当成"这 24 小时没有成交"记 5 分钟, 链上资金那边靠成交哈希去掉结算合约的转账,
+        // 这时就去不掉了(还会照样存下来 30 分钟)。没拉全时先用上次存下的(如果有)
+        if failed {
+            if out.is_empty() {
+                if let Ok(Some((_, _, Value::Array(cached)))) = self.cache.load_wallet_fills(addr_lower) {
+                    return cached;
+                }
+            }
+            return out;
+        }
         let _ = self.cache.save_wallet_fills(addr_lower, now, from_ts, &Value::Array(out.clone()));
         out
     }
@@ -2870,7 +2927,7 @@ impl AnomalyEngine {
         let mut by_open: HashMap<i64, Vec<(&str, usize, i64)>> = HashMap::new();
         for r in rounds {
             if let Some(side) = r.net_side() {
-                by_open.entry(r.start).or_default().push((r.asset.as_ref(), side, r.pnl));
+                by_open.entry(r.start).or_default().push((r.asset().as_ref(), side, r.pnl));
             }
         }
         let mut multi_asset_groups = 0usize;
@@ -2961,7 +3018,7 @@ impl AnomalyEngine {
         let mut early_by_series: BTreeMap<&str, (usize, usize, i64)> = BTreeMap::new();
         for r in rounds {
             if let Some((won, epnl)) = r.early_reversal(cfg.low_reversal.max_price, cfg.low_reversal.max_offset_secs) {
-                let slot = early_by_series.entry(r.label.as_ref()).or_insert((0, 0, 0));
+                let slot = early_by_series.entry(r.label().as_ref()).or_insert((0, 0, 0));
                 if won { slot.0 += 1; } else { slot.1 += 1; }
                 slot.2 += epnl;
             }
@@ -3099,19 +3156,19 @@ impl AnomalyEngine {
                 let fill_ts = r.start + r.t_first;
                 let prev_end = st
                     .rounds
-                    .get(&(Arc::clone(&r.series), r.start - r.interval))
+                    .get(&(Arc::clone(r.series()), r.start - r.interval()))
                     .filter(|pr| pr.close_at <= fill_ts)
                     .and_then(|pr| pr.end_price);
-                let cur_start = st.rounds.get(&(Arc::clone(&r.series), r.start)).and_then(|cr| cr.start_price);
+                let cur_start = st.rounds.get(&(Arc::clone(r.series()), r.start)).and_then(|cr| cr.start_price);
                 let mut ch = serde_json::Map::new();
                 if let (Some(a), Some(b)) = (prev_end, cur_start) {
                     if a > 0.0 {
-                        let key = if r.interval <= 300 { "5m" } else { "15m" };
+                        let key = if r.interval() <= 300 { "5m" } else { "15m" };
                         ch.insert(key.into(), json!(round4((b - a) / a * 100.0)));
                     }
                 }
                 samples.push(json!({
-                    "series": r.series.as_ref(),
+                    "series": r.series().as_ref(),
                     "executedAt": fill_ts,
                     "side": if r.net_side() == Some(0) { "Up" } else { "Down" },
                     "price": r.avg_buy_price().map(round4),
@@ -3197,7 +3254,7 @@ impl AnomalyEngine {
         // 找该钱包最活跃的市场, 复用现有 analytics::cohorts(按索引代数与 120s 短期缓存, 避免反复扫 3 天明细)
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for r in rounds {
-            *counts.entry(r.series.as_ref()).or_insert(0) += 1;
+            *counts.entry(r.series().as_ref()).or_insert(0) += 1;
         }
         let top_series = counts.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s);
         let mut cohort_rows = Value::Array(Vec::new());
@@ -3629,6 +3686,19 @@ struct RawTokenTx {
     tx_hash: String,
 }
 
+
+/// 把出错信息里的 API Key 抹掉: `apikey=…` 这一段和 Key 本身都换成 `***`。
+pub(crate) fn redact_api_key(text: &str, api_key: &str) -> String {
+    let mut out = if api_key.is_empty() { text.to_string() } else { text.replace(api_key, "***") };
+    let lower = out.to_ascii_lowercase();
+    if let Some(at) = lower.find("apikey=") {
+        let value_from = at + "apikey=".len();
+        let value_to = out[value_from..].find(|c: char| c == '&' || c.is_whitespace() || c == '"' || c == '\'').map_or(out.len(), |n| value_from + n);
+        out.replace_range(value_from..value_to, "***");
+    }
+    out
+}
+
 /// 通过 Etherscan Multichain API V2 (`chainid=56`, BSC) 分页抓取钱包的 USDT 转账流水:
 /// 1) 绝不静默吞错: HTTP 非 200、超时、JSON 异常或 API 返回 `status == "0"` 错误消息时显式返回 `status = "error"` 与原因;
 /// 2) 最多翻页 5 页 × 200 条 (= 1,000 条) 以穿透高频合约结算日志, 拿到真正靠后的外部充提与私下转账;
@@ -3659,7 +3729,8 @@ pub(crate) fn fetch_etherscan_v2_funding(
         let mut resp = match agent.get(&url).config().timeout_global(Some(Duration::from_millis(4500))).build().call() {
             Ok(r) => r,
             Err(err) => {
-                err_msg = Some(format!("网络请求失败(第 {page} 页): {err}"));
+                // 有的出错信息会带上完整的请求地址(里面有 apikey=…): 存下来、在页面上显示之前先把 Key 抹掉
+                err_msg = Some(format!("网络请求失败(第 {page} 页): {}", redact_api_key(&err.to_string(), api_key)));
                 break;
             }
         };

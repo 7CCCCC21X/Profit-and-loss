@@ -12,7 +12,8 @@ use crate::cli::Common;
 use crate::client::HttpReply;
 use crate::rounds::{fetch_round_with_signals, RoundSignal};
 use crate::web::anomaly::{
-    compute_metrics, evaluate_wallet, intern_str, AnomalySettings, WalletRound, WINDOWS,
+    RoundMarket,
+    compute_metrics, evaluate_wallet, evaluate_wallet_with_history, intern_str, AnomalySettings, WalletRound, WINDOWS,
 };
 use crate::web::app::MarketParts;
 use crate::web::assets::Assets;
@@ -73,10 +74,7 @@ fn mk_round(
     let shares = ((invested_u / avg_price.max(0.01)) * MICRO as f64).round() as i64;
     let maker_volume = (invested as f64 * maker_ratio).round() as i64;
     WalletRound {
-        series: intern_str(series),
-        asset: intern_str(asset),
-        label: intern_str(label),
-        interval,
+        market: Arc::new(RoundMarket { series: intern_str(series), asset: intern_str(asset), label: intern_str(label), interval }),
         start,
         close_at: start + interval,
         win: Some(if pnl >= 0 { 0 } else { 1 }),
@@ -317,6 +315,28 @@ fn all_six_special_strategies_and_old_account_baseline_work() {
     let ev_dormant = evaluate_wallet(&d_refs, Some((now - 45 * 86400) * 1000), now, &cfg);
     assert!(ev_dormant.shift_insufficient_history, "样本不足时应单独标记");
     assert!(ev_dormant.rules.iter().any(|r| r.code == "old_account_shift"));
+
+    // 6c. 手上只有一天的历史(看板刚部署、只补拉了昨天): 天天一样稳定赚钱的老账户不算"突然异常"。
+    //     以前基线总是除以 7 天, 平时水平被算小 7 倍, 盈利速度、交易频率都成了 7 倍
+    let mut steady = Vec::new();
+    for day in [1, 0] {
+        for i in 0..40 {
+            let start = now - day * 86400 - 23 * 3600 + i * 1800;
+            steady.push(mk_round(SERIES, "BTC", "BTC 5m", 300, start, 30.0, 200.0, 0.45, 0.0, 90, None));
+        }
+    }
+    let s_refs: Vec<&WalletRound> = steady.iter().collect();
+    let old_ft = Some((now - 60 * 86400) * 1000);
+    let one_day = Some(now - 2 * 86400);
+    let ev_steady = evaluate_wallet_with_history(&s_refs, old_ft, now, &cfg, one_day);
+    assert!(!ev_steady.rules.iter().any(|r| r.code == "old_account_shift"), "{:?}", ev_steady.rules);
+    // 不知道手上有几天数据的(回测、旧的调用)照旧按 7 天算: 这样的钱包会被当成突然异常
+    let ev_assumed = evaluate_wallet(&s_refs, old_ft, now, &cfg);
+    assert!(ev_assumed.rules.iter().any(|r| r.code == "old_account_shift"), "{:?}", ev_assumed.rules);
+    // 一点历史都没有(刚部署当天): "休眠老号突增"也不报 —— 没数据不等于休眠
+    let today_only: Vec<&WalletRound> = steady.iter().filter(|r| r.close_at > now - 86400).collect();
+    let ev_fresh = evaluate_wallet_with_history(&today_only, old_ft, now, &cfg, Some(now - 20 * 3600));
+    assert!(!ev_fresh.rules.iter().any(|r| r.code == "old_account_shift"), "{:?}", ev_fresh.rules);
 }
 
 #[test]
@@ -898,3 +918,18 @@ fn etherscan_v2_partial_pagination_and_end_to_end_clusters_schema() {
 
 
 
+
+/// Etherscan 出错时, 出错信息里带的请求地址(含 apikey=…)和 Key 本身都抹掉, 再存、再给页面看。
+#[test]
+fn etherscan_errors_never_carry_the_api_key() {
+    use crate::web::anomaly::redact_api_key;
+    let key = "ABCDEF123456";
+    let raw = format!("bad uri: https://api.etherscan.io/v2/api?chainid=56&address=0xabc&apikey={key}&page=1");
+    let clean = redact_api_key(&raw, key);
+    assert!(!clean.contains(key), "{clean}");
+    assert!(clean.contains("apikey=***&page=1"), "{clean}");
+    // Key 出现在别处、或者地址里 apikey 在最后的, 一样抹掉
+    assert_eq!(redact_api_key(&format!("token {key} rejected"), key), "token *** rejected");
+    assert_eq!(redact_api_key("x?APIKEY=zzz", ""), "x?APIKEY=***");
+    assert_eq!(redact_api_key("没有 Key 的出错信息", key), "没有 Key 的出错信息");
+}

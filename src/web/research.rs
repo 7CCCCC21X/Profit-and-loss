@@ -24,6 +24,8 @@ use super::watch::write_json;
 use super::{is_address, Fail, Log, Out};
 
 /// 最多保存多少个"我的地址"用于亏损对手反查
+/// 钱包研究的接口一次最多去网上查几个昵称(其余的用缓存里有的, 下次再补; 见 [`App::names_limited`](super::app::App::names_limited))
+pub const RESEARCH_NAME_FETCH: usize = 60;
 pub const MAX_MY_ADDRESSES: usize = 20;
 /// 最多持久化多少条线索复核记录（超出时优先保留观察中与最近更新的记录）
 pub const MAX_REVIEW_ENTRIES: usize = 2000;
@@ -1336,7 +1338,7 @@ pub fn predators(
             name_addrs.push(a.clone());
         }
     }
-    let names_map = app.names(&name_addrs).unwrap_or_default();
+    let names_map = app.names_limited(&name_addrs, RESEARCH_NAME_FETCH).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app
         .watchlist
@@ -1938,11 +1940,15 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
     // 为当前榜单的前 200 名核算"剔除最赚 3 轮后盈亏"（超时返回 None，绝不伪造 top3=0）
     let top3_res = collect_sm_top3_gains(&resolved.markets, &dates, &active_keys);
     let ex_top3_timed_out = top3_res.is_none();
+    // 只核算了盈利最多的前 200 个: 没核算到的不再直接去掉(以前第 201 名以后的一律丢掉, "入围"永远不超过 200,
+    // 前 200 里被筛掉的多了, 后面够格的也补不上), 留着、表里这一项写 –, 回答里写明有几个没核算
+    let mut ex_top3_unchecked = 0usize;
     if req.kind == SmartMoneyKind::Steady && req.require_ex_top3 {
         if let Some((ref map, ref scanned)) = top3_res {
             active_keys.retain(|k| {
                 if !scanned.contains(k) {
-                    return false;
+                    ex_top3_unchecked += 1;
+                    return true;
                 }
                 let pnl = accs.get(k).map(|a| a.pnl).unwrap_or(0);
                 let t3 = map.get(k).map(|x| x.0).unwrap_or(0);
@@ -1954,7 +1960,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
     active_keys.truncate(req.limit.clamp(1, 200));
 
     let first_trades_all = app.engine.cache.get_first_trades_batch(&active_keys).unwrap_or_default();
-    let names_map = app.names(&active_keys).unwrap_or_default();
+    let names_map = app.names_limited(&active_keys, RESEARCH_NAME_FETCH).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
     let flags_map = app.engine.cache.get_flags(Some(&active_keys)).unwrap_or_default();
@@ -2026,6 +2032,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         "totalWalletsScanned": accs.len(),
         "matchedTotal": matched_total,
         "exTop3TimedOut": ex_top3_timed_out,
+        "exTop3Unchecked": ex_top3_unchecked,
         "counts": {
             "steady": if req.kind == SmartMoneyKind::Steady { matched_total } else { steady_pre.len() },
             "direction": dir_cands.len(),
@@ -2221,7 +2228,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         list.sort_unstable_by_key(|r| r.start);
     }
 
-    let names_map = app.names(&unique_addrs).unwrap_or_default();
+    let names_map = app.names_limited(&unique_addrs, RESEARCH_NAME_FETCH).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
 
@@ -3539,7 +3546,7 @@ pub(crate) fn clusters_for_market_with_seeds(
         comp_members.entry(root).or_default().push(i);
     }
 
-    let names_map = app.names(&keys).unwrap_or_default();
+    let names_map = app.names_limited(&keys, RESEARCH_NAME_FETCH).unwrap_or_default();
     let remarks_map = app.remarks.get();
     let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
 

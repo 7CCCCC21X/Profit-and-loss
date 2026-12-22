@@ -413,6 +413,13 @@
 
   // 简单的事件: 数据变了通知界面
   var listeners = {};
-  PB.on = function (name, fn) { (listeners[name] = listeners[name] || []).push(fn); };
+  // 返回取消订阅的函数: 按次画出来的那一块(比如地址页的异动横幅)换掉时摘掉自己, 免得每画一次就多挂一个、把旧页面一直留在内存里
+  PB.on = function (name, fn) {
+    (listeners[name] = listeners[name] || []).push(fn);
+    return function () {
+      var list = listeners[name] || [], at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    };
+  };
   PB.emit = function (name, detail) { (listeners[name] || []).slice().forEach(function (fn) { fn(detail); }); };
 })();

@@ -440,6 +440,11 @@ impl Signal {
         self.lock().1
     }
 
+    /// 有没有被叫醒过(还没 [`clear`](Signal::clear))。
+    pub fn woken(&self) -> bool {
+        self.lock().0
+    }
+
     /// 把"被叫醒了"的记号清掉。
     pub fn clear(&self) {
         let mut state = self.lock();

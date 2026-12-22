@@ -424,7 +424,9 @@
               h('small', { class: 'muted anom-strat-sub' }, r.strategy || '–'));
           } },
           { key: 'address', title: '钱包地址', align: 'left', cls: 'left', sticky: !narrow, cell: function (r) {
-            return ui.address(r.address, { link: false, anomaly: false, name: r.name || undefined });
+            // 点整行看它的分析只有鼠标能用: 旁边放一个链接, 用键盘(Tab + 回车)也打得开
+            return h('span', { class: 'anom-addr-cell' }, ui.address(r.address, { link: false, anomaly: false, name: r.name || undefined }), ' ',
+              PB.link('/anomalies/' + r.address, { class: 'link small', title: '看这个钱包的 15 维策略分析' }, '诊断 →'));
           } },
           { key: 'pnl', title: '净利润', sort: true, tip: '所选滚动窗口内已结算净盈亏(含手续费与返佣)；悬停看剔除最高开盘时间组后的剩余净利', cell: function (r) {
             var exTip = '剔除最高开盘时间组后净利: ' + usdMicro(r.exTopOpenPnl, true) + ' U · 投入: ' + usdMicro(r.invested, false) + ' U';
@@ -481,7 +483,10 @@
           columns: [
             { key: 'time', title: '触发时间', align: 'left', cls: 'nowrap', cell: function (a) { return fmt.dateTime(a.triggeredAt, tzOffset()); } },
             { key: 'level', title: '等级', align: 'left', cell: function (a) { return levelTag(a.level, ''); } },
-            { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (a) { return ui.address(a.address, { link: false, anomaly: false, name: a.name || undefined }); } },
+            { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (a) {
+              return h('span', { class: 'anom-addr-cell' }, ui.address(a.address, { link: false, anomaly: false, name: a.name || undefined }), ' ',
+                PB.link('/anomalies/' + a.address, { class: 'link small', title: '看这个钱包的 15 维策略分析' }, '诊断 →'));
+            } },
             { key: 'pnl', title: '窗口净利', cell: function (a) { return h('span', { class: 'num ' + ui.tone(a.windowPnl) }, usdMicro(a.windowPnl, true)); } },
             { key: 'roi', title: 'ROI', cell: function (a) { return signedPctOpt(a.roi, 2); } },
             { key: 'strategy', title: '疑似策略', align: 'left', cell: function (a) { return a.strategy || '–'; } },
