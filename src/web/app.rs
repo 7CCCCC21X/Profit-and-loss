@@ -507,6 +507,10 @@ pub struct App {
     pub anomaly: Arc<AnomalyEngine>,
     /// 钱包研究配置持久化与阶段 2–4 研究引擎存储
     pub research: Arc<super::research::ResearchStore>,
+    /// 钱包研究这类重计算接口的结果缓存(见 memo.rs)
+    pub memo: super::memo::Memo,
+    /// 页面上改过东西的次数(观察列表、备注名、研究设置、复核、链上资金查询等): 结果缓存据此作废
+    pub edits: std::sync::atomic::AtomicU64,
     started: AtomicBool,
     /// 叫"隔一阵子把用完的内存还给系统"的那个线程停下
     tidy: Arc<Signal>,
@@ -575,6 +579,8 @@ impl App {
             telegram,
             anomaly,
             research,
+            memo: super::memo::Memo::default(),
+            edits: std::sync::atomic::AtomicU64::new(0),
             started: AtomicBool::new(false),
             tidy: Arc::new(Signal::new()),
         }
@@ -583,6 +589,22 @@ impl App {
     /// 平局提醒: 到今天为止 `days` 天, 各个市场判了平局的轮次和每天结算了几轮、平了几轮(见 [`Ties::recent`])。
     pub fn recent_ties(&self, days: usize) -> Out<Arc<Value>> {
         self.ties.recent(&self.markets, days)
+    }
+
+    /// 钱包研究结果缓存用的数据版本(见 memo.rs)。
+    pub fn memo_version(&self) -> super::memo::MemoVersion {
+        let cache = &self.engine.cache;
+        super::memo::MemoVersion {
+            rounds: cache.rounds_version(),
+            alerts: cache.alerts_version(),
+            edits: self.edits.load(std::sync::atomic::Ordering::Acquire),
+            flags: cache.flags_version(),
+        }
+    }
+
+    /// 页面上改了东西(观察列表、备注名、研究设置等): 记着的研究结果都作废。
+    pub fn note_edit(&self) {
+        self.edits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// 第一个(默认的)市场。

@@ -231,7 +231,7 @@ pub fn replay_entries(
     // 供事后统计 +1h / +6h / +24h 新增盈亏用(绝不参与回放过程中的决策)
     let mut future_lookup: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
     for (close_at, addr, wr) in &entries {
-        future_lookup.entry(addr.clone()).or_default().push((*close_at, wr.pnl));
+        future_lookup.entry(addr.clone()).or_default().push((*close_at, wr.pnl()));
     }
 
     // 按 close_at 批次推进时间轴
@@ -273,7 +273,7 @@ pub fn replay_entries(
             }
             let win_secs = parse_window_secs(&eval.primary_window).map(|(_, s)| s).unwrap_or(86400);
             let floor = t.saturating_sub(win_secs);
-            let win_refs: Vec<&WalletRound> = refs.iter().copied().filter(|r| r.close_at > floor && r.close_at <= t).collect();
+            let win_refs: Vec<&WalletRound> = refs.iter().copied().filter(|r| r.close_at() > floor && r.close_at() <= t).collect();
             let metrics = compute_metrics(&win_refs, settings);
             let eff_level = eval.effective_level();
             let rules_csv = eval.rule_codes_csv();

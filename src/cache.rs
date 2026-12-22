@@ -510,6 +510,8 @@ pub struct Cache {
     flags_version: AtomicU64,
     rounds_version: AtomicU64,
     all_rounds_version: AtomicU64,
+    /// 异常报警表写入版本号(钱包研究的结果缓存用)
+    alerts_version: AtomicU64,
     accounts_version: AtomicU64,
     series_versions: Mutex<HashMap<String, u64>>,
 }
@@ -607,6 +609,7 @@ impl Cache {
             rounds_version: AtomicU64::new(1),
             all_rounds_version: AtomicU64::new(1),
             accounts_version: AtomicU64::new(1),
+            alerts_version: AtomicU64::new(1),
             series_versions: Mutex::new(HashMap::new()),
         })
     }
@@ -625,6 +628,11 @@ impl Cache {
         let global = self.all_rounds_version.load(Ordering::Acquire);
         let guard = self.series_versions.lock().unwrap_or_else(|p| p.into_inner());
         guard.get(series).copied().unwrap_or(0).max(global)
+    }
+
+    /// 异常报警表写入版本号(每存一条报警加一)。
+    pub fn alerts_version(&self) -> u64 {
+        self.alerts_version.load(Ordering::Acquire)
     }
 
     /// `accounts`(首次交易时间)表写入版本号。
@@ -1858,6 +1866,7 @@ impl Cache {
         )
         .map_err(db_error)?;
         let id = db.last_insert_rowid();
+        self.alerts_version.fetch_add(1, Ordering::Release);
         // 防止报警历史无限增长: 保留最近 2000 条
         let _ = db.execute(
             "DELETE FROM anomaly_alerts WHERE id NOT IN (SELECT id FROM anomaly_alerts ORDER BY id DESC LIMIT 2000)",

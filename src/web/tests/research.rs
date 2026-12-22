@@ -1865,3 +1865,77 @@ fn audit_regression_empty_names_alert_window_reopen_twice_funding_threat_floor_a
 
 
 
+
+/// 钱包研究的结果缓存: 同样的请求再问直接给记着的(不重算); 有新结算的轮次、改了观察列表以后重算, 新的数马上看得到。
+/// 警报后追踪: 已经走完 7 天观察期的报警只算观察期里的轮次(7 天以后的不算), 算过一次就记住。
+#[test]
+fn research_results_are_memoized_and_refresh_when_data_changes() {
+    let board = Kit::new("research-memo").open();
+    let w_old = "0x7171717171717171717171717171717171717171";
+    let w_new = "0x7272727272727272727272727272727272727272";
+    let mm = "0x9898989898989898989898989898989898989898";
+    let now_s = (board.bench.clock.clock())() as i64;
+    let trig_old = ((now_s - 10 * 86_400) / 300) * 300;
+    let trig_new = ((now_s - 3600) / 300) * 300;
+    for (address, triggered_at) in [(w_old, trig_old), (w_new, trig_new)] {
+        board
+            .bench
+            .cache
+            .save_anomaly_alert(&crate::cache::AnomalyAlertRecord {
+                id: 0,
+                address: address.to_string(),
+                level: 2,
+                rules: "二级预警".into(),
+                strategy: "低价反转".into(),
+                triggered_at,
+                window_pnl: 1_000_000_000,
+                roi: Some(0.3),
+                tg_sent: false,
+                snapshot: "{}".into(),
+            })
+            .unwrap();
+    }
+    // 老报警: 第 1 天赢 +100U(算), 第 8 天赢 +500U(过了 7 天观察期, 不算); 新报警: 触发后 10 分钟赢 +50U
+    let specs: [(i64, &str, &str, i64); 3] = [(trig_old + 86_400, w_old, "Up", 200), (trig_old + 8 * 86_400, w_old, "Up", 1000), (trig_new + 600, w_new, "Up", 100)];
+    for (idx, (st, who, side, shares)) in specs.into_iter().enumerate() {
+        let evs = vec![fill_event(950 + idx, st, 20, who, mm, side, "Up", shares, 50)];
+        let res = settle_events_every(&board.bench.cache, st, evs, 300);
+        board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    }
+    let row_of = |rep: &Value, who: &str| rep["rows"].as_array().unwrap().iter().find(|r| r["address"].as_str().unwrap().eq_ignore_ascii_case(who)).cloned().unwrap();
+
+    let first = board.get_json("/api/postalert?days=14");
+    let old_row = row_of(&first, w_old);
+    assert_eq!(old_row["horizons"]["7d"]["pending"], json!(false), "{old_row}");
+    assert_eq!(old_row["horizons"]["7d"]["pnl"], json!(100_000_000), "第 8 天的不算进 7 天观察期: {old_row}");
+    assert_eq!(row_of(&first, w_new)["horizons"]["1h"]["pnl"], json!(50_000_000));
+    let (hits0, runs0) = board.app.memo.counts();
+
+    // 同样的请求再问: 直接给记着的
+    let again = board.get_json("/api/postalert?days=14");
+    assert_eq!(again["rows"], first["rows"]);
+    assert_eq!(board.app.memo.counts(), (hits0 + 1, runs0));
+
+    // 新报警后面又结算了一轮(+30 分钟赢 +25U): 数据变了, 重算, 新的数马上看得到; 老报警的结果不变
+    let st = trig_new + 1800;
+    let res = settle_events_every(&board.bench.cache, st, vec![fill_event(960, st, 20, w_new, mm, "Up", "Up", 50, 50)], 300);
+    board.bench.cache.save_round(&res, (st + 320) as f64).unwrap();
+    let after_round = board.get_json("/api/postalert?days=14");
+    assert_eq!(board.app.memo.counts().1, runs0 + 1);
+    assert_eq!(row_of(&after_round, w_new)["horizons"]["1h"]["pnl"], json!(75_000_000));
+    assert_eq!(row_of(&after_round, w_old)["horizons"]["7d"], old_row["horizons"]["7d"]);
+
+    // 页面上把新报警的钱包加进观察列表: 重算, "在观察列表里"马上变
+    assert_eq!(row_of(&after_round, w_new)["watched"], json!(false));
+    let origin = format!("http://127.0.0.1:{}", board.port);
+    let items = json!([{"address": w_new, "label": "", "note": "", "addedAt": 5}]);
+    board.post("/api/watchlist", &json!({"items": items})).header("Origin", &origin).expect(200);
+    let after_edit = board.get_json("/api/postalert?days=14");
+    assert_eq!(board.app.memo.counts().1, runs0 + 2);
+    assert_eq!(row_of(&after_edit, w_new)["watched"], json!(true));
+
+    // 换个参数是另一份(不拿别的参数的结果顶替)
+    let level3 = board.get_json("/api/postalert?days=14&level=3");
+    assert_eq!(level3["totalAlerts"], json!(0));
+    assert_eq!(board.app.memo.counts().1, runs0 + 3);
+}

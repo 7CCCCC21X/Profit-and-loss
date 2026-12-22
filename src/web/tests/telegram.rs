@@ -892,3 +892,88 @@ fn telegram_settings_persist_across_restart_and_handle_errors() {
 }
 
 
+
+/// 重启前后: 推过哪些轮存在 telegram_sent.json(和 telegram.json 放在一起), 重启后接着用 ——
+/// 推过的不重推, 重启期间刚出的(收盘 30 分钟内)照常推; 第一次启动、新加的会话、换了监控范围、文件坏了的照旧不刷历史;
+/// 文件里没有 chat_id, 也没有 Bot Token。
+#[test]
+fn sent_records_survive_restart_without_duplicates_or_misses() {
+    use crate::web::telegram::{TelegramNotifier, TG_SENT_FILE};
+
+    let board = multi_market_board("tg-restart", "-100123456:9", "crypto", FakeTelegram::ok());
+    let sources = sources_of(&board);
+    let cache = &board.bench.cache;
+    let root = board.bench.dir.0.clone();
+    let settings = root.join("telegram.json");
+    let sent_file = root.join(TG_SENT_FILE);
+    let tg = FakeTelegram::ok();
+    let make = |chats: &str, scope: &str, lines: &Lines| {
+        let cfg = TelegramConfig::from_inputs(Some(SECRET_TOKEN), Some(chats), Some(scope), Some("https://tg.test"), None)
+            .unwrap()
+            .unwrap()
+            .with_settings_path(settings.clone());
+        TelegramNotifier::new(Some(cfg), Some(Arc::new(tg.clone())), None, shanghai(), SERIES.into(), sources.len(), lines.log())
+    };
+    let now = MIDNIGHT + 12 * 3600;
+    let texts = || tg.calls().iter().map(|call| (call.body["chat_id"].as_str().unwrap_or("").to_string(), call.body["text"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>();
+
+    // 1) 第一次启动(没有记录文件): 启动前就有的平局当作推过了, 不推; 记录文件写好, 里面没有 chat_id 和 Token
+    settle_in(cache, SERIES, 300, now - 1200, "tie", 97000.0, 97000.0);
+    let first = make("-100123456:9", "crypto", &Lines::default());
+    assert_eq!(first.check_now(&sources).unwrap(), 0);
+    assert!(tg.calls().is_empty());
+    let saved = std::fs::read_to_string(&sent_file).unwrap();
+    assert!(!saved.contains("-100123456") && !saved.contains(SECRET_TOKEN), "{saved}");
+    assert!(saved.contains(&(now - 1200).to_string()), "{saved}");
+
+    // 2) 新出一轮平局: 推一次, 记进文件
+    settle_in(cache, SERIES, 300, now - 600, "tie", 98000.0, 98000.0);
+    assert_eq!(first.check_now(&sources).unwrap(), 1);
+    assert_eq!(tg.calls().len(), 1);
+    assert!(std::fs::read_to_string(&sent_file).unwrap().contains(&(now - 600).to_string()));
+    drop(first);
+
+    // 3) 重启: 停着的时候又出了一轮平局(ETH 11:55-12:00)。重启后第一次检查就推它, 已经推过的 BTC 11:50 不再推
+    settle_in(cache, ETH, 300, now - 300, "tie", 3100.5, 3100.5);
+    let second = make("-100123456:9", "crypto", &Lines::default());
+    assert_eq!(second.check_now(&sources).unwrap(), 1, "重启期间刚出的平局要推");
+    let sent = texts();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].1.contains("ETH 5 分钟"), "{}", sent[1].1);
+    assert_eq!(second.check_now(&sources).unwrap(), 0, "推过的不重推");
+    assert_eq!(tg.calls().len(), 2);
+    drop(second);
+
+    // 4) 重启时多加了一个会话: 原来的会话接着走(没有新平局就不推), 新会话不补推以前的平局; 之后的新平局两个会话都推
+    let third = make("-100123456:9, -100777", "crypto", &Lines::default());
+    assert_eq!(third.check_now(&sources).unwrap(), 0);
+    assert_eq!(tg.calls().len(), 2);
+    board.bench.clock.advance(600.0);
+    settle_in(cache, SERIES, 300, now + 300, "tie", 99000.0, 99000.0);
+    assert_eq!(third.check_now(&sources).unwrap(), 2);
+    let sent = texts();
+    assert_eq!(sent.len(), 4);
+    let mut chats: Vec<&str> = sent[2..].iter().map(|(chat, _)| chat.as_str()).collect();
+    chats.sort_unstable();
+    assert_eq!(chats, vec!["-100123456", "-100777"]);
+    drop(third);
+
+    // 5) 换了监控范围(全部市场)以后重启: 当作第一次, 不刷历史(包括黄金 15 分钟里还没推过的平局)
+    settle_in(cache, XAU, 900, now - 300, "tie", 2650.25, 2650.25);
+    let fourth = make("-100123456:9, -100777", "all", &Lines::default());
+    assert_eq!(fourth.check_now(&sources).unwrap(), 0);
+    assert_eq!(tg.calls().len(), 4);
+    drop(fourth);
+
+    // 6) 记录文件坏了: 记一笔日志, 照旧当作第一次(不刷历史), 之后把文件重新写好
+    std::fs::write(&sent_file, "{broken").unwrap();
+    let lines = Lines::default();
+    let fifth = make("-100123456:9, -100777", "all", &lines);
+    assert_eq!(fifth.check_now(&sources).unwrap(), 0);
+    assert_eq!(tg.calls().len(), 4);
+    assert!(lines.all().iter().any(|line| line.contains("已推送记录读不了")), "{:?}", lines.all());
+    let rewritten: Value = serde_json::from_str(&std::fs::read_to_string(&sent_file).unwrap()).unwrap();
+    assert_eq!(rewritten["version"], 1);
+    assert_eq!(rewritten["scope"], "all");
+    assert_eq!(rewritten["chats"].as_object().unwrap().len(), 2);
+}

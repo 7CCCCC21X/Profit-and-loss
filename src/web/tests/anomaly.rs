@@ -12,7 +12,7 @@ use crate::cli::Common;
 use crate::client::HttpReply;
 use crate::rounds::{fetch_round_with_signals, RoundSignal};
 use crate::web::anomaly::{
-    RoundMarket,
+    RoundMarket, WalletRoundParts,
     compute_metrics, evaluate_wallet, evaluate_wallet_with_history, intern_str, AnomalySettings, WalletRound, WINDOWS,
 };
 use crate::web::app::MarketParts;
@@ -73,14 +73,10 @@ fn mk_round(
     let invested = (invested_u * MICRO as f64).round() as i64;
     let shares = ((invested_u / avg_price.max(0.01)) * MICRO as f64).round() as i64;
     let maker_volume = (invested as f64 * maker_ratio).round() as i64;
-    WalletRound {
-        market: Arc::new(RoundMarket { series: intern_str(series), asset: intern_str(asset), label: intern_str(label), interval }),
+    WalletRound::new(Arc::new(RoundMarket { series: intern_str(series), asset: intern_str(asset), label: intern_str(label), interval }), WalletRoundParts {
         start,
-        close_at: start + interval,
         win: Some(if pnl >= 0 { 0 } else { 1 }),
         pnl,
-        invested,
-        volume: invested,
         maker_volume,
         fills: 2,
         taker_fills: if maker_ratio < 0.5 { 2 } else { 0 },
@@ -96,7 +92,7 @@ fn mk_round(
         t_last: t_first + 5,
         buy_pre: if t_first < 0 { invested } else { 0 },
         signal,
-    }
+    })
 }
 
 /// 把一轮带自定义盈亏与买价的真实成交写入 SQLite(连同 anomaly_signals), 走完整生产链路。
@@ -334,7 +330,7 @@ fn all_six_special_strategies_and_old_account_baseline_work() {
     let ev_assumed = evaluate_wallet(&s_refs, old_ft, now, &cfg);
     assert!(ev_assumed.rules.iter().any(|r| r.code == "old_account_shift"), "{:?}", ev_assumed.rules);
     // 一点历史都没有(刚部署当天): "休眠老号突增"也不报 —— 没数据不等于休眠
-    let today_only: Vec<&WalletRound> = steady.iter().filter(|r| r.close_at > now - 86400).collect();
+    let today_only: Vec<&WalletRound> = steady.iter().filter(|r| r.close_at() > now - 86400).collect();
     let ev_fresh = evaluate_wallet_with_history(&today_only, old_ft, now, &cfg, Some(now - 20 * 3600));
     assert!(!ev_fresh.rules.iter().any(|r| r.code == "old_account_shift"), "{:?}", ev_fresh.rules);
 }
@@ -534,7 +530,7 @@ fn chronological_dec17_18_replay_and_7d_backtest_no_hardcoding() {
 
     let mut entries: Vec<(i64, String, WalletRound)> = Vec::new();
     let mut push = |addr: &str, wr: WalletRound| {
-        entries.push((wr.close_at, addr.to_string(), wr));
+        entries.push((wr.close_at(), addr.to_string(), wr));
     };
 
     // (A) 目标钱包在 12-17 09:50 ~ 10:20 期间 6 场分散盈利(+105U/场, 投入 400U -> 10:20 触发一级预警)
@@ -932,4 +928,75 @@ fn etherscan_errors_never_carry_the_api_key() {
     assert_eq!(redact_api_key(&format!("token {key} rejected"), key), "token *** rejected");
     assert_eq!(redact_api_key("x?APIKEY=zzz", ""), "x?APIKEY=***");
     assert_eq!(redact_api_key("没有 Key 的出错信息", key), "没有 Key 的出错信息");
+}
+
+/// 索引里压紧存放的一条记录: 读出来的每个数和存进去的一模一样(4 字节放不下的金额整条另存),
+/// 投入 / 成交额 / 收盘时间和以前存进去之前的算法一样; 一条不超过 120 字节(以前 256 字节)。
+#[test]
+fn compact_wallet_round_keeps_every_value_exactly() {
+    assert!(std::mem::size_of::<WalletRound>() <= 120, "{}", std::mem::size_of::<WalletRound>());
+    let market = Arc::new(RoundMarket { series: intern_str("btc-updown-5m"), asset: intern_str("BTC"), label: intern_str("BTC 5 分钟"), interval: 300 });
+    let signal = RoundSignal {
+        taker_fills: 3,
+        early60_rev_a_usd: 1_500_000,
+        early60_rev_a_shares: 4_000_000,
+        early60_rev_b_usd: 0,
+        early60_rev_b_shares: 0,
+        low30_a_usd: 900_000,
+        low30_a_shares: 3_100_000,
+        low30_b_usd: 7,
+        low30_b_shares: 8,
+    };
+    let parts = |big: i64| WalletRoundParts {
+        start: 1_797_000_000,
+        win: Some(1),
+        pnl: -2_345_678,
+        maker_volume: 1_000_000,
+        fills: 5,
+        taker_fills: 3,
+        buy_a: 12_000_000,
+        buy_shares_a: 20_000_000,
+        sell_a: 4_000_000,
+        sell_shares_a: 26_000_000,
+        buy_b: big,
+        buy_shares_b: 9_000_000,
+        sell_b: 0,
+        sell_shares_b: 0,
+        t_first: -42,
+        t_last: 180,
+        buy_pre: 2_000_000,
+        signal: Some(signal.clone()),
+    };
+    for big in [3_000_000i64, 9_876_543_210, -5_000_000_000] {
+        let given = parts(big);
+        let round = WalletRound::new(Arc::clone(&market), given.clone());
+        let got = vec![
+            round.start, round.pnl(), round.maker_volume(), round.fills(), round.taker_fills(),
+            round.buy_a(), round.buy_shares_a(), round.sell_a(), round.sell_shares_a(),
+            round.buy_b(), round.buy_shares_b(), round.sell_b(), round.sell_shares_b(),
+            round.t_first(), round.t_last(), round.buy_pre(),
+        ];
+        let want = vec![
+            given.start, given.pnl, given.maker_volume, given.fills, given.taker_fills,
+            given.buy_a, given.buy_shares_a, given.sell_a, given.sell_shares_a,
+            given.buy_b, given.buy_shares_b, given.sell_b, given.sell_shares_b,
+            given.t_first, given.t_last, given.buy_pre,
+        ];
+        assert_eq!(got, want, "big = {big}");
+        assert_eq!(round.win(), given.win);
+        assert_eq!(round.signal(), Some(signal.clone()));
+        // 以前存进去之前的算法: 成交额 = 买入 + 卖出; 投入 = 买入 + 拆分本金(卖出份额多出买入份额的, 两边取大的)
+        let buy = given.buy_a + given.buy_b;
+        assert_eq!(round.volume(), buy + given.sell_a + given.sell_b);
+        let minted = (given.sell_shares_a - given.buy_shares_a).max(given.sell_shares_b - given.buy_shares_b).max(0);
+        assert_eq!(round.invested(), buy + minted);
+        assert_eq!(round.close_at(), given.start + 300);
+    }
+    // 没有结果、没有细粒度信号的旧轮次
+    let plain = WalletRound::new(Arc::clone(&market), WalletRoundParts { start: 1_797_000_300, win: None, pnl: 5, ..WalletRoundParts::default() });
+    assert_eq!((plain.win(), plain.signal(), plain.pnl(), plain.invested(), plain.volume()), (None, None, 5, 0, 0));
+    for code in [0, 1, 2] {
+        let round = WalletRound::new(Arc::clone(&market), WalletRoundParts { win: Some(code), ..WalletRoundParts::default() });
+        assert_eq!(round.win(), Some(code));
+    }
 }

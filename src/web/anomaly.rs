@@ -482,16 +482,40 @@ pub struct RoundMarket {
     pub interval: i64,
 }
 
-/// 一个钱包在单轮里的紧凑数据(索引里 8 天的 BTC 5 分钟就有两百多万条, 每条都要省着用)。
-#[derive(Clone, Debug)]
-pub struct WalletRound {
-    pub market: Arc<RoundMarket>,
+/// `WalletRound` 里各个数存放的位置。
+mod slot {
+    pub const PNL: usize = 0;
+    pub const MAKER_VOLUME: usize = 1;
+    pub const FILLS: usize = 2;
+    pub const TAKER_FILLS: usize = 3;
+    pub const BUY_A: usize = 4;
+    pub const BUY_SHARES_A: usize = 5;
+    pub const SELL_A: usize = 6;
+    pub const SELL_SHARES_A: usize = 7;
+    pub const BUY_B: usize = 8;
+    pub const BUY_SHARES_B: usize = 9;
+    pub const SELL_B: usize = 10;
+    pub const SELL_SHARES_B: usize = 11;
+    pub const T_FIRST: usize = 12;
+    pub const T_LAST: usize = 13;
+    pub const BUY_PRE: usize = 14;
+    pub const SIG_EARLY_A_USD: usize = 15;
+    pub const SIG_EARLY_A_SHARES: usize = 16;
+    pub const SIG_EARLY_B_USD: usize = 17;
+    pub const SIG_EARLY_B_SHARES: usize = 18;
+    pub const SIG_LOW_A_USD: usize = 19;
+    pub const SIG_LOW_A_SHARES: usize = 20;
+    pub const SIG_LOW_B_USD: usize = 21;
+    pub const SIG_LOW_B_SHARES: usize = 22;
+    pub const COUNT: usize = 23;
+}
+
+/// 造一条 `WalletRound` 用的数(和以前的字段一一对应)。投入、成交额、收盘时间由这些数算出来, 不再单存。
+#[derive(Clone, Debug, Default)]
+pub struct WalletRoundParts {
     pub start: i64,
-    pub close_at: i64,
     pub win: Option<i64>,
     pub pnl: i64,
-    pub invested: i64,
-    pub volume: i64,
     pub maker_volume: i64,
     pub fills: i64,
     pub taker_fills: i64,
@@ -509,7 +533,172 @@ pub struct WalletRound {
     pub signal: Option<RoundSignal>,
 }
 
+/// 一个钱包在单轮里的数据, 压紧存放(索引里 8 天的 BTC 5 分钟就有两百多万条):
+/// 各个数平时用 4 字节存; 有一个放不下的(单轮金额或份额超过 2147), 整条另存一份 8 字节的, 读出来和存进去的一模一样。
+/// 投入(买入 + 拆分本金)、成交额(买入 + 卖出)、收盘时间(开始 + 周期)读的时候现算, 和以前存进去之前的算法一样。
+/// 一条从 256 字节省到 120 字节。
+#[derive(Clone, Debug)]
+pub struct WalletRound {
+    pub market: Arc<RoundMarket>,
+    pub start: i64,
+    /// 结果: 0 Up / 1 Down / 2 平局, -1 没有结果
+    win_code: i8,
+    has_signal: bool,
+    small: [i32; slot::COUNT],
+    big: Option<Box<[i64; slot::COUNT]>>,
+}
+
 impl WalletRound {
+    pub fn new(market: Arc<RoundMarket>, parts: WalletRoundParts) -> WalletRound {
+        let sig = parts.signal.as_ref();
+        let values: [i64; slot::COUNT] = [
+            parts.pnl,
+            parts.maker_volume,
+            parts.fills,
+            parts.taker_fills,
+            parts.buy_a,
+            parts.buy_shares_a,
+            parts.sell_a,
+            parts.sell_shares_a,
+            parts.buy_b,
+            parts.buy_shares_b,
+            parts.sell_b,
+            parts.sell_shares_b,
+            parts.t_first,
+            parts.t_last,
+            parts.buy_pre,
+            sig.map_or(0, |s| s.early60_rev_a_usd),
+            sig.map_or(0, |s| s.early60_rev_a_shares),
+            sig.map_or(0, |s| s.early60_rev_b_usd),
+            sig.map_or(0, |s| s.early60_rev_b_shares),
+            sig.map_or(0, |s| s.low30_a_usd),
+            sig.map_or(0, |s| s.low30_a_shares),
+            sig.map_or(0, |s| s.low30_b_usd),
+            sig.map_or(0, |s| s.low30_b_shares),
+        ];
+        let mut small = [0i32; slot::COUNT];
+        let mut fits = true;
+        for (cell, value) in small.iter_mut().zip(values) {
+            match i32::try_from(value) {
+                Ok(narrow) => *cell = narrow,
+                Err(_) => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        WalletRound {
+            market,
+            start: parts.start,
+            win_code: parts.win.and_then(|w| i8::try_from(w).ok()).filter(|w| *w >= 0).unwrap_or(-1),
+            has_signal: parts.signal.is_some(),
+            small: if fits { small } else { [0; slot::COUNT] },
+            big: (!fits).then(|| Box::new(values)),
+        }
+    }
+
+    #[inline]
+    fn value(&self, index: usize) -> i64 {
+        match &self.big {
+            Some(wide) => wide[index],
+            None => i64::from(self.small[index]),
+        }
+    }
+
+    pub fn win(&self) -> Option<i64> {
+        (self.win_code >= 0).then_some(i64::from(self.win_code))
+    }
+
+    pub fn close_at(&self) -> i64 {
+        self.start + self.market.interval
+    }
+
+    pub fn pnl(&self) -> i64 {
+        self.value(slot::PNL)
+    }
+
+    /// 投入 = 买入 + 拆分本金(卖出的份额比买入的多出来的部分, 两边取大的)。
+    pub fn invested(&self) -> i64 {
+        let minted = (self.sell_shares_a() - self.buy_shares_a()).max(self.sell_shares_b() - self.buy_shares_b()).max(0);
+        self.buy_total() + minted
+    }
+
+    /// 成交额 = 买入 + 卖出。
+    pub fn volume(&self) -> i64 {
+        self.buy_total() + self.sell_total()
+    }
+
+    pub fn maker_volume(&self) -> i64 {
+        self.value(slot::MAKER_VOLUME)
+    }
+
+    pub fn fills(&self) -> i64 {
+        self.value(slot::FILLS)
+    }
+
+    pub fn taker_fills(&self) -> i64 {
+        self.value(slot::TAKER_FILLS)
+    }
+
+    pub fn buy_a(&self) -> i64 {
+        self.value(slot::BUY_A)
+    }
+
+    pub fn buy_shares_a(&self) -> i64 {
+        self.value(slot::BUY_SHARES_A)
+    }
+
+    pub fn sell_a(&self) -> i64 {
+        self.value(slot::SELL_A)
+    }
+
+    pub fn sell_shares_a(&self) -> i64 {
+        self.value(slot::SELL_SHARES_A)
+    }
+
+    pub fn buy_b(&self) -> i64 {
+        self.value(slot::BUY_B)
+    }
+
+    pub fn buy_shares_b(&self) -> i64 {
+        self.value(slot::BUY_SHARES_B)
+    }
+
+    pub fn sell_b(&self) -> i64 {
+        self.value(slot::SELL_B)
+    }
+
+    pub fn sell_shares_b(&self) -> i64 {
+        self.value(slot::SELL_SHARES_B)
+    }
+
+    pub fn t_first(&self) -> i64 {
+        self.value(slot::T_FIRST)
+    }
+
+    pub fn t_last(&self) -> i64 {
+        self.value(slot::T_LAST)
+    }
+
+    pub fn buy_pre(&self) -> i64 {
+        self.value(slot::BUY_PRE)
+    }
+
+    /// 这一轮的细粒度信号(没有的旧轮次是 None)。吃单笔数和记录里的是同一个数。
+    pub fn signal(&self) -> Option<RoundSignal> {
+        self.has_signal.then(|| RoundSignal {
+            taker_fills: self.taker_fills(),
+            early60_rev_a_usd: self.value(slot::SIG_EARLY_A_USD),
+            early60_rev_a_shares: self.value(slot::SIG_EARLY_A_SHARES),
+            early60_rev_b_usd: self.value(slot::SIG_EARLY_B_USD),
+            early60_rev_b_shares: self.value(slot::SIG_EARLY_B_SHARES),
+            low30_a_usd: self.value(slot::SIG_LOW_A_USD),
+            low30_a_shares: self.value(slot::SIG_LOW_A_SHARES),
+            low30_b_usd: self.value(slot::SIG_LOW_B_USD),
+            low30_b_shares: self.value(slot::SIG_LOW_B_SHARES),
+        })
+    }
+
     pub fn series(&self) -> &Arc<str> {
         &self.market.series
     }
@@ -527,19 +716,19 @@ impl WalletRound {
     }
 
     pub fn buy_total(&self) -> i64 {
-        self.buy_a + self.buy_b
+        self.buy_a() + self.buy_b()
     }
 
     pub fn sell_total(&self) -> i64 {
-        self.sell_a + self.sell_b
+        self.sell_a() + self.sell_b()
     }
 
     pub fn buy_shares_total(&self) -> i64 {
-        self.buy_shares_a + self.buy_shares_b
+        self.buy_shares_a() + self.buy_shares_b()
     }
 
     pub fn taker_volume(&self) -> i64 {
-        (self.volume - self.maker_volume).max(0)
+        (self.volume() - self.maker_volume()).max(0)
     }
 
     pub fn avg_buy_price(&self) -> Option<f64> {
@@ -549,31 +738,31 @@ impl WalletRound {
 
     /// 净方向: `Some(0)` 净看涨, `Some(1)` 净看跌, `None` 中性。
     pub fn net_side(&self) -> Option<usize> {
-        let net = (self.buy_shares_a - self.sell_shares_a) - (self.buy_shares_b - self.sell_shares_b);
+        let net = (self.buy_shares_a() - self.sell_shares_a()) - (self.buy_shares_b() - self.sell_shares_b());
         if net > 0 { Some(0) } else if net < 0 { Some(1) } else { None }
     }
 
     /// 是否两边都买且均价和 < 0.97(双边锁利套利)。
     pub fn is_pair_low(&self) -> bool {
-        if self.buy_shares_a <= 0 || self.buy_shares_b <= 0 {
+        if self.buy_shares_a() <= 0 || self.buy_shares_b() <= 0 {
             return false;
         }
-        let pa = self.buy_a as f64 / self.buy_shares_a as f64;
-        let pb = self.buy_b as f64 / self.buy_shares_b as f64;
+        let pa = self.buy_a() as f64 / self.buy_shares_a() as f64;
+        let pb = self.buy_b() as f64 / self.buy_shares_b() as f64;
         pa + pb < 0.97
     }
 
     /// 开盘后 `max_offset` 秒内主动逆向低价(< `max_price`)买入的 (是否匹配, 是否盈利, 该部分估算净盈亏 micro)。
     /// 优先用精确 `RoundSignal`; 旧缓存轮次无 `signal` 时退化用轮次均值近似(不引入未来数据)。
     pub fn early_reversal(&self, max_price: f64, max_offset: i64) -> Option<(bool, i64)> {
-        if let Some(sig) = &self.signal {
+        if let Some(sig) = &self.signal() {
             // 仅当默认 60s/<0.50 或兼容门槛时直接使用精确信号
             if max_offset >= 60 && max_price >= 0.499 {
                 let cost = sig.early60_rev_a_usd + sig.early60_rev_b_usd;
                 if cost <= 0 {
                     return None;
                 }
-                let payout = match self.win {
+                let payout = match self.win() {
                     Some(0) => sig.early60_rev_a_shares,
                     Some(1) => sig.early60_rev_b_shares,
                     Some(2) => (sig.early60_rev_a_shares + sig.early60_rev_b_shares) / 2,
@@ -584,11 +773,11 @@ impl WalletRound {
             }
         }
         // 旧轮回退: 首笔在 [0, max_offset] 秒, 以吃单为主, 单边净买入均价 < max_price
-        if self.t_first < 0 || self.t_first > max_offset || self.taker_volume() <= self.maker_volume {
+        if self.t_first() < 0 || self.t_first() > max_offset || self.taker_volume() <= self.maker_volume() {
             return None;
         }
         let side = self.net_side()?;
-        let (usd, sh) = if side == 0 { (self.buy_a, self.buy_shares_a) } else { (self.buy_b, self.buy_shares_b) };
+        let (usd, sh) = if side == 0 { (self.buy_a(), self.buy_shares_a()) } else { (self.buy_b(), self.buy_shares_b()) };
         if sh <= 0 || usd <= 0 {
             return None;
         }
@@ -596,18 +785,18 @@ impl WalletRound {
         if avg >= max_price {
             return None;
         }
-        Some((self.pnl > 0, self.pnl))
+        Some((self.pnl() > 0, self.pnl()))
     }
 
     /// 成交价 <= `max_price`(默认 0.30) 参与的 (是否盈利, 该部分净盈亏 micro)。
     pub fn ultra_low(&self, max_price: f64) -> Option<(bool, i64)> {
-        if let Some(sig) = &self.signal {
+        if let Some(sig) = &self.signal() {
             if (max_price - 0.30).abs() < 0.005 {
                 let cost = sig.low30_a_usd + sig.low30_b_usd;
                 if cost <= 0 {
                     return None;
                 }
-                let payout = match self.win {
+                let payout = match self.win() {
                     Some(0) => sig.low30_a_shares,
                     Some(1) => sig.low30_b_shares,
                     Some(2) => (sig.low30_a_shares + sig.low30_b_shares) / 2,
@@ -619,7 +808,7 @@ impl WalletRound {
         }
         let avg = self.avg_buy_price()?;
         if avg <= max_price && self.buy_total() > 0 {
-            Some((self.pnl > 0, self.pnl))
+            Some((self.pnl() > 0, self.pnl()))
         } else {
             None
         }
@@ -740,43 +929,43 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
 
     for item in rounds {
         let r: &WalletRound = item.borrow();
-        fills += r.fills;
-        taker_fills += r.taker_fills;
-        invested += r.invested;
-        volume += r.volume;
-        maker_volume += r.maker_volume;
-        pnl += r.pnl;
-        buy_a += r.buy_a;
-        buy_b += r.buy_b;
+        fills += r.fills();
+        taker_fills += r.taker_fills();
+        invested += r.invested();
+        volume += r.volume();
+        maker_volume += r.maker_volume();
+        pnl += r.pnl();
+        buy_a += r.buy_a();
+        buy_b += r.buy_b();
         buy_shares += r.buy_shares_total();
-        buy_pre += r.buy_pre;
-        let t = r.start + r.t_last;
+        buy_pre += r.buy_pre();
+        let t = r.start + r.t_last();
         if t > last_trade {
             last_trade = t;
         }
         if r.sell_total() > 0 {
             sold_rounds += 1;
         }
-        if (r.buy_a + r.sell_a) > 0 && (r.buy_b + r.sell_b) > 0 {
+        if (r.buy_a() + r.sell_a()) > 0 && (r.buy_b() + r.sell_b()) > 0 {
             both_rounds += 1;
         }
         if r.is_pair_low() {
             pair_low_rounds += 1;
         }
 
-        if r.pnl > 0 {
+        if r.pnl() > 0 {
             wins += 1;
-            if r.pnl > max_win {
-                max_win = r.pnl;
+            if r.pnl() > max_win {
+                max_win = r.pnl();
             }
             streak += 1;
             if streak > max_streak {
                 max_streak = streak;
             }
-        } else if r.pnl < 0 {
+        } else if r.pnl() < 0 {
             losses += 1;
-            if r.pnl < max_loss {
-                max_loss = r.pnl;
+            if r.pnl() < max_loss {
+                max_loss = r.pnl();
             }
             streak = 0;
         } else {
@@ -784,7 +973,7 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
             streak = 0;
         }
 
-        cum += r.pnl;
+        cum += r.pnl();
         if cum > peak {
             peak = cum;
         }
@@ -793,7 +982,7 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
             max_drawdown = dd;
         }
 
-        *open_group_pnl.entry(r.start).or_insert(0) += r.pnl;
+        *open_group_pnl.entry(r.start).or_insert(0) += r.pnl();
 
         if with_by_market {
             let mb = by_series.entry(r.series().as_ref()).or_insert_with(|| MarketBreakdown {
@@ -808,21 +997,21 @@ fn compute_metrics_impl<R: Borrow<WalletRound>>(rounds: &[R], settings: &Anomaly
                 wins: 0,
                 losses: 0,
             });
-            mb.pnl += r.pnl;
-            mb.invested += r.invested;
-            mb.volume += r.volume;
+            mb.pnl += r.pnl();
+            mb.invested += r.invested();
+            mb.volume += r.volume();
             mb.rounds += 1;
-            if r.pnl > 0 {
+            if r.pnl() > 0 {
                 mb.wins += 1;
-            } else if r.pnl < 0 {
+            } else if r.pnl() < 0 {
                 mb.losses += 1;
             }
         }
 
         let ss = series_streak.entry(r.series().as_ref()).or_insert((0, 0, 0, 0, r.label().as_ref()));
-        if r.pnl > 0 {
+        if r.pnl() > 0 {
             ss.0 += 1;
-            ss.1 += r.pnl;
+            ss.1 += r.pnl();
             ss.2 += r.buy_total();
             ss.3 += r.buy_shares_total();
             let avg_p = if ss.3 > 0 { Some(ss.2 as f64 / ss.3 as f64) } else { None };
@@ -1008,8 +1197,8 @@ fn slice_sorted_between<R: Borrow<WalletRound>>(sorted: &[R], from: i64, to: i64
     if sorted.is_empty() || to <= from {
         return &[];
     }
-    let lo = sorted.partition_point(|r| r.borrow().close_at <= from);
-    let hi = lo + sorted[lo..].partition_point(|r| r.borrow().close_at <= to);
+    let lo = sorted.partition_point(|r| r.borrow().close_at() <= from);
+    let hi = lo + sorted[lo..].partition_point(|r| r.borrow().close_at() <= to);
     &sorted[lo..hi]
 }
 
@@ -1032,11 +1221,11 @@ pub fn evaluate_wallet_with_history(
     settings: &AnomalySettings,
     history_from: Option<i64>,
 ) -> WalletEvaluation {
-    if all_rounds.windows(2).all(|w| w[0].close_at <= w[1].close_at) {
+    if all_rounds.windows(2).all(|w| w[0].close_at() <= w[1].close_at()) {
         return evaluate_wallet_sorted(all_rounds, first_trade_ms, now, settings, history_from);
     }
     let mut sorted: Vec<&WalletRound> = all_rounds.to_vec();
-    sorted.sort_by(|a, b| (a.close_at, a.start, a.series().as_ref()).cmp(&(b.close_at, b.start, b.series().as_ref())));
+    sorted.sort_by(|a, b| (a.close_at(), a.start, a.series().as_ref()).cmp(&(b.close_at(), b.start, b.series().as_ref())));
     evaluate_wallet_sorted(&sorted, first_trade_ms, now, settings, history_from)
 }
 
@@ -1420,10 +1609,6 @@ pub fn index_round_from_raw(
         let buy = record_buy(&vals);
         let sell = record_sell(&vals);
         let volume = buy + sell;
-        let minted = (vals[f::SELL_SHARES_A] - vals[f::BUY_SHARES_A])
-            .max(vals[f::SELL_SHARES_B] - vals[f::BUY_SHARES_B])
-            .max(0);
-        let invested = buy + minted;
         let sig = signals.and_then(|m| m.get(&key)).cloned();
         let taker_fills = sig.as_ref().map(|s| s.taker_fills).unwrap_or_else(|| {
             if volume > 0 && vals[f::MAKER_VOLUME] == 0 {
@@ -1437,14 +1622,10 @@ pub fn index_round_from_raw(
         rows.push((
             key,
             spelling,
-            WalletRound {
-                market: Arc::clone(&market_arc),
+            WalletRound::new(Arc::clone(&market_arc), WalletRoundParts {
                 start,
-                close_at: start + interval,
                 win,
                 pnl: vals[f::PNL],
-                invested,
-                volume,
                 maker_volume: vals[f::MAKER_VOLUME],
                 fills: vals[f::FILLS],
                 taker_fills,
@@ -1460,7 +1641,7 @@ pub fn index_round_from_raw(
                 t_last: vals[f::T_LAST],
                 buy_pre: vals[f::BUY_PRE],
                 signal: sig,
-            },
+            }),
         ));
     }
     Some((round, rows))
@@ -1515,13 +1696,13 @@ impl IndexState {
             }
             // 常规冷启动与增量拉取均按时间升序到达, O(1) 尾插快路径
             let append = list.last().is_none_or(|x| {
-                (x.close_at, x.start, x.series().as_ref()) <= (row.close_at, row.start, row.series().as_ref())
+                (x.close_at(), x.start, x.series().as_ref()) <= (row.close_at(), row.start, row.series().as_ref())
             });
             if append {
                 list.push(row);
             } else {
                 let pos = list.partition_point(|x| {
-                    (x.close_at, x.start, x.series().as_ref()) <= (row.close_at, row.start, row.series().as_ref())
+                    (x.close_at(), x.start, x.series().as_ref()) <= (row.close_at(), row.start, row.series().as_ref())
                 });
                 list.insert(pos, row);
             }
@@ -1538,7 +1719,7 @@ impl IndexState {
         // (以前拼写表只进不出, 见过的钱包越攒越多)
         let spellings = &mut self.spellings;
         self.by_wallet.retain(|addr, list| {
-            let stale = list.partition_point(|r| r.close_at < cutoff);
+            let stale = list.partition_point(|r| r.close_at() < cutoff);
             if stale > 0 {
                 list.drain(..stale);
                 if list.capacity() > 2 * list.len() + 8 {
@@ -2475,11 +2656,11 @@ impl AnomalyEngine {
                             wins: 0,
                             losses: 0,
                         });
-                        mb.pnl += wr.pnl;
-                        mb.invested += wr.invested;
-                        mb.volume += wr.volume;
+                        mb.pnl += wr.pnl();
+                        mb.invested += wr.invested();
+                        mb.volume += wr.volume();
                         mb.rounds += 1;
-                        if wr.pnl > 0 { mb.wins += 1; } else if wr.pnl < 0 { mb.losses += 1; }
+                        if wr.pnl() > 0 { mb.wins += 1; } else if wr.pnl() < 0 { mb.losses += 1; }
                     }
                     let mut bm: Vec<MarketBreakdown> = by_s.into_values().collect();
                     bm.sort_by(|a, b| b.pnl.cmp(&a.pnl).then_with(|| a.series.cmp(&b.series)));
@@ -2885,7 +3066,7 @@ impl AnomalyEngine {
         } else {
             offset_source = "rounds";
             for r in rounds {
-                let b = bucket_idx(r.t_first);
+                let b = bucket_idx(r.t_first());
                 bucket_counts[b] += 1;
                 bucket_usd[b] += r.buy_total() as f64 / MICRO;
             }
@@ -2927,7 +3108,7 @@ impl AnomalyEngine {
         let mut by_open: HashMap<i64, Vec<(&str, usize, i64)>> = HashMap::new();
         for r in rounds {
             if let Some(side) = r.net_side() {
-                by_open.entry(r.start).or_default().push((r.asset().as_ref(), side, r.pnl));
+                by_open.entry(r.start).or_default().push((r.asset().as_ref(), side, r.pnl()));
             }
         }
         let mut multi_asset_groups = 0usize;
@@ -2948,17 +3129,17 @@ impl AnomalyEngine {
         // 6 & 7. 单边持有到结算 & 双边对冲 / 锁利
         let hold_single_rounds = rounds
             .iter()
-            .filter(|r| r.sell_total() == 0 && !((r.buy_a > 0) && (r.buy_b > 0)))
+            .filter(|r| r.sell_total() == 0 && !((r.buy_a() > 0) && (r.buy_b() > 0)))
             .count();
 
         // 8. 连续加仓 / 亏损后翻倍(马丁)
-        let multi_fill_rounds = rounds.iter().filter(|r| r.fills >= 3 && r.buy_total() > 0 && r.sell_total() == 0).count();
+        let multi_fill_rounds = rounds.iter().filter(|r| r.fills() >= 3 && r.buy_total() > 0 && r.sell_total() == 0).count();
         let mut martingale_hits = 0usize;
         let mut post_loss_next = 0usize;
         for pair in rounds.windows(2) {
-            if pair[0].pnl < 0 && pair[0].invested > 0 {
+            if pair[0].pnl() < 0 && pair[0].invested() > 0 {
                 post_loss_next += 1;
-                if pair[1].invested as f64 >= pair[0].invested as f64 * 1.7 {
+                if pair[1].invested() as f64 >= pair[0].invested() as f64 * 1.7 {
                     martingale_hits += 1;
                 }
             }
@@ -2969,7 +3150,7 @@ impl AnomalyEngine {
         let mut hour_rounds = [0usize; 24];
         for r in rounds {
             let h = self.zone.hour_of(r.start * 1_000_000).clamp(0, 23) as usize;
-            hour_pnl[h] += r.pnl;
+            hour_pnl[h] += r.pnl();
             hour_rounds[h] += 1;
         }
         let mut top_hours: Vec<(usize, i64, usize)> = (0..24)
@@ -2991,8 +3172,8 @@ impl AnomalyEngine {
             if let Some(avg) = r.avg_buy_price() {
                 let b = if avg <= 0.30 { 0 } else if avg < 0.50 { 1 } else if avg <= 0.70 { 2 } else { 3 };
                 p_rounds[b] += 1;
-                if r.pnl > 0 { p_wins[b] += 1; }
-                p_pnl[b] += r.pnl;
+                if r.pnl() > 0 { p_wins[b] += 1; }
+                p_pnl[b] += r.pnl();
                 p_buy[b] += r.buy_total();
             }
         }
@@ -3008,7 +3189,7 @@ impl AnomalyEngine {
             .collect();
 
         // 11. 少数大额盈利场次依赖度
-        let mut sorted_gains: Vec<i64> = rounds.iter().map(|r| r.pnl).filter(|&p| p > 0).collect();
+        let mut sorted_gains: Vec<i64> = rounds.iter().map(|r| r.pnl()).filter(|&p| p > 0).collect();
         sorted_gains.sort_unstable_by(|a, b| b.cmp(a));
         let gross_gain: i64 = sorted_gains.iter().sum();
         let top1_gain = sorted_gains.first().copied().unwrap_or(0);
@@ -3153,7 +3334,7 @@ impl AnomalyEngine {
         if samples.is_empty() {
             let st = locked(&self.state);
             for r in rounds.iter().rev().take(6) {
-                let fill_ts = r.start + r.t_first;
+                let fill_ts = r.start + r.t_first();
                 let prev_end = st
                     .rounds
                     .get(&(Arc::clone(r.series()), r.start - r.interval()))

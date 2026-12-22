@@ -24,6 +24,7 @@ pub mod flags;
 pub mod http;
 pub mod lab;
 pub mod live;
+pub mod memo;
 pub mod orderbook;
 pub mod remarks;
 pub mod research;
@@ -615,6 +616,34 @@ impl Drop for PoolHeld<'_> {
 }
 
 /// 锁被别的线程弄"中毒"了(那个线程出了意外)也照常用: 看板不能因为一次意外就整个停摆。
+/// 把一批彼此独立的活分给几个线程做(最多 `threads` 个), 结果按原来的顺序交回。
+/// 读库、解压一天几百轮这种慢活用它: 机器有几个核就快几倍。
+pub fn par_map<T: Send, R: Send>(items: Vec<T>, threads: usize, work: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let count = items.len();
+    let threads = threads.min(count).max(1);
+    if threads <= 1 {
+        return items.into_iter().map(work).collect();
+    }
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let results = std::sync::Mutex::new((0..count).map(|_| None).collect::<Vec<Option<R>>>());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let next = locked(&queue).next();
+                let Some((index, item)) = next else { break };
+                let out = work(item);
+                locked(&results)[index] = Some(out);
+            });
+        }
+    });
+    results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()).into_iter().flatten().collect()
+}
+
+/// 慢活最多同时用几个线程(看机器有几个核, 最多 4 个, 留着别的请求用)。
+pub fn heavy_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |count| count.get()).clamp(1, 4)
+}
+
 pub fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

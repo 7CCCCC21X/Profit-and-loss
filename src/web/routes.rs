@@ -731,10 +731,18 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             let status_filter = given(query, "status");
             let signal_filter = given(query, "signal");
             let fetch_funding = matches!(given(query, "fetchFunding"), "1" | "true");
-            let Some(_slot) = site.analytics.enter() else {
-                return Err(Fail::bad("分析请求较多, 请稍后再试"));
-            };
-            super::suspicious::suspicious(app, market, end, days, status_filter, signal_filter, fetch_funding)?
+            if fetch_funding {
+                // 要去链上查资金的: 每次都真算, 查到的新资金记录让记着的结果作废
+                let Some(_slot) = site.analytics.enter() else {
+                    return Err(Fail::bad("分析请求较多, 请稍后再试"));
+                };
+                let found = super::suspicious::suspicious(app, market, end, days, status_filter, signal_filter, true);
+                app.note_edit();
+                found?
+            } else {
+                let key = format!("suspicious|{}|{end}|{days}|{status_filter}|{signal_filter}", market.series());
+                memoized(site, key, || super::suspicious::suspicious(app, market, end, days, status_filter, signal_filter, false))?
+            }
         }
         "predators" => {
             let market = market()?;
@@ -756,10 +764,17 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 "" => 80,
                 text => py::parse_int(text).filter(|n| (1..=200).contains(n)).unwrap_or(80) as usize,
             };
-            let Some(_slot) = site.analytics.enter() else {
-                return Err(Fail::bad("分析请求较多, 请稍后再试"));
-            };
-            super::research::predators(app, market, address_opt, end, days, trigger_fetch, limit)?
+            if trigger_fetch {
+                let Some(_slot) = site.analytics.enter() else {
+                    return Err(Fail::bad("分析请求较多, 请稍后再试"));
+                };
+                let found = super::research::predators(app, market, address_opt, end, days, true, limit);
+                app.note_edit();
+                found?
+            } else {
+                let key = format!("predators|{}|{}|{end}|{days}|{limit}", market.series(), address_raw.to_ascii_lowercase());
+                memoized(site, key, || super::research::predators(app, market, address_opt, end, days, false, limit))?
+            }
         }
         "smartmoney" => {
             let kind = super::research::SmartMoneyKind::parse(given(query, "type"))?;
@@ -815,10 +830,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 min_roi_pct: parse_f("minRoiPct", 25.0, 0.0, 10_000.0)?,
                 limit: parse_i("limit", 100, 1, 200)? as usize,
             };
-            let Some(_slot) = site.analytics.enter() else {
-                return Err(Fail::bad("分析请求较多, 请稍后再试"));
-            };
-            super::research::smart_money(app, &req)?
+            let key = format!("smartmoney|{req:?}");
+            memoized(site, key, || super::research::smart_money(app, &req))?
         }
         "postalert" => {
             let days = match given(query, "days") {
@@ -837,10 +850,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 "" => 150,
                 text => py::parse_int(text).filter(|n| (1..=300).contains(n)).unwrap_or(150) as usize,
             };
-            let Some(_slot) = site.analytics.enter() else {
-                return Err(Fail::bad("分析请求较多, 请稍后再试"));
-            };
-            super::research::post_alert_tracking(app, days, level, rule, limit)?
+            let key = format!("postalert|{days}|{level:?}|{}|{limit}", rule.unwrap_or(""));
+            memoized(site, key, || super::research::post_alert_tracking(app, days, level, rule, limit))?
         }
         "recorder" => market()?.lab.status(),
         "snapshot" => {
@@ -884,6 +895,20 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         },
     };
     Ok(json_reply(&data))
+}
+
+/// 钱包研究的重计算接口: 记着的结果能用就直接给(不占"分析中"的名额); 不能用就占一个名额算一次记下来(见 memo.rs)。
+fn memoized(site: &Site, key: String, compute: impl FnOnce() -> Out<Value>) -> Out<Value> {
+    let app = &site.app;
+    let now = app.engine.now();
+    let version = app.memo_version();
+    if let Some(hit) = app.memo.peek(&key, version, now) {
+        return Ok(hit);
+    }
+    let Some(_slot) = site.analytics.enter() else {
+        return Err(Fail::bad("分析请求较多, 请稍后再试"));
+    };
+    app.memo.get_or_compute(&key, version, now, compute)
 }
 
 fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) -> Out<Reply> {
@@ -981,10 +1006,17 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
                     return Err(Fail::bad("这一天还没到"));
                 }
             }
-            let Some(_slot) = site.analytics.enter() else {
-                return Err(Fail::bad("分析请求较多, 请稍后再试"));
-            };
-            super::research::clusters(app, &body)?
+            if field("fetchFunding").as_bool().unwrap_or(false) {
+                let Some(_slot) = site.analytics.enter() else {
+                    return Err(Fail::bad("分析请求较多, 请稍后再试"));
+                };
+                let found = super::research::clusters(app, &body);
+                app.note_edit();
+                found?
+            } else {
+                let key = format!("clusters|{}", dumps(&body, Json::COMPACT));
+                memoized(site, key, || super::research::clusters(app, &body))?
+            }
         }
         // 异常重点追踪状态修改(pin / ignore / auto / remove) 或 发送异常测试推送(action: "test")
         "anomalywatch" => {
@@ -1022,5 +1054,8 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
             Value::Object(reply)
         }
     };
+    if matches!(name, "watchlist" | "remarks" | "anomalysettings" | "anomalywatch" | "researchconfig" | "researchreview") {
+        app.note_edit();
+    }
     Ok(json_reply(&data))
 }

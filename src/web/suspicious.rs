@@ -142,8 +142,9 @@ fn scan_late_round_anomalies(
     let late_start_offset = interval - late_win;
 
     let mut agg: HashMap<String, LateRoundWallet> = HashMap::new();
-    for &day in dates {
-        let day_map = scan_late_round_day(market, day, late_start_offset);
+    // 每一天几个线程一起扫(第一次要解压当天每一轮), 再按日期顺序合起来(和一天天扫的结果一样)
+    let day_maps = super::par_map(dates.to_vec(), super::heavy_threads(), |day| scan_late_round_day(market, day, late_start_offset));
+    for day_map in day_maps {
         for (key, dw) in day_map.iter() {
             let w = agg.entry(key.clone()).or_insert_with(|| LateRoundWallet {
                 spelling: dw.spelling.clone(),
@@ -488,11 +489,15 @@ pub fn suspicious(
             let Some(members_arr) = c.get("members").and_then(Value::as_array) else { continue };
             let mut addrs: Vec<String> = Vec::new();
             let mut lows: HashSet<String> = HashSet::new();
+            // 成员按集群里的先后排(lows 是集合, 按它排的话每次请求的证据顺序都可能不一样)
+            let mut low_order: Vec<String> = Vec::new();
             for m in members_arr {
                 if let Some(a) = m.get("address").and_then(Value::as_str) {
                     addrs.push(a.to_string());
                     let low = a.to_ascii_lowercase();
-                    lows.insert(low.clone());
+                    if lows.insert(low.clone()) {
+                        low_order.push(low.clone());
+                    }
                     clustered_wallets.insert(low);
                 }
             }
@@ -705,7 +710,7 @@ pub fn suspicious(
             let mut member_standalone_floor: u32 = 0;
             let mut merged_added_threat = false;
             let mut merged_needs_more_book = false;
-            for low in &lows {
+            for low in &low_order {
                 if let Some(pr) = pred_by_addr.get(low) {
                     let risk = pr.get("riskScore").and_then(Value::as_u64).unwrap_or(0) as u32;
                     let g = pr.get("gainFromMe").and_then(Value::as_i64).unwrap_or(0);
@@ -899,7 +904,7 @@ pub fn suspicious(
             let mut direct_tx_usd = 0.0f64;
             let mut ext_in_usd = 0.0f64;
             let mut ext_out_usd = 0.0f64;
-            for low in &lows {
+            for low in &low_order {
                 if let Some(rec) = funding_cache.get(low) {
                     for ev in parse_funding_events(rec) {
                         if ev.time <= 0 || ev.time >= as_of_sec {
@@ -1427,6 +1432,8 @@ pub fn suspicious(
             .then_with(|| b.priority_score.cmp(&a.priority_score))
             .then_with(|| b.behavior_score.cmp(&a.behavior_score))
             .then_with(|| b.last_active.cmp(&a.last_active))
+            // 都一样的按线索编号排, 每次请求的先后一样
+            .then_with(|| a.val.get("id").and_then(Value::as_str).cmp(&b.val.get("id").and_then(Value::as_str)))
     });
 
     let status_norm = status_filter.trim().to_ascii_lowercase();

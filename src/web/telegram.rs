@@ -38,6 +38,9 @@ pub const TIE_RECENT: i64 = 3600;
 pub const TIE_FRESH: i64 = 1800;
 /// 已推送记录保留 48 小时, 防止内存持续增长
 const SEEN_KEEP: i64 = 48 * 3600;
+/// 已推送记录的文件(和 telegram.json 放在一起): 重启以后接着用, 不重推、也不漏推重启前后刚出的平局。
+/// 只存市场、轮次和接收会话的指纹(不存 chat_id 本身, 更不存 Bot Token)
+pub const TG_SENT_FILE: &str = "telegram_sent.json";
 /// 请求 Telegram API 的超时时间(秒)
 const TG_TIMEOUT: f64 = 12.0;
 /// 临时网络错误 / 429 / 5xx 最多尝试次数
@@ -663,6 +666,64 @@ struct TgState {
     last_sent_at: Option<f64>,
     last_error: Option<String>,
     last_test_at: Option<f64>,
+    /// 上次运行存下来的已推送记录(第一次建基线时用一次就清掉)
+    restored: Option<RestoredSent>,
+    /// delivered 改过、还没写进文件
+    persist_dirty: bool,
+}
+
+/// 文件里读回来的已推送记录: 当时的监控范围, 每个接收会话(指纹) -> 推过的 (市场, 轮次开始, 收盘)。
+struct RestoredSent {
+    scope: TieScope,
+    chats: HashMap<String, Vec<(String, i64, i64)>>,
+}
+
+/// 接收会话的指纹(FNV-1a 64 位): 认得出是不是同一个会话, 文件里又看不出 chat_id。
+fn chat_fingerprint(target: &ChatTarget) -> String {
+    let text = match target.thread_id {
+        Some(thread) => format!("{}:{thread}", target.chat_id),
+        None => target.chat_id.clone(),
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("c{hash:016x}")
+}
+
+fn load_sent(path: &Path) -> Result<Option<RestoredSent>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let data: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    if data.get("version").and_then(Value::as_i64) != Some(1) {
+        return Err("版本不对".into());
+    }
+    let scope = TieScope::parse(data.get("scope").and_then(Value::as_str).unwrap_or_default())?;
+    let Some(chats_raw) = data.get("chats").and_then(Value::as_object) else {
+        return Err("缺少 chats".into());
+    };
+    let mut chats = HashMap::new();
+    for (key, list) in chats_raw {
+        let Some(items) = list.as_array() else {
+            return Err("chats 里应当是列表".into());
+        };
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            let parsed = item.as_array().and_then(|row| match row.as_slice() {
+                [series, start, end] => Some((series.as_str()?.to_string(), start.as_i64()?, end.as_i64()?)),
+                _ => None,
+            });
+            match parsed {
+                Some(row) => rows.push(row),
+                None => return Err("推送记录应当是 [市场, 开始时间, 收盘时间]".into()),
+            }
+        }
+        chats.insert(key.clone(), rows);
+    }
+    Ok(Some(RestoredSent { scope, chats }))
 }
 
 enum SendOutcome {
@@ -683,6 +744,10 @@ pub struct TelegramNotifier {
     zone: Zone,
     primary_series: String,
     markets_count: usize,
+    /// 已推送记录文件(没配置设置文件路径时不存)
+    sent_path: Option<PathBuf>,
+    /// 写已推送记录文件时排队(先拿这把锁再取快照, 旧快照不会盖掉新的)
+    persist_lock: Mutex<()>,
 }
 
 struct SavedPrefs {
@@ -748,6 +813,15 @@ impl TelegramNotifier {
                 }
             }
         }
+        let sent_path = config.as_ref().and_then(|c| c.settings_path.as_deref()).map(|path| path.with_file_name(TG_SENT_FILE));
+        let restored = match sent_path.as_deref().map(load_sent) {
+            Some(Ok(found)) => found,
+            Some(Err(err)) => {
+                log(&format!("[注意] Telegram 已推送记录读不了({err}), 这次启动先把现有的平局都当作推过了"));
+                None
+            }
+            None => None,
+        };
         let poster = match (config.is_some(), poster) {
             (true, Some(poster)) => Some(poster),
             (true, None) => UreqPoster::new().ok().map(|p| Arc::new(p) as Arc<dyn Poster>),
@@ -772,12 +846,47 @@ impl TelegramNotifier {
                 last_sent_at: None,
                 last_error: None,
                 last_test_at: None,
+                restored,
+                persist_dirty: false,
             }),
             signal: Arc::new(Signal::new()),
             log,
             zone,
             primary_series,
             markets_count,
+            sent_path,
+            persist_lock: Mutex::new(()),
+        }
+    }
+
+    /// 已推送记录有改动的话写进文件(原子替换)。写不进去时下次有改动再试, 不影响推送。
+    fn persist_sent(&self, now: f64) {
+        let (Some(path), Some(config)) = (self.sent_path.as_deref(), self.config.as_ref()) else {
+            return;
+        };
+        let _queue = locked(&self.persist_lock);
+        let doc = {
+            let mut state = locked(&self.state);
+            if !state.persist_dirty {
+                return;
+            }
+            state.persist_dirty = false;
+            let mut chats = serde_json::Map::new();
+            for (chat_idx, target) in config.chats.iter().enumerate() {
+                let mut rows: Vec<(&String, i64, i64)> = state
+                    .delivered
+                    .iter()
+                    .filter(|((_, _, idx), _)| *idx == chat_idx)
+                    .map(|((series, start, _), end)| (series, *start, *end))
+                    .collect();
+                rows.sort();
+                chats.insert(chat_fingerprint(target), Value::from(rows.into_iter().map(|(series, start, end)| json!([series, start, end])).collect::<Vec<_>>()));
+            }
+            json!({ "version": 1, "savedAt": now as i64, "scope": state.scope.as_str(), "chats": chats })
+        };
+        if let Err(err) = write_json(path, &doc, "telegram-sent") {
+            locked(&self.state).persist_dirty = true;
+            (self.log)(&format!("[注意] Telegram 已推送记录写不进 {}: {err}(重启后可能重推或漏推刚出的平局)", path.display()));
         }
     }
 
@@ -1213,7 +1322,7 @@ impl TelegramNotifier {
             .flat_map(|m| m.ties.iter().map(move |t| (m.series.clone(), t.start)))
             .collect();
 
-        let (was_primed, should_probe, run_epoch) = {
+        let (ready, should_probe, run_epoch) = {
             let mut state = locked(&self.state);
             // 定期清理 48 小时以前的去重/快探测记录与已过期/已入库的早鸟平局
             state.delivered.retain(|_, end_ts| *end_ts >= now_i64 - SEEN_KEEP);
@@ -1221,28 +1330,53 @@ impl TelegramNotifier {
             state.probed.retain(|(_, start), _| *start >= now_i64 - SEEN_KEEP);
             state.early_ties.retain(|key, (_, _, end_ts)| *end_ts >= fresh_floor && !in_db.contains(key));
             let was_primed = state.primed;
+            let mut ready = was_primed;
             if !state.primed {
+                // 上次运行存下的已推送记录(监控范围没变时): 这些会话接着上次的记录走, 重启前后刚出、还没推的平局照常推;
+                // 没有记录的会话(第一次启动、新加的会话、换了监控范围)照旧把现有的平局都当作推过了, 不刷历史
+                let restored = state.restored.take().filter(|saved| saved.scope == state.scope);
+                let mut resumed = vec![false; config.chats.len()];
+                if let Some(saved) = restored {
+                    for (chat_idx, target) in config.chats.iter().enumerate() {
+                        if let Some(rows) = saved.chats.get(&chat_fingerprint(target)) {
+                            resumed[chat_idx] = true;
+                            for (series, start, end) in rows {
+                                if *end >= now_i64 - SEEN_KEEP {
+                                    state.delivered.insert((series.clone(), *start, chat_idx), *end);
+                                }
+                            }
+                        }
+                    }
+                }
                 for market in &snap.markets {
                     let interval = if market.interval > 0 { market.interval } else { 300 };
                     for tie in &market.ties {
                         let end = tie.start + interval;
-                        for chat_idx in 0..config.chats.len() {
+                        for chat_idx in (0..config.chats.len()).filter(|idx| !resumed[*idx]) {
                             state.delivered.insert((market.series.clone(), tie.start, chat_idx), end);
                         }
                     }
                 }
-                for ((series, start), (_, _, end)) in std::mem::take(&mut state.early_ties) {
-                    for chat_idx in 0..config.chats.len() {
+                let early: Vec<((String, i64), i64)> = state.early_ties.iter().map(|(key, (_, _, end))| (key.clone(), *end)).collect();
+                for ((series, start), end) in early {
+                    for chat_idx in (0..config.chats.len()).filter(|idx| !resumed[*idx]) {
                         state.delivered.insert((series.clone(), start, chat_idx), end);
                     }
                 }
+                if !resumed.iter().any(|on| *on) {
+                    state.early_ties.clear();
+                }
                 state.primed = true;
                 state.started_at = snap.now;
+                state.persist_dirty = true;
+                ready = resumed.iter().any(|on| *on);
             }
-            (was_primed, was_primed && state.enabled, state.epoch)
+            (ready, ready && state.enabled, state.epoch)
         };
 
-        if !was_primed {
+        // 刚建了基线的话先存一下(之后暂停推送也不会漏存)
+        self.persist_sent(snap.now);
+        if !ready {
             return Ok(0);
         }
 
@@ -1350,6 +1484,7 @@ impl TelegramNotifier {
                         state.send_backoff.remove(&(series.clone(), start, chat_idx));
                         state.delivered.insert((series, start, chat_idx), end);
                     }
+                    state.persist_dirty = true;
                     state.sent += 1;
                     state.last_sent_at = Some(snap.now);
                 }
@@ -1360,6 +1495,7 @@ impl TelegramNotifier {
                         state.send_backoff.remove(&(series.clone(), start, chat_idx));
                         state.delivered.insert((series, start, chat_idx), end);
                     }
+                    state.persist_dirty = true;
                     if batch_error.is_none() {
                         batch_error = Some(err);
                     }
@@ -1374,6 +1510,7 @@ impl TelegramNotifier {
                             gave_up = true;
                             state.send_backoff.remove(&key);
                             state.delivered.insert(key, end);
+                            state.persist_dirty = true;
                         } else {
                             let wait = (30.0 * f64::from(1u32 << (tries - 1))).min(600.0);
                             state.send_backoff.insert(key, (tries, snap.now + wait, end));
@@ -1395,6 +1532,7 @@ impl TelegramNotifier {
             let mut state = locked(&self.state);
             state.last_error = batch_error;
         }
+        self.persist_sent(snap.now);
         Ok(sent_now)
     }
 

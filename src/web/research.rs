@@ -109,7 +109,15 @@ pub struct ResearchStore {
     path: Option<PathBuf>,
     config: RwLock<ResearchConfig>,
     log: Log,
+    /// 警报后追踪: 已经走完全部观察期的报警, 各个观察期的 (轮数, 赢的轮数, 盈亏, 投入) 算一次就记住
+    /// (报警编号 -> (触发时间, 小写地址, 四个观察期)); 报警表最多 2000 条, 这里跟着清
+    post_alert_done: std::sync::Mutex<HashMap<i64, DoneAlert>>,
 }
+
+/// 一条报警在一个观察期里: (轮数, 赢的轮数, 净盈亏, 投入)
+type HorizonSums = (usize, usize, i64, i64);
+/// 走完观察期的一条报警: (触发时间, 小写地址, 四个观察期)
+type DoneAlert = (i64, String, [HorizonSums; 4]);
 
 impl ResearchStore {
     pub fn open(path: Option<PathBuf>, log: Log) -> Self {
@@ -137,7 +145,7 @@ impl ResearchStore {
                 }
             }
         }
-        Self { path, config: RwLock::new(cfg), log }
+        Self { path, config: RwLock::new(cfg), log, post_alert_done: std::sync::Mutex::default() }
     }
 
     pub fn config(&self) -> ResearchConfig {
@@ -1600,6 +1608,7 @@ impl SmartMoneyKind {
     }
 }
 
+#[derive(Debug)]
 pub struct SmartMoneyRequest {
     pub scope: String,
     pub end: Date,
@@ -1780,6 +1789,12 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         buy_shares: i64,
         last: i64,
     }
+
+    // 先几个线程一起把这些天各个市场的每日汇总算好(第一次要读库、解压每一轮; 算好的记在引擎里, 下面直接用)
+    let warm: Vec<(&Market, Date)> = dates.iter().flat_map(|day| resolved.markets.iter().map(move |market| (*market, *day))).collect();
+    super::par_map(warm, super::heavy_threads(), |(market, day)| {
+        let _ = market.engine.day_people(day, true);
+    });
 
     // 1. 单次遍历全区间按日缓存(engine.day_people 零开销复用内存/SQLite 汇总), 同步统计每日 Top 10 以核算"未上榜日盈亏"
     let mut accs: HashMap<String, SmAcc> = HashMap::new();
@@ -2172,65 +2187,12 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
 
     let mut unique_addrs: Vec<String> = Vec::new();
     let mut seen_addr: HashSet<String> = HashSet::new();
-    let mut min_trigger = i64::MAX;
     for a in &alerts {
         let k = a.address.to_ascii_lowercase();
         if seen_addr.insert(k.clone()) {
             unique_addrs.push(k);
         }
-        if a.triggered_at < min_trigger {
-            min_trigger = a.triggered_at;
-        }
     }
-
-    // 扫描从 min_trigger 当天到今天(含全部市场)中这批报警地址的所有已结算轮次
-    let start_day = app.engine.day_of(min_trigger);
-    let end_day = app.engine.today();
-    let mut scan_dates: Vec<Date> = Vec::new();
-    let mut cursor = start_day;
-    while cursor <= end_day && scan_dates.len() < 70 {
-        scan_dates.push(cursor);
-        let Some(next) = shift_date(cursor, 1) else { break };
-        cursor = next;
-    }
-
-    let mut wallet_rounds: HashMap<String, Vec<ForwardRound>> = HashMap::new();
-    for market in &app.markets {
-        for &day in &scan_dates {
-            let Ok(info) = market.engine.day_info(day) else { continue };
-            if info.settled == 0 {
-                continue;
-            }
-            let Ok(found) = market.engine.address_days(day, &unique_addrs) else { continue };
-            for (addr, rows) in found {
-                let k = addr.to_ascii_lowercase();
-                let list = wallet_rounds.entry(k).or_default();
-                for row in rows {
-                    if row.len() <= 1 + f::SELL_SHARES_B {
-                        continue;
-                    }
-                    let start = row[0];
-                    if start < min_trigger {
-                        continue;
-                    }
-                    let vals = &row[1..];
-                    let pnl = vals[f::PNL];
-                    let buy = record_buy(vals);
-                    let minted = (vals[f::SELL_SHARES_A] - vals[f::BUY_SHARES_A])
-                        .max(vals[f::SELL_SHARES_B] - vals[f::BUY_SHARES_B])
-                        .max(0);
-                    list.push(ForwardRound { start, pnl, invested: buy + minted, is_win: pnl > 0 });
-                }
-            }
-        }
-    }
-    for list in wallet_rounds.values_mut() {
-        list.sort_unstable_by_key(|r| r.start);
-    }
-
-    let names_map = app.names_limited(&unique_addrs, RESEARCH_NAME_FETCH).unwrap_or_default();
-    let remarks_map = app.remarks.get();
-    let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
 
     // 预留最后一轮的结算缓冲时长(按当前市场最大周期，限制在 5~15 分钟 + 60s 结算入库余量)，
     // 防止在 cutoff 刚过 10 秒、最后一轮尚未结算时就提前标为 completed。
@@ -2242,6 +2204,109 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         .unwrap_or(300)
         .clamp(300, 900)
         + 60;
+    let longest = HORIZONS[HORIZONS.len() - 1].1;
+
+    // 已经走完全部观察期、以前算过的报警直接用记下的; 其余的每条只看它往后 7 天那几天、只查这些地址
+    // (以前从最早一条报警那天起, 每一天都把全部报警地址查一遍; 报警多的时候第一次要几十秒)
+    let mut sums_by_id: HashMap<i64, [HorizonSums; 4]> = HashMap::new();
+    {
+        let mut done = super::locked(&app.research.post_alert_done);
+        let live_ids: HashSet<i64> = alerts.iter().map(|a| a.id).collect();
+        done.retain(|id, _| live_ids.contains(id));
+        for a in &alerts {
+            if let Some((at, addr, sums)) = done.get(&a.id) {
+                if *at == a.triggered_at && addr.eq_ignore_ascii_case(&a.address) {
+                    sums_by_id.insert(a.id, *sums);
+                }
+            }
+        }
+    }
+    let end_day = app.engine.today();
+    let mut wanted: BTreeMap<Date, Vec<String>> = BTreeMap::new();
+    let mut first_trigger: HashMap<String, i64> = HashMap::new();
+    for a in alerts.iter().filter(|a| !sums_by_id.contains_key(&a.id)) {
+        let k = a.address.to_ascii_lowercase();
+        let first = first_trigger.entry(k.clone()).or_insert(a.triggered_at);
+        *first = (*first).min(a.triggered_at);
+        let mut day = app.engine.day_of(a.triggered_at);
+        let last = app.engine.day_of((a.triggered_at + longest - 1).min(now)).min(end_day);
+        while day <= last {
+            let list = wanted.entry(day).or_default();
+            if !list.contains(&k) {
+                list.push(k.clone());
+            }
+            let Some(next) = shift_date(day, 1) else { break };
+            day = next;
+        }
+    }
+    let jobs: Vec<(&Market, Date, &Vec<String>)> =
+        app.markets.iter().flat_map(|market| wanted.iter().map(move |(day, addrs)| (market, *day, addrs))).collect();
+    let found_days = super::par_map(jobs, super::heavy_threads(), |(market, day, addrs)| {
+        let settled = market.engine.day_info(day).map(|info| info.settled > 0).unwrap_or(false);
+        if !settled {
+            return None;
+        }
+        market.engine.address_days(day, addrs).ok()
+    });
+    let mut wallet_rounds: HashMap<String, Vec<ForwardRound>> = HashMap::new();
+    for found in found_days.into_iter().flatten() {
+        for (addr, rows) in found {
+            let k = addr.to_ascii_lowercase();
+            let floor = first_trigger.get(&k).copied().unwrap_or(i64::MAX);
+            let list = wallet_rounds.entry(k).or_default();
+            for row in rows {
+                if row.len() <= 1 + f::SELL_SHARES_B {
+                    continue;
+                }
+                let start = row[0];
+                if start < floor {
+                    continue;
+                }
+                let vals = &row[1..];
+                let pnl = vals[f::PNL];
+                let buy = record_buy(vals);
+                let minted = (vals[f::SELL_SHARES_A] - vals[f::BUY_SHARES_A])
+                    .max(vals[f::SELL_SHARES_B] - vals[f::BUY_SHARES_B])
+                    .max(0);
+                list.push(ForwardRound { start, pnl, invested: buy + minted, is_win: pnl > 0 });
+            }
+        }
+    }
+    for list in wallet_rounds.values_mut() {
+        list.sort_unstable_by_key(|r| r.start);
+    }
+    {
+        let mut done = super::locked(&app.research.post_alert_done);
+        let todo: Vec<&crate::cache::AnomalyAlertRecord> = alerts.iter().filter(|a| !sums_by_id.contains_key(&a.id)).collect();
+        for a in todo {
+            let k = a.address.to_ascii_lowercase();
+            let rounds = wallet_rounds.get(&k).map(Vec::as_slice).unwrap_or(&[]);
+            let forward = &rounds[rounds.partition_point(|r| r.start < a.triggered_at)..];
+            let mut sums: [HorizonSums; 4] = [(0, 0, 0, 0); 4];
+            for (h_idx, &(_, h_secs)) in HORIZONS.iter().enumerate() {
+                let cutoff = a.triggered_at + h_secs;
+                for fr in forward {
+                    if fr.start >= cutoff {
+                        break;
+                    }
+                    sums[h_idx].0 += 1;
+                    if fr.is_win {
+                        sums[h_idx].1 += 1;
+                    }
+                    sums[h_idx].2 += fr.pnl;
+                    sums[h_idx].3 += fr.invested;
+                }
+            }
+            if now >= a.triggered_at + longest + settle_grace {
+                done.insert(a.id, (a.triggered_at, k, sums));
+            }
+            sums_by_id.insert(a.id, sums);
+        }
+    }
+
+    let names_map = app.names_limited(&unique_addrs, RESEARCH_NAME_FETCH).unwrap_or_default();
+    let remarks_map = app.remarks.get();
+    let watch_set: HashSet<String> = app.watchlist.addresses().into_iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let mut overall: [HorizonRollup; 4] = Default::default();
     let mut by_level: BTreeMap<i64, (usize, [HorizonRollup; 4])> = BTreeMap::new();
@@ -2250,9 +2315,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
 
     for (idx, a) in alerts.iter().enumerate() {
         let k = a.address.to_ascii_lowercase();
-        let rounds = wallet_rounds.get(&k).map(Vec::as_slice).unwrap_or(&[]);
-        let start_idx = rounds.partition_point(|r| r.start < a.triggered_at);
-        let forward = &rounds[start_idx..];
+        let sums = sums_by_id.get(&a.id).copied().unwrap_or([(0, 0, 0, 0); 4]);
 
         let mut h_map = serde_json::Map::new();
         let rule_list = split_alert_rules(&a.rules);
@@ -2264,18 +2327,7 @@ pub fn post_alert_tracking(app: &App, days: usize, level_filter: Option<i64>, ru
         for (h_idx, &(h_label, h_secs)) in HORIZONS.iter().enumerate() {
             let cutoff = a.triggered_at + h_secs;
             let pending = now < cutoff + settle_grace;
-            let (mut r_cnt, mut w_cnt, mut pnl_sum, mut inv_sum) = (0usize, 0usize, 0i64, 0i64);
-            for fr in forward {
-                if fr.start >= cutoff {
-                    break;
-                }
-                r_cnt += 1;
-                if fr.is_win {
-                    w_cnt += 1;
-                }
-                pnl_sum += fr.pnl;
-                inv_sum += fr.invested;
-            }
+            let (r_cnt, w_cnt, pnl_sum, inv_sum) = sums[h_idx];
             let roi = (inv_sum > 0).then(|| pnl_sum as f64 / inv_sum as f64);
             overall[h_idx].record(pending, r_cnt, pnl_sum);
             by_level.entry(a.level).or_default().1[h_idx].record(pending, r_cnt, pnl_sum);
@@ -3734,7 +3786,11 @@ pub(crate) fn clusters_for_market_with_seeds(
             let cb = core_nodes.contains(&b);
             let ba = member_best.get(&a).map(|x| x.2).unwrap_or(0);
             let bb = member_best.get(&b).map(|x| x.2).unwrap_or(0);
-            cb.cmp(&ca).then_with(|| bb.cmp(&ba)).then_with(|| wallets[b].pnl.cmp(&wallets[a].pnl))
+            cb.cmp(&ca)
+                .then_with(|| bb.cmp(&ba))
+                .then_with(|| wallets[b].pnl.cmp(&wallets[a].pnl))
+                // 都一样的按地址排: 不然每次请求的先后(连同线索标题里列的头两个钱包)都可能不一样
+                .then_with(|| keys[a].cmp(&keys[b]))
         });
 
         let clu_priority = if comp_edges.iter().any(|e| e.priority == "high") {
