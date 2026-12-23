@@ -1654,11 +1654,8 @@
       return results.indexOf(false) >= 0 ? false : results.indexOf(true) >= 0 ? true : null;
     });
   };
-  // 这个地址在 Predict 网站上的主页: 知道平台昵称的用昵称(网站上的个人主页就是这样的网址), 不知道的用地址
-  PB.profileUrl = function (address) {
-    var nick = PB.names.get(String(address).toLowerCase());
-    return 'https://predict.fun/zh-cn/portfolio/' + encodeURIComponent(nick || address);
-  };
+  // 这个地址在 Predict 网站上的主页。一律用地址, 不用平台昵称(昵称能改, 还可能带空格和符号)
+  PB.profileUrl = function (address) { return 'https://predict.fun/zh-cn/portfolio/' + encodeURIComponent(address); };
 
   // ---------- 备注名 ----------
   // 名字的整理和看板一样: 两头的空白去掉、中间连着的空白并成一个空格, 最多 40 个字(按字符数, 一个表情也算一个)

@@ -382,7 +382,7 @@
     row.主页链接 = 'https://predict.fun/zh-cn/portfolio/' + address;
     const named = (account) => {
       row.用户名 = String(account.name || '');
-      row.主页链接 = 'https://predict.fun/zh-cn/portfolio/' + encodeURIComponent(account.name || account.address);
+      row.主页链接 = 'https://predict.fun/zh-cn/portfolio/' + account.address;       // 接口那边的写法(大小写)
     };
     const judge = (answer) => {
       row.API用户 = answer.isApiUser === true ? '是' : answer.isApiUser === false ? '否' : '未知';

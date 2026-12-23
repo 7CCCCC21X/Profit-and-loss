@@ -194,10 +194,10 @@ fn the_page_tidies_names_the_same_way_as_the_board() {
     assert_eq!((&found[0], &found[2], &found[4]), (&json!("做市 商 A"), &json!("x".repeat(40)), &json!("😀".repeat(40))));
 }
 
-/// 去 Predict 主页的网址: 知道平台昵称的用昵称(网址里要转义), 不知道的用地址。
-/// 自己起的备注名、观察列表里的旧标签不算: 网站上没有这个名字。
+/// 去 Predict 主页的网址一律用地址: 有没有平台昵称、起没起备注名都一样。
+/// "API 用户怎么查"的那个脚本导出的"主页链接"也是(接口给的地址, 不是昵称)。
 #[test]
-fn profile_links_use_the_nickname_when_it_is_known() {
+fn profile_links_always_use_the_address() {
     let body = r#"
         PB.names.set(input.a.toLowerCase(), 'Some One/?#');
         PB.names.set(input.c.toLowerCase(), '');
@@ -209,7 +209,11 @@ fn profile_links_use_the_nickname_when_it_is_known() {
         return;
     };
     let base = "https://predict.fun/zh-cn/portfolio/";
-    assert_eq!(found, json!([format!("{base}Some%20One%2F%3F%23"), format!("{base}{B}"), format!("{base}{C}")]));
+    assert_eq!(found, json!([format!("{base}{MIXED_A}"), format!("{base}{B}"), format!("{base}{C}")]));
+    let script = include_str!("../../../web/tools/api-check.js");
+    let links: Vec<&str> = script.lines().filter(|line| line.contains(base)).map(str::trim).collect();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert!(links.iter().all(|line| line.contains("' + address;") || line.contains("' + account.address;")), "{links:?}");
 }
 
 /// 页面开头取备注名; 存的时候发 {"set": {地址: 名字}}, 看板交回的整份换上来。
