@@ -423,19 +423,23 @@
   }
   function stampText(data) {
     if (data === undefined) return '正在连接实时数据…';
-    if (!data) return '实时数据暂时连不上';
+    if (!data) return '实时数据暂时连不上, 下面还是刚才的';
     if (data.error) return data.error;
     var round = data.round, offset = PB.meta.utcOffset || 0;
     return round ? '这一轮 ' + fmt.clock(round.start, offset) + '–' + fmt.clock(round.end, offset) + ' · ' + fmt.int(round.accounts) + ' 个地址在交易' : '正在连接实时数据…';
   }
   PB.on('live', function (data) {
-    var cells = document.querySelectorAll('[data-live]');
+    var cells = document.querySelectorAll('[data-live]'), stamp = document.querySelector('[data-live-stamp]');
     if (!cells.length) return;
+    if (stamp) {
+      stamp.textContent = stampText(data);
+      stamp.parentNode.className = 'chip ' + (data && !data.error ? 'ok' : 'bad');       // 收不到实时数据时圆点变红
+    }
+    Array.prototype.forEach.call(cells, function (cell) { cell.classList.toggle('is-stale', !data); });
+    if (!data) return;            // 没连上: 上一次的留着(变淡), 不清成"–" —— 那是"这一轮没有成交"
     var positions = {};
-    ((data && data.round && data.round.positions) || []).forEach(function (position) { positions[position.address.toLowerCase()] = position; });
+    ((data.round && data.round.positions) || []).forEach(function (position) { positions[position.address.toLowerCase()] = position; });
     Array.prototype.forEach.call(cells, function (cell) { fillLive(cell, positions[cell.dataset.live]); });
-    var stamp = document.querySelector('[data-live-stamp]');
-    if (stamp) stamp.textContent = stampText(data);
   });
 
   // ---------- 逐轮记录 ----------

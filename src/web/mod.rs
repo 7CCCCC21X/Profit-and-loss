@@ -82,6 +82,9 @@ pub const LIVE_AHEAD: i64 = 20;
 /// 只在收盘后第 8 秒补一次的话余量只有两秒, 所以到第 24 秒为止每一拍都再问一遍(每次只问最新那一笔往前两秒以后的, 很小)。
 pub const LIVE_CATCH_FROM: i64 = 8;
 pub const LIVE_CATCH_UNTIL: i64 = 24;
+/// 看板刚启动时已经换了轮、但还不到这么多秒的, 把上一轮也从头拉一遍: 一直开着的页面还等着它收盘前最后那几笔
+/// (重启那会儿没拉到)。每个市场每次启动最多一回, BTC 5 分钟的一轮大约 17 页
+pub const LIVE_REWIND: f64 = 60.0;
 /// 一次请求最多查多少个地址
 pub const MAX_ADDRESSES: usize = 60;
 /// 观察列表最多多少个地址
@@ -92,6 +95,12 @@ pub const MAX_REMARKS: usize = 5000;
 pub const MAX_BODY: usize = 512 * 1024;
 /// 实时成交里, 单笔金额达到多少 USDT 算大单
 pub const BIG_FILL: i64 = 500;
+/// 实时成交最多给页面多少笔: 观察的地址、聪明钱、别人的大单各算各的
+pub const LIVE_WATCH: usize = 80;
+pub const LIVE_SMART: usize = 80;
+pub const LIVE_BIG: usize = 40;
+/// 上一轮的成交在它收盘以后再给页面多久(秒)。补拉到第 24 秒为止, 页面在后台时可能一分钟才来问一次, 所以留到一分半
+pub const LIVE_TAIL: f64 = 90.0;
 /// "聪明钱"取最近盈利最多的多少个地址
 pub const SMART_COUNT: usize = 30;
 /// 订单簿每隔几秒拉一次

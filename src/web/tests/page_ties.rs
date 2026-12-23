@@ -188,12 +188,14 @@ fn page_glue_for_tie_alerts_is_in_place() {
         "    PB.source.ties(2).then(function (reply) {",
         "      var fresh = first ? [] : PB.calc.freshTies(view, ties.seen, now);",
         "    ties.toast = PB.toast(alert.text, alert.bad ? 'bad' : '', alert.bad ? 20000 : 10000);",
-        "        new Notification(alert.title, { body: alert.text, tag: 'predict-tie-' + last.series + '-' + last.start });",
+        "    PB.notify(alert.title, alert.text, 'predict-tie-' + last.series + '-' + last.start);",
         "    var tie = tieBanner();",
         "    done.addEventListener('click', function () { PB.store.set('tie-dismissed', newest); drawBanner(); });",
         "      tieBox.addEventListener('change', function () { PB.setTieAlerts(tieBox.checked); });",
         "    pollStatus();\n    scheduleTies(0);",
-        "    if (!document.hidden && !ties.busy) scheduleTies(300);       // 切回来时马上看一眼有没有新的平局",
+        "    if (!ties.busy) scheduleTies(300);                           // 切回来时马上看一眼有没有新的平局",
+        // 页面切到后台: 单独线程每秒喊一声, 到点了由 beat 去问(页面自己的定时器在后台不准)
+        "      if (ties.due && now >= ties.due) pollTies();",
     ] {
         assert!(app.contains(line), "app.js 里没有这一句: {line}");
     }

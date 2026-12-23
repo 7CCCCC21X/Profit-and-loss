@@ -18,7 +18,8 @@ use crate::rounds::{event_seconds, micro, price, RoundBook};
 
 use super::engine::Engine;
 use super::{
-    guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY,
+    guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_BIG, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL,
+    LIVE_RETRY, LIVE_REWIND, LIVE_SMART, LIVE_TAIL, LIVE_WATCH,
 };
 
 /// 市场的各个方向的名字, 按 indexSet 从小到大(涨跌市场里是 Up、Down)。
@@ -434,16 +435,31 @@ impl LiveTracker {
         Ok(())
     }
 
+    /// 补拉一次上一轮。最后几秒的成交要过几秒才出现在接口里: 到 LIVE_CATCH_UNTIL 为止每一拍都再问一遍;
+    /// 到点了还有一笔没写全的, 下一次接着补。
+    fn catch_up(&self, now: f64) -> Res<()> {
+        self.fetch(Slot::Prev)?;
+        if let Some(previous) = locked(&self.tracks).prev.as_mut() {
+            let late_enough = now >= (previous.start + self.engine.interval + LIVE_CATCH_UNTIL) as f64;
+            previous.finished = late_enough && !previous.waiting();
+        }
+        Ok(())
+    }
+
     pub fn poll(&self) -> Res<()> {
         let engine = &self.engine;
         let now = engine.now();
         let start = engine.round_start(now);
         let fresh = |start: i64| LiveRound::new(start, engine.interval, self.rebate_rate.clone());
-        let (catch_up, ahead) = {
+        let (behind, ahead) = {
             let mut tracks = locked(&self.tracks);
             if tracks.round.as_ref().is_none_or(|round| round.start != start) {
                 let previous = tracks.round.take();
-                tracks.prev = previous.filter(|previous| previous.start == start - engine.interval);
+                // 看板刚启动、又刚换轮: 手上没有上一轮, 从头拉一遍
+                let restarted = previous.is_none() && now < start as f64 + LIVE_REWIND;
+                tracks.prev = previous
+                    .or_else(|| restarted.then(|| fresh(start - engine.interval)))
+                    .filter(|previous| previous.start == start - engine.interval);
                 let ready = tracks.upcoming.take().filter(|upcoming| upcoming.start == start);
                 tracks.round = Some(ready.unwrap_or_else(|| fresh(start)));
             }
@@ -451,21 +467,19 @@ impl LiveTracker {
             if ahead && tracks.upcoming.as_ref().is_none_or(|upcoming| upcoming.start != start + engine.interval) {
                 tracks.upcoming = Some(fresh(start + engine.interval));
             }
-            let catch_up = tracks.prev.as_ref().is_some_and(|previous| self.catching_up(previous, now));
-            (catch_up, ahead)
+            // 上一轮要不要补: 只差最后几秒的(true), 还是一笔都没拉到过、要从头拉的(false)
+            let behind = tracks.prev.as_ref().filter(|previous| self.catching_up(previous, now)).map(|previous| previous.primed);
+            (behind, ahead)
         };
         // 上一轮收盘后接着补拉, 把最后几秒的成交补齐。没拉成不耽误这一轮: 先记着, 这一轮拉完了再报, 下一拍接着补
         let mut trouble = Ok(());
-        if catch_up {
-            trouble = self.fetch(Slot::Prev);
-            if let (Ok(()), Some(previous)) = (&trouble, locked(&self.tracks).prev.as_mut()) {
-                // 最后几秒的成交要过几秒才出现在接口里: 到 LIVE_CATCH_UNTIL 为止每一拍都再问一遍;
-                // 到点了还有一笔没写全的, 下一次接着补
-                let late_enough = now >= (previous.start + engine.interval + LIVE_CATCH_UNTIL) as f64;
-                previous.finished = late_enough && !previous.waiting();
-            }
+        if behind == Some(true) {
+            trouble = self.catch_up(now);
         }
         self.fetch(Slot::Current)?;
+        if behind == Some(false) {
+            trouble = self.catch_up(now); // 从头拉要十几页: 排在这一轮后面, 页面先有正在进行的这一轮
+        }
         if ahead {
             // 下一轮开盘前就有成交了: 先拉好, 换轮的那一刻页面上马上有数据。没拉成不要紧, 换轮以后照常拉
             match self.fetch(Slot::Upcoming) {
@@ -597,9 +611,11 @@ impl LiveTracker {
                     Ok(built)
                 })
                 .transpose()?;
+            // 上一轮还没拉到的先不给: 给个空的, 页面会当成"谁都没参与"
             let previous = tracks
                 .prev
                 .as_ref()
+                .filter(|round| round.primed)
                 .map(|round| -> Res<Map<String, Value>> {
                     let key = (round.start, round.version, groups_hash);
                     if let Some((cached_key, cached)) = &cache.prev {
@@ -614,15 +630,20 @@ impl LiveTracker {
                 .transpose()?;
             (current, previous)
         };
+        let now = self.engine.now();
         if let Some(previous) = previous.as_mut() {
             let win = self.engine.round_win(previous["start"].as_i64().unwrap_or(0))?;
             if !win.is_null() {
                 previous.insert("win".into(), win);
             }
+            // 上一轮的成交只有刚收盘时用得上(页面拿它补报最后几秒的), 早就补齐了的不再一遍遍发
+            if now > previous["end"].as_f64().unwrap_or(0.0) + LIVE_TAIL {
+                previous.remove("fills");
+            }
         }
         Ok(json!({
             "enabled": true,
-            "now": self.engine.now(),
+            "now": now,
             "error": *locked(&self.error),
             "interval": self.engine.interval,
             "round": current,
@@ -659,6 +680,7 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
         "accounts": book.seats.len(),
         "primed": target.primed,
         "polledAt": target.polled_at,
+        "legs": target.fills.len(), // 记到第几笔了(下面 fills 里的 seq 最大到这里; 只给了其中一部分)
         "win": null,
         "price": target.last_price(),
         "priceAt": target.last_at(), // 上面这个价格是哪一刻的成交(成交数据比盘口慢几秒, 页面会标出来)
@@ -735,25 +757,39 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
     }
     positions.sort_by_key(|(traded, _)| std::cmp::Reverse(*traded));
     info.insert("positions".into(), Value::Array(positions.into_iter().map(|(_, position)| position).collect()));
-    if brief {
-        return Ok(info);
+    if !brief {
+        info.insert("path".into(), Value::Array(target.path(5)));
     }
+    info.insert("fills".into(), Value::Array(shown_fills(target, groups, brief)));
+    Ok(info)
+}
 
-    info.insert("path".into(), Value::Array(target.path(5)));
-    let tracked: Vec<&Fill> = target.fills.iter().filter(|fill| groups.contains_key(&fill.signer)).collect();
-    let large: Vec<&Fill> =
-        target.fills.iter().filter(|fill| fill.usd >= BIG_FILL * 1_000_000 && !groups.contains_key(&fill.signer)).collect();
-    let mut shown: Vec<&Fill> = Vec::new();
-    shown.extend(&tracked[tracked.len().saturating_sub(80)..]);
-    shown.extend(&large[large.len().saturating_sub(40)..]);
-    shown.sort_by_key(|fill| std::cmp::Reverse(fill.seq));
+/// 给页面的成交(新的在前): 观察的地址、聪明钱、别人的大单各挑最新的几笔。分开数 —— 以前观察的地址和聪明钱合在一起留 80 笔,
+/// 聪明钱一多就把观察的地址挤掉, 提醒就漏了。
+///
+/// `tail`(上一轮): 只给观察的地址和大单的 —— 页面拿来补报收盘前最后几秒的成交(它们要过几秒才出现在接口里, 那时候已经换轮了)。
+fn shown_fills(target: &LiveRound, groups: &IndexMap<String, &'static str>, tail: bool) -> Vec<Value> {
+    let book = &target.book;
+    let mut left = [LIVE_WATCH, if tail { 0 } else { LIVE_SMART }, LIVE_BIG];
+    let shown = target.fills.iter().rev().filter(|fill| {
+        let pile = match groups.get(&fill.signer).copied() {
+            Some("watch") => 0,
+            // 上一轮里聪明钱的大单也算大单
+            Some(_) if !tail => 1,
+            _ if fill.usd >= BIG_FILL * 1_000_000 => 2,
+            _ => return false,
+        };
+        let more = left[pile] > 0;
+        left[pile] -= usize::from(more);
+        more
+    });
     let spelled = |key: &str| book.seats.get(key).map(|seat| seat.spelling.clone()).unwrap_or_else(|| key.to_string());
-    let fills: Vec<Value> = shown
-        .into_iter()
+    shown
         .map(|fill| {
             let peer = spelled(&fill.peer);
             json!({
                 "seq": fill.seq,
+                "event": fill.event, // 同一笔成交的几腿这个号一样(页面提醒时一笔只报一次)
                 "t": fill.offset,
                 "address": spelled(&fill.signer),
                 "group": groups.get(&fill.signer),
@@ -767,7 +803,5 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
                 "peers": fill.peers,
             })
         })
-        .collect();
-    info.insert("fills".into(), Value::Array(fills));
-    Ok(info)
+        .collect()
 }

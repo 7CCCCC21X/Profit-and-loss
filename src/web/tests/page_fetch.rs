@@ -68,7 +68,7 @@ fn progress_of_days_being_fetched() {
     assert_eq!(found["nothing"], json!(null));
 }
 
-/// 多久再问一次数据状态: 平时 12 秒、有任务 4 秒; 每轮收盘后第 18 ~ 90 秒、还有结果没到的轮次时 3 秒;
+/// 多久再问一次数据状态: 平时 9 秒、有任务 4 秒; 每轮收盘后第 18 ~ 90 秒、还有结果没到的轮次时 3 秒;
 /// 快到那段时间了就等到那时候(至少 1 秒)。轮次对齐有偏移的也照算; 每轮秒数不对就照平时。
 #[test]
 fn status_is_asked_often_while_a_round_result_is_due() {
@@ -92,12 +92,12 @@ fn status_is_asked_often_while_a_round_result_is_due() {
     let Some(found) = run_node(&page(body), &json!({})) else {
         return;
     };
-    // 收盘前一分钟: 平时那样 12 秒; 收盘后第 0 / 10 / 17.5 秒: 等到第 18 秒; 18 ~ 90 秒: 3 秒; 过了 90 秒: 12 秒; 快到下一轮的第 18 秒: 等到那时
-    assert_eq!(found["idle"], json!([12000, 12000, 8000, 1000, 3000, 3000, 3000, 12000, 12000, 12000]));
+    // 收盘前一分钟: 平时那样 9 秒; 收盘后第 0 / 10 / 17.5 秒: 等到第 18 秒(还早的话照平时); 18 ~ 90 秒: 3 秒; 过了 90 秒: 9 秒
+    assert_eq!(found["idle"], json!([9000, 9000, 8000, 1000, 3000, 3000, 3000, 9000, 9000, 9000]));
     assert_eq!(found["busy"], json!([4000, 2000, 3000, 4000]));
-    assert_eq!(found["arrived"], json!([12000, 4000, 8000]), "结果都到了就照平时(还没到第 18 秒的照样等到那时)");
-    assert_eq!(found["shifted"], json!([3000, 12000]));
-    assert_eq!(found["unknown"], json!([12000, 4000, 12000]));
+    assert_eq!(found["arrived"], json!([9000, 4000, 8000]), "结果都到了就照平时(还没到第 18 秒的照样等到那时)");
+    assert_eq!(found["shifted"], json!([3000, 9000]));
+    assert_eq!(found["unknown"], json!([9000, 4000, 9000]));
     assert_eq!(found["awaiting"], json!([true, true, false, false, false]), "只看最后两天; 没开出来的轮次不算没到");
 }
 
@@ -186,7 +186,9 @@ fn page_glue_for_fetching_is_in_place() {
             "PB.data.fetchDays(behind.dates);",
             // 多久再问一次数据状态: 一轮收盘后结果快到的时候问得勤(看板能拉数据时)
             "var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));",
-            "PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);\n    }, wait);",
+            // 刚才没连上的话两秒半以后就再试; 成不成都接着排下一次(以前回一次空内容, 自动更新就再也不动了)
+            "statusTimer = setTimeout(askStatus, PB.net.shaky() ? Math.min(wait, 2500) : wait);",
+            "    }).then(function () { statusBusy = false; pollStatus(); });",
         ],
     );
     expect("app.css", &[".trend-fetch { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; margin-left: auto; }", ".trend-fetch:empty { display: none; }"]);

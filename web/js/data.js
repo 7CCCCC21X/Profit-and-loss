@@ -21,6 +21,58 @@
     throw new Error(PB.loggedOut() ? '登录已经失效, 正在回到登录页…' : '登录已经失效, 请刷新页面重新登录');
   }
 
+  // ---------- 和看板还连不连得上 ----------
+  // 每个请求出发、得到回答、没连上都记一笔, 看现在算不算断线了(时间都是毫秒):
+  //   没连上以后再试一次还是没连上(隔了一秒半以上: 网络抖一下马上就好的不算); 或者没连上以后三秒里也没有哪个请求得到回答;
+  //   或者定时问的那几个(quick)等了四秒半还没有回音。
+  // 断了以后要等到有一个请求得到回答, 才算又连上。
+  // 浏览器对同一个地址常常最多同时连六条: 一下子发得比这多(几十天的数据头一次打开), 后面的在排队, 多等 QUEUED 再说没有回应
+  var SILENT = 4500, TWICE = 1500, ALONE = 3000, LANES = 6, QUEUED = 12000;
+  PB.netWatch = function (started) {
+    var heard = started, fails = 0, failedAt = 0, why = '', down = false, flying = [];
+    function land(ticket) { flying = flying.filter(function (one) { return one !== ticket; }); }
+    function drop(ticket) { ticket.late = true; if (ticket.stop) ticket.stop(); }
+    function queue() { return flying.length > LANES ? QUEUED : 0; }
+    return {
+      // limit: 最多等多久; quick: 定时问的、看板马上就该有回答的; stop: 怎么掐掉它
+      begin: function (now, limit, quick, stop) {
+        var ticket = { at: now, limit: limit, quick: quick, stop: stop, late: false };
+        flying.push(ticket);
+        return ticket;
+      },
+      done: function (ticket, now) { land(ticket); heard = Math.max(heard, now); fails = 0; down = false; },
+      fail: function (ticket, now, reason) {
+        land(ticket);
+        // 它出发以后别的请求得到过回答: 是这一个的事, 不是断线。本来就要算很久的(不是 quick)等超时了也不算
+        if (ticket.at < heard || (ticket.late && !ticket.quick)) return;
+        why = reason;
+        if (!fails) { fails = 1; failedAt = now; }
+        else if (ticket.at >= failedAt) fails++;        // 头一次没连上以后才出发的也没连上(一起在路上、一起断的只算一次)
+      },
+      // 掐掉等太久的: 连接断在半路时它会一直干等, 那一块就再也不更新了
+      sweep: function (now) {
+        var more = queue();
+        flying.forEach(function (ticket) { if (!ticket.late && now - ticket.at >= ticket.limit + (ticket.quick ? more : 0)) drop(ticket); });
+      },
+      // 人点了"马上重试": 正等着的那几个 quick 不等了
+      hurry: function () { flying.forEach(function (ticket) { if (!ticket.late && ticket.quick) drop(ticket); }); },
+      // 刚才有没连上的、还没有哪个请求又连上: 该马上再试一次
+      shaky: function () { return fails > 0 || down; },
+      // 连着: null; 断了: { since: 上一次得到回答的时候, why: 怎么断的 }
+      look: function (now) {
+        var patience = SILENT + queue();
+        var silent = flying.some(function (ticket) { return ticket.quick && now - Math.max(ticket.at, heard) >= patience; });
+        if (fails && now - failedAt >= (fails > 1 ? TWICE : ALONE)) down = true;
+        else if (silent && !down) { down = true; why = '看板没有回应'; }
+        return down ? { since: heard, why: why } : null;
+      }
+    };
+  };
+  var net = PB.net = PB.netWatch(Date.now());
+  // 每个请求最多等多久(毫秒)。QUICK: 数据状态、订单簿, 看板都是现成的, 等久了就是连不上。别的可能要算好一阵子
+  // (几十天的合计、钱包研究), 给足时间; 实时数据、平局在刚过零点、看板刚启动时也要先算一会儿, 不拿它们判断断没断线
+  var QUICK = { '/api/status': 8000, '/api/book': 6000 }, LIMIT = { '/api/live': 15000, '/api/ties': 30000, '/api/anomalybadges': 30000 }, PATIENT = 300000;
+
   // ---------- 数据来源 ----------
   function httpSource() {
     // 看的不是第一个市场时, 每个请求都说是哪个市场(series=系列名; 和市场无关的接口不看它)
@@ -29,18 +81,41 @@
       return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'series=' + encodeURIComponent(PB.market);
     }
     function request(path, options) {
-      return fetch(withMarket(path), options).then(function (response) {
+      var name = path.split('?')[0], quick = QUICK[name], stopper = window.AbortController ? new AbortController() : null;
+      var ticket = net.begin(Date.now(), quick || LIMIT[name] || PATIENT, !!quick, stopper && function () { stopper.abort(); });
+      // 没连上(不是看板报的错): 记一笔, 错误上也标明(cut)
+      function lost(reason, message) {
+        net.fail(ticket, Date.now(), ticket.late ? '看板没有回应' : reason);
+        var error = new Error(ticket.late ? '看板一直没有回应, 先不等了' : message);
+        error.cut = true;
+        return error;
+      }
+      return fetch(withMarket(path), stopper ? Object.assign({}, options, { signal: stopper.signal }) : options).then(function (response) {
+        if (response.status === 401) net.done(ticket, Date.now());
         needLogin(response);
-        return response.json().catch(function () { return null; }).then(function (data) {
+        var garbled = false;
+        return response.json().catch(function () { garbled = true; return null; }).then(function (data) {
+          if (ticket.late) throw lost();
           if (!response.ok) {
-            var error = new Error((data && data.error) || '请求失败(' + response.status + ')');
+            // 看板自己报的错都带着一句 error; 不带的是前面的代理给的(看板没起来、正在重启部署)
+            var own = data && typeof data.error === 'string', error;
+            if (own) { net.done(ticket, Date.now()); error = new Error(data.error); }
+            else error = lost('看板没起来, 可能正在重启: ' + response.status, '请求失败(' + response.status + ')');
             error.status = response.status;     // 调用的地方有的要看状态码和回答的内容(比如观察列表的 409)
             error.data = data;
             throw error;
           }
+          // 说是成功, 内容却读不出来(连接断在半路, 或者被中间的什么换成了别的页面): 不能当成"没有数据"。
+          // 保存东西的(POST)不在这里报错: 不知道存上没有, 由保存的地方自己处理(见 PB.watch.flush)
+          if (garbled) {
+            var broken = lost('看板的回答读不出来', '看板的回答读不出来, 可能只收到了一半');
+            if (!options || options.method !== 'POST') throw broken;
+            return null;
+          }
+          net.done(ticket, Date.now());
           return data;
         });
-      }, function () { throw new Error('连不上看板服务, 它还在运行吗?'); });
+      }, function () { throw lost('连不上看板', '连不上看板服务, 它还在运行吗?'); });
     }
     function post(path, body) {
       return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -541,7 +616,7 @@
   PB.statusAt = 0;
 
   var data = PB.data = {};
-  var dayCache = new Map();        // 日期 -> { promise, signature, fetchedAt }
+  var dayCache = new Map();        // 日期 -> { promise, signature, fetchedAt, raw(要到的), old(正在重新要时: 以前要到的那一份) }
   var addressCache = new Map();    // 日期|小写地址 -> { signature, rows }
   var rangeCache = [];             // 最近算过的几个区间
   var askedNames = new Set();
@@ -669,12 +744,14 @@
     return reply.items.every(function (item) { return item && typeof item === 'object' && typeof item.address === 'string'; });
   };
 
+  // 看板回答的状态像不像样: 空的、缺了 days 的不能用(以前照样换上, 页面的自动更新跟着就停了)
   function applyStatus(status) {
+    if (!status || typeof status !== 'object' || !Array.isArray(status.days)) throw new Error('看板回答的数据状态格式不对');
     var hadStatus = PB.statusAt > 0, before = {};
     (PB.status.days || []).forEach(function (info) { before[info.date] = info.signature; });
     PB.status = status;
     PB.statusAt = Date.now();
-    PB.clockSkew = status.now - Date.now() / 1000;    // 服务端时间 - 本机时间
+    if (isFinite(status.now)) PB.clockSkew = status.now - Date.now() / 1000;    // 服务端时间 - 本机时间
     var changed = [];
     (status.days || []).forEach(function (info) {
       if (before[info.date] !== undefined && before[info.date] !== info.signature) changed.push(info.date);
@@ -731,22 +808,40 @@
     if (!(raw.end > raw.first)) raw.end = raw.first + raw.slots * raw.interval;
     return raw;
   }
+  // 请求还在路上时又结算了一轮(状态里已经有了, 带回来的这份里还没有): 再要一次, 不然要等到下一轮结算页面才会换上
+  function askDay(date, again) {
+    var sent = Date.now();
+    return PB.source.day(date).then(function (raw) {
+      var info = PB.dayInfo(date);
+      return !again && info && PB.statusAt > sent && raw.signature !== info.signature && raw.settled < info.settled ? askDay(date, true) : raw;
+    });
+  }
   data.day = function (date, force) {
     var info = PB.dayInfo(date), entry = dayCache.get(date);
     if (entry && !force) {
       var stale = info && entry.signature && entry.signature !== info.signature && PB.statusAt > entry.fetchedAt;
       if (!stale) { dayCache.delete(date); dayCache.set(date, entry); return entry.promise; }
     }
-    entry = { signature: null, fetchedAt: Date.now() };
-    entry.promise = PB.source.day(date).then(function (raw) {
+    entry = { signature: null, fetchedAt: Date.now(), raw: null, old: entry ? (entry.raw ? entry : entry.old) : null };
+    entry.promise = askDay(date).then(function (raw) {
       entry.signature = raw.signature;
       entry.fetchedAt = Date.now();
-      return indexDay(raw);
+      entry.old = null;
+      return entry.raw = indexDay(raw);
     });
-    entry.promise.catch(function () { if (dayCache.get(date) === entry) dayCache.delete(date); });
+    // 没要到: 以前要到的那一份放回去(下次照样重新要, 见 data.keptDay), 没有的话就当没要过
+    entry.promise.catch(function () {
+      if (dayCache.get(date) !== entry) return;
+      if (entry.old) dayCache.set(date, entry.old); else dayCache.delete(date);
+    });
     dayCache.set(date, entry);
     while (dayCache.size > 40) dayCache.delete(dayCache.keys().next().value);
     return entry.promise;
+  };
+  // 这一天上一次要到的那一份: { raw, at: 什么时候要到的(毫秒) }; 没要到过是 null
+  data.keptDay = function (date) {
+    var entry = dayCache.get(date), good = entry && (entry.raw ? entry : entry.old);
+    return good ? { raw: good.raw, at: good.fetchedAt } : null;
   };
 
   // ---------- 区间(一天或连续多天) ----------
@@ -783,6 +878,7 @@
     this.dates = dates;
     this.days = [];        // 取到了的日期(可能一轮都还没结算)
     this.failed = [];      // 没取到的日期
+    this.kept = [];        // 这次没刷新成功、还在用上一次那份数据的日期: { date, error, at }(见 data.range)
     loaded.forEach(function (item, position) {
       if (item && item.error) self.failed.push({ date: dates[position], error: item.error });
       else self.days.push(item);
@@ -877,15 +973,22 @@
   };
 
   data.range = function (end, count) {
-    var dates = PB.dates.list(end, count);
+    var dates = PB.dates.list(end, count), kept = [];
     return mapLimit(dates, 4, function (date) {
-      return data.day(date).catch(function (error) { return { error: error.message || String(error) }; });
+      return data.day(date).catch(function (error) {
+        var reason = error.message || String(error), old = data.keptDay(date);
+        if (!old) return { error: reason };
+        kept.push({ date: date, error: reason, at: old.at });      // 刷新没成: 以前的那份照样用, 页面上注明(以前整天丢掉, 榜单一下空了)
+        return old.raw;
+      });
     }).then(function (loaded) {
+      kept.sort(function (a, b) { return a.date < b.date ? -1 : 1; });
       var key = loaded.map(function (item, position) {
         return dates[position] + '@' + (item.error ? 'x' : item.signature);
       }).join('|') + '#' + dates.join(',');
-      for (var i = 0; i < rangeCache.length; i++) if (rangeCache[i].key === key) return rangeCache[i];
+      for (var i = 0; i < rangeCache.length; i++) if (rangeCache[i].key === key) { rangeCache[i].kept = kept; return rangeCache[i]; }
       var range = new Range(end, dates, loaded);
+      range.kept = kept;
       rangeCache.unshift(range);
       rangeCache.length = Math.min(rangeCache.length, 3);
       return range;
@@ -2587,12 +2690,12 @@
     return (days || []).slice(-2).some(function (day) { return day.ended > day.settled + day.missing; });
   };
 
-  // 过多久再问一次看板的数据状态(毫秒)。平时 12 秒, 有拉取任务在排队或进行中 4 秒。
+  // 过多久再问一次看板的数据状态(毫秒)。平时 9 秒(断线也是靠它发现的, 见 PB.netWatch), 有拉取任务在排队或进行中 4 秒。
   // 看板在一轮收盘后十几秒去拿结果: 收盘后第 18 ~ 90 秒之间, 还有收盘了、结果没到的轮次(awaiting), 每 3 秒问一次,
   // 结果一到页面马上换上; 快到这段时间了就等到那时候(至少 1 秒)。interval 是每轮秒数, offset 是轮次开始时间的对齐偏移
   var SOON_FROM = 18, SOON_UNTIL = 90;
   calc.statusWait = function (now, interval, offset, busy, awaiting) {
-    var normal = busy ? 4000 : 12000;
+    var normal = busy ? 4000 : 9000;
     if (!(interval > 0) || !isFinite(now)) return normal;
     var since = (((now - (offset || 0)) % interval) + interval) % interval;   // 这一轮开盘(上一轮收盘)过去了几秒
     if (awaiting && since >= SOON_FROM && since < SOON_UNTIL) return Math.min(normal, 3000);
@@ -3357,35 +3460,61 @@
     }
     return notes;
   };
-  // 实时监控顶上那一句(data: /api/live 的回答, now: 现在, 秒)。后台上一次去取成交出错了(data.error): 一直写着
-  // "成交更新中断", 外加上次取成功是多久以前(round.polledAt; 一次都没成功过就不写), 出错的原因放在 title 里;
-  // 没出错: "更新于 …", 按后台上次取到这一轮成交的时候算; 这一轮还一次都没取到(刚开盘、看板刚启动)就说正在取
-  calc.liveStamp = function (data, now) {
-    var fmt = PB.fmt, round = data && data.round;
-    if (!data) return { text: '连不上看板服务, 正在重试…', title: '' };
-    if (data.error) {
-      return { text: '成交更新中断' + (round && round.polledAt ? ' · 上次成功 ' + fmt.ago(now - round.polledAt) : ''), title: String(data.error) };
-    }
-    if (round && !round.polledAt) return { text: '正在取这一轮的成交…', title: '' };
-    var at = (round && round.polledAt) || data.now;
-    return { text: at ? '更新于 ' + fmt.ago(now - at) : '正在更新', title: '' };
+  // 实时监控顶上那一句(data: /api/live 的回答, now: 现在, 秒; cut: 刚才那一次没连上看板, data 是上一次的)。
+  // 后台上一次去取成交出错了(data.error): 一直写着"成交更新中断", 外加上次取成功是多久以前(round.polledAt; 一次都没成功过就不写),
+  // 出错的原因放在 title 里; 没出错: "更新于 …", 按后台上次取到这一轮成交的时候算; 这一轮还一次都没取到(刚开盘、看板刚启动)就说正在取。
+  // bad: 下面的成交不能当实时的看(标红、数字变淡): 连不上、出错了, 或者二十秒以上没有更新(平时几秒一次)
+  calc.LIVE_OLD = 20;
+  calc.liveStamp = function (data, now, cut) {
+    var fmt = PB.fmt, round = data && data.round, at = round && round.polledAt;
+    if (!data) return { text: '连不上看板服务, 正在重试…', title: '', bad: true };
+    if (cut) return { text: '连不上看板 · 下面是' + (at ? ' ' + fmt.ago(now - at) + '的' : '') + '旧数据', title: '正在自动重试, 连上了马上更新', bad: true };
+    if (data.error) return { text: '成交更新中断' + (at ? ' · 上次成功 ' + fmt.ago(now - at) : ''), title: String(data.error), bad: true };
+    if (round && !at) return { text: '正在取这一轮的成交…', title: '', bad: false };
+    at = at || data.now;
+    return { text: at ? '更新于 ' + fmt.ago(now - at) : '正在更新', title: '', bad: !!at && now - at > calc.LIVE_OLD };
   };
-  // 观察的地址这一下来了几笔新成交(fresh, 每笔带 seq, 越大越新; 看板给的是新的在前, 这里不靠顺序)该怎么提示:
-  // toasts 是页面上依次弹的几条 —— 只弹最新的 3 笔, 按成交先后(最新的在最下面), 更早的合成一条"另外还有几笔"放最前面;
-  // summary 是切到别的窗口时那一条系统通知: 最新的一笔, 外加这次一共几笔
-  calc.fillAlerts = function (fresh) {
-    var fmt = PB.fmt;
-    function text(fill) {
-      return (PB.nameOf(fill.address) || fmt.short(fill.address)) + ' ' + (fill.buy ? '买入' : '卖出') + ' ' + (fill.side === 0 ? 'Up' : 'Down') + ' ' +
-        fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 2) + '(' + fmt.usd(fill.usd) + ' USDT)';
-    }
-    var newest = fresh.slice().sort(function (a, b) { return b.seq - a.seq; });
-    var toasts = newest.length > 3 ? ['观察的地址另外还有 ' + (newest.length - 3) + ' 笔更早的成交, 到"实时监控"看全部'] : [];
-    return {
-      toasts: toasts.concat(newest.slice(0, 3).reverse().map(text)),
-      summary: newest.length ? text(newest[0]) + (newest.length > 1 ? ' · 这次一共 ' + newest.length + ' 笔' : '') : ''
-    };
+  // ---------- 断线、没刷新成功时怎么写 ----------
+  // 有多久: "25 秒" / "3 分钟" / "2 小时 5 分"
+  calc.lasting = function (seconds) {
+    var whole = Math.max(0, Math.round(seconds)), minutes = Math.round(whole / 60);
+    if (whole < 90) return whole + ' 秒';
+    if (minutes < 60) return minutes + ' 分钟';
+    return Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分' : '');
   };
+  // 顶栏底下那条红的(look: PB.net.look 给的 { since, why }; 连得上、但看板一直报错的是 { since, why, sick: true }; offline: 浏览器说这台设备没网)。
+  // title 是怎么回事, since 是从几点起没有新数据
+  calc.cutNote = function (look, offline, offset, now) {
+    var title = look.sick ? '看板出错了(' + look.why + ')' : offline ? '这台设备断网了' : '连不上看板' + (look.why && look.why !== '连不上看板' ? '(' + look.why + ')' : '');
+    return { title: title, hint: '从 ' + calc.keptAt(look.since, offset, now) + ' 起就没有新数据了, 正在自动重试, 连上了这一条会自己收起' };
+  };
+  calc.cutAge = function (seconds) { return '已经 ' + calc.lasting(seconds) + '没有新数据, 页面上的都是旧的, 先别照着下单'; };
+  // 本机钟上的一刻(毫秒)写成几点几分: 不是今天的带上日期
+  calc.keptAt = function (at, offset, now) {
+    var seconds = at / 1000 + (PB.clockSkew || 0), fmt = PB.fmt;
+    return fmt.monthDay(seconds, offset) === fmt.monthDay(now, offset) ? fmt.clock(seconds, offset) : fmt.dateTime(seconds, offset);
+  };
+  // 所选的几天里, 有的没读出来(range.failed)、有的没刷新成功还在用以前那一份(range.kept): 页面最上面怎么写。都好好的是 null。
+  // 只看一天的页面, 那一天没读出来它自己会说, 这里不重复
+  calc.coverageNote = function (range, singleDay, offset, now) {
+    var failed = singleDay ? [] : range.failed || [], kept = range.kept || [];
+    if (!failed.length && !kept.length) return null;
+    function each(list, write) {
+      var groups = {};
+      list.forEach(function (item) { (groups[item.error] = groups[item.error] || []).push(item); });
+      return Object.keys(groups).map(function (reason) {
+        return write(groups[reason].map(function (item) { return PB.dates.short(item.date); }).join('、'), reason, groups[reason]);
+      });
+    }
+    var parts = each(failed, function (dates, reason) { return dates + ' 读取失败(' + reason + ')'; });
+    if (failed.length) parts.push('下面的合计、排名和导出的 CSV 只算读到的日子');
+    each(kept, function (dates, reason, items) {
+      var oldest = Math.min.apply(null, items.map(function (item) { return item.at; }));
+      parts.push(dates + ' 没刷新成功(' + reason + '), 用的还是 ' + calc.keptAt(oldest, offset, now) + ' 的数据');
+    });
+    return { title: failed.length ? '已计入 ' + range.days.length + ' / ' + range.dates.length + ' 天' : '数据没刷新成功', text: parts.join(' · ') };
+  };
+
   // ---------- 平局提醒 ----------
   // 一轮收盘价和开盘价一样就判平局, 两边每份各兑 0.5(吃单的手续费白付)。正常行情里很少; 一连几轮平局、几个市场同一时刻
   // 收盘的都平, 多半是价格源停了(一直报同一个价, 或者不报)。看板的 /api/ties 给出各个市场最近几天的平局, 这里算出提醒用的样子。

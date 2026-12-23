@@ -269,6 +269,12 @@
     set: function (key, value) {
       memory[key] = value;
       try { window.localStorage.setItem('predict-board.' + key, JSON.stringify(value)); } catch (error) { /* 忽略 */ }
+    },
+    // 只改其中几项, 别的照存着的(开着几个标签页时, 别的标签页刚改过的不会被这一页的旧值盖回去)。返回改完的整份
+    patch: function (key, changes) {
+      var next = Object.assign({}, PB.store.get(key, {}), changes);
+      PB.store.set(key, next);
+      return next;
     }
   };
 
@@ -403,7 +409,11 @@
     if (!toastBox) { toastBox = PB.h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); document.body.appendChild(toastBox); }
     var node = PB.h('div', { class: 'toast' + (kind ? ' ' + kind : ''), 'data-page': page ? '' : null }, message);
     toastBox.appendChild(node);
-    while (toastBox.children.length > 4) toastBox.removeChild(toastBox.firstChild);
+    // 最多同时四条: 先收最早的普通提示, 红色的(出错、可能是价格源断了)尽量留着
+    while (toastBox.children.length > 4) {
+      var plain = Array.prototype.filter.call(toastBox.children, function (item) { return item !== node && !item.classList.contains('bad'); })[0];
+      toastBox.removeChild(plain || toastBox.firstChild);
+    }
     setTimeout(function () { node.remove(); }, keep || 3200);
     return node;
   };

@@ -867,7 +867,8 @@ table.tbl { border-collapse: collapse; width: 100%; font-size: 13px; }
 }
 .countdown { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
 .countdown i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 1s linear; }
-.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; animation: pulse 2s infinite; }
+.pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; flex: none; animation: pulse 2s infinite; }
+.chip.bad .pulse { background: var(--red); animation: none; }      /* 数据不是实时的: 不能还亮着绿灯 */
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0.5); } 70% { box-shadow: 0 0 0 7px rgba(10, 172, 35, 0); } 100% { box-shadow: 0 0 0 0 rgba(10, 172, 35, 0); } }
 @media (prefers-reduced-motion: reduce) { .pulse, .route-bar::after { animation: none; } .countdown i, .view, .progress .track i { transition: none; } }
 .fills { display: grid; gap: 0; max-height: 420px; overflow: auto; }
@@ -2848,38 +2849,48 @@ html.flow-max .back-top { display: none; }
 .inter-dot.flat { background: var(--text-2); }
 .inter-dot.skip { background: transparent; border: 1.5px dashed var(--border-strong); }
 
-/* ---------- 实时监控：本地声音 / 桌面通知 / 自定义规则提醒 ---------- */
-.live-alert-btn { display: inline-flex; align-items: center; gap: 6px; }
-.live-alert-btn.active {
+/* ---------- 成交提醒: 实时监控页头的按钮和它的面板("设置"里打开的弹窗也用这一块) ---------- */
+.alert-button { display: inline-flex; align-items: center; gap: 6px; }
+.alert-button.active {
   border-color: var(--green); color: var(--green-text);
   background: color-mix(in srgb, var(--green) 10%, var(--surface));
 }
-.live-alert-dot {
+.alert-dot {
   width: 7px; height: 7px; border-radius: 50%; background: var(--green);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 26%, transparent);
 }
-.live-alerts-pop { width: 356px; max-width: calc(100vw - 24px); gap: 10px; font-size: 12.5px; }
-.live-alert-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.live-alert-channels {
-  display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap;
-  padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+.popover.alert-pop { width: 396px; max-width: calc(100vw - 16px); max-height: min(82vh, 660px); overflow-y: auto; padding: 12px 13px; }
+.alert-panel { display: grid; gap: 10px; font-size: 13px; }
+.alert-panel .note { margin: 0; line-height: 1.5; }
+.alert-panel label.check { padding: 2px 0; }
+.alert-rule { display: grid; gap: 1px; }
+.alert-rule .note { padding-left: 24px; }
+.alert-line { display: flex; align-items: center; justify-content: space-between; gap: 4px 10px; flex-wrap: wrap; }
+.alert-limit { display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); font-size: 12.5px; white-space: nowrap; }
+.alert-number { width: 84px; height: 28px; padding: 0 7px; font-size: 12.5px; text-align: right; }
+.alert-how { display: grid; gap: 5px; border-top: 1px solid var(--border); padding-top: 9px; }
+.alert-log-head { border-top: 1px solid var(--border); padding-top: 9px; }
+.alert-log { display: grid; gap: 4px; max-height: 200px; overflow-y: auto; }
+.alert-log-row {
+  display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 1.45;
+  padding: 4px 7px; border-radius: 6px; background: var(--surface-2); overflow-wrap: anywhere;
 }
-.live-rule-grid { display: flex; flex-direction: column; gap: 7px; }
-.live-rule-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  font-size: 12.5px; color: var(--text);
-}
-.live-rule-ctrl { display: inline-flex; align-items: center; gap: 5px; }
-.live-rule-input { width: 86px; height: 28px; padding: 0 7px; font-size: 12.5px; text-align: right; }
-.live-alert-log-box { border-top: 1px solid var(--border); padding-top: 8px; }
-.live-alert-log-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
-.live-alert-logs { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
-.live-alert-log-row {
-  display: flex; align-items: center; gap: 6px; font-size: 11.5px;
-  padding: 3px 6px; border-radius: 6px; background: var(--surface-2);
-}
-.live-alert-log-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.alert-log-row > .num { flex: none; }
+.toast-title { display: block; font-weight: 650; }
+.toast-title + .toast-line { margin-top: 3px; }
+.toast-line { line-height: 1.5; }
+.toast-line + .toast-line { margin-top: 2px; }
+
+/* ---------- 断线: 顶栏底下的红条; 实时监控里不能当实时看的数字变淡 ---------- */
+.cut-note { background: color-mix(in srgb, var(--red) 84%, #000); color: #fff; }
+.topbar.is-cut .nav .dot { background: var(--red); }
+.cut-inner { max-width: 1560px; margin: 0 auto; padding: 7px 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 13px; }
+.cut-inner strong { font-weight: 650; }
+.cut-inner .cut-age { flex: 1 1 300px; }
+.cut-inner .btn { background: transparent; color: #fff; border-color: rgba(255, 255, 255, 0.7); }
+.cut-inner .btn:hover { background: rgba(255, 255, 255, 0.16); }
+.live-cut .live-data, .live-cut .live-price, .live-cut .live-facts, .is-stale { opacity: 0.5; }
+@media (min-width: 1760px) { .cut-inner { max-width: 1740px; } }
 
 /* ---------- 地址画像：跨市场活跃速览胶囊条 ---------- */
 .markets-strip {
@@ -3104,7 +3115,8 @@ a.market-pill:hover {
   .board-batch-bar { padding: 8px 10px; gap: 5px; }
   .saved-views-bar, .watch-tags-bar { padding: 7px 10px; }
   .streak-inter-btn { margin-left: 0; }
-  .live-rule-input { font-size: 16px; height: 32px; }
+  .alert-number { font-size: 16px; height: 32px; }
+  .cut-inner { padding: 6px 12px; font-size: 12.5px; }
   .tight-strip { padding: 8px 9px; }
   .tight-head-right { width: 100%; justify-content: flex-start; }
   .tight-chip { height: 28px; }

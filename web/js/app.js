@@ -18,11 +18,13 @@
 
   var route = { view: 'board', arg: '', params: {} };
   var span = { end: null, days: 1, rolling: null };        // end 为 null 表示"今天", rolling 为 24 表示"滚动近 24 小时"
-  var settings = PB.settings = PB.store.get('settings', { theme: 'auto', pnl: 'green', alerts: false });
+  var settings = Object.assign({ theme: 'auto', pnl: 'green' }, PB.store.get('settings', {}));      // 成交提醒的规则另外存, 见 alerts.js
   var nodes = {};
   var renderToken = 0;
   var current = null;                        // 当前视图已经取到的数据, 重画时不用再取
   var pendingRefresh = false;
+  var lagging = null;                        // 页面上的数据没跟上: { at: 什么时候的事, kind: loading 还在等 / kept 没刷新成功、留着旧的 / failed 没读出来 }
+  var pageTitle = '', unseen = 0;            // 标签页的标题, 和没在看的时候来了几条提醒(写在标题前面)
   var lastHash = null;
   var started = false;                       // 数据层准备好了、页面外壳画好了没有: 之前地址栏变了、按了快捷键都先不管(启动时按那时的地址栏画)
 
@@ -32,10 +34,15 @@
     if (settings.theme === 'auto') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', settings.theme);
     if (settings.pnl === 'red') root.setAttribute('data-pnl', 'red'); else root.removeAttribute('data-pnl');
   }
-  function saveSettings() {
-    PB.store.set('settings', settings);
+  function showLook() {
     applyLook();
     if (nodes.themeButton) nodes.themeButton.textContent = nodes.isDark() ? '浅色' : '深色';
+  }
+  // 只存改了的那几项(changes): 开着几个标签页时, 别的标签页刚改的不会被这一页打开时的旧值盖回去
+  function saveSettings(changes) {
+    Object.assign(settings, changes);
+    PB.store.patch('settings', changes);
+    showLook();
   }
 
   // ---------- 路由 ----------
@@ -218,18 +225,17 @@
     }
     var themeButton = h('button', { class: 'btn ghost theme-toggle', type: 'button', title: '切换浅色 / 深色(也在"设置"里)' }, isDark() ? '浅色' : '深色');
     themeButton.addEventListener('click', function () {
-      settings.theme = isDark() ? 'light' : 'dark';
-      saveSettings();
-      themeButton.textContent = isDark() ? '浅色' : '深色';
+      saveSettings({ theme: isDark() ? 'light' : 'dark' });
     });
     nodes.themeButton = themeButton;
     nodes.isDark = isDark;
-    var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、下单提醒、API 用户标记、导出快照' }, '设置');
+    var settingsButton = h('button', { class: 'btn ghost', type: 'button', title: '主题、盈亏配色、成交提醒、API 用户标记、导出快照' }, '设置');
     nodes.routeBar = h('div', { class: 'route-bar', 'aria-hidden': 'true' });
+    nodes.cut = h('div', { class: 'cut-note hidden' });
     app.appendChild(h('header', { class: 'topbar' }, h('div', { class: 'topbar-inner' },
       drawBrand(),
       nodes.nav,
-      h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings))), nodes.routeBar));
+      h('div', { class: 'top-tools' }, nodes.searchBox, themeButton, ui.popover(settingsButton, buildSettings))), nodes.cut, nodes.routeBar));
     nodes.banner = h('div');
     nodes.rangebar = h('div', { class: 'rangebar' });
     nodes.view = h('main', { class: 'view', id: 'view' });
@@ -843,20 +849,7 @@
   }
 
   // ---------- 设置 ----------
-  // 下单提醒开还是关(设置里、实时监控页头上都能改)
-  PB.setAlerts = function (on) {
-    settings.alerts = !!on;
-    saveSettings();
-    if (settings.alerts && window.Notification && Notification.permission === 'default') {
-      try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
-    }
-    schedulePoll();
-    PB.toast(settings.alerts ? '已开启: 观察列表里的地址在' + (severalMarkets() ? ' ' + PB.marketLabel() + ' ' : '') + '下单时会提示' : '已关闭下单提示');
-    PB.emit('settings');
-  };
   function severalMarkets() { return (PB.meta.markets || []).length > 1; }
-  // 下单提醒只盯这个页面正在看的市场(几个市场时写明, 别以为别的市场也在盯)
-  PB.alertScope = function () { return severalMarkets() ? '只提醒当前选中的市场(' + PB.marketLabel() + ')' : ''; };
   // 联网自检: Predict 接口、Telegram 机器人、Etherscan Key 连不连得上(部署以后点一下就知道配得对不对)
   function selfCheckBox() {
     var box = h('div', { class: 'tg-settings selfcheck' }), list = h('ul', { class: 'selfcheck-list' }), token = 0;
@@ -899,17 +892,13 @@
     var left = h('div', { class: 'settings-col' }), right = h('div', { class: 'settings-col' });
     left.appendChild(h('h3', null, '主题'));
     left.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'auto', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }],
-      settings.theme, function (value) { settings.theme = value; saveSettings(); close(); }, '主题')));
+      settings.theme, function (value) { saveSettings({ theme: value }); close(); }, '主题')));
     left.appendChild(h('h3', null, '盈亏配色'));
     left.appendChild(h('div', { class: 'row' }, ui.seg([{ value: 'green', label: '绿盈红亏' }, { value: 'red', label: '红盈绿亏' }],
-      settings.pnl, function (value) { settings.pnl = value; saveSettings(); close(); }, '盈亏配色')));
+      settings.pnl, function (value) { saveSettings({ pnl: value }); close(); }, '盈亏配色')));
     if (PB.meta.online) {
       left.appendChild(h('h3', null, '提醒'));
-      var box = h('input', { type: 'checkbox' });
-      box.checked = !!settings.alerts;
-      box.addEventListener('change', function () { PB.setAlerts(box.checked); });
-      left.appendChild(h('label', { title: '需要这个页面开着; 允许浏览器通知的话, 切到别的窗口也能看到' }, box, '观察的地址在当前这一轮下单时提示我'));
-      if (PB.alertScope()) left.appendChild(h('p', { class: 'note', style: { margin: '0 4px 4px' } }, PB.alertScope()));
+      left.appendChild(PB.alertSetting(close));
       // 平局提醒(默认开着): 看哪些市场、看平局记录
       var tieBox = h('input', { type: 'checkbox' });
       tieBox.checked = tiesOn();
@@ -1267,19 +1256,33 @@
       redraw: function () { redraw(); }, reload: function () { render({}); }
     };
   }
+  function rangeOf(data) { return data && data.failed ? data : data && data.range; }
   // 所选的几天里有的日子没读出来: 页面最上面写明只算了几天、哪天没读出来(为什么), 给一个重试。
-  // 轮次复盘只看一天, 那一天没读出来它自己会说
+  // 轮次复盘只看一天, 那一天没读出来它自己会说。以前读到过、这次没刷新成功的日子(range.kept): 用的还是旧的那一份, 也写明
   function coverage(view, data) {
-    var range = data && data.failed ? data : data && data.range;
-    if (!view.usesRange || view.singleDay || !range || !range.failed || !range.failed.length) return null;
-    var reasons = {};
-    range.failed.forEach(function (item) { (reasons[item.error] = reasons[item.error] || []).push(PB.dates.short(item.date)); });
+    var range = rangeOf(data);
+    if (!view.usesRange || !range) return null;
+    var note = PB.calc.coverageNote(range, view.singleDay, PB.meta.utcOffset || 0, PB.now());
+    if (!note) return null;
+    return coverageBanner(note.title, note.text, '');
+  }
+  function coverageBanner(title, text, cls) {
     var retry = h('button', { class: 'btn small', type: 'button', title: '重新读取没读出来的日子' }, '重试');
     retry.addEventListener('click', function () { render({}); });
-    return h('div', { class: 'banner coverage', role: 'status' },
-      h('strong', { class: 'loss' }, '已计入 ' + range.days.length + ' / ' + range.dates.length + ' 天'),
-      Object.keys(reasons).map(function (reason) { return reasons[reason].join('、') + ' 读取失败(' + reason + ')'; }).join(' · ') +
-      ' · 下面的合计、排名和导出的 CSV 只算读到的日子 ', retry);
+    return h('div', { class: 'banner coverage' + cls, role: 'status' }, h('strong', { class: 'loss' }, title), text + ' ', retry);
+  }
+  // 整个页面没刷新成功(同一页、同样的日期): 原来的留着, 顶上写明是几点的(以前换成一张报错卡片, 看着的东西一下全没了)
+  function keepOld(error) {
+    var old = nodes.view.querySelector('.kept-page'), at = PB.calc.keptAt(current.at, PB.meta.utcOffset || 0, PB.now());
+    if (old) old.remove();
+    nodes.view.insertBefore(coverageBanner('没刷新成功', ((error && error.message) || String(error)) + ' · 下面还是 ' + at + ' 的数据', ' kept-page'), nodes.view.firstChild);
+    nodes.view.classList.remove('is-loading');
+    nodes.view.inert = false;
+    loadingBar(false);
+  }
+  function sameAsk(one, two) {
+    return one.view === two.view && one.arg === two.arg && one.end === two.end && one.days === two.days && one.rolling === two.rolling &&
+      JSON.stringify(one.params) === JSON.stringify(two.params);
   }
   var barTimer = null;
   function loadingBar(on) {
@@ -1339,21 +1342,35 @@
     }
     drawNav();
     drawRangebar();
-    document.title = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';
+    pageTitle = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';
+    drawTitle();
     nodes.view.classList.add('is-loading');
     loadingBar(true);
     // 新的一页还没到: 还显示着的旧页面点不到, 键盘也进不去(不然等着地址 B 的时候, 还能用 Tab 打开旧地址 A 的备注框)
     nodes.view.inert = true;
     pendingRefresh = false;
     namesLater = false;
+    lagging = { at: Date.now(), kind: 'loading' };
+    var loaded = false;
     Promise.resolve().then(function () { return view.load(ctx); }).then(function (data) {
       if (token !== renderToken) return;
-      current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg };
+      loaded = true;
+      current = { view: view, data: data, ctx: ctx, route: route.view + '/' + route.arg, at: Date.now() };
+      var range = (view.usesRange && rangeOf(data)) || {}, kind = (range.kept || []).length ? 'kept' : (range.failed || []).length ? 'failed' : '';
+      lagging = kind ? { at: Date.now(), kind: kind } : null;
       place(view, data, ctx);
       drawRangebar();
       if (options.top) restoreScroll(options.scroll, token);
       schedulePoll();
-    }).catch(function (error) { showError(error, token); });
+    }).catch(function (error) {
+      if (token !== renderToken) return;
+      // 没取到, 页面上正显示着同一页、同样日期的旧数据: 留着
+      var keep = !loaded && !!current && current.route === route.view + '/' + route.arg && sameAsk(current.ctx, ctx);
+      lagging = loaded ? null : { at: Date.now(), kind: keep && view.usesRange ? 'kept' : 'failed' };
+      if (keep) { if (window.console) console.error(error); keepOld(error); return; }
+      if (!loaded) current = null;
+      showError(error, token);
+    });
   }
   function redraw() {
     if (!current || current.route !== route.view + '/' + route.arg) return;
@@ -1379,6 +1396,10 @@
     if (typing()) { pendingRefresh = true; return; }
     render({});
   }
+  function drawTitle() { document.title = (unseen ? '(' + unseen + ') ' : '') + pageTitle; }
+  function seen() { if (unseen && !PB.away()) { unseen = 0; drawTitle(); } }
+  PB.on('alerted', function () { if (PB.away()) { unseen++; drawTitle(); } });
+  window.addEventListener('focus', seen);
 
   PB.on('status', function (changed) {
     drawBanner();
@@ -1388,6 +1409,8 @@
     if (!view || !view.usesRange) return;
     // 过了零点: 看的是"今天"的话, 日期已经换成新的一天, 页面也跟着换(不然日期栏写着新的一天, 下面还是昨天的数)
     if (current && current.route === route.view + '/' + route.arg && current.ctx.end !== endDate()) { softRefresh(); return; }
+    // 上次没刷新成功, 页面上还是旧的: 隔二十秒自己再试
+    if (lagging && lagging.kind === 'kept' && Date.now() - lagging.at > 20000) { softRefresh(); return; }
     if (!changed.length) return;
     var dates = span.rolling && view.usesRolling && !PB.meta.snapshot
       ? [PB.dates.add(PB.today(), -1), PB.today()]
@@ -1439,71 +1462,145 @@
   });
 
   // ---------- 定时: 数据状态、实时数据 ----------
-  var statusTimer = null, liveTimer = null, liveBusy = false, seenFills = { start: 0, seq: -1 };
-  // 平时 12 秒问一次; 有拉取任务时 4 秒; 每一轮收盘后结果快到的那一分多钟里 3 秒(见 calc.statusWait)
+  var statusTimer = null, statusBusy = false, statusError = '', liveTimer = null, liveBusy = false, liveDue = 0;
+  // 平时 9 秒问一次; 有拉取任务时 4 秒; 每一轮收盘后结果快到的那一分多钟里 3 秒(见 calc.statusWait); 刚才没连上的话两秒半以后就再试
   function pollStatus() {
     clearTimeout(statusTimer);
     if (PB.meta.snapshot || document.hidden) return;
     var busy = ((PB.status.sync && PB.status.sync.jobs) || []).some(function (job) { return job.state === 'queued' || job.state === 'running'; });
     var wait = PB.calc.statusWait(PB.now(), PB.meta.interval, PB.meta.roundOffset, busy, PB.meta.online && PB.calc.awaiting(PB.status.days));
-    statusTimer = setTimeout(function () {
-      if (document.hidden) return;
-      PB.data.refreshStatus().catch(function () { /* 服务暂时连不上, 下次再试 */ }).then(pollStatus);
-    }, wait);
+    statusTimer = setTimeout(askStatus, PB.net.shaky() ? Math.min(wait, 2500) : wait);
+  }
+  // 问完了(成不成都)接着排下一次
+  function askStatus() {
+    clearTimeout(statusTimer);
+    if (PB.meta.snapshot || document.hidden || statusBusy) return;
+    statusBusy = true;
+    PB.data.refreshStatus().then(function () { statusError = ''; }, function (error) {
+      statusError = error && error.cut ? '' : (error && error.message) || String(error);        // 没连上的另外算(PB.net), 这里只记看板报的错
+    }).then(function () { statusBusy = false; pollStatus(); });
   }
   function liveWanted() {
     var view = PB.views[route.view];
-    return PB.meta.online && ((view && view.wantsLive) || settings.alerts);
+    return PB.meta.online && ((view && view.wantsLive) || PB.alerts.on());
   }
   var liveAt = 0;
   function schedulePoll() {
     clearTimeout(liveTimer);
-    if (!liveWanted() || (document.hidden && !settings.alerts)) return;
-    var view = PB.views[route.view], wants = !!(view && view.wantsLive);
-    var wait = document.hidden ? 7000 : route.view === 'live' ? 3000 : wants ? 5000 : 7000;
-    if (!document.hidden && wants && Date.now() - liveAt > wait) wait = 150;       // 刚切到要看实时数据的页面: 马上问一次
+    liveDue = 0;
+    syncTicker();
+    if (!liveWanted() || (document.hidden && !PB.alerts.on())) return;
+    var view = PB.views[route.view], wants = !!(view && view.wantsLive), round = PB.liveData && PB.liveData.round;
+    var wait = document.hidden ? 6000 : route.view === 'live' ? 3000 : wants ? 5000 : 7000;
+    // 看板刚开始取这一轮的成交: 早点再问 —— 取到的头一份里有的算旧的, 之后来的才提醒, 晚问几秒就少提醒几秒里的
+    if (PB.liveData && !(round && round.primed)) wait = Math.min(wait, 2000);
+    if (Date.now() - liveAt > wait) wait = 150;       // 刚打开页面、刚切到要看实时数据的页面: 马上问一次
+    liveDue = Date.now() + wait;
     liveTimer = setTimeout(pollLive, wait);
   }
   function pollLive() {
-    if (liveBusy || !liveWanted() || (document.hidden && !settings.alerts)) { schedulePoll(); return; }
+    clearTimeout(liveTimer);
+    liveDue = 0;
+    if (liveBusy || !liveWanted() || (document.hidden && !PB.alerts.on())) { schedulePoll(); return; }
     liveBusy = true;
     liveAt = Date.now();
-    PB.source.live().then(function (data) {
-      PB.liveData = data;
-      notifyFills(data);
-      PB.emit('live', data);
-    }, function () { PB.emit('live', null); }).then(function () { liveBusy = false; schedulePoll(); });
+    PB.source.live().then(function (data) { return PB.liveData = data; }, function () { return null; }).then(function (data) {
+      // 有没有要提醒的(和正在看哪一页无关), 再给正在看的页面。各干各的: 一边出了错, 另一边照常
+      [function () { PB.alerts.read(data); }, function () { PB.emit('live', data); }].forEach(function (work) {
+        try { work(); } catch (error) { if (window.console) console.error(error); }
+      });
+    }).then(function () { liveBusy = false; schedulePoll(); });
   }
-  PB.pollLiveNow = function () { clearTimeout(liveTimer); pollLive(); };
+  PB.pollLiveNow = function () { pollLive(); };
+  PB.on('settings', function () { schedulePoll(); });      // 开了、关了提醒: 该不该问实时数据跟着变
 
-  // 观察列表里的地址有新成交时提示
-  function notifyFills(data) {
-    var round = data && data.round;
-    if (!round || !round.primed) return;
-    var fills = (round.fills || []).filter(function (fill) { return fill.group === 'watch'; });
-    var top = fills.reduce(function (most, fill) { return Math.max(most, fill.seq); }, 0);
-    if (seenFills.start !== round.start) {
-      var first = seenFills.start === 0;          // 刚打开页面: 之前的成交不算新的
-      seenFills = { start: round.start, seq: first ? top : 0 };
-      if (first) return;
+  // 每秒一次: 掐掉等太久的请求、看是不是断线了、提醒里的倒计时。页面切到后台以后, 浏览器会把页面自己的定时器拖慢(最慢一分钟才跑一次),
+  // 开着提醒时另外有一个单独线程(js/ticker.js)来喊, 该问看板了也由这里去问
+  var ticker = null;
+  function syncTicker() {
+    var want = started && PB.meta.online && !PB.meta.snapshot && (PB.alerts.on() || (tiesWanted() && tiesBackground()));
+    if (want && !ticker && window.Worker) {
+      try {
+        ticker = new Worker('js/ticker.js');
+        ticker.onmessage = function () { if (document.hidden) beat(); };
+        ticker.onerror = function () { ticker = null; };
+      } catch (error) { ticker = null; }        // 不让建: 后台就只能等浏览器给的一分钟一次
+    } else if (!want && ticker) {
+      ticker.terminate();
+      ticker = null;
     }
-    var fresh = fills.filter(function (fill) { return fill.seq > seenFills.seq; });
-    seenFills.seq = Math.max(seenFills.seq, top);
-    if (!settings.alerts || !fresh.length) return;
-    var alerts = PB.calc.fillAlerts(fresh);
-    // 几个市场时前面写上是哪个市场的(开着几个标签页时分得清)
-    var tag = severalMarkets() ? '[' + PB.marketLabel() + '] ' : '';
-    alerts.toasts.forEach(function (text) { PB.toast(tag + text, '', 8000); });
-    try {      // 切到别的窗口时: 一次只弹一条通知, 写最新那一笔和一共几笔
-      if (window.Notification && Notification.permission === 'granted' && document.hidden) new Notification(tag + '观察的地址下单了', { body: alerts.summary });
-    } catch (error) { /* 通知发不出去就只在页面里提示 */ }
   }
+  var probed = false;
+  function beat() {
+    if (!started || PB.meta.snapshot) return;
+    var now = Date.now(), shaky = PB.net.shaky();
+    PB.net.sweep(now);
+    if (shaky && !probed) askStatus();        // 有一个请求没连上: 马上问一次数据状态, 看是断线了还是只有那一个不行
+    probed = shaky;
+    watchCut(now);
+    if (document.hidden) {
+      if (liveDue && now >= liveDue) pollLive();
+      if (ties.due && now >= ties.due) pollTies();
+    }
+    PB.alerts.beat();
+  }
+  setInterval(beat, 1000);
+
+  // ---------- 断线提示 ----------
+  // 连不上看板(或者看板一直报错)时, 顶栏底下一直挂着一条红的(跟着顶栏贴在屏幕上方, 往下滚也看得见), 连上了自己收起。
+  // 以前断了线页面上什么都不说, 数还是断线前的, 倒计时停在那一刻, 看着跟实时的一样
+  var cut = null;      // 挂着的时候: { since: 从什么时候起没有新数据(毫秒), title / age: 写字的两段, height: 那一条多高 }
+  function watchCut(now) {
+    var look = document.hidden && !cut ? null : PB.net.look(now);
+    if (!look && statusError && now - PB.statusAt > 15000 && !document.hidden) look = { since: PB.statusAt, why: statusError, sick: true };
+    if (!look) { if (cut) backAgain(now); return; }
+    if (!cut) {
+      var again = h('button', { class: 'btn small', type: 'button' }, '马上重试');
+      again.addEventListener('click', function () {
+        again.disabled = true;
+        again.textContent = '正在重试…';
+        setTimeout(function () { again.disabled = false; again.textContent = '马上重试'; }, 2500);
+        PB.net.hurry();                       // 正等着的不等了, 重新问
+        setTimeout(pollNow, 50);
+      });
+      cut = { title: h('strong', { role: 'alert' }), age: h('span', { class: 'cut-age' }) };
+      PB.clear(nodes.cut).appendChild(h('div', { class: 'cut-inner' }, cut.title, cut.age, again));
+      nodes.cut.classList.remove('hidden');
+      nodes.cut.parentNode.classList.add('is-cut');
+    }
+    var note = PB.calc.cutNote(look, navigator.onLine === false, PB.meta.utcOffset || 0, PB.now()), was = nodes.cut.offsetHeight;
+    cut.since = look.since;
+    if (cut.title.textContent !== note.title) cut.title.textContent = note.title;
+    cut.age.textContent = PB.calc.cutAge((now - look.since) / 1000);
+    nodes.cut.title = note.hint;
+    if (cut.height !== was || nodes.cut.offsetHeight !== was) { cut.height = nodes.cut.offsetHeight; ui.placeHeads(); }     // 顶栏变高了: 停住的表头跟着往下挪
+  }
+  function backAgain(now) {
+    var lasted = now - cut.since;
+    cut = null;
+    nodes.cut.classList.add('hidden');
+    nodes.cut.parentNode.classList.remove('is-cut');
+    PB.clear(nodes.cut);
+    ui.placeHeads();
+    if (lasted > 15000) PB.toast('又连上看板了, 断了 ' + PB.calc.lasting(lasted / 1000) + ', 正在换上最新的数据');
+    pollNow();
+    // 断线那会儿没读出来的重新读。还在等的, 断得久了多半等不到了, 也重新要; 断得短的接着等(可能只是看板一时忙)
+    if (lagging && lagging.kind === 'kept') softRefresh();
+    else if (lagging && (lagging.kind === 'failed' || lasted > 20000)) render({});
+  }
+  // 数据状态、实时数据、平局都马上问一次
+  function pollNow() {
+    askStatus();
+    if (!liveBusy) pollLive();
+    if (!ties.busy) scheduleTies(0);
+  }
+  ['online', 'offline'].forEach(function (name) { window.addEventListener(name, function () { if (started) pollNow(); }); });
 
   // ---------- 平局提醒 ----------
   // 看板管的市场新结算的一轮判了平局时提示(默认开着, 设置里能关; 默认只看加密货币的市场, 也可以看全部市场)。连着平局、
   // 几个市场同一时刻收盘的都平, 多半是价格源停了: 红色提示停留久一些, 切到别的窗口时发浏览器通知(允许了的话)。
   // 页头横幅: 最近 1 小时有平局就一直挂着, 点"知道了"收起, 有更晚的平局再出来。只问看板(读它的缓存), 不另外问 predict.fun
-  var ties = { timer: null, busy: false, seen: null, view: null, toast: null };
+  var ties = { timer: null, busy: false, due: 0, seen: null, view: null, toast: null };
   function tiesOn() { return settings.ties !== false; }
   function tieScope() { return settings.tieScope === 'all' ? 'all' : 'crypto'; }
   function tiesWanted() { return started && PB.meta.online && !PB.meta.snapshot && tiesOn(); }
@@ -1520,15 +1617,19 @@
     if (!severalMarkets()) return '';
     return tieScope() === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场';
   }
-  function tiesBackground() {
-    return !!(window.Notification && Notification.permission === 'granted');
-  }
+  function tiesBackground() { return PB.canNotify(); }
   function scheduleTies(wait) {
     clearTimeout(ties.timer);
+    ties.due = 0;
+    syncTicker();
     if (!tiesWanted() || (document.hidden && !tiesBackground())) return;
-    ties.timer = setTimeout(pollTies, wait == null ? PB.calc.tieWait(PB.now()) : wait);
+    if (wait == null) wait = PB.calc.tieWait(PB.now());
+    ties.due = Date.now() + wait;
+    ties.timer = setTimeout(pollTies, wait);
   }
   function pollTies() {
+    clearTimeout(ties.timer);
+    ties.due = 0;
     if (ties.busy || !tiesWanted() || (document.hidden && !tiesBackground())) { scheduleTies(); return; }
     ties.busy = true;
     PB.source.ties(2).then(function (reply) {
@@ -1541,7 +1642,7 @@
       ties.view = view;
       if (fresh.length) alertTies(view, fresh);
       drawBanner();
-    }, function () { /* 看板暂时连不上: 下次再问 */ }).then(function () { ties.busy = false; scheduleTies(); });
+    }).catch(function () { /* 看板暂时连不上: 下次再问 */ }).then(function () { ties.busy = false; scheduleTies(); });
   }
   PB.pollTiesNow = function () { if (!ties.busy) scheduleTies(0); };
   function alertTies(view, fresh) {
@@ -1550,33 +1651,27 @@
     // 平局的提示只留最新的一条(连着几轮平局时不一条条摞起来挡住页面)
     if (ties.toast && ties.toast.isConnected) ties.toast.remove();
     ties.toast = PB.toast(alert.text, alert.bad ? 'bad' : '', alert.bad ? 20000 : 10000);
-    try {      // 切到别的窗口时发一条系统通知; 开着几个标签页时 tag 一样, 只留一条
-      var last = fresh[fresh.length - 1];
-      if (window.Notification && Notification.permission === 'granted' && document.hidden) {
-        new Notification(alert.title, { body: alert.text, tag: 'predict-tie-' + last.series + '-' + last.start });
-      }
-    } catch (error) { /* 通知发不出去就只在页面里提示 */ }
+    // 没在看这个窗口时发一条系统通知; 开着几个标签页时 tag 一样, 只留一条
+    var last = fresh[fresh.length - 1];
+    PB.notify(alert.title, alert.text, 'predict-tie-' + last.series + '-' + last.start);
   }
-  PB.setTieAlerts = function (on) {
-    settings.ties = !!on;
-    saveSettings();
-    if (on && window.Notification && Notification.permission === 'default') {
-      try { Notification.requestPermission(); } catch (error) { /* 不支持就只在页面里提示 */ }
-    }
+  // 换了看不看、看哪些市场: 重新记一遍, 不把早先的平局当成新的
+  function restartTies() {
     ties.seen = null;
     ties.view = null;
-    if (on) scheduleTies(0); else clearTimeout(ties.timer);
+    scheduleTies(0);
     drawBanner();
+  }
+  PB.setTieAlerts = function (on) {
+    saveSettings({ ties: !!on });
+    if (on) PB.askNotify();
+    restartTies();
     PB.toast(on ? '已开启平局提醒: ' + (tieScopeText() ? tieScopeText() + '里' : '') + '新结算的一轮判了平局时会提示' : '已关闭平局提醒');
     PB.emit('settings');
   };
   PB.setTieScope = function (scope) {
-    settings.tieScope = scope === 'all' ? 'all' : 'crypto';
-    saveSettings();
-    ties.seen = null;              // 换了看哪些市场: 重新记一遍, 不把刚加进来的市场里早先的平局当成新的
-    ties.view = null;
-    scheduleTies(0);
-    drawBanner();
+    saveSettings({ tieScope: scope === 'all' ? 'all' : 'crypto' });
+    restartTies();
     PB.emit('settings');
   };
   // 页头横幅(drawBanner 里放): 最近 1 小时(按收盘时间)有平局就挂着; 点"知道了"收起, 收盘更晚的平局出来了再挂
@@ -1602,12 +1697,7 @@
     var notify = null;
     if (window.Notification && Notification.permission === 'default') {
       notify = h('button', { class: 'btn small', type: 'button', title: '浏览器会问要不要允许通知; 允许了以后, 这个页面开着、切到别的窗口时也能收到平局提醒' }, '切到别的窗口也提醒我');
-      notify.addEventListener('click', function () {
-        try {
-          var asked = Notification.requestPermission(function () { drawBanner(); });
-          if (asked && asked.then) asked.then(function () { drawBanner(); });
-        } catch (error) { /* 不支持 */ }
-      });
+      notify.addEventListener('click', function () { PB.askNotify().then(function () { scheduleTies(); drawBanner(); }); });
     }
     // 不设 role: 横幅隔几秒就重画, 读屏软件会一遍遍念; 新的平局右下角的提示会念
     return h('div', { class: 'banner tie-note' + (bad ? ' bad' : '') },
@@ -1783,12 +1873,22 @@
 
   document.addEventListener('visibilitychange', function () {
     if (!started || !PB.meta) return;
-    if (!document.hidden && !PB.meta.snapshot) {
-      clearTimeout(statusTimer);
-      PB.data.refreshStatus().catch(function () {}).then(pollStatus);
-    }
-    if (!document.hidden && liveWanted() && !liveBusy) schedulePoll();
-    if (!document.hidden && !ties.busy) scheduleTies(300);       // 切回来时马上看一眼有没有新的平局
+    if (!liveBusy) schedulePoll();                               // 切走了换成后台的间隔, 切回来换回平时的
+    if (document.hidden) return;
+    seen();
+    askStatus();
+    if (!ties.busy) scheduleTies(300);                           // 切回来时马上看一眼有没有新的平局
+  });
+  // 开着几个标签页: 别的标签页改了设置, 这一页也跟着换
+  window.addEventListener('storage', function (event) {
+    if (!started) return;
+    if (event.key === 'predict-board.alerts') { PB.alerts.reload(); return; }
+    if (event.key !== 'predict-board.settings') return;
+    var was = tiesOn() + tieScope();
+    Object.assign(settings, PB.store.get('settings', {}));
+    showLook();
+    if (was !== tiesOn() + tieScope()) restartTies();
+    PB.emit('settings');
   });
 
   // ---------- 启动 ----------

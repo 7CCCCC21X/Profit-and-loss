@@ -30,6 +30,7 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("index.html", include_str!("../../web/index.html")),
     ("app.css", include_str!("../../web/app.css")),
     ("js/address.js", include_str!("../../web/js/address.js")),
+    ("js/alerts.js", include_str!("../../web/js/alerts.js")),
     ("js/app.js", include_str!("../../web/js/app.js")),
     ("js/board.js", include_str!("../../web/js/board.js")),
     ("js/charts.js", include_str!("../../web/js/charts.js")),
@@ -48,6 +49,9 @@ pub const EMBEDDED: &[(&str, &str)] = &[
     ("js/topn.js", include_str!("../../web/js/topn.js")),
     ("js/research.js", include_str!("../../web/js/research.js")),
     ("js/watch.js", include_str!("../../web/js/watch.js")),
+    // 不在 index.html 里引用: 开着提醒时页面另外启动的(后台计时的线程、安卓上发系统通知的后台小程序), 见 js/app.js、js/alerts.js
+    ("js/ticker.js", include_str!("../../web/js/ticker.js")),
+    ("js/sw.js", include_str!("../../web/js/sw.js")),
     // 登录页(设了访问密码才用得上): 不在 index.html 里引用, 没登录时由服务直接给
     ("login.html", include_str!("../../web/login.html")),
     ("login.css", include_str!("../../web/login.css")),

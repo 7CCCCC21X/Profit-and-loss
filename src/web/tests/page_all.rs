@@ -530,17 +530,20 @@ fn eight_ux_upgrades_glue_and_safety() {
         assert!(rounds.contains(needle), "rounds.js 缺少多轮交集赢家雷达逻辑: {needle}");
     }
 
-    let live = embedded("js/live.js");
+    // 声音 / 系统通知 / 自定义规则: 只有 alerts.js 这一套(以前实时监控页里另有一套"本地提醒", 同一笔成交两边各弹一次)
+    let alerts = embedded("js/alerts.js");
     for needle in [
-        "PB.store.get('live-alerts'",
-        "function playAlertTone(kind)",
-        "function evaluateLocalAlerts(data, initial)",
-        "function checkCloseAlert(round, left)",
-        "function localAlertControl()",
-        "试听提示音",
+        "PB.store.get('live-alerts', null)",
+        "function play(kind)",
+        "PB.notify = function (title, body, tag)",
+        "closing: function (now, sec)",
+        "PB.alertButton = function ()",
+        "'试听'",
     ] {
-        assert!(live.contains(needle), "live.js 缺少本地声音/桌面通知规则逻辑: {needle}");
+        assert!(alerts.contains(needle), "alerts.js 缺少声音/系统通知/规则提醒: {needle}");
     }
+    let live = embedded("js/live.js");
+    assert!(live.contains("PB.alertButton()") && !live.contains("new Notification") && !live.contains("AudioContext"), "实时监控页只放一个按钮, 不再自己提醒");
 
     let address = embedded("js/address.js");
     assert!(address.contains("markets-strip"), "address.js 缺少跨市场活跃速览胶囊条");

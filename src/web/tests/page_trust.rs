@@ -162,52 +162,15 @@ fn remarks_that_did_not_load_still_save_and_come_back() {
     assert_eq!(found["again"], json!("乙"));
 }
 
-/// 观察的地址一下来了 5 笔: 页面上弹最新的 3 笔, 按成交先后(最新的在最下面), 更早的 2 笔合成一条放在最前面;
-/// 不管看板给的是什么顺序都一样。切到别的窗口时的系统通知只有一条: 最新的那一笔, 外加一共几笔。
-#[test]
-fn fill_alerts_show_the_newest_fills_last() {
-    let body = r#"
-        PB.names.set(input.a, '甲');
-        const fill = (seq) => ({ seq: seq, address: seq % 2 ? input.a : input.b, buy: seq !== 4, side: seq % 2 ? 0 : 1,
-          shares: seq * 10 * 1e6, price: 0.5, usd: seq * 5 * 1e6 });
-        const newestFirst = [5, 4, 3, 2, 1].map(fill), shuffled = [2, 5, 1, 3, 4].map(fill);
-        output({
-          five: PB.calc.fillAlerts(newestFirst),
-          same: JSON.stringify(PB.calc.fillAlerts(shuffled)) === JSON.stringify(PB.calc.fillAlerts(newestFirst)),
-          one: PB.calc.fillAlerts([fill(4)]),
-          three: PB.calc.fillAlerts([3, 1, 2].map(fill)).toasts.length
-        });
-    "#;
-    let Some(found) = run_node(&page(body), &json!({"a": A, "b": B})) else {
-        return;
-    };
-    let short_b = "0xb2b2…b2b2";
-    assert_eq!(
-        found["five"],
-        json!({
-            "toasts": [
-                "观察的地址另外还有 2 笔更早的成交, 到\"实时监控\"看全部",
-                "甲 买入 Up 30 份 @0.50(15.00 USDT)",
-                format!("{short_b} 卖出 Down 40 份 @0.50(20.00 USDT)"),
-                "甲 买入 Up 50 份 @0.50(25.00 USDT)"
-            ],
-            "summary": "甲 买入 Up 50 份 @0.50(25.00 USDT) · 这次一共 5 笔"
-        })
-    );
-    assert_eq!(found["same"], json!(true));
-    let lone = format!("{short_b} 卖出 Down 40 份 @0.50(20.00 USDT)");
-    assert_eq!(found["one"], json!({"toasts": [lone.clone()], "summary": lone}));
-    assert_eq!(found["three"], json!(3)); // 不多于 3 笔: 不加"另外还有"
-}
-
 /// 实时监控顶上那一句: 后台上一次取成交出错了, 一直写"成交更新中断"和上次成功是多久以前(一次都没成功过就不写),
 /// 原因放在鼠标提示里; 没出错写"更新于", 按后台上次取到这一轮成交的时候算; 这一轮还一次都没取到就说正在取
-/// (不能拿这份回答生成的时候冒充"刚更新过")。
+/// (不能拿这份回答生成的时候冒充"刚更新过")。刚才那一次没连上看板(cut): 写明下面是多久以前的旧数据。
+/// bad(标红、下面的数字变淡): 没连上、出错了, 或者二十秒以上没有更新过。
 #[test]
 fn the_live_stamp_keeps_an_error_visible() {
     let body = r#"
         const now = 1796000100;
-        const stamp = (data) => PB.calc.liveStamp(data, now);
+        const stamp = (data, cut) => PB.calc.liveStamp(data, now, cut);
         output([
           stamp({ now: now - 1, error: '接口超时', round: { polledAt: now - 42 } }),
           stamp({ now: now - 1, error: '接口超时', round: { polledAt: 0 } }),
@@ -216,7 +179,11 @@ fn the_live_stamp_keeps_an_error_visible() {
           stamp({ now: now - 7, error: null, round: { polledAt: 0 } }),
           stamp({ now: now - 7, error: null, round: null }),
           stamp({ now: 0, error: null, round: null }),
-          stamp(null)
+          stamp(null),
+          stamp({ now: now - 1, error: null, round: { polledAt: now - 20 } }),
+          stamp({ now: now - 1, error: null, round: { polledAt: now - 21 } }),
+          stamp({ now: now - 25, error: null, round: { polledAt: now - 26 } }, true),
+          stamp({ now: now - 25, error: null, round: null }, true)
         ]);
     "#;
     let Some(found) = run_node(&page(body), &json!({})) else {
@@ -225,14 +192,18 @@ fn the_live_stamp_keeps_an_error_visible() {
     assert_eq!(
         found,
         json!([
-            {"text": "成交更新中断 · 上次成功 42 秒前", "title": "接口超时"},
-            {"text": "成交更新中断", "title": "接口超时"},
-            {"text": "成交更新中断", "title": "接口超时"},
-            {"text": "更新于 3 秒前", "title": ""},
-            {"text": "正在取这一轮的成交…", "title": ""},
-            {"text": "更新于 7 秒前", "title": ""},
-            {"text": "正在更新", "title": ""},
-            {"text": "连不上看板服务, 正在重试…", "title": ""}
+            {"text": "成交更新中断 · 上次成功 42 秒前", "title": "接口超时", "bad": true},
+            {"text": "成交更新中断", "title": "接口超时", "bad": true},
+            {"text": "成交更新中断", "title": "接口超时", "bad": true},
+            {"text": "更新于 3 秒前", "title": "", "bad": false},
+            {"text": "正在取这一轮的成交…", "title": "", "bad": false},
+            {"text": "更新于 7 秒前", "title": "", "bad": false},
+            {"text": "正在更新", "title": "", "bad": false},
+            {"text": "连不上看板服务, 正在重试…", "title": "", "bad": true},
+            {"text": "更新于 20 秒前", "title": "", "bad": false},
+            {"text": "更新于 21 秒前", "title": "", "bad": true},
+            {"text": "连不上看板 · 下面是 26 秒前的旧数据", "title": "正在自动重试, 连上了马上更新", "bad": true},
+            {"text": "连不上看板 · 下面是旧数据", "title": "正在自动重试, 连上了马上更新", "bad": true}
         ])
     );
 }
@@ -244,16 +215,15 @@ fn the_live_stamp_keeps_an_error_visible() {
 fn page_glue_for_trust_is_in_place() {
     let app = embedded("js/app.js");
     for line in [
-        "    var range = data && data.failed ? data : data && data.range;",
-        "    if (!view.usesRange || view.singleDay || !range || !range.failed || !range.failed.length) return null;",
-        "      h('strong', { class: 'loss' }, '已计入 ' + range.days.length + ' / ' + range.dates.length + ' 天'),",
+        "  function rangeOf(data) { return data && data.failed ? data : data && data.range; }",
+        "    var note = PB.calc.coverageNote(range, view.singleDay, PB.meta.utcOffset || 0, PB.now());",
         "    var fresh = document.createDocumentFragment(), holder = h('div'), note = coverage(view, data);",
         "        if (pickedFor !== text) suggest();",
         "    function choose(item) { close(); picks = []; pickedFor = null; nodes.search.value = ''; nodes.search.blur(); PB.go('/address/' + item.address); }",
         "    if (current && current.route === route.view + '/' + route.arg && current.ctx.end !== endDate()) { softRefresh(); return; }",
         "    if (soft && nodes.rangebar.contains(document.activeElement)) { rangebarLater = true; return; }",
         "    drawRangebar(true);",
-        "    var alerts = PB.calc.fillAlerts(fresh);",
+        "      [function () { PB.alerts.read(data); }, function () { PB.emit('live', data); }].forEach(function (work) {",
         "      if (!PB.remarks.failed) return;",
         "    PB.data.loadRest().then(function () {",
     ] {
@@ -262,7 +232,7 @@ fn page_glue_for_trust_is_in_place() {
     let board = embedded("js/board.js");
     assert!(board.lines().any(|line| line == "      state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');"));
     let live = embedded("js/live.js");
-    assert!(live.lines().any(|line| line == "    var stamp = PB.calc.liveStamp(latest, PB.now());"));
+    assert!(live.lines().any(|line| line == "    var stamp = PB.calc.liveStamp(latest, PB.now(), cut || !!PB.net.look(Date.now()));"));
     assert!(!live.contains("'更新于 '"), "实时页不要再自己拼\"更新于\"(会把出错的提示盖掉)");
     let charts = embedded("js/charts.js");
     for line in [

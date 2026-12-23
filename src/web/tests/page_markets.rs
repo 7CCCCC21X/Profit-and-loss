@@ -115,7 +115,8 @@ fn page_glue_for_markets_is_in_place() {
             "      if (start > 0 && target.interval && target.interval === PB.meta.interval) arg = String(start);",
             "    if (keeps(view)) query = query.concat(paramsQuery(Object.assign({}, route.params, { page: '' })));",
             "    return window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + text + (query.length ? '?' + query.join('&') : '');",
-            "    document.title = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';",
+            "    pageTitle = (view.title ? view.title + ' · ' : '') + PB.marketLabel() + '盈亏看板';",
+            "  function drawTitle() { document.title = (unseen ? '(' + unseen + ') ' : '') + pageTitle; }",
             "    if (PB.marketMissing) PB.toast('看板没有管 ' + PB.marketMissing + ' 这个市场, 现在看的是 ' + PB.marketLabel(), 'bad', 8000);",
         ],
     );

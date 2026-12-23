@@ -426,7 +426,7 @@ impl Market {
         match &self.syncer {
             Some(syncer) => {
                 let job = syncer.request(day)?;
-                // 页面排完马上就刷新状态, 要看得到刚排上的任务(状态平时缓存 1.5 秒; 看不到的话页面以为没在拉, 12 秒后才再问)
+                // 页面排完马上就刷新状态, 要看得到刚排上的任务(状态平时缓存 1.5 秒; 看不到的话页面以为没在拉, 9 秒后才再问)
                 self.forget_status();
                 Ok(job)
             }

@@ -324,10 +324,10 @@ fn page_glue_for_the_fourth_ux_batch_is_in_place() {
         "js/app.js",
         &[
             "    if (parsed.view !== route.view || parsed.arg !== route.arg) PB.clearPageToasts();",
-            "    var tag = severalMarkets() ? '[' + PB.marketLabel() + '] ' : '';",
             "    panel.classList.toggle('settings-two', wide);",
         ],
     );
+    expect("js/alerts.js", &["  function tagged(title) { return (several() ? '[' + PB.marketLabel() + '] ' : '') + title; }"]);
     expect("js/util.js", &["  PB.toast = function (message, kind, keep, page) {", "  PB.clearPageToasts = function () {"]);
     expect("js/live.js", &["    spend.addEventListener('input', PB.debounce(function () {", "parts.bookHit, h('small', { class: 'muted' }, ' · 未含手续费')));"]);
     expect("js/versus.js", &["      if (got.error) { PB.toast(got.error, 'bad', 0, true); input.focus(); return; }"]);
