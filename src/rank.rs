@@ -170,6 +170,8 @@ pub struct Board {
     pub failed_rounds: i64,
     /// 离线模式下没有缓存的
     pub uncached_rounds: i64,
+    /// 在平台的新协议上成交、这一版读不了的(见 [`State::Foreign`])
+    pub foreign_rounds: i64,
     /// 已统计的最后一轮的开始时间
     pub last_start: Option<i64>,
     /// 小写地址 -> 昵称
@@ -332,6 +334,9 @@ pub fn render_board(board: &Board, zone: &Zone, top: usize, losers: bool, addres
     if board.uncached_rounds != 0 {
         lines.push(format!("[注意] 有 {} 轮不在缓存里(离线模式), 未计入", board.uncached_rounds));
     }
+    if board.foreign_rounds != 0 {
+        lines.push(format!("[注意] 有 {} 轮在 Predict 的新协议上成交, 这一版还读不了它们的成交, 未计入", board.foreign_rounds));
+    }
     lines.join("\n")
 }
 
@@ -385,6 +390,10 @@ pub fn board_to_dict(board: &Board, limit: Option<usize>) -> Value {
     out.insert("waitingRounds".into(), Value::from(board.waiting_rounds));
     out.insert("failedRounds".into(), Value::from(board.failed_rounds));
     out.insert("uncachedRounds".into(), Value::from(board.uncached_rounds));
+    // 平台把市场换到新协议以前一直是 0: 有了才写, 平时的输出和以前一样
+    if board.foreign_rounds != 0 {
+        out.insert("foreignRounds".into(), Value::from(board.foreign_rounds));
+    }
     out.insert("accounts".into(), Value::from(board.ranking.len()));
     out.insert("marketVolume".into(), usd_number(board.market_volume()));
     out.insert("totalFees".into(), usd_number(board.total_fees()));
@@ -453,6 +462,25 @@ pub struct SyncReport {
     pub open: i64,
     /// 查不到、但还没到认定"不存在"时限的轮数
     pub absent: i64,
+    /// 在平台的新协议上成交、现在读不了的轮数(见 [`State::Foreign`])
+    pub foreign: i64,
+}
+
+/// 网页后台同步要知道的细节: 哪些轮次没存下来、各是为什么(见 [`sync_rounds_tracking`])。
+#[derive(Default)]
+pub struct Tracked<'a> {
+    /// 刚收盘不到 [`MISSING_AFTER`] 秒、平台上还没有这一轮的(休市的市场): 隔久一点再问
+    pub absent: HashSet<i64>,
+    /// 接口出错没拉下来的: (开始时间, 原因)
+    pub failed: Vec<(i64, String)>,
+    /// 成交读不懂的(接口改了格式、数据有错): (开始时间, 原因)
+    pub broken: Vec<(i64, String)>,
+    /// 在新协议上成交的: (开始时间, 协议的名字)
+    pub foreign: Vec<(i64, String)>,
+    /// 一笔成交都没有、照 `doubt` 说的先不存的
+    pub hollow: Vec<i64>,
+    /// 一轮结算了却一笔成交都没有时, 要不要先存疑(多半是接口没给, 不是真的没人交易)。不给就照存
+    pub doubt: Option<&'a dyn Fn(i64) -> bool>,
 }
 
 /// 一次拉取要用到的东西。
@@ -482,15 +510,17 @@ pub fn sync_rounds(
     sync_rounds_tracking(job, starts, log, progress, stop, None)
 }
 
-/// 同 [`sync_rounds`], 额外把刚收盘不到 [`MISSING_AFTER`] 秒且暂未创轮次(`State::Missing`)的开始时间放进 `absent`,
-/// 便于网页后台同步对休市市场延长重试间隔。
+/// 同 [`sync_rounds`], 另外把没存下来的轮次和原因记进 `tracked`, 网页后台同步据此安排什么时候再试、该不该提醒。
+///
+/// 给了 `tracked` 时, 一轮的成交读不懂(接口改了格式、数据有错)只算这一轮失败, 别的照拉;
+/// 不给(命令行)时和以前一样整个停下报错, 让用户马上看到。缓存写不进去时不管给没给都停下。
 pub fn sync_rounds_tracking(
     job: &Sync,
     starts: &[i64],
     mut log: Option<&mut dyn FnMut(&str)>,
     mut progress: Option<&mut dyn FnMut(usize, usize)>,
     stop: Option<&AtomicBool>,
-    mut absent: Option<&mut HashSet<i64>>,
+    mut tracked: Option<&mut Tracked<'_>>,
 ) -> Res<SyncReport> {
     let mut report = SyncReport::default();
     let total = starts.len();
@@ -544,9 +574,27 @@ pub fn sync_rounds_tracking(
                         if let Some(log) = log.as_mut() {
                             log(&format!("[注意] {}-{start} 拉取失败: {err}", job.series));
                         }
+                        if let Some(tracked) = tracked.as_deref_mut() {
+                            tracked.failed.push((start, err.to_string()));
+                        }
+                    }
+                    Err(Error::Usage(message)) if tracked.is_some() => {
+                        report.failed += 1;
+                        if let Some(tracked) = tracked.as_deref_mut() {
+                            tracked.broken.push((start, message));
+                        }
                     }
                     Err(other) => return Err(other),
                     Ok((result, signals)) => match result.state {
+                        // 一笔成交都没有, 又不像真的没人交易: 先不存(存了就一直是空的), 过一会儿再问
+                        State::Settled
+                            if result.events == 0
+                                && tracked.as_deref().and_then(|tracked| tracked.doubt).is_some_and(|doubt| doubt(start)) =>
+                        {
+                            if let Some(tracked) = tracked.as_deref_mut() {
+                                tracked.hollow.push(start);
+                            }
+                        }
                         State::Settled => {
                             job.cache.save_round(&result, job.now_ts)?;
                             let _ = job.cache.save_round_signals(&result.series, result.start, &signals);
@@ -559,8 +607,14 @@ pub fn sync_rounds_tracking(
                         }
                         State::Missing => {
                             report.absent += 1;
-                            if let Some(absent) = absent.as_deref_mut() {
-                                absent.insert(start);
+                            if let Some(tracked) = tracked.as_deref_mut() {
+                                tracked.absent.insert(start);
+                            }
+                        }
+                        State::Foreign => {
+                            report.foreign += 1;
+                            if let Some(tracked) = tracked.as_deref_mut() {
+                                tracked.foreign.push((start, result.result));
                             }
                         }
                     },
@@ -819,7 +873,7 @@ pub fn run(
     let ended: Vec<i64> = slots.iter().copied().filter(|start| (start + interval + SETTLE_MARGIN) as f64 <= now_ts).collect();
     let todo: Vec<i64> = ended.iter().copied().filter(|start| !cached.contains(start)).collect();
     let mut waiting = (slots.len() - ended.len()) as i64;
-    let (mut uncached, mut failed) = (0, 0);
+    let (mut uncached, mut failed, mut foreign) = (0, 0, 0);
     let mut absent = 0; // 本次发现不存在、但还没到写入缓存时限的轮次
 
     // 3. 拉取还没缓存的轮次, 算完一轮存一轮(中途中断也不会白拉)
@@ -830,7 +884,7 @@ pub fn run(
         log(&format!("需要拉取 {} 轮(已缓存 {} 轮), {} 路并行…", todo.len(), cached.len(), options.workers));
         let job = Sync { cache, api, series, interval, rebate_rate: &rebate_rate, now_ts, workers };
         let report = sync_rounds(&job, &todo, Some(&mut log), None, stop)?;
-        (failed, absent) = (report.failed, report.absent);
+        (failed, absent, foreign) = (report.failed, report.absent, report.foreign);
         waiting += report.open;
     }
 
@@ -844,7 +898,7 @@ pub fn run(
                 settled_starts.push(result.start);
                 sum_round(&result, &mut totals, &mut spelling);
             }
-            State::Open => {}
+            State::Open | State::Foreign => {}
         }
         Ok(())
     })?;
@@ -858,6 +912,7 @@ pub fn run(
         waiting_rounds: waiting,
         failed_rounds: failed,
         uncached_rounds: uncached,
+        foreign_rounds: foreign,
         last_start: settled_starts.iter().copied().max(),
         names: HashMap::new(),
     };

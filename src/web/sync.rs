@@ -3,8 +3,14 @@
 //! 刚收盘的轮次先只问最新几笔成交, 平台结算了马上拉全(收盘后十几秒), 没结算的几秒后再问;
 //! 收盘后一分半再核对一次, 有晚到的成交就重拉这一轮。
 //! 顺带: 设了保留天数的话, 每小时清理一次过期的缓存; 磁盘快满时先不拉新的轮次。
+//!
+//! 出了毛病都会自己再试, 不用重启(见 [`Block`]、[`Stuck`]): Key 被拒绝、缓存写不进去时先停下, 隔一阵子自动再试,
+//! 一次比一次久; 一轮的成交读不懂只跳过这一轮, 别的照拉。卡在哪、为什么、从什么时候起都记着, 给页面和 Telegram 提醒用(见 health.rs)。
+//!
+//! 平台把市场换到新协议上以后, 老接口读不到那些轮次的成交: 每小时往后看一天, 找到从哪一轮起换的, 那以后的不拉也不存
+//! (见 [`Syncer::look_ahead`]); 平时每轮都有成交的市场突然问到 0 笔, 也先不存(见 [`Syncer::doubtful`])。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,12 +22,13 @@ use crate::cache::Pruned;
 use crate::clock::shift_date;
 use crate::dec::Dec;
 use crate::error::{Error, Res};
-use crate::rank::{self, sync_rounds, sync_rounds_tracking};
-use crate::rounds::peek_round;
+use crate::rank::{self, sync_rounds_tracking, Tracked};
+use crate::rounds::{peek_round, round_venue, Venue};
 use crate::space::{self, Space};
 use crate::util::human_bytes;
 
 use super::engine::Engine;
+use super::health::{span_text, Cause, Report, Switch, Trouble};
 use super::{
     guarded, locked, Fail, Log, Out, SharedApi, Signal, FRESH_FOR, RECENT_FOR, RETRY_FRESH, RETRY_LATER, RETRY_SOON, VERIFY_AFTER, WEB_MARGIN,
 };
@@ -46,6 +53,35 @@ const TIDY_BATCH: usize = 50;
 const TIDY_BREATHER: Duration = Duration::from_millis(20);
 /// 核对的时候接口出错, 最多再试几次(每次隔 RETRY_SOON 秒)
 const VERIFY_TRIES: u32 = 3;
+/// Key 被拒绝(401 / 403)以后, 隔多久自动再试(秒), 一次比一次久。多数时候是 Key 真的有问题、要用户换;
+/// 也有平台或者中间的网关临时拒绝的, 过一会儿就好了 —— 以前停下就再也不动, 要重启看板
+pub const KEY_WAITS: [f64; 6] = [60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0];
+/// 缓存写不进去以后, 隔多久再试(秒): 到点先往库里试写一笔, 写得进去才接着拉
+pub const STORE_WAITS: [f64; 4] = [30.0, 60.0, 120.0, 300.0];
+/// 成交读不懂的轮次, 隔多久再试(秒)
+pub const BROKEN_WAITS: [f64; 4] = [300.0, 900.0, 1800.0, 3600.0];
+/// 在新协议上成交的轮次: 这一版怎么问都读不了, 隔一天再说
+const FOREIGN_WAIT: f64 = 86_400.0;
+/// 多久往后看一次有没有要换到新协议的轮次(秒); 轮次提前一天左右就建好了
+pub const AHEAD_EVERY: f64 = 3600.0;
+/// 往后看多远(秒): 从远到近, 还没建出来的换近一点的
+const AHEAD: [i64; 5] = [23 * 3600, 12 * 3600, 4 * 3600, 3600, 0];
+/// 已经换过去了的话, 往回找还在老协议上的一轮(秒)
+const BEHIND: [i64; 6] = [3600, 4 * 3600, 12 * 3600, 86_400, 3 * 86_400, 7 * 86_400];
+/// 换协议以后存下来的轮次(多半是空的), 一次最多核对、清掉多少轮
+const FOREIGN_CHECKED: usize = 300;
+/// 看一轮之前最近多少轮有没有成交, 判断这个市场平时热不热闹; 至少要有 HOLLOW_SEEN 轮, 每轮都有成交、中间那一轮不少于 HOLLOW_BUSY 笔
+const HOLLOW_LOOK: usize = 20;
+const HOLLOW_SEEN: usize = 10;
+const HOLLOW_BUSY: i64 = 20;
+/// 问到 0 笔的轮次, 收盘这么久(秒)以后还是 0 笔就当真的没人交易, 照存
+const HOLLOW_HOLD: i64 = 86_400;
+/// 后台线程这么久(秒)没动静算卡住了
+const SILENT_AFTER: f64 = 900.0;
+/// 没存下来的轮次最多记多少个
+const MAX_STUCK: usize = 2000;
+/// 读不懂的轮次在 /api/status 里最多列几个
+const BROKEN_SHOWN: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
@@ -81,11 +117,47 @@ impl Job {
     }
 }
 
+/// 同步停下了(Key 被拒绝、缓存写不进去): 为什么, 什么时候自动再试。
+#[derive(Clone, Debug)]
+struct Block {
+    /// [`Cause::Key`] 或 [`Cause::Store`]
+    cause: Cause,
+    reason: String,
+    /// 从什么时候起
+    since: f64,
+    /// 最近一次不行是什么时候
+    at: f64,
+    /// 到这时候自动再试
+    until: f64,
+    /// 连着不行几次了
+    tries: u32,
+}
+
+/// 该有结果、却没存下来的一轮: 为什么、从什么时候起、连着几次了。
+#[derive(Clone, Debug)]
+struct Stuck {
+    cause: Cause,
+    since: f64,
+    tries: u32,
+    reason: String,
+}
+
+/// 后台线程的动静。
+#[derive(Default)]
+struct Pulse {
+    /// 上一次有动静(转了一圈、拉完了一轮)是什么时候; 线程没跑起来过是 0
+    beat: f64,
+    /// 一直出错(意料之外的毛病、读不了缓存): 从什么时候起, 最近的原因, 连着几次
+    crash: Option<(f64, String, u32)>,
+    /// 磁盘快满了、先不拉新的, 从什么时候起
+    held_since: Option<f64>,
+}
+
 #[derive(Default)]
 struct Queue {
     jobs: Vec<Job>,
-    /// API Key 有问题等无法继续的原因
-    blocked: Option<String>,
+    /// 停下了的原因(到点自动再试)
+    blocked: Option<Block>,
     counter: i64,
 }
 
@@ -172,6 +244,17 @@ pub struct Syncer {
     held: AtomicBool,
     /// (下一次看磁盘空间的时间, 下一次清理过期缓存的时间)
     next: Mutex<(f64, f64)>,
+    /// 没存下来的轮次(开始时间 -> 为什么)
+    stuck: Mutex<BTreeMap<i64, Stuck>>,
+    pulse: Mutex<Pulse>,
+    /// 从哪一轮起换到了看板读不了的协议上
+    switch: Mutex<Option<Switch>>,
+    /// 换协议以后存下来的轮次核对过了没有(核对过的那一次换协议的 at)
+    swept: Mutex<Option<i64>>,
+    /// 下一次往后看(有没有要换协议的)是什么时候
+    ahead: Mutex<f64>,
+    /// 接口最近一次认这个 Key 是什么时候(各个市场共用): 一个市场的 Key 停着, 别的市场通了就不用等到点
+    key_ok: Arc<Mutex<f64>>,
 }
 
 impl Syncer {
@@ -208,7 +291,19 @@ impl Syncer {
             on_early_tie: None,
             held: AtomicBool::new(false),
             next: Mutex::new((f64::MIN, f64::MIN)),
+            stuck: Mutex::default(),
+            pulse: Mutex::default(),
+            switch: Mutex::default(),
+            swept: Mutex::default(),
+            ahead: Mutex::new(f64::MIN),
+            key_ok: Arc::new(Mutex::new(f64::MIN)),
         }
+    }
+
+    /// 和别的市场共用"接口最近一次认这个 Key 是什么时候"。
+    pub fn with_key_ok(mut self, key_ok: Arc<Mutex<f64>>) -> Syncer {
+        self.key_ok = key_ok;
+        self
     }
 
     /// 非主市场的历史自动补拉是否礼让限流额度(刚收盘轮次与手动任务不受限制)。
@@ -236,9 +331,57 @@ impl Syncer {
         self.held.load(Ordering::SeqCst)
     }
 
-    /// API Key 有问题之类的原因让同步停下了(等用户处理)。
+    /// 同步停着(Key 被拒绝、缓存写不进去), 还没到自动再试的时候。
     fn blocked(&self) -> bool {
-        locked(&self.queue).blocked.as_deref().is_some_and(|reason| !reason.is_empty())
+        let now = self.engine.now();
+        let key_ok = *locked(&self.key_ok);
+        locked(&self.queue).blocked.as_ref().is_some_and(|block| {
+            // 别的市场刚刚通了(同一个 Key): 马上再试。只有这个市场不让读的话, 试过两次以后就按自己的间隔来
+            let released = block.cause == Cause::Key && block.tries <= 2 && key_ok > block.at;
+            now < block.until && !released
+        })
+    }
+
+    /// 先停下, 过一阵子自动再试。同一个原因连着不行的, 一次比一次隔得久, "从什么时候起"不变; 原因变了才说一声。
+    fn block(&self, cause: Cause, reason: &str) {
+        let now = self.engine.now();
+        let waits: &[f64] = if cause == Cause::Key { &KEY_WAITS } else { &STORE_WAITS };
+        let (wait, news) = {
+            let mut queue = locked(&self.queue);
+            let before = queue.blocked.take().filter(|block| block.cause == cause);
+            let (since, tries) = before.as_ref().map_or((now, 1), |block| (block.since, block.tries.saturating_add(1)));
+            let wait = waits[(tries as usize - 1).min(waits.len() - 1)];
+            let news = before.is_none_or(|block| block.reason != reason);
+            queue.blocked = Some(Block { cause, reason: reason.to_string(), since, at: now, until: now + wait, tries });
+            (wait, news)
+        };
+        if news {
+            let most = span_text(waits[waits.len() - 1]);
+            (self.log)(&format!("[注意] 同步先停下: {reason}(过 {wait:.0} 秒自动再试, 还不行就隔久一点, 最多隔 {most})"));
+        }
+    }
+
+    /// 这个毛病好了: 接着拉。
+    fn unblock(&self, cause: Cause) {
+        let ended = {
+            let mut queue = locked(&self.queue);
+            let mine = queue.blocked.as_ref().is_some_and(|block| block.cause == cause);
+            if mine { queue.blocked.take() } else { None }
+        };
+        if let Some(block) = ended {
+            (self.log)(&format!("同步恢复了(停了 {}), 接着拉缺的轮次", span_text(self.engine.now() - block.since)));
+        }
+    }
+
+    /// 接口认这个 Key。
+    fn accepted(&self) {
+        *locked(&self.key_ok) = self.engine.now();
+        self.unblock(Cause::Key);
+    }
+
+    /// 后台线程有动静。
+    fn beat(&self) {
+        locked(&self.pulse).beat = self.engine.now();
     }
 
     /// 这一轮收盘的时刻。
@@ -288,6 +431,9 @@ impl Syncer {
         let was = self.held();
         let held = space::hold(was, space);
         self.held.store(held, Ordering::SeqCst);
+        if held != was {
+            locked(&self.pulse).held_since = held.then_some(now);
+        }
         match space {
             Some(space) if held && !was => (self.log)(&format!(
                 "[注意] 磁盘能写的空间只剩 {} 了: 先不拉新的轮次(已经缓存的照常能看), 腾出空间以后自动接着拉。{}",
@@ -351,11 +497,17 @@ impl Syncer {
 
     // -- 任务 --------------------------------------------------------------- //
     /// 这一天里已经结束、可以去拉、但还没缓存的轮次。patient 为 false 时不管"过一会儿再试"的限制。
+    /// 换到新协议以后的不算: 看板读不了, 问多少次都没用。
     pub fn pending(&self, day: Date, patient: bool) -> Out<Vec<i64>> {
         let engine = &self.engine;
         let now = engine.now();
-        let ended: Vec<i64> =
-            engine.slots(day)?.iter().copied().filter(|start| (start + engine.interval + self.settings.margin) as f64 <= now).collect();
+        let readable = locked(&self.switch).as_ref().map_or(i64::MAX, |switch| switch.at);
+        let ended: Vec<i64> = engine
+            .slots(day)?
+            .iter()
+            .copied()
+            .filter(|start| *start < readable && (start + engine.interval + self.settings.margin) as f64 <= now)
+            .collect();
         let cached = engine.cache.cached_starts(&engine.series, &ended)?;
         let retry = locked(&self.retry);
         Ok(ended
@@ -384,7 +536,9 @@ impl Syncer {
             let Some(job) = queue.add(day, "manual") else {
                 return Err(Fail::bad(format!("已经有 {MAX_PENDING} 天在排队拉取了, 等它们做完一些再加")));
             };
-            queue.blocked = None; // 用户主动要拉, 再试一次
+            if let Some(block) = &mut queue.blocked {
+                block.until = self.engine.now(); // 用户主动要拉, 马上再试一次
+            }
             job.json()
         };
         self.signal.wake();
@@ -392,8 +546,17 @@ impl Syncer {
     }
 
     /// 给页面看的: 排着的和正在做的全部, 加上最近做完的 6 个(都按排进来的先后)。
+    /// `blocked` 是停下了的原因(正在再试的时候是 null), `retryAt` 是什么时候自动再试; `broken` 是读不懂的轮次。
     pub fn status(&self) -> Value {
+        let now = self.engine.now();
+        let (broken, broken_count) = {
+            let stuck = locked(&self.stuck);
+            let mine = || stuck.iter().rev().filter(|(_, item)| item.cause == Cause::Data);
+            let shown: Vec<Value> = mine().take(BROKEN_SHOWN).map(|(start, item)| json!({"start": start, "reason": item.reason})).collect();
+            (shown, mine().count())
+        };
         let queue = locked(&self.queue);
+        let waiting = queue.blocked.as_ref().filter(|block| now < block.until);
         let finished = queue.jobs.iter().filter(|job| !job.unfinished()).count();
         let mut skip = finished.saturating_sub(6);
         let shown = queue.jobs.iter().filter(|job| {
@@ -403,25 +566,147 @@ impl Syncer {
         });
         json!({
             "enabled": true,
-            "blocked": queue.blocked,
+            "blocked": waiting.map(|block| block.reason.as_str()),
+            "retryAt": waiting.map(|block| block.until as i64),
+            "broken": broken,
+            "brokenCount": broken_count,
             // 磁盘快满了, 暂时不拉新的轮次
             "held": self.held(),
             "jobs": shown.map(Job::json).collect::<Vec<_>>(),
         })
     }
 
+    /// 这个市场更新到哪了, 有没有卡住(给页面和 Telegram 提醒用, 见 health.rs)。
+    pub fn report(&self) -> Report {
+        let engine = &self.engine;
+        let latest = engine.cache.last_settled(&engine.series).ok().flatten();
+        Report { latest, trouble: self.trouble(latest), switch: locked(&self.switch).clone() }
+    }
+
+    /// 为什么没有新结果; 在正常走的话是 `None`。`latest`: 存下来的最新一轮。
+    fn trouble(&self, latest: Option<i64>) -> Option<Trouble> {
+        let now = self.engine.now();
+        if let Some(block) = &locked(&self.queue).blocked {
+            let retry_at = Some(block.until).filter(|until| *until > now);
+            return Some(Trouble { cause: block.cause, since: block.since, reason: block.reason.clone(), retry_at });
+        }
+        {
+            let pulse = locked(&self.pulse);
+            if let Some(since) = pulse.held_since {
+                let reason = "磁盘快满了, 先不拉新的轮次; 腾出空间以后自动接着拉".to_string();
+                return Some(Trouble { cause: Cause::Disk, since, reason, retry_at: None });
+            }
+            if let Some((since, reason, tries)) = &pulse.crash {
+                if *tries >= 2 {
+                    return Some(Trouble { cause: Cause::Stuck, since: *since, reason: format!("后台同步一直出错: {reason}"), retry_at: None });
+                }
+            }
+            if pulse.beat > 0.0 && now - pulse.beat >= SILENT_AFTER {
+                let reason = format!("后台同步的线程 {} 没有动静了", span_text(now - pulse.beat));
+                return Some(Trouble { cause: Cause::Stuck, since: pulse.beat, reason, retry_at: None });
+            }
+        }
+        if let Some(switch) = locked(&self.switch).as_ref().filter(|switch| self.closed(switch.at) <= now) {
+            let reason = format!("从 {} 开盘的一轮起换到 Predict 新协议({})上成交了, 这一版看板读不了", self.label(switch.at), switch.protocol);
+            return Some(Trouble { cause: Cause::Protocol, since: self.closed(switch.at), reason, retry_at: None });
+        }
+        if self.settings.auto_days < 0 {
+            return None; // 不自动拉: 没有"停更"这回事
+        }
+        // 比存下来的最新一轮还新、却没存下来的: 老的某一轮读不出来不算停更
+        let stuck = locked(&self.stuck);
+        let ahead = || stuck.range(latest.map_or(i64::MIN, |latest| latest + 1)..).map(|(_, item)| item);
+        let main = ahead().rev().find(|item| item.cause != Cause::Unsettled).or_else(|| ahead().next_back())?;
+        let since = ahead().map(|item| item.since).fold(f64::INFINITY, f64::min);
+        Some(Trouble { cause: main.cause, since, reason: main.reason.clone(), retry_at: None })
+    }
+
+    /// 记下(或者划掉)这一批轮次里没存下来的, 返回各轮该隔多久再试(秒)。没存下来、这里又没说的, 照原来的规矩等。
+    fn note_stuck(&self, starts: &[i64], cached: &HashSet<i64>, tracked: &Tracked<'_>) -> HashMap<i64, f64> {
+        let now = self.engine.now();
+        let mut found: HashMap<i64, (Cause, String)> = HashMap::new();
+        for (start, reason) in &tracked.failed {
+            found.insert(*start, (Cause::Api, format!("接口出错: {reason}")));
+        }
+        for (start, reason) in &tracked.broken {
+            found.insert(*start, (Cause::Data, format!("{} 开盘的一轮成交读不懂: {reason}", self.label(*start))));
+        }
+        for start in &tracked.hollow {
+            let reason = "平时每轮都有成交, 现在一笔都没问到, 先不存(可能是接口没给, 或者换了新协议)".to_string();
+            found.insert(*start, (Cause::Empty, reason));
+        }
+        for (start, protocol) in &tracked.foreign {
+            found.insert(*start, (Cause::Protocol, format!("在 Predict 新协议({protocol})上成交, 这一版看板读不了")));
+        }
+        let mut waits = HashMap::new();
+        let mut stuck = locked(&self.stuck);
+        for start in starts {
+            if cached.contains(start) || tracked.absent.contains(start) {
+                stuck.remove(start);
+                continue;
+            }
+            let (cause, reason) = found
+                .remove(start)
+                .unwrap_or_else(|| (Cause::Unsettled, format!("平台还没给出 {} 开盘那一轮的结果", self.label(*start))));
+            let since = if cause == Cause::Unsettled { self.closed(*start) } else { now };
+            let item = stuck.entry(*start).or_insert_with(|| Stuck { cause, since, tries: 0, reason: String::new() });
+            if item.cause != cause {
+                *item = Stuck { cause, since: item.since.min(since), tries: 0, reason: String::new() };
+            }
+            item.tries = item.tries.saturating_add(1);
+            item.reason = reason;
+            match cause {
+                Cause::Data => {
+                    waits.insert(*start, BROKEN_WAITS[(item.tries as usize - 1).min(BROKEN_WAITS.len() - 1)]);
+                }
+                Cause::Protocol => {
+                    waits.insert(*start, FOREIGN_WAIT);
+                }
+                _ => {}
+            }
+        }
+        while stuck.len() > MAX_STUCK {
+            stuck.pop_first();
+        }
+        waits
+    }
+
     // -- 干活 --------------------------------------------------------------- //
+    /// 缓存写不进去停着的: 到点先往库里试写一笔, 写得进去才接着拉(不然白拉一轮, 还是存不下)。
+    fn store_ready(&self) -> bool {
+        if !locked(&self.queue).blocked.as_ref().is_some_and(|block| block.cause == Cause::Store) {
+            return true;
+        }
+        if self.blocked() {
+            return false;
+        }
+        match self.engine.cache.probe_write() {
+            Ok(()) => {
+                self.unblock(Cause::Store);
+                true
+            }
+            Err(err) => {
+                self.block(Cause::Store, &err.to_string());
+                false
+            }
+        }
+    }
+
     /// 做一件事: 先做排队的任务(每拉一段之前先补今天、昨天刚结束的轮次), 没有就看今天、昨天有没有新结束的轮次。
-    /// 返回是否做了事。
+    /// 停着等的时候(Key 被拒绝、缓存写不进去)什么都不做, 排着的留着, 好了接着做。返回是否做了事。
     pub fn step(&self) -> Out<bool> {
+        self.beat();
         self.watch_space();
-        if self.held() {
+        if self.held() || !self.store_ready() {
             return Ok(false);
         }
         self.verify();
+        if self.blocked() {
+            return Ok(false);
+        }
         let mut job = locked(&self.queue).jobs.iter().find(|job| job.state == "queued").cloned();
         if job.is_none() {
-            if self.blocked() || self.settings.auto_days < 0 {
+            if self.settings.auto_days < 0 {
                 return Ok(false);
             }
             let today = self.engine.today();
@@ -473,11 +758,11 @@ impl Syncer {
         Ok(())
     }
 
-    /// 把一个任务的这些轮次一段一段地拉下来, 每段之前先补今天(和昨天)刚结束的轮次。
-    /// 返回(新拉到的轮数, 失败的轮数, 尚不存在的轮次集合)。
-    fn fetch_in_parts(&self, id: i64, date: Date, starts: &[i64], manual: bool) -> Res<(i64, i64, HashSet<i64>)> {
+    /// 把一个任务的这些轮次一段一段地拉下来, 每段之前先补今天(和昨天)刚结束的轮次。没存下来的和原因记进 `tracked`。
+    /// 返回(新拉到的轮数, 失败的轮数)。
+    fn fetch_in_parts(&self, id: i64, date: Date, starts: &[i64], manual: bool, tracked: &mut Tracked<'_>) -> Res<(i64, i64)> {
         let engine = &self.engine;
-        let (mut fetched, mut failed, mut absent) = (0, 0, HashSet::new());
+        let (mut fetched, mut failed) = (0, 0);
         let mut ahead = true;
         for (index, part) in starts.chunks(CHUNK).enumerate() {
             if ahead {
@@ -494,12 +779,12 @@ impl Syncer {
             let now = engine.now();
             let has_fresh = part.iter().any(|&start| self.closed(start) + RECENT_FOR as f64 > now);
             let report = {
-                let mut progress = |done: usize, _total: usize| self.update(id, |job| job.done = before + done);
-                if self.yield_backfill && !manual && !has_fresh {
-                    crate::client::yielding(|| sync_rounds_tracking(&self.work(), part, None, Some(&mut progress), Some(&self.halt), Some(&mut absent)))?
-                } else {
-                    sync_rounds_tracking(&self.work(), part, None, Some(&mut progress), Some(&self.halt), Some(&mut absent))?
-                }
+                let mut progress = |done: usize, _total: usize| {
+                    self.beat();
+                    self.update(id, |job| job.done = before + done);
+                };
+                let mut pull = || sync_rounds_tracking(&self.work(), part, None, Some(&mut progress), Some(&self.halt), Some(&mut *tracked));
+                if self.yield_backfill && !manual && !has_fresh { crate::client::yielding(pull)? } else { pull()? }
             };
             fetched += report.fetched;
             failed += report.failed;
@@ -509,7 +794,20 @@ impl Syncer {
                 }
             }
         }
-        Ok((fetched, failed, absent))
+        Ok((fetched, failed))
+    }
+
+    /// 一轮结算了、却一笔成交都没问到, 要不要先存疑: 这个市场平时每轮都有不少成交, 后面也还没有哪一轮有成交
+    /// (多半是接口没给, 或者换到老接口看不到的新协议上了, 不是真的没人交易)。存下来就一直是空的, 所以先不存, 过一会儿再问;
+    /// 后面的轮次有成交了, 或者收盘满一天了, 就当真的没人交易。缓存读不出来时不拦。
+    fn doubtful(&self, start: i64) -> bool {
+        let engine = &self.engine;
+        if self.closed(start) + HOLLOW_HOLD as f64 <= engine.now() || engine.cache.traded_after(&engine.series, start).unwrap_or(true) {
+            return false;
+        }
+        let mut before = engine.cache.events_before(&engine.series, start, HOLLOW_LOOK).unwrap_or_default();
+        before.sort_unstable();
+        before.len() >= HOLLOW_SEEN && before[0] > 0 && before[before.len() / 2] >= HOLLOW_BUSY
     }
 
     /// 刚收盘(不到 RECENT_FOR 秒)的轮次先只问最新的几笔成交([`peek_round`], 一次几 KB): 平台还没结算、
@@ -527,8 +825,10 @@ impl Syncer {
             if self.halt.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled(engine.series.to_string()));
             }
+            self.beat();
             match peek_round(self.api.as_ref(), &engine.series, start) {
                 Ok(peek) => {
+                    self.accepted();
                     if let Some((sp, ep)) = peek.tie {
                         if let Some(hook) = &self.on_early_tie {
                             hook(&engine.series, start, engine.interval, sp, ep);
@@ -562,7 +862,7 @@ impl Syncer {
     }
 
     /// 到点的核对(见 [`Check`]): 再问一次最新那笔成交, 和拉的时候问到的不一样(收盘后又冒出来成交), 就重拉这一轮。
-    /// 接口出错就过一会儿再试, 最多再试 VERIFY_TRIES 次; Key 有问题时先不核对, 和拉取一样等用户处理。
+    /// 接口出错就过一会儿再试, 最多再试 VERIFY_TRIES 次; Key 被拒绝、缓存写不进去的时候先不核对, 等好了再说。
     fn verify(&self) {
         let now = self.engine.now();
         let due: Vec<(i64, Check)> = {
@@ -575,23 +875,30 @@ impl Syncer {
                 locked(&self.checks).insert(start, check); // 留着, 以后再核对
                 continue;
             }
+            self.beat();
             let failure = match self.verify_one(start, &check) {
                 Ok(true) => {
+                    self.accepted();
                     self.forget_check(start);
                     continue;
                 }
-                Ok(false) => "重拉的时候接口出错".to_string(),
+                Ok(false) => "重拉的时候接口出错, 或者一笔成交都没给".to_string(),
                 Err(Error::Cancelled(_)) => {
                     locked(&self.checks).insert(start, check);
                     continue;
                 }
                 Err(Error::Api(err)) => {
                     if matches!(err.status, 401 | 403) {
-                        locked(&self.queue).blocked = Some(err.to_string());
+                        self.block(Cause::Key, &err.to_string());
                     }
                     err.to_string()
                 }
-                Err(err) => err.to_string(),
+                Err(err) => {
+                    // 缓存写不进去: 不是这一轮的毛病, 好了再核对
+                    self.block(Cause::Store, &err.to_string());
+                    locked(&self.checks).insert(start, check);
+                    continue;
+                }
             };
             let again = check.tries < VERIFY_TRIES;
             let next = if again { "过一会儿再试" } else { "不再核对了" };
@@ -606,19 +913,34 @@ impl Syncer {
     }
 
     /// 核对一轮: 最新那笔成交没变, 就核对完了(返回 true); 变了就重拉这一轮(覆盖缓存里的), 重拉时接口出错返回 false。
+    /// 拉的时候有成交、现在一笔都没有的, 是接口没给: 不拿空的盖掉已经存好的(也返回 false, 过一会儿再问)。
     fn verify_one(&self, start: i64, check: &Check) -> Res<bool> {
         let peek = peek_round(self.api.as_ref(), &self.engine.series, start)?;
         if peek.newest == check.newest {
             return Ok(true);
         }
-        let report = sync_rounds(&self.work(), &[start], None, None, Some(&self.halt))?;
+        let had_trades = |_: i64| check.newest.is_some();
+        let mut tracked = Tracked { doubt: Some(&had_trades), ..Tracked::default() };
+        let report = sync_rounds_tracking(&self.work(), &[start], None, None, Some(&self.halt), Some(&mut tracked))?;
         if report.fetched > 0 {
             if let Some(hook) = &self.on_settled {
                 hook();
             }
             (self.log)(&format!("{} 这一轮收盘后又冒出来新的成交, 重拉了一遍", self.label(start)));
         }
-        Ok(report.failed == 0)
+        Ok(report.failed == 0 && tracked.hollow.is_empty())
+    }
+
+    /// 做到一半要停下来等(Key 被拒绝、缓存写不进去)的任务: 用户点的放回去接着排, 好了自己接着做, 不用再点一遍;
+    /// 自动的记成出错(到时候会重新排)。
+    fn set_aside(&self, id: i64, manual: bool, message: &str) {
+        self.update(id, |job| {
+            if manual {
+                (job.state, job.done) = ("queued", 0);
+            } else {
+                (job.state, job.error) = ("error", Some(message.to_string()));
+            }
+        });
     }
 
     fn run_job(&self, job: &Job) -> Out<()> {
@@ -641,10 +963,17 @@ impl Syncer {
             if ready.len() != total {
                 self.update(id, |job| job.total = ready.len());
             }
-            let (fetched, failed, absent) = self.fetch_in_parts(id, date, &ready, manual)?;
+            let doubt = |start: i64| self.doubtful(start);
+            let mut tracked = Tracked { doubt: Some(&doubt), ..Tracked::default() };
+            let (fetched, failed) = self.fetch_in_parts(id, date, &ready, manual, &mut tracked)?;
+            if tracked.failed.len() < ready.len() {
+                self.accepted(); // 至少有一轮问到了
+            }
             let now = engine.now();
             let cached = engine.cache.cached_starts(&engine.series, &starts)?;
             let fetching: HashSet<i64> = ready.iter().copied().collect();
+            let waits = self.note_stuck(&starts, &cached, &tracked);
+            self.found_foreign(&tracked.foreign);
             {
                 let mut retry = locked(&self.retry);
                 for start in &starts {
@@ -654,7 +983,9 @@ impl Syncer {
                     }
                     let closed = self.closed(*start);
                     // 休市/分类 404 的轮次按 RETRY_LATER 退避; 刚收盘、平台还没结算的, 几秒后再问(问一次只要几 KB); 其余隔久一点
-                    let wait = if absent.contains(start) {
+                    let wait = if let Some(wait) = waits.get(start) {
+                        *wait
+                    } else if tracked.absent.contains(start) {
                         RETRY_LATER
                     } else if !fetching.contains(start) && closed + FRESH_FOR as f64 > now {
                         RETRY_FRESH
@@ -664,6 +995,14 @@ impl Syncer {
                         RETRY_LATER
                     };
                     retry.insert(*start, now + wait);
+                }
+                // 前面存疑的(问到 0 笔的)轮次, 后面的轮次有成交了: 马上再问一次, 这回就当真的没人交易存下来
+                if let Some(newest) = ready.iter().filter(|start| cached.contains(start)).max() {
+                    for (start, item) in locked(&self.stuck).range(..*newest) {
+                        if item.cause == Cause::Empty {
+                            retry.remove(start);
+                        }
+                    }
                 }
             }
             {
@@ -702,32 +1041,25 @@ impl Syncer {
             Err(Error::Cancelled(_)) => self.update(id, |job| job.state = "cancelled"),
             Err(Error::Api(err)) => {
                 let message = err.to_string();
-                {
-                    let mut queue = locked(&self.queue);
-                    queue.update(id, |job| {
+                if matches!(err.status, 401 | 403) {
+                    self.set_aside(id, manual, &message);
+                    self.block(Cause::Key, &message);
+                } else {
+                    self.update(id, |job| {
                         job.state = "error";
                         job.error = Some(message.clone());
                     });
-                    if matches!(err.status, 401 | 403) {
-                        queue.blocked = Some(message.clone());
+                    (self.log)(&format!("[注意] 同步 {date} 失败: {message}"));
+                    let mut retry = locked(&self.retry);
+                    for start in &starts {
+                        retry.insert(*start, engine.now() + RETRY_SOON);
                     }
-                }
-                (self.log)(&format!("[注意] 同步 {date} 失败: {message}"));
-                let mut retry = locked(&self.retry);
-                for start in &starts {
-                    retry.insert(*start, engine.now() + RETRY_SOON);
                 }
             }
             Err(Error::Usage(message)) => {
-                {
-                    let mut queue = locked(&self.queue);
-                    queue.update(id, |job| {
-                        job.state = "error";
-                        job.error = Some(message.clone());
-                    });
-                    queue.blocked = Some(message.clone());
-                }
-                (self.log)(&format!("[注意] 同步 {date} 失败: {message}"));
+                // 成交读不懂的只算那一轮失败(见 sync_rounds_tracking), 走到这里的是缓存读写出错
+                self.set_aside(id, manual, &message);
+                self.block(Cause::Store, &message);
             }
         }
         let mut retry = locked(&self.retry);
@@ -738,6 +1070,174 @@ impl Syncer {
         Ok(())
     }
 
+    // -- 新协议 --------------------------------------------------------------- //
+    /// 到点(每小时)往后看一天, 见 [`Syncer::look_ahead`]。没问成的过几分钟再问; Key 被拒绝的按 Key 的规矩停。
+    pub fn look_ahead_if_due(&self) {
+        if self.settings.auto_days < 0 || self.held() || self.blocked() {
+            return;
+        }
+        let now = self.engine.now();
+        {
+            let mut next = locked(&self.ahead);
+            if now < *next {
+                return;
+            }
+            *next = now + AHEAD_EVERY;
+        }
+        match self.look_ahead() {
+            Ok(()) | Err(Error::Cancelled(_)) => {}
+            Err(Error::Api(err)) if matches!(err.status, 401 | 403) => {
+                *locked(&self.ahead) = now;
+                self.block(Cause::Key, &err.to_string());
+            }
+            Err(_) => *locked(&self.ahead) = now + RETRY_LATER,
+        }
+    }
+
+    /// 往后看: 有没有轮次建在看板读不了的新协议上, 有的话找到从哪一轮起。
+    ///
+    /// 平台提前一天左右就把轮次建好了, 分类里写着在哪个协议上成交, 所以能提前一天知道。已经换过去的话, 那以后存下来的轮次
+    /// (老接口给的是空的、或者只有换之前的那几笔)逐个看一遍分类, 确实在新协议上的就删掉: 那不是"没人交易"。
+    fn look_ahead(&self) -> Res<()> {
+        let engine = &self.engine;
+        let known = locked(&self.switch).clone();
+        let found = self.find_switch(known.as_ref())?;
+        self.accepted();
+        let news = known != found;
+        *locked(&self.switch) = found.clone();
+        let Some(switch) = found else {
+            if news {
+                (self.log)("平台把这个市场换回老协议了, 接着拉");
+            }
+            return Ok(());
+        };
+        if news {
+            let word = if switch.at as f64 > engine.now() { "要换" } else { "已经换" };
+            (self.log)(&format!(
+                "[注意] 从 {} 开盘的一轮起, 这个市场{word}到 Predict 新协议({})上成交: 这一版读不到那些成交, 不再拉也不存(以前的数据不受影响)",
+                self.label(switch.at),
+                switch.protocol
+            ));
+        }
+        if *locked(&self.swept) == Some(switch.at) {
+            return Ok(());
+        }
+        let mut wrong = Vec::new();
+        for start in engine.cache.settled_since(&engine.series, switch.at, FOREIGN_CHECKED)? {
+            if matches!(self.venue(start)?, Venue::Foreign(_)) {
+                wrong.push(start);
+            }
+        }
+        if !wrong.is_empty() {
+            engine.cache.delete_rounds(&engine.series, &wrong)?;
+            (self.log)(&format!("[注意] 有 {} 轮其实在新协议上成交, 之前存成了没有成交(或者不全)的样子: 已经删掉", wrong.len()));
+            if let Some(hook) = &self.on_settled {
+                hook();
+            }
+        }
+        *locked(&self.swept) = Some(switch.at);
+        Ok(())
+    }
+
+    /// 问一轮在哪个协议上成交。
+    fn venue(&self, start: i64) -> Res<Venue> {
+        if self.halt.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled(self.engine.series.to_string()));
+        }
+        self.beat();
+        Ok(round_venue(self.api.as_ref(), &self.engine.series, start)?)
+    }
+
+    /// 从哪一轮起换了协议; 没换是 `None`。平时一次请求(看最远的那一轮); 换了的话往回找、再二分, 十几次。
+    fn find_switch(&self, known: Option<&Switch>) -> Res<Option<Switch>> {
+        let engine = &self.engine;
+        let (now, step) = (engine.now(), engine.interval);
+        let mut far = None;
+        let mut asked = i64::MAX;
+        for ahead in AHEAD {
+            let start = engine.round_start(now + ahead as f64);
+            if start >= asked {
+                continue; // 一轮很长的市场: 和刚才问的是同一轮
+            }
+            asked = start;
+            match self.venue(start)? {
+                Venue::Missing => {}
+                Venue::Legacy => return Ok(None),
+                Venue::Foreign(protocol) => {
+                    far = Some((start, protocol));
+                    break;
+                }
+            }
+        }
+        let Some((mut first, protocol)) = far else {
+            return Ok(known.cloned()); // 一轮都没建(休市): 看不出来, 照原来知道的
+        };
+        if let Some(known) = known.filter(|known| known.protocol == protocol && known.at <= first) {
+            return Ok(Some(known.clone()));
+        }
+        // 往回找一轮还在老协议上的
+        let mut before = None;
+        for back in std::iter::once(0).chain(BEHIND) {
+            let start = engine.round_start(now - back as f64);
+            if start >= first {
+                continue;
+            }
+            match self.venue(start)? {
+                Venue::Foreign(_) => first = start,
+                Venue::Legacy => {
+                    before = Some(start);
+                    break;
+                }
+                Venue::Missing => before = before.or(Some(start)), // 休市的时候没有这一轮: 接着往回找, 找不到再拿它凑合
+            }
+        }
+        let mut last_legacy = before.filter(|before| *before < first).unwrap_or(first - step);
+        while first - last_legacy > step {
+            let middle = last_legacy + (first - last_legacy) / step / 2 * step;
+            match self.venue(middle)? {
+                Venue::Foreign(_) => first = middle,
+                _ => last_legacy = middle,
+            }
+        }
+        Ok(Some(Switch { at: first, protocol }))
+    }
+
+    /// 拉的时候碰上了在新协议上成交的轮次, 而且比知道的早(或者还不知道要换): 马上往后看一遍, 找到从哪一轮起换的。
+    fn found_foreign(&self, rounds: &[(i64, String)]) {
+        let Some(first) = rounds.iter().map(|(start, _)| *start).min() else {
+            return;
+        };
+        let mut switch = locked(&self.switch);
+        if switch.as_ref().is_none_or(|known| first < known.at) {
+            *switch = None;
+            *locked(&self.ahead) = f64::MIN;
+        }
+    }
+
+    /// 主循环转一圈的结果: 出错的记着从什么时候起(一直出错算停更), 同样的话不每圈都说一遍。
+    fn note_crash(&self, outcome: Result<bool, String>) -> bool {
+        let now = self.engine.now();
+        let mut pulse = locked(&self.pulse);
+        pulse.beat = now;
+        let reason = match outcome {
+            Ok(busy) => {
+                pulse.crash = None;
+                return busy;
+            }
+            Err(reason) => reason,
+        };
+        let (since, news, tries) = match pulse.crash.take() {
+            Some((since, before, tries)) => (since, before != reason, tries.saturating_add(1)),
+            None => (now, true, 1),
+        };
+        pulse.crash = Some((since, reason.clone(), tries));
+        drop(pulse);
+        if news || tries.is_multiple_of(20) {
+            (self.log)(&format!("[注意] 后台同步出错: {reason}(连着第 {tries} 次, 过一会儿自动再试)"));
+        }
+        false
+    }
+
     /// 后台线程的主循环: 一直干到被要求停下。
     pub fn run(&self) {
         while !self.halt.load(Ordering::Relaxed) {
@@ -745,17 +1245,9 @@ impl Syncer {
             if let Err(detail) = guarded(|| self.tidy_if_due()) {
                 (self.log)(&format!("[注意] 清理过期的缓存出错: {detail}"));
             }
-            let busy = match guarded(|| self.step()) {
-                Ok(Ok(busy)) => busy,
-                Ok(Err(err)) => {
-                    (self.log)(&format!("[注意] 后台同步出错: {err}"));
-                    false
-                }
-                Err(detail) => {
-                    (self.log)(&format!("[注意] 后台同步出错: {detail}"));
-                    false
-                }
-            };
+            // 先看有没有换协议, 再拉: 换了的话那些轮次不拉也不存
+            let outcome = guarded(|| self.look_ahead_if_due()).and_then(|()| guarded(|| self.step()));
+            let busy = self.note_crash(outcome.and_then(|done| done.map_err(|err| err.to_string())));
             if !busy {
                 self.signal.wait(self.idle_wait());
                 self.signal.clear();
@@ -763,7 +1255,7 @@ impl Syncer {
         }
     }
 
-    /// 闲着的时候睡多久(秒): 睡到下一件该做的事 —— 下一轮收盘后 margin 秒、某一轮该再问了、某一轮该核对了 ——
+    /// 闲着的时候睡多久(秒): 睡到下一件该做的事 —— 下一轮收盘后 margin 秒、某一轮该再问了、某一轮该核对了、停下以后该再试了 ——
     /// 最多 pause 秒(页面上点了"拉取"会马上叫醒)。这样一轮收盘后到点就去问, 不用多等一个 pause。
     pub fn idle_wait(&self) -> f64 {
         let engine = &self.engine;
@@ -773,6 +1265,7 @@ impl Syncer {
         let soonest = |at: f64, best: f64| if at > now { best.min(at) } else { best };
         let retry = locked(&self.retry).values().fold(next, |best, at| soonest(*at, best));
         let due = locked(&self.checks).values().fold(retry, |best, check| soonest(check.due, best));
+        let due = locked(&self.queue).blocked.as_ref().map_or(due, |block| soonest(block.until, due));
         // 多睡一点点, 醒来时一定已经到点了
         (due - now + 0.02).min(self.settings.pause).max(0.01)
     }

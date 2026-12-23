@@ -362,6 +362,24 @@
         : h('span', { class: 'nowrap' }, fmt.usd(item.pre, 0), ' ', h('span', { class: 'muted' }, share));
     }
     function shareText(item) { return fmt.pct(total ? marketVolume(item) / total : null, 1); }
+    // 看板里这个市场最新一轮收盘的时间(和选的日期无关), 停更了、换到读不了的新协议上了的标出来; 没有后台同步(离线)时没有
+    var health = {};
+    ((PB.status.health && PB.status.health.markets) || []).forEach(function (market) { health[market.series] = market; });
+    var hasHealth = Object.keys(health).length > 0;
+    function trouble(item) {
+      var market = health[item.series], now = PB.now();
+      if (!market) return null;
+      if (PB.calc.stopped(market)) return h('span', { class: 'chip bad', title: market.trouble.reason }, '停更');
+      if (market.switch && market.switch.at <= now) {
+        return h('span', { class: 'chip', title: '从 ' + PB.calc.stamp(market.switch.at, PB.meta.utcOffset || 0, now) + ' 开盘的一轮起换到 Predict 新协议上成交了, 这一版看板读不了' }, '换新协议了');
+      }
+      return null;
+    }
+    function latestCell(item) {
+      var market = health[item.series], bad = trouble(item);
+      if (!market) return h('span', { class: 'muted' }, '–');
+      return h('span', { class: 'nowrap' }, market.latest ? PB.calc.stamp(market.latest, PB.meta.utcOffset || 0, PB.now()) : '还没有', bad ? ' ' : null, bad);
+    }
     function paintTable() {
       var list = sorted(), shown = state.marketsAll ? list : list.slice(0, MARKETS_SHOWN);
       // 手机上只留 名次 / 市场 / 成交额(下面一小行写占所有市场的多少) / 其中盘前, 不用横着滑; 成交额、其中盘前都能点表头升降序。
@@ -371,7 +389,8 @@
         columns: [
           { key: 'place', title: '#', tip: '按现在的排法排第几', cell: function (item) { return fmt.int(list.indexOf(item) + 1); } },
           { key: 'label', title: '市场', align: 'left', cls: 'left', cell: function (item) {
-            return h('a', { class: 'link', href: boardHref(item.series, ctx), title: '打开' + item.label + '的排行榜' }, item.label);
+            var link = h('a', { class: 'link', href: boardHref(item.series, ctx), title: '打开' + item.label + '的排行榜' }, item.label), bad = narrow ? trouble(item) : null;
+            return bad ? h('div', null, link, h('div', { class: 'note' }, bad)) : link;
           } },
           { key: 'volume', title: '成交额', sort: true, tip: '市场成交额: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样; 点表头升降序', cell: function (item) {
             // 手机上不画小横条(放不下), 占所有市场的多少写在下面一小行
@@ -388,6 +407,7 @@
             var behind = expected - item.settled;
             return h('span', { class: behind > 0 ? 'muted' : '' }, fmt.int(item.settled) + ' / ' + fmt.int(expected));
           } },
+          narrow || !hasHealth ? null : { key: 'latest', title: '更新到', tip: '看板里这个市场最新一轮的收盘时间(和上面选的日期无关); 停更了的标出来, 原因见悬停说明', cell: latestCell },
           narrow ? null : { key: 'state', title: '', align: 'left', cls: 'left', cell: function (item) {
             if (item.pending) return h('span', { class: 'chip busy' }, '正在整理…');
             if (item.failed) return h('span', { class: 'chip bad', title: '详情见看板运行窗口' }, '有 ' + item.failed + ' 天读不出来');

@@ -2,7 +2,7 @@
 //! 1) /api/recent (滚动近 24H 跨午夜合并与参数校验)
 //! 2) /api/cohorts (同步下单关联地址识别与时间差计算)
 //! 3) /api/correlate (同周期跨市场同向联动统计, 自动跳过不同周期市场)
-//! 4) /api/copycheck (基于已录制订单簿的 +0s/+2s/+5s/+10s 延迟跟单实测与未录制回退)
+//! 4) /api/copycheck (基于已录制订单簿的 +0s/+2s/+5s/+10s 延迟跟单实测与未录制回退; 跟着减仓、反手的在 copycheck.rs)
 //! 5) Node 计算测试 (PB.calc.edge / capReturn / qualityStats / watchMomentum) 与零 innerHTML 检查。
 
 use std::sync::Arc;
@@ -308,11 +308,12 @@ fn analytics_frontend_calc_and_safety_checks() {
           address: 0, pnl: 1, rounds: 2, wins: 3, losses: 4, dir_rounds: 5, dir_wins: 6,
           buy_a: 7, buy_b: 8, buy_shares_a: 9, buy_shares_b: 10, sell_a: 11, sell_b: 12,
           sell_shares_a: 13, sell_shares_b: 14, fees: 15, rebates: 16, maker_volume: 17,
-          taker_volume: 18, fills: 19, last: 20, buy_pre: 21, daysActive: 22, daysWon: 23
+          taker_volume: 18, fills: 19, last: 20, buy_pre: 21, daysActive: 22, daysWon: 23, oversold: 24, edge_sq: 25, edge_var: 26
         };
         const M = PB.MICRO;
-        const row = ['0xaaa', 300 * M, 10, 7, 3, 10, 7, 1000 * M, 0, 2000 * M, 0, 0, 0, 0, 0, 10 * M, 0, 0, 1000 * M, 10, 1000, 0, 2, 2];
-        const edge = PB.calc.edge(row); // dirRate=0.7, avgBuy=0.5 -> edge=+0.2
+        // 10 轮一共买了 2000 份, 没扣手续费赚了 310: 平均每份多拿回 0.155
+        const row = ['0xaaa', 300 * M, 10, 7, 3, 10, 7, 1000 * M, 0, 2000 * M, 0, 0, 0, 0, 0, 10 * M, 0, 0, 1000 * M, 10, 1000, 0, 2, 2, 0, 4e6, 9e6];
+        const edge = PB.calc.edge(row);
         const capRet = PB.calc.capReturn(row); // pnl=300 / stake=100 -> 3.0
         const rounds = [
           { date: '2026-12-01', buy: 100 * M, sell: 0, pnl: 90 * M },
@@ -366,7 +367,7 @@ fn analytics_frontend_calc_and_safety_checks() {
     let Some(out) = run_node(&script, &json!({})) else {
         panic!("Node 必须可用以执行前端指标计算断言");
     };
-    assert!((out["edge"].as_f64().unwrap() - 0.2).abs() < 1e-9, "{out}");
+    assert!((out["edge"].as_f64().unwrap() - 0.155).abs() < 1e-9, "{out}");
     assert!((out["capRet"].as_f64().unwrap() - 3.0).abs() < 1e-9, "{out}");
     // estCapital = maxStake(200M) + dd(50M) = 250M; turnover = 1000M / 250M = 4.0; calmar = 300M / 50M = 6.0
     assert_eq!(out["q"]["estCapital"], json!(250_000_000));
@@ -470,8 +471,8 @@ fn hedged_pair_is_excluded_from_directional_exposure_and_copycheck_respects_wind
     drop(store);
 
     let reply = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
-    // 只有 st1 是净方向交易, st0 对冲轮必须被排除
-    assert_eq!(reply["totalDirectional"], json!(1), "{reply}");
+    // 两轮都算它成交过的; st0 没录到盘口, 只有 st1 放得出来
+    assert_eq!((&reply["totalDirectional"], &reply["totalRecorded"]), (&json!(2), &json!(1)), "{reply}");
     assert_eq!(reply["recordedMatched"], json!(1), "{reply}");
     let delays = reply["delays"].as_array().unwrap();
     // +0s 必须取 t=30.2s 的 0.56, 不可偷看 t=29s 的 0.45
@@ -479,14 +480,14 @@ fn hedged_pair_is_excluded_from_directional_exposure_and_copycheck_respects_wind
     // +2s 必须跳过滞后 20s 的冻结帧(0.42), 取 t=33s 的 0.61
     assert!((delays[1]["follow"]["avgPrice"].as_f64().unwrap() - 0.61).abs() < 0.005, "{delays:?}");
 
-    // 传入不包含 st1 的 from/to 窗口时, 应返回 0 轮
+    // 只看不包含 st1 的那一段: 剩下的 st0 没录到盘口, 没有可放的
     let empty_win = board.get_json(&format!(
         "/api/copycheck?address={ALICE}&end={}&days=1&from={}&to={}",
         day(),
         MIDNIGHT,
         st1
     ));
-    assert_eq!(empty_win["totalDirectional"], json!(0), "{empty_win}");
+    assert_eq!((&empty_win["totalDirectional"], &empty_win["scannedRounds"], &empty_win["delays"]), (&json!(1), &json!(0), &json!([])), "{empty_win}");
 }
 
 #[test]
@@ -980,7 +981,7 @@ fn cohorts_directional_jaccard_excludes_hedged_rounds_and_copycheck_preopen_and_
     drop(store);
 
     let cc = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
-    assert_eq!(cc["totalDirectional"], json!(4), "{cc}");
+    assert_eq!((&cc["totalDirectional"], &cc["totalRecorded"], &cc["complete"]), (&json!(7), &json!(3), &json!(true)), "{cc}");
     assert_eq!(cc["recordedMatched"], json!(1), "st2(未锚定)与 st3(前缀全冻结)均不得计入 recordedMatched: {cc}");
     let delays = cc["delays"].as_array().unwrap();
     assert_eq!(delays[0]["follow"]["filled"], json!(1), "+0s 开盘前 -7s 不得被开盘时间截断: {delays:?}");
@@ -1042,79 +1043,6 @@ fn settled_wins_handles_legacy_nan_meta_and_watchlist_accepts_full_300_utf8_payl
         .body(raw.as_bytes())
         .expect(200);
     assert_eq!(reply["items"].as_array().unwrap().len(), 300, "{reply}");
-}
-
-#[test]
-fn copycheck_strict_causal_skips_flipped_two_sided_and_sold_rounds() {
-    let board = Kit::new("analytics-copycheck-strict-causal").open();
-    let st_flip = MIDNIGHT + 300;
-    let st_sold = MIDNIGHT + 600;
-    let st_pure = MIDNIGHT + 900;
-
-    // st_flip: 先买 200 Down @ 40¢ (t=10s), 后买 300 Up @ 50¢ (t=240s) -> 最终净方向为 Up,
-    // 旧逻辑会倒推在 t=10s 就买 Up (前视偏差); 新逻辑必须跳过此双边轮次!
-    settle_custom(
-        &board.bench.cache,
-        SERIES,
-        300,
-        st_flip,
-        vec![
-            fill_event(1, st_flip, 10, ALICE, BOB, "Down", "Up", 200, 40),
-            fill_event(2, st_flip, 240, ALICE, BOB, "Up", "Up", 300, 50),
-        ],
-    );
-    // st_sold: 先买 300 Up @ 50¢ (t=20s), 后加一小笔反方向 20 Down -> 双边调仓必须跳过
-    settle_custom(
-        &board.bench.cache,
-        SERIES,
-        300,
-        st_sold,
-        vec![
-            fill_event(3, st_sold, 20, ALICE, BOB, "Up", "Up", 300, 50),
-            fill_event(5, st_sold, 180, ALICE, BOB, "Down", "Up", 20, 45),
-        ],
-    );
-    // st_pure: 纯单边买入 200 Up @ 50¢ (t=30s), 无反方向买单、无卖出
-    settle_custom(
-        &board.bench.cache,
-        SERIES,
-        300,
-        st_pure,
-        vec![fill_event(6, st_pure, 30, ALICE, BOB, "Up", "Up", 200, 50)],
-    );
-
-    let store = Store::open(&board.bench.dir.0.join("predict_book.sqlite3")).unwrap();
-    for (mid, st) in [(9101, st_flip), (9102, st_sold), (9103, st_pure)] {
-        store
-            .save_round(
-                SERIES,
-                &RoundInfo {
-                    slug: slug_of(st),
-                    start: st,
-                    end: st + 300,
-                    market_id: mid,
-                    title: "Strict Causal".into(),
-                    precision: 2,
-                    fee_bps: Some(200),
-                    status: "RESOLVED".into(),
-                    trading_status: "CLOSED".into(),
-                    start_price: Some(98000.0),
-                    end_price: Some(98200.0),
-                    result: Some(RoundResult::Up),
-                },
-            )
-            .unwrap();
-        let frame = encode_frame(None, &book(&[(52, 100_000)], &[(55, 100_000)]));
-        store.add_frame(mid, (st + 31) * 1000, (st + 31) * 1000 - 50, &frame).unwrap();
-        store.finish_round(SERIES, st).unwrap();
-    }
-    drop(store);
-
-    let reply = board.get_json(&format!("/api/copycheck?address={ALICE}&end={}&days=1&budget=100", day()));
-    assert_eq!(reply["causalStrict"], json!(true), "{reply}");
-    assert_eq!(reply["totalDirectional"], json!(1), "仅纯单边买入的 st_pure 允许参与严格因果回测: {reply}");
-    assert_eq!(reply["skippedAmbiguousRounds"], json!(2), "双边翻转与调仓轮必须跳过防前视偏差: {reply}");
-    assert_eq!(reply["recordedMatched"], json!(1), "{reply}");
 }
 
 #[test]

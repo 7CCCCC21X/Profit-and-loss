@@ -136,6 +136,34 @@ pub fn exposure(values: &[i64]) -> i64 {
     (values[f::BUY_SHARES_A] - values[f::SELL_SHARES_A]) - (values[f::BUY_SHARES_B] - values[f::SELL_SHARES_B])
 }
 
+/// 净方向([`exposure`])那一边, 平均一份花了多少(百万分之一 USDT, 0 ~ 1_000_000), 也就是它成交的价格里隐含的胜率。
+/// 买这一边的和卖另一边的都算: 卖 1 份 Down 收 0.4, 等于花 0.6 押 Up。没有净方向的是 None。
+pub fn lean_price(values: &[i64]) -> Option<i64> {
+    let (buy, bought, sell, sold) = match exposure(values) {
+        lean if lean > 0 => (f::BUY_A, f::BUY_SHARES_A, f::SELL_B, f::SELL_SHARES_B),
+        lean if lean < 0 => (f::BUY_B, f::BUY_SHARES_B, f::SELL_A, f::SELL_SHARES_A),
+        _ => return None,
+    };
+    let shares = i128::from(values[bought]) + i128::from(values[sold]);
+    if shares <= 0 {
+        return None;
+    }
+    let cost = i128::from(values[buy]) + i128::from(values[sold]) - i128::from(values[sell]);
+    i64::try_from((cost * 1_000_000 / shares).clamp(0, 1_000_000)).ok()
+}
+
+/// 这一轮卖得比买得多的份数(两边各算各的, 百万分之一份): 那些是拆分份额得来的, 卖 1 份 Down 收 0.4 等于花 0.6 买 1 份 Up。
+/// 这一轮一共买进多少份 = 两边买的 + 这些。
+pub fn oversold_shares(values: &[i64]) -> i64 {
+    let over = |sold: usize, bought: usize| (values[sold] - values[bought]).max(0);
+    over(f::SELL_SHARES_A, f::BUY_SHARES_A) + over(f::SELL_SHARES_B, f::BUY_SHARES_B)
+}
+
+/// 没扣手续费、没加返佣的盈亏(百万分之一 USDT)。
+pub fn gross_pnl(values: &[i64]) -> i64 {
+    values[f::PNL] + values[f::FEES] - values[f::REBATES]
+}
+
 /// 把一个地址一轮的 FIELDS 记录累加进它的 SUM_FIELDS 合计。`win` 是这一轮的结果(0 = a 胜, 1 = b 胜)。
 ///
 /// `total` 可以比 SUM_FIELDS 长, 多出来的位置留给调用方自己用。
@@ -185,6 +213,9 @@ pub enum State {
     Open,
     /// 这个时间点没有这一轮
     Missing,
+    /// 这一轮在平台的新协议上成交(见 [`foreign_protocol`]): 老接口读不到它的成交, 给的是空列表。
+    /// 从来不存进缓存 —— 存了就成了"这一轮没人交易"。协议的名字放在 [`RoundResult::result`] 里
+    Foreign,
 }
 
 impl State {
@@ -193,6 +224,7 @@ impl State {
             State::Settled => "settled",
             State::Open => "open",
             State::Missing => "missing",
+            State::Foreign => "foreign",
         }
     }
 
@@ -661,6 +693,38 @@ impl RoundBook {
     }
 }
 
+/// 平台现在这套(老)协议在分类的 `protocol` 里的名字。
+///
+/// Predict 从 2026-12-17 起逐步把新开的市场放到新协议(PREDICT)上: 分类里的 `protocol` 写着这一轮在哪个协议上成交;
+/// 新协议上的成交在另一套接口(v2)里, 这里用的老接口看不到。
+const LEGACY_PROTOCOL: &str = "LEGACY";
+
+/// 这一轮(分类)在看板读不了的协议上成交时, 返回那个协议的名字。没写协议的当作老协议(以前的接口不写)。
+pub fn foreign_protocol(category: &Value) -> Option<String> {
+    let name = crate::py::strip(category["protocol"].as_str()?);
+    (!name.is_empty() && !name.eq_ignore_ascii_case(LEGACY_PROTOCOL)).then(|| name.chars().take(40).collect::<String>().to_uppercase())
+}
+
+/// 一轮在哪里成交(见 [`round_venue`])。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Venue {
+    /// 老协议: 看板读得到
+    Legacy,
+    /// 看板读不了的协议, 里面是它的名字
+    Foreign(String),
+    /// 平台上没有这一轮(还没建出来, 或者休市)
+    Missing,
+}
+
+/// 问一轮在哪个协议上成交(一次请求, 只看分类)。还没开始的轮次也能问: 平台提前一天左右就建好了。
+pub fn round_venue(api: &dyn Api, series: &str, start: i64) -> Result<Venue, crate::api::ApiError> {
+    match api.get(&format!("/categories/{}", clock::round_slug(series, start)), &Query::new()) {
+        Ok(payload) => Ok(foreign_protocol(&payload["data"]).map_or(Venue::Legacy, Venue::Foreign)),
+        Err(err) if err.status == 404 => Ok(Venue::Missing),
+        Err(err) => Err(err),
+    }
+}
+
 /// 接口里的价格(数字或数字写成的字符串) -> 浮点数; 读不出来、不是有限的数都当作没有。
 pub fn price(value: &Value) -> Value {
     match float_of(value) {
@@ -705,12 +769,17 @@ pub fn fetch_round_with_signals(
     }
 
     if book.market.is_none() {
-        // 没有任何成交: 可能是这一轮不存在, 也可能只是没人交易
+        // 没有任何成交: 可能是这一轮不存在, 也可能只是没人交易, 还可能是换到新协议上成交了(老接口看不到)
         let category = match api.get(&format!("/categories/{slug}"), &Query::new()) {
             Ok(mut payload) => payload["data"].take(),
             Err(err) if err.status == 404 => return Ok((RoundResult::new(series, start, State::Missing), HashMap::new())),
             Err(err) => return Err(err.into()),
         };
+        if let Some(protocol) = foreign_protocol(&category) {
+            let mut result = RoundResult::new(series, start, State::Foreign);
+            result.result = protocol;
+            return Ok((result, HashMap::new()));
+        }
         match category["markets"].as_array().and_then(|markets| markets.first()) {
             Some(first) => book.market = Some(Arc::new(Market::slim(first))),
             None => return Ok((RoundResult::new(series, start, State::Missing), HashMap::new())),
@@ -890,6 +959,26 @@ pub mod l {
     pub const TAKER: usize = 7;
 }
 
+/// 一个地址在一轮里自己的每一笔(和对手方数据同一次拉的): 什么时候、哪一边、买还是卖、多少。
+///
+/// 每轮的合计里没有"先后": 它是先买后卖、还是买了又反手, 只有逐笔才看得出来。跟单实测照着它跟着减仓、反手。
+pub const TRADE_FIELDS: [&str; 5] = [
+    "at",     // 距开盘多少毫秒(负数是开盘前)
+    "side",   // 0 = 方向 a(Up), 1 = 方向 b(Down)
+    "buy",    // 1 是买入, 0 是卖出
+    "shares", // 份数(百万分之一)
+    "usd",    // 金额(百万分之一)
+];
+
+/// [`TRADE_FIELDS`] 里各项的位置。
+pub mod tr {
+    pub const AT: usize = 0;
+    pub const SIDE: usize = 1;
+    pub const BUY: usize = 2;
+    pub const SHARES: usize = 3;
+    pub const USD: usize = 4;
+}
+
 /// 一个价位上的账(还没换算成整数)。
 #[derive(Clone, Debug, Default)]
 struct Level {
@@ -933,6 +1022,20 @@ pub struct PairBook {
     notes: HashMap<String, Note>,
     /// (方向, 是否买入, 成交价 × 1000) -> 这个价位上的账
     levels: IndexMap<(i64, bool, i64), Level>,
+    /// 它自己的每一笔, 按接口给的顺序(新的在前)
+    trades: Vec<Trade>,
+}
+
+/// 这个地址自己的一笔成交。
+#[derive(Clone, Debug)]
+struct Trade {
+    /// 距开盘多少毫秒(负数是开盘前)
+    at: i64,
+    /// 方向编号(indexSet)
+    index: i64,
+    buying: bool,
+    shares: Dec,
+    usd: Dec,
 }
 
 impl PairBook {
@@ -945,6 +1048,7 @@ impl PairBook {
             cells: IndexMap::new(),
             notes: HashMap::new(),
             levels: IndexMap::new(),
+            trades: Vec::new(),
         }
     }
 
@@ -989,6 +1093,15 @@ impl PairBook {
         }
         let index = int_of(index).ok_or_else(|| Error::usage(format!("方向编号不是整数: {}", repr(index))))?;
         let key = other.to_lowercase();
+        let at = round_int(offset * 1000.0);
+        // 一次吃到几个人的挂单是同一笔: 时间、方向、买卖都一样的挨着的合成一条
+        match self.trades.last_mut().filter(|last| last.at == at && last.index == index && last.buying == is_bid(leg)) {
+            Some(last) => {
+                last.shares += &shares;
+                last.usd += &usd;
+            }
+            None => self.trades.push(Trade { at, index, buying: is_bid(leg), shares: shares.clone(), usd: usd.clone() }),
+        }
         self.spelling.entry(key.clone()).or_insert_with(|| other.to_string());
         let cell = self.cells.entry(key.clone()).or_default().entry((index, is_bid(leg))).or_default();
         cell.0 += &shares;
@@ -1092,6 +1205,24 @@ impl PairBook {
         out.sort_by_key(|row| (std::cmp::Reverse(row[l::PRICE]), row[l::SIDE], std::cmp::Reverse(row[l::BUY])));
         Ok(out)
     }
+
+    /// 它自己的每一笔 -> TRADE_FIELDS 对应的数值, 早的在前。`sides` 同 [`PairBook::level_rows`]。
+    pub fn trade_rows(&self, sides: (i64, i64)) -> Res<Vec<Vec<i64>>> {
+        let mut out = Vec::with_capacity(self.trades.len());
+        // 接口给的是新的在前: 倒过来再按时间排(同一刻的保持先后)
+        for trade in self.trades.iter().rev() {
+            let side = if trade.index == sides.0 {
+                0
+            } else if trade.index == sides.1 {
+                1
+            } else {
+                continue;
+            };
+            out.push(vec![trade.at, side, i64::from(trade.buying), micro(&trade.shares)?, micro(&trade.usd)?]);
+        }
+        out.sort_by_key(|row| row[tr::AT]);
+        Ok(out)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1108,6 +1239,8 @@ pub struct PairResult {
     pub settled: bool,
     /// 按成交价位的账(LEVEL_FIELDS); 认不出两个方向时是空的
     pub levels: Vec<Vec<i64>>,
+    /// 它自己的每一笔(TRADE_FIELDS), 早的在前; 认不出两个方向时是空的
+    pub trades: Vec<Vec<i64>>,
 }
 
 /// 拉取某个地址在一轮里参与的全部成交, 算出它和每个对手的往来。
@@ -1139,9 +1272,9 @@ pub fn fetch_pairs(
         true => book.sides().and_then(|sides| book.record(&pairs.me, sides)).ok(),
         false => None,
     };
-    let levels = match book.sides() {
-        Ok(sides) => pairs.level_rows(payouts.as_deref(), sides)?,
-        Err(_) => Vec::new(),
+    let (levels, trades) = match book.sides() {
+        Ok(sides) => (pairs.level_rows(payouts.as_deref(), sides)?, pairs.trade_rows(sides)?),
+        Err(_) => (Vec::new(), Vec::new()),
     };
     Ok(PairResult {
         start,
@@ -1151,6 +1284,7 @@ pub fn fetch_pairs(
         record,
         settled: payouts.is_some(),
         levels,
+        trades,
     })
 }
 

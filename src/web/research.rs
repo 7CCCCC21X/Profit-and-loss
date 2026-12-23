@@ -1646,6 +1646,10 @@ struct SmAcc {
     maker_volume: i64,
     dir_rounds: i64,
     dir_wins: i64,
+    // 算超额胜率用的三项(见 EDGE_FIELDS): 卖得比买得多的份数、每一轮毛利的平方、价格公平时每一轮输赢的方差
+    oversold: i64,
+    edge_sq: i64,
+    edge_var: i64,
     buy_usd: i64,
     buy_shares: i64,
     last: i64,
@@ -1702,11 +1706,16 @@ impl SmAcc {
         max_dd
     }
 
+    /// 超额胜率: 合计毛利(没扣手续费) ÷ 一共买进的份数, 平均每买 1 份比成交价多拿回多少(和页面的 calc.edgeOf 一样)。
     fn price_edge(&self) -> Option<f64> {
-        match (self.dir_rate(), self.avg_buy_price()) {
-            (Some(dr), Some(ap)) => Some(dr - ap),
-            _ => None,
-        }
+        let shares = self.buy_shares + self.oversold;
+        (shares > 0).then(|| (self.pnl + self.fees - self.rebates) as f64 / shares as f64)
+    }
+
+    /// 超额胜率的误差(1 个标准差): 价格完全公平时, 光凭运气会差这么多。实际每轮的起伏和按价格推出来的取大的那个。
+    fn price_edge_error(&self) -> Option<f64> {
+        let shares = self.buy_shares + self.oversold;
+        (shares > 0).then(|| (self.edge_sq.max(self.edge_var).max(0) as f64 / 100.0).sqrt() * 1e6 / shares as f64)
     }
 }
 
@@ -1785,6 +1794,9 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         maker_volume: i64,
         dir_rounds: i64,
         dir_wins: i64,
+        oversold: i64,
+        edge_sq: i64,
+        edge_var: i64,
         buy_usd: i64,
         buy_shares: i64,
         last: i64,
@@ -1822,6 +1834,9 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
                     e.maker_volume += row.maker_volume;
                     e.dir_rounds += row.dir_rounds;
                     e.dir_wins += row.dir_wins;
+                    e.oversold += row.oversold;
+                    e.edge_sq = e.edge_sq.saturating_add(row.edge_sq);
+                    e.edge_var = e.edge_var.saturating_add(row.edge_var);
                     e.buy_usd += row.buy_usd;
                     e.buy_shares += row.buy_shares;
                     if row.last > e.last {
@@ -1854,6 +1869,9 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             acc.maker_volume += d.maker_volume;
             acc.dir_rounds += d.dir_rounds;
             acc.dir_wins += d.dir_wins;
+            acc.oversold += d.oversold;
+            acc.edge_sq = acc.edge_sq.saturating_add(d.edge_sq);
+            acc.edge_var = acc.edge_var.saturating_add(d.edge_var);
             acc.buy_usd += d.buy_usd;
             acc.buy_shares += d.buy_shares;
             if d.last > acc.last {
@@ -2019,6 +2037,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             "makerShare": 1.0 - a.taker_share(),
             "avgBuyPrice": a.avg_buy_price(),
             "priceEdge": a.price_edge(),
+            "priceEdgeError": a.price_edge_error(),
             "activeDays": a.active_days,
             "profitDays": a.profit_days,
             "profitDayRatio": a.profit_day_ratio(),

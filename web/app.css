@@ -233,11 +233,11 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .banner strong { color: var(--text); font-weight: 600; }
 .banner strong.loss { color: var(--loss-text); }
 .banner .btn { align-self: center; }
-/* 平局提醒: 琥珀色的边; 连着平局(可能是价格源断了)是红色的边, 标题写红色(和盈亏配色无关) */
-.banner.tie-note { border-left: 4px solid var(--series-4); }
-.banner.tie-note.bad { border-left-color: var(--red); }
-.banner.tie-note.bad strong { color: var(--red-text); }
-.banner.tie-note > span { flex: 1 1 320px; }
+/* 平局提醒、停更和换新协议的提醒: 琥珀色的边; 连着平局(可能是价格源断了)、停更了是红色的边, 标题写红色(和盈亏配色无关) */
+.banner.tie-note, .banner.health-note { border-left: 4px solid var(--series-4); }
+.banner.tie-note.bad, .banner.health-note.bad { border-left-color: var(--red); }
+.banner.tie-note.bad strong, .banner.health-note.bad strong { color: var(--red-text); }
+.banner.tie-note > span, .banner.health-note > span { flex: 1 1 320px; }
 .tie-log h3 { margin: 16px 0 8px; font-size: 14px; }
 .tie-log-bar { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 10px; align-items: center; }
 .tie-log-sum { margin: 6px 0; font-weight: 600; }
@@ -1323,8 +1323,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .toolbar.filters .rounds-trigger { width: 100%; }
   .rangebar { gap: 6px 8px; margin-bottom: 10px; }
   /* 手机平局横幅: 正文占满整行, "看平局记录 / 知道了"并排落在底下一行, 不再一高一低 */
-  .banner.tie-note { padding: 7px 10px; gap: 6px 8px; }
-  .banner.tie-note > span { flex: 1 1 100%; }
+  .banner.tie-note, .banner.health-note { padding: 7px 10px; gap: 6px 8px; }
+  .banner.tie-note > span, .banner.health-note > span { flex: 1 1 100%; }
   .page-head > .addr-row > .input { flex: 1 1 100%; width: 100% !important; }
   .btn.small { min-height: 30px; }
   .star { padding: 5px 6px; font-size: 16px; }
@@ -1624,6 +1624,8 @@ html.flow-max .back-top { display: none; }
 .copycheck-head b { font-size: 12.5px; font-weight: 650; }
 .copycheck-head .note { margin: 0; font-size: 12px; }
 .copycheck-box .tbl th, .copycheck-box .tbl td { padding: 5px 8px; font-size: 12.5px; }
+.copy-rate small { font-size: 11px; font-weight: 400; }
+@media (max-width: 560px) { .copy-rate small { display: block; } }
 
 .watch-table .tbl th, .watch-table .tbl td { padding-left: 7px; padding-right: 7px; }
 .watch-head-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }

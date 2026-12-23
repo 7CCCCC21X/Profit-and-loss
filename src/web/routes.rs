@@ -404,7 +404,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             super::analytics::correlate(app, market, end, count as usize)?
         }
-        // 结合已录盘口的延迟跟单真实滑点与收益测算(+0s/+2s/+5s/+10s)
+        // 跟单实测: 按录下来的盘口, 隔 0 / 2 / 5 / 10 秒照着它进出。fetch=1: 缺的逐笔成交去拉(不然只看拉过的)
         "copycheck" => {
             let address = given(query, "address");
             if !is_address(address) {
@@ -433,7 +433,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .ok_or_else(|| Fail::bad("budget 应当在 1 ~ 100000 之间"))?,
             };
             let window = parse_window(site, &market.engine, query)?;
-            super::analytics::copy_check(market, address, end, count as usize, budget, window)?
+            let fetch = given(query, "fetch") == "1";
+            super::copycheck::copy_check(market, &super::copycheck::CopyAsk { address, end, days: count as usize, window, budget, fetch })?
         }
         "address" => {
             let day = parse_iso_day(given(query, "date"))?;

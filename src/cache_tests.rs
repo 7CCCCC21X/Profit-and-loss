@@ -370,6 +370,10 @@ fn old_rounds_can_be_pruned_a_batch_at_a_time() {
             for address in [ME, OTHER] {
                 cache.save_pairs(SERIES, address, start, &pairs_of(&[(ME2, rec(1, &[]))]), true, 1, when as f64, "1").unwrap();
                 cache.save_levels(SERIES, address, start, "1", &[vec![490, 0, 1, 1, 1_000_000, 490_000, 1_000_000, 0]]).unwrap();
+                cache
+                    .db()
+                    .execute("INSERT INTO pair_trades VALUES (?, ?, ?, '1', x'00')", params![SERIES, address.to_lowercase(), start])
+                    .unwrap();
             }
         }
     }
@@ -400,9 +404,11 @@ fn old_rounds_can_be_pruned_a_batch_at_a_time() {
     assert_eq!(left(SERIES), expected);
     assert!(expected.iter().all(|start| fetched.contains_key(start)));
     assert_eq!(pairs_left(), 2 * 11);
-    // 按价位的账跟着对手方数据走: 对手方数据删了的一起删
-    let levels_left: i64 = cache.db().query_row("SELECT COUNT(*) FROM pair_levels", [], |row| row.get(0)).unwrap();
-    assert_eq!(levels_left, 2 * 11);
+    // 按价位的账、逐笔跟着对手方数据走: 对手方数据删了的一起删
+    for table in ["pair_levels", "pair_trades"] {
+        let left: i64 = cache.db().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 2 * 11, "{table}");
+    }
     assert_eq!(cache.get_levels(SERIES, ME, &[first_kept]).unwrap()[&first_kept].1, vec![vec![490, 0, 1, 1, 1_000_000, 490_000, 1_000_000, 0]]);
     assert!(cache.get_levels(SERIES, ME, &[first_day]).unwrap().is_empty());
     // 那一天还有一轮在, 整天的汇总先留着; 它也过期以后, 汇总一起删
@@ -504,14 +510,16 @@ fn read_pool_batch_space_invalidation_and_flags_version() {
     assert_eq!(batch[2].0, 1);
     assert_eq!(batch[3].0, 0);
 
-    // 3. save_pairs_and_levels 在同一事务写入对手方与价位明细并可读回
+    // 3. save_pairs_and_levels 在同一事务写入对手方、价位明细与逐笔并可读回
     let pairs = IndexMap::from([(OTHER.to_string(), vec![1, 50_000_000, 0, 50_000_000, 100_000_000, 50_000_000, 60, 60])]);
     let levels = vec![vec![500, 0, 1, 1, 100_000_000, 50_000_000, 100_000_000, 100_000_000]];
-    cache.save_pairs_and_levels(SERIES, ME, s1, &pairs, true, 1, (s1 + 400) as f64, "1", &levels).unwrap();
+    let trades = vec![vec![60_000, 0, 1, 100_000_000, 50_000_000]];
+    cache.save_pairs_and_levels(SERIES, ME, s1, &pairs, true, 1, (s1 + 400) as f64, "1", &levels, &trades).unwrap();
     let got_pairs = cache.get_pairs(SERIES, ME, &[s1]).unwrap();
     let got_levels = cache.get_levels(SERIES, ME, &[s1]).unwrap();
     assert_eq!(got_pairs.len(), 1);
     assert_eq!(got_levels.len(), 1);
+    assert_eq!(cache.get_trades(SERIES, ME, &[s1, s2]).unwrap(), IndexMap::from([(s1, ("1".to_string(), trades))]));
 
     // 4. space() 缓存应在 delete_rounds 与 prune_before 后失效重算
     let sp0 = cache.space();
@@ -531,3 +539,37 @@ fn read_pool_batch_space_invalidation_and_flags_version() {
     assert!(cache.flags_version() > v0);
 }
 
+/// "更新到几点"、"这一轮空得可疑不可疑"用的几个查询: 只看已结算的, 一个市场一个市场分开。
+#[test]
+fn the_latest_rounds_can_be_asked_for() {
+    let cache = memory();
+    assert_eq!((cache.last_settled(SERIES).unwrap(), cache.traded_after(SERIES, 0).unwrap()), (None, false));
+    let at = |index: i64| MIDNIGHT + index * 300;
+    for (index, events) in [(0, 40), (1, 25), (2, 0), (3, 31)] {
+        cache.save_round(&settled(SERIES, at(index), 7, "Up", events, &[], json!({})), 1.0).unwrap();
+    }
+    cache.save_round(&RoundResult::new(SERIES, at(4), State::Missing), 1.0).unwrap(); // 没有这一轮的不算
+    cache.save_round(&settled("eth-updown-5m", at(9), 9, "Up", 5, &[], json!({})), 1.0).unwrap(); // 别的市场
+    assert_eq!(cache.last_settled(SERIES).unwrap(), Some(at(3)));
+    assert_eq!(cache.last_settled("eth-updown-5m").unwrap(), Some(at(9)));
+    assert_eq!(cache.events_before(SERIES, at(3), 2).unwrap(), [0, 25], "这一轮自己不算, 新的在前");
+    assert_eq!(cache.events_before(SERIES, at(9), 50).unwrap(), [31, 0, 25, 40]);
+    assert!(cache.events_before(SERIES, at(0), 5).unwrap().is_empty());
+    assert!(cache.traded_after(SERIES, at(1)).unwrap() && !cache.traded_after(SERIES, at(3)).unwrap());
+    assert_eq!(cache.settled_since(SERIES, at(1), 2).unwrap(), [at(3), at(2)]);
+    assert_eq!(cache.settled_since(SERIES, at(1), 9).unwrap(), [at(3), at(2), at(1)]);
+}
+
+/// 试写一笔: 写得进去就什么都不留下, 写不进去要报错。
+#[test]
+fn a_test_write_leaves_nothing_behind() {
+    let dir = TempDir::new("cache-probe");
+    let cache = Cache::open(&dir.0.join("probe.sqlite3")).unwrap();
+    cache.probe_write().unwrap();
+    let left: i64 = cache.db().query_row("SELECT COUNT(*) FROM round_checks", [], |row| row.get(0)).unwrap();
+    assert_eq!(left, 0);
+    cache.db().execute_batch("PRAGMA query_only = 1").unwrap();
+    assert!(cache.probe_write().is_err());
+    cache.db().execute_batch("PRAGMA query_only = 0").unwrap();
+    cache.probe_write().unwrap();
+}

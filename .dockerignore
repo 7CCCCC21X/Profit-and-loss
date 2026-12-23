@@ -8,6 +8,11 @@ cache/
 watchlist.json
 remarks.json
 telegram.json
+telegram_sent.json
+anomaly.json
+research.json
+research.json.corrupt.*
+.*.tmp
 *.csv
 *.txt
 # 放在别处的数据文件(SQLite 的库和它旁边的日志文件)、导出的离线快照

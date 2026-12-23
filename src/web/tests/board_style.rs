@@ -1,5 +1,6 @@
-//! 排行榜每一行里判断交易类型用的几项(STYLE_FIELDS): 看板一轮一轮加出来的, 和这个地址逐轮的记录(/api/address 给页面的那份)
-//! 照原来页面的算法数出来的一样; 两边均价加起来正好是门槛时不算偏低; 夏令时结束那天两次 1 点算一个钟点; 页面写的门槛和看板一样。
+//! 排行榜每一行里判断交易类型用的几项(STYLE_FIELDS)和算超额胜率用的三项(EDGE_FIELDS): 看板一轮一轮加出来的, 和这个地址逐轮的记录
+//! (/api/address 给页面的那份)照原来页面的算法数出来的一样; 两边均价加起来正好是门槛时不算偏低; 夏令时结束那天两次 1 点算一个钟点;
+//! 页面写的门槛和看板一样。
 
 use std::collections::BTreeSet;
 
@@ -9,9 +10,9 @@ use serde_json::{json, Value};
 use super::page::{page, run_node};
 use super::support::*;
 use crate::clock::{resolve_zone, Zone};
-use crate::rounds::{RoundResult, State, FIELDS};
-use crate::web::engine::{add_style, Engine};
-use crate::web::{st, PAIR_LOW, STYLE_FIELDS, TAKER_SLACK};
+use crate::rounds::{f, lean_price, RoundResult, State, FIELDS};
+use crate::web::engine::{add_edge, add_style, Engine};
+use crate::web::{eg, st, EDGE_FIELDS, PAIR_LOW, STYLE_FIELDS, TAKER_SLACK};
 
 /// 一个地址逐轮的记录照原来页面上的算法(calc.styleMetrics 以前就是这么数的)数出 STYLE_FIELDS:
 /// 两边都有成交、卖出过、两边都买了、其中两边均价(小数)加起来不到 0.97、有成交的钟点有几个、有主动吃单的轮数
@@ -112,9 +113,77 @@ fn style_counts_on_the_board_match_the_rounds() {
     let other2 = &board.iter().find(|(address, _)| address == OTHER2).unwrap().1;
     assert_eq!(other2[st::SOLD_ROUNDS], 2, "OTHER2 在 0 点两轮挂单卖了 Down: {other2:?}");
     assert_eq!(other2[st::TAKER_ROUNDS], 0, "OTHER2 全是挂单成交: {other2:?}");
-    let fields = data["fields"].as_array().unwrap();
-    assert_eq!(fields[fields.len() - STYLE_FIELDS.len()..], json!(STYLE_FIELDS).as_array().unwrap()[..], "这几格接在 last 后面");
-    assert_eq!(fields[fields.len() - STYLE_FIELDS.len() - 1], json!("last"));
+    let fields: Vec<&str> = data["fields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+    let tail: Vec<&str> = std::iter::once("last").chain(STYLE_FIELDS).chain(EDGE_FIELDS).collect();
+    assert_eq!(fields[fields.len() - tail.len()..], tail[..], "这几格接在 last 后面, 算超额胜率的三格在最后");
+
+    // 算超额胜率的三格: 逐轮的记录里数出来的(卖得比买得多的份数、毛利的平方、净仓位 × 净仓位 × p × (1 − p))加起来
+    let edge_of = |address: &str| {
+        let line = data["rows"].as_array().unwrap().iter().find(|line| line[0].as_str().unwrap().eq_ignore_ascii_case(address)).unwrap();
+        [line[row("oversold")].as_f64().unwrap() / 1e6, line[row("edge_sq")].as_f64().unwrap() / 100.0, line[row("edge_var")].as_f64().unwrap() / 100.0]
+    };
+    // 每一轮的毛利 = 净盈亏 + 手续费 − 返佣, 逐轮的记录里都有
+    let squares = |address: &str| -> f64 {
+        let get = |values: &Vec<i64>, name: &str| values[record(name)] as f64 / 1e6;
+        records[&address.to_lowercase()].iter().map(|values| (get(values, "pnl") + get(values, "fees") - get(values, "rebates")).powi(2)).sum()
+    };
+    // 每一轮四舍五入到 0.01
+    let close = |found: f64, expected: f64, what: &str| assert!((found - expected).abs() < 0.03, "{what}: {found} / {expected}");
+    // ME: 12 点卖 40 份 Down(拆分来的, 等于再买 40 份 Up); 5 点卖的 40 份 Up 是先买的, 不算
+    let [oversold, square, var] = edge_of(ME);
+    assert_eq!(oversold, 40.0, "ME 卖得比买得多的份数");
+    close(square, squares(ME), "ME 毛利的平方");
+    assert!(square > 0.0 && var > 0.0, "{square} {var}");
+    // OTHER2: 0 点两轮挂单卖 Down 100 份(收 0.48 / 0.5, 等于花 0.52 / 0.5 买 100 份 Up); 5 点买 40 份 Up @ 0.6
+    let [oversold, square, var] = edge_of(OTHER2);
+    assert_eq!(oversold, 200.0, "OTHER2 卖得比买得多的份数");
+    close(square, squares(OTHER2), "OTHER2 毛利的平方");
+    close(var, 100.0 * 100.0 * (0.52 * 0.48 + 0.25) + 40.0 * 40.0 * 0.24, "OTHER2 价格公平时的方差");
+}
+
+/// 押的那一边平均一份花了多少: 只买的就是均价; 卖另一边的按 1 − 卖价算; 两样都有的按份额平均; 两边一样多的没有净方向。
+/// 四舍五入差出来的不会跑出 0 ~ 1。算超额胜率的三项照着加。
+#[test]
+fn the_implied_price_follows_the_net_side() {
+    let values = |pairs: &[(&str, i64)]| {
+        let mut all = vec![0; FIELDS.len()];
+        for (name, value) in pairs {
+            all[FIELDS.iter().position(|field| field == name).unwrap()] = *value;
+        }
+        all
+    };
+    let bought = values(&[("buy_a", 30_000_000), ("buy_shares_a", 100_000_000)]);
+    assert_eq!(lean_price(&bought), Some(300_000));
+    let minted = values(&[("sell_b", 40_000_000), ("sell_shares_b", 100_000_000)]);
+    assert_eq!(lean_price(&minted), Some(600_000), "卖 Down 收 0.4 = 花 0.6 押 Up");
+    let both = values(&[("buy_b", 20_000_000), ("buy_shares_b", 100_000_000), ("sell_a", 210_000_000), ("sell_shares_a", 300_000_000)]);
+    assert_eq!(lean_price(&both), Some(275_000), "(100 份 @ 0.2 + 300 份 @ 0.3) ÷ 400");
+    let hedged = values(&[("buy_a", 30_000_000), ("buy_shares_a", 100_000_000), ("buy_b", 60_000_000), ("buy_shares_b", 50_000_000)]);
+    assert_eq!(lean_price(&hedged), Some(300_000), "Down 买得少: 净押 Up, 按 Up 的均价");
+    let flat = values(&[("buy_a", 30_000_000), ("buy_shares_a", 100_000_000), ("buy_b", 60_000_000), ("buy_shares_b", 100_000_000)]);
+    assert_eq!(lean_price(&flat), None);
+    let rounded = values(&[("buy_a", 100_000_001), ("buy_shares_a", 100_000_000)]);
+    assert_eq!(lean_price(&rounded), Some(1_000_000));
+    let huge = values(&[("buy_a", 4_500_000_000_000), ("buy_shares_a", 9_000_000_000_000)]);
+    assert_eq!(lean_price(&huge), Some(500_000), "几百万 USDT 的也不溢出");
+
+    // 每一轮都算, 平局、两边一样多的也算
+    let mut won = bought.clone();
+    (won[f::PNL], won[f::FEES], won[f::REBATES]) = (69_000_000, 1_500_000, 500_000); // 没扣手续费、没加返佣的是 70
+    let mut edge = [0; EDGE_FIELDS.len()];
+    add_edge(&mut edge, &won);
+    assert_eq!(edge, [0, 490_000, 210_000], "买的不用再记; 70² ; 100² × 0.3 × 0.7, 单位 0.01 USDT²");
+    add_edge(&mut edge, &minted);
+    assert_eq!(edge, [100_000_000, 490_000, 450_000], "卖 100 份 Down = 买 100 份 Up @ 0.6");
+    add_edge(&mut edge, &both);
+    add_edge(&mut edge, &flat);
+    assert_eq!(edge, [400_000_000, 490_000, 450_000 + 3_190_000], "又多卖了 300 份 Up; 两边一样多的没有净仓位, 不加");
+    // 加满了也不溢出
+    let mut whale = huge.clone();
+    whale[f::PNL] = i64::MAX / 4;
+    let mut edge = [0, i64::MAX - 5, 0];
+    add_edge(&mut edge, &whale);
+    assert_eq!((edge[eg::OVERSOLD], edge[eg::SQUARE], edge[eg::VAR] > 0), (0, i64::MAX, true), "{edge:?}");
 }
 
 /// 两边均价加起来正好是门槛(0.47 + 0.50 = 0.97)不算偏低, 差一点点(小于 0.97)才算; 乘开了比整数, 不受小数误差影响。

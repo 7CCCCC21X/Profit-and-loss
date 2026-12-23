@@ -468,6 +468,17 @@ fn fetch_asks_only_for_this_address_and_recomputes_its_record() {
     let fees = usd("2") + usd("1.2") + usd("0.1"); // 两笔买入各扣 2 份、1.2 份 Up(Up 赢, 每份值 1), 卖出扣 0.1 USDT
     let rebate = 0; // ME2 那笔的返佣发的是 Down 份额, Up 赢了以后一文不值
     assert!((edge - fees + rebate - whole.stats[ME][f::PNL]).abs() <= 2);
+    // 它自己的每一笔, 早的在前; 一笔吃到两个人的挂单只算一笔(10 × 0.72 + 20 × 0.69 = 21)
+    assert_eq!(
+        result.trades,
+        [
+            vec![60_000, 0, 1, usd("100"), usd("50")],
+            vec![70_000, 0, 1, usd("100"), usd("60")],
+            vec![80_000, 0, 0, usd("30"), usd("21")],
+            vec![100_000, 1, 0, usd("40"), usd("10")],
+        ]
+    );
+    assert_eq!(result.trades[0].len(), TRADE_FIELDS.len());
 
     let open = || make_market(7, MIDNIGHT, None);
     let unsettled = FakeApi::new().round(MIDNIGHT, pair_events(&open));
@@ -475,7 +486,66 @@ fn fetch_asks_only_for_this_address_and_recomputes_its_record() {
     assert!(!pending.settled && pending.pairs.len() == 3 && pending.pairs.values().all(|row| row[p::EDGE] == 0));
     let stranger = format!("0x{}", "77".repeat(20));
     let nobody = fetch_pairs(&api, SERIES, MIDNIGHT, &stranger, 300, None).unwrap();
-    assert_eq!((nobody.pairs.len(), nobody.events, nobody.record, nobody.settled), (0, 0, None, false));
+    assert_eq!((nobody.pairs.len(), nobody.events, nobody.record, nobody.settled, nobody.trades.len()), (0, 0, None, false, 0));
     let stop = AtomicBool::new(true);
     assert_eq!(fetch_pairs(&api, SERIES, MIDNIGHT, ME, 300, Some(&stop)), Err(Error::Cancelled(slug_of(MIDNIGHT))));
+}
+
+/// 接口给的成交新的在前, 逐笔要早的在前; 同一刻的几笔按发生的先后(先买后卖, 不能倒过来)。
+#[test]
+fn own_trades_come_out_oldest_first() {
+    let deal = |side: &str, shares: &str, price: &str, second: i64| {
+        let other = if side == "buy" { "sell" } else { "buy" };
+        make_match_at(up_won(), free(ME, side, UP, shares, price), vec![free(OTHER, other, UP, shares, price)], &at(second))
+    };
+    // 新的在前: 第 90 秒卖, 第 30 秒先买 10 份再卖 4 份(接口里卖的在前), 开盘前 12 秒买
+    let events = vec![deal("sell", "6", "0.7", 90), deal("sell", "4", "0.6", 30), deal("buy", "10", "0.5", 30), deal("buy", "1", "0.4", -12)];
+    let api = FakeApi::new().round(MIDNIGHT, events);
+    let trades = fetch_pairs(&api, SERIES, MIDNIGHT, ME, 300, None).unwrap().trades;
+    let short: Vec<(i64, i64, i64)> = trades.iter().map(|row| (row[tr::AT], row[tr::BUY], row[tr::SHARES] / 1_000_000)).collect();
+    assert_eq!(short, [(-12_000, 1, 1), (30_000, 1, 10), (30_000, 0, 4), (90_000, 0, 6)]);
+}
+
+// --------------------------------------------------------------------------- //
+// 平台换协议
+// --------------------------------------------------------------------------- //
+/// 分类里 `protocol` 不是 LEGACY 的, 老接口读不到它的成交; 没写的(以前的接口)当作老协议。
+#[test]
+fn a_category_says_which_protocol_it_trades_on() {
+    for (category, expected) in [
+        (json!({}), None),
+        (json!({"protocol": null}), None),
+        (json!({"protocol": ""}), None),
+        (json!({"protocol": "LEGACY"}), None),
+        (json!({"protocol": " legacy "}), None),
+        (json!({"protocol": 2}), None),
+        (json!({"protocol": "PREDICT"}), Some("PREDICT")),
+        (json!({"protocol": "predict"}), Some("PREDICT")),
+    ] {
+        assert_eq!(foreign_protocol(&category).as_deref(), expected, "{category}");
+    }
+    assert_eq!(foreign_protocol(&json!({"protocol": "x".repeat(500)})).unwrap().len(), 40, "名字要显示、要推送, 不能没完没了");
+}
+
+#[test]
+fn asking_where_a_round_trades_costs_one_request() {
+    let mut api = FakeApi::new().category(MIDNIGHT, vec![up_won()]);
+    for (start, protocol) in [(MIDNIGHT + 300, "LEGACY"), (MIDNIGHT + 600, "PREDICT")] {
+        api.categories.insert(slug_of(start), json!({"slug": slug_of(start), "protocol": protocol, "markets": [make_market(8, start, None)]}));
+    }
+    let venue = |start: i64| round_venue(&api, SERIES, start).unwrap();
+    assert_eq!((venue(MIDNIGHT), venue(MIDNIGHT + 300)), (Venue::Legacy, Venue::Legacy));
+    assert_eq!((venue(MIDNIGHT + 600), venue(MIDNIGHT + 900)), (Venue::Foreign("PREDICT".into()), Venue::Missing));
+    assert_eq!((api.count("/categories/"), api.count("/orders/matches")), (4, 0));
+}
+
+/// 新协议上的一轮: 老接口给的成交是空的。不能当成"这一轮没人交易"。
+#[test]
+fn a_round_on_another_protocol_is_not_an_empty_round() {
+    let mut api = FakeApi::new().category(MIDNIGHT, vec![up_won()]);
+    let quiet = fetch_from(&api);
+    assert_eq!((quiet.state, quiet.events), (State::Settled, 0), "老协议上没人交易的照旧");
+    api.categories.insert(slug_of(MIDNIGHT), json!({"protocol": "PREDICT", "markets": [up_won()]}));
+    let moved = fetch_from(&api);
+    assert_eq!((moved.state, moved.result.as_str(), moved.events, moved.stats.len()), (State::Foreign, "PREDICT", 0, 0));
 }

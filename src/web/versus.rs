@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::api::ApiError;
 use crate::error::{Error, Res};
-use crate::rounds::{f, fetch_pairs, l, p, record_volume, same_trades, Stats};
+use crate::rounds::{f, fetch_pairs, l, p, record_buy, record_volume, same_trades, Stats};
 
 use super::engine::Engine;
 use super::{
@@ -37,7 +37,7 @@ pub struct Want {
 
 type Slot = (String, i64);
 
-/// "预期对实际"(按五五开)里一轮的一边: 份数、花了多少、结算时值多少(都按整份、USDT 算, 不是百万分之一)。
+/// "预期对实际"里一轮的一边: 份数、花了多少、结算时值多少(都按整份、USDT 算, 不是百万分之一)。
 #[derive(Clone, Copy, Debug, Default)]
 struct EvLeg {
     shares: f64,
@@ -65,9 +65,21 @@ impl EvLeg {
 /// 份数小于这个当作没有
 const EV_EPS: f64 = 1e-6;
 
-/// 几轮加起来的"预期对实际"(和 huice 的"预挂按价格档位"一样算): 一轮当一次抛硬币, 在 p 买的一份按五五开值 0.5 − p;
-/// 两边都买的配成对, 不管结果每对都拿 1(盈亏是对数 × (1 − 两边的均价)), 没有风险; 多出来的那一边是押方向。
-/// 所以一轮的方差是 (Up 份数 − Down 份数)² ÷ 4。
+/// 一轮里买入的钱有这么多(分子 / 分母)是开盘前花的, 这一轮才按五五开算预期
+const PRE_OPEN_BUYS: (i64, i64) = (95, 100);
+
+/// 这一轮是不是几乎都在开盘前买的(record: 这个地址这一轮的记录)。开盘前谁也不知道往哪边走, 一份值 0.5;
+/// 开盘以后价格里已经带着当时的胜率了(0.9 买的本来就该赢九成), 还按五五开算, 高价买的永远"比预期好"、低价买的永远"比预期差"。
+fn bought_before_open(record: &[i64]) -> bool {
+    let bought = record_buy(record);
+    bought > 0 && record.len() > f::BUY_PRE && record[f::BUY_PRE].saturating_mul(PRE_OPEN_BUYS.1) >= bought.saturating_mul(PRE_OPEN_BUYS.0)
+}
+
+/// 几轮加起来的"预期对实际"。一轮算一次, 按这一轮是什么时候买的分两种算法:
+/// - 几乎都在开盘前买的(和 huice 的"预挂按价格档位"一样算): 当一次抛硬币, 在 p 买的一份值 0.5 − p; 两边都买的配成对, 不管结果每对都拿 1
+///   (盈亏是对数 × (1 − 两边的均价)), 没有风险; 多出来的那一边是押方向。所以这一轮的方差是 (Up 份数 − Down 份数)² ÷ 4。
+/// - 开盘后买的: 价格就是当时的胜率, 平均下来不赚不亏, 预期是 0(没扣手续费)。方差是 q(1 − q) × (Up 份数 − Down 份数)²,
+///   q 是成交价里隐含的 Up 的胜率(两边按份数平均); 配成对的赚赔是价格来回走出来的, 不是白拿的, 它的平方也算进方差。
 #[derive(Clone, Copy, Debug, Default)]
 struct EvSums {
     rounds: i64,
@@ -83,11 +95,15 @@ struct EvSums {
     one: i64,
     won: i64,
     excess: f64,
+    /// 预期的盈亏、实际盈亏的方差, 和其中按五五开算的轮数
+    ev: f64,
+    var: f64,
+    pre: i64,
 }
 
 impl EvSums {
-    /// 加上一轮: legs 是这一轮(在这个价位, 或者各价位合计)Up、Down 两边各买了多少。
-    fn window(&mut self, legs: [EvLeg; 2]) {
+    /// 加上一轮: legs 是这一轮(在这个价位, 或者各价位合计)Up、Down 两边各买了多少; before_open: 这一轮几乎都在开盘前买的。
+    fn window(&mut self, legs: [EvLeg; 2], before_open: bool) {
         let [up, down] = legs;
         if up.shares + down.shares <= EV_EPS {
             return;
@@ -102,6 +118,15 @@ impl EvSums {
             hedged = up.shares.min(down.shares) * (1.0 - up.price() - down.price());
             self.both += 1;
             self.hedged += hedged;
+        }
+        let gap = (up.shares - down.shares).powi(2);
+        if before_open {
+            self.pre += 1;
+            self.ev += (up.shares + down.shares) / 2.0 - up.usd - down.usd;
+            self.var += gap / 4.0;
+        } else {
+            let chance = ((up.usd + down.shares - down.usd) / (up.shares + down.shares)).clamp(0.0, 1.0);
+            self.var += chance * (1.0 - chance) * gap + hedged * hedged;
         }
         if (up.shares - down.shares).abs() > EV_EPS {
             // 多的那一边押对了没有: 押对的一份值 1, 押错的 0; 平局(一份值 0.5)分不出输赢, 不算
@@ -132,19 +157,24 @@ impl EvSums {
             micro(self.hedged),
             self.one,
             self.won,
-            micro(self.excess)
+            micro(self.excess),
+            micro(self.ev),
+            (self.var * 1e4).round() / 1e4,
+            self.pre
         ])
     }
 }
 
 /// 一个地址这几轮按价位的账里只算买入的"预期对实际": 不分方向(每个价位一行: 同一轮在这个价位 Up、Down 都买了的配成对)、
 /// 分 Up / Down(每个价位每个方向一行, 一边一边单算)和各价位合计(一轮里所有价位的 Up、Down 加起来配对)。
+/// before_open: 哪些轮次几乎都在开盘前买的(按五五开算预期, 其余的按成交价算, 见 [`EvSums`])。
 /// maker_only: 只算它挂着的单被人吃到的那部分(同一个价位上挂单、吃单一份的价钱一样, 结算时一份值的也一样, 按份数分开)。
-fn level_ev(levels: &IndexMap<i64, Vec<Vec<i64>>>, maker_only: bool) -> Value {
+pub(crate) fn level_ev(levels: &IndexMap<i64, Vec<Vec<i64>>>, before_open: &HashSet<i64>, maker_only: bool) -> Value {
     let mut merged: BTreeMap<Reverse<i64>, EvSums> = BTreeMap::new();
     let mut split: BTreeMap<(Reverse<i64>, i64), EvSums> = BTreeMap::new();
     let mut total = EvSums::default();
-    for rows in levels.values() {
+    for (start, rows) in levels {
+        let before_open = before_open.contains(start);
         let mut by_price: BTreeMap<i64, [EvLeg; 2]> = BTreeMap::new();
         for row in rows {
             if row.len() <= l::TAKER || row[l::BUY] != 1 || !(0..=1).contains(&row[l::SIDE]) || row[l::SHARES] <= 0 {
@@ -160,17 +190,17 @@ fn level_ev(levels: &IndexMap<i64, Vec<Vec<i64>>>, maker_only: bool) -> Value {
         }
         let mut round = [EvLeg::default(); 2];
         for (price, legs) in &by_price {
-            merged.entry(Reverse(*price)).or_default().window(*legs);
+            merged.entry(Reverse(*price)).or_default().window(*legs, before_open);
             for side in 0..2 {
                 if legs[side].shares > EV_EPS {
                     let mut single = [EvLeg::default(); 2];
                     single[side] = legs[side];
-                    split.entry((Reverse(*price), side as i64)).or_default().window(single);
+                    split.entry((Reverse(*price), side as i64)).or_default().window(single, before_open);
                 }
                 round[side].add(legs[side]);
             }
         }
-        total.window(round);
+        total.window(round, before_open);
     }
     json!({
         "merged": merged.iter().map(|(Reverse(price), sums)| sums.row(*price, -1)).collect::<Vec<_>>(),
@@ -255,6 +285,18 @@ struct Inner {
     closed: AtomicBool,
 }
 
+/// 一个地址在几轮里自己的每一笔, 连同还缺几轮(见 [`Versus::trades`])。
+pub struct OwnTrades {
+    /// 开始时间 -> 每一笔(TRADE_FIELDS), 早的在前
+    pub rows: IndexMap<i64, Vec<Vec<i64>>>,
+    /// 还没有的轮次里, 正在拉、马上会拉的有几轮
+    pub pending: usize,
+    /// 拉不了的原因
+    pub error: Option<String>,
+    /// 看板联着网(拉得了)
+    pub online: bool,
+}
+
 pub struct Versus {
     inner: Arc<Inner>,
     pub batch: usize,
@@ -277,10 +319,19 @@ impl Inner {
             let ok = same_trades(result.record.as_deref(), Some(&task.cached));
             // 带上拉的时候照着的那份记录: 这一轮在这之间被重拉了的话, 读的时候对不上, 这一份就当没有, 重新拉
             let basis = record_basis(&task.cached);
-            // 同一次事务写入对手方数据与按价位的账
-            engine
-                .cache
-                .save_pairs_and_levels(&engine.series, &task.address, task.start, &result.pairs, ok, result.events, engine.now(), &basis, &result.levels)
+            // 同一次事务写入对手方数据、按价位的账和逐笔
+            engine.cache.save_pairs_and_levels(
+                &engine.series,
+                &task.address,
+                task.start,
+                &result.pairs,
+                ok,
+                result.events,
+                engine.now(),
+                &basis,
+                &result.levels,
+                &result.trades,
+            )
         };
         // 拉的过程中代码意外中断了也算没拉成: 不然这一轮会一直算"正在拉", 这个线程也就没了
         let outcome = guarded(attempt).unwrap_or_else(|detail| Err(Error::Usage(detail)));
@@ -387,6 +438,92 @@ impl Versus {
         self.inner.queued.notify_one();
     }
 
+    /// 把还缺的这几轮排去拉(一次最多排 batch 轮, 刚失败过的先不排), 最多等 wait 秒; 返回这段时间里拉完的(成没成都算)。
+    /// records: 排行榜里这个地址这几轮的记录, 拉的时候照着它核对。没联网、接口不认 API Key 时什么也不做。
+    fn pull(&self, key: &str, address: &str, missing: &[i64], records: &BTreeMap<i64, Vec<i64>>) -> Vec<i64> {
+        let inner = &self.inner;
+        let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty()) else {
+            return Vec::new();
+        };
+        let now = inner.engine.now();
+        let mut waiting: Vec<Slot> = Vec::new();
+        let mut state = locked(&inner.state);
+        if state.blocked.is_none() && !inner.closed.load(Ordering::Relaxed) {
+            for start in missing {
+                let Some(record) = records.get(start) else {
+                    continue;
+                };
+                let slot: Slot = (key.to_string(), *start);
+                if !state.flying.contains(&slot) {
+                    if waiting.len() >= self.batch || state.failed.get(&slot).is_some_and(|(retry_at, _)| *retry_at > now) {
+                        continue;
+                    }
+                    state.flying.insert(slot.clone());
+                    self.submit(&mut state, api, Task { address: address.to_string(), start: *start, cached: record.clone() });
+                }
+                waiting.push(slot);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(self.wait.clamp(0.0, 600.0));
+        while waiting.iter().any(|slot| state.flying.contains(slot)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = inner.landed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        }
+        waiting.into_iter().filter(|slot| !state.flying.contains(slot)).map(|(_, start)| start).collect()
+    }
+
+    /// 还缺的这几轮现在怎么样: (正在拉、马上会拉的有几轮, 拉不了的原因)。
+    /// peek: 只看缓存的, 没有的就是还没拉, 不算"正在拉"。
+    fn outlook(&self, key: &str, missing: &[i64], peek: bool) -> (usize, Option<String>) {
+        let inner = &self.inner;
+        let now = inner.engine.now();
+        let state = locked(&inner.state);
+        let blocked = state.blocked.clone().filter(|reason| !reason.is_empty());
+        let failed_lately = |start: &i64| -> Option<&String> {
+            let slot: Slot = (key.to_string(), *start);
+            if state.flying.contains(&slot) {
+                return None;
+            }
+            state.failed.get(&slot).filter(|(retry_at, _)| *retry_at > now).map(|(_, reason)| reason)
+        };
+        let cooling: Vec<&String> = missing.iter().filter_map(failed_lately).collect();
+        let pending = if inner.api.is_some() && blocked.is_none() && !peek { missing.len() - cooling.len() } else { 0 };
+        let error = blocked.or_else(|| cooling.first().map(|reason| (*reason).clone()));
+        (pending, error)
+    }
+
+    /// 一个地址在这几轮里自己的每一笔(TRADE_FIELDS)。records: 开始时间 -> 排行榜里这一轮的记录。
+    /// fetch: 还没有的去拉(一轮一次请求, 和对手方是同一次拉的, 一次最多排 batch 轮); 不然只看缓存里有的。
+    pub fn trades(&self, address: &str, records: &BTreeMap<i64, Vec<i64>>, fetch: bool) -> Out<OwnTrades> {
+        let engine = &self.inner.engine;
+        let key = address.to_lowercase();
+        let current = |starts: &[i64]| -> Out<IndexMap<i64, Vec<Vec<i64>>>> {
+            let found = engine.cache.get_trades(&engine.series, &key, starts)?;
+            Ok(found
+                .into_iter()
+                .filter(|(start, (basis, _))| records.get(start).is_some_and(|record| *basis == record_basis(record)))
+                .map(|(start, (_, rows))| (start, rows))
+                .collect())
+        };
+        let starts: Vec<i64> = records.keys().copied().collect();
+        let mut rows = current(&starts)?;
+        let absent = |rows: &IndexMap<i64, Vec<Vec<i64>>>| -> Vec<i64> { starts.iter().copied().filter(|start| !rows.contains_key(start)).collect() };
+        let mut missing = absent(&rows);
+        if fetch {
+            let landed = self.pull(&key, address, &missing, records);
+            if !landed.is_empty() {
+                rows.extend(current(&landed)?);
+                missing = absent(&rows);
+            }
+        }
+        let (pending, error) = self.outlook(&key, &missing, !fetch);
+        let error = error.filter(|_| !missing.is_empty());
+        Ok(OwnTrades { rows, pending, error, online: self.inner.api.is_some() })
+    }
+
     /// 某个地址在某一天的对手方。
     ///
     /// peer 给了的话, 改为返回它和这一个对手逐轮的往来。brief 为真时, 还没拉完就先不带明细(页面只要进度)。
@@ -458,71 +595,23 @@ impl Versus {
             starts.iter().copied().filter(|start| !have.contains_key(start) || (want.levels && !levels.contains_key(start))).collect()
         };
         let mut missing = absent(&have, &levels);
-        if let Some(api) = inner.api.as_ref().filter(|_| !missing.is_empty() && !want.peek) {
-            let now = engine.now();
-            let mut waiting: Vec<Slot> = Vec::new();
-            let mut state = locked(&inner.state);
-            if state.blocked.is_none() && !inner.closed.load(Ordering::Relaxed) {
-                for start in &missing {
-                    let slot: Slot = (key.clone(), *start);
-                    if !state.flying.contains(&slot) {
-                        if waiting.len() >= self.batch || state.failed.get(&slot).is_some_and(|(retry_at, _)| *retry_at > now) {
-                            continue;
-                        }
-                        state.flying.insert(slot.clone());
-                        self.submit(&mut state, api, Task { address: address.to_string(), start: *start, cached: cached[start].clone() });
-                    }
-                    waiting.push(slot);
+        if !want.peek {
+            let landed = self.pull(&key, address, &missing, &cached);
+            if !landed.is_empty() {
+                for (start, pair) in current(cache.get_pairs(&engine.series, &key, &landed)?) {
+                    have.insert(start, pair);
                 }
-            }
-            if !waiting.is_empty() {
-                let deadline = Instant::now() + Duration::from_secs_f64(self.wait.clamp(0.0, 600.0));
-                while waiting.iter().any(|slot| state.flying.contains(slot)) {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
+                if want.levels {
+                    for (start, rows) in current_levels(cache.get_levels(&engine.series, &key, &landed)?) {
+                        levels.insert(start, rows);
                     }
-                    state = inner.landed.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
-                let landed_starts: Vec<i64> = waiting
-                    .iter()
-                    .filter(|slot| !state.flying.contains(*slot))
-                    .map(|(_, start)| *start)
-                    .collect();
-                drop(state);
-                if !landed_starts.is_empty() {
-                    for (start, pair) in current(cache.get_pairs(&engine.series, &key, &landed_starts)?) {
-                        have.insert(start, pair);
-                    }
-                    if want.levels {
-                        for (start, rows) in current_levels(cache.get_levels(&engine.series, &key, &landed_starts)?) {
-                            levels.insert(start, rows);
-                        }
-                    }
-                    missing = absent(&have, &levels);
-                }
+                missing = absent(&have, &levels);
             }
         }
 
-        let now = engine.now();
         let online = inner.api.is_some();
-        let (blocked, cooling, error) = {
-            let state = locked(&inner.state);
-            let blocked = state.blocked.clone().filter(|reason| !reason.is_empty());
-            let cooling: Vec<i64> = missing
-                .iter()
-                .copied()
-                .filter(|start| {
-                    let slot: Slot = (key.clone(), *start);
-                    !state.flying.contains(&slot) && state.failed.get(&slot).is_some_and(|(retry_at, _)| *retry_at > now)
-                })
-                .collect();
-            let first_failure = cooling.first().and_then(|start| state.failed.get(&(key.clone(), *start))).map(|(_, reason)| reason.clone());
-            let error = blocked.clone().or(first_failure);
-            (blocked, cooling, error)
-        };
-        // 只看缓存的: 没有的就是还没拉, 不算"正在拉"
-        let pending = if online && blocked.is_none() && !want.peek { missing.len() - cooling.len() } else { 0 };
+        let (pending, error) = self.outlook(&key, &missing, want.peek);
         let (mut volume, mut pnl, mut fees, mut rebates) = (0i64, 0i64, 0i64, 0i64);
         for start in have.keys() {
             let Some(record) = cached.get(start) else {
@@ -586,8 +675,10 @@ impl Versus {
                 .collect();
             // 不分方向时的轮数: [价位, 买卖, 轮数]
             info["levelRounds"] = merged.into_iter().map(|((Reverse(price), Reverse(buy)), rounds)| json!([price, buy, rounds])).collect();
-            // 预期对实际(按五五开, 只算买入的): 全部买入的, 和只算挂单被吃到的
-            info["levelEv"] = json!({"fields": LEVEL_EV_FIELDS, "all": level_ev(&levels, false), "maker": level_ev(&levels, true)});
+            // 预期对实际(只算买入的): 全部买入的, 和只算挂单被吃到的
+            let before_open: HashSet<i64> = levels.keys().copied().filter(|start| cached.get(start).is_some_and(|record| bought_before_open(record))).collect();
+            info["levelEv"] =
+                json!({"fields": LEVEL_EV_FIELDS, "all": level_ev(&levels, &before_open, false), "maker": level_ev(&levels, &before_open, true)});
             if want.levels_only && only.is_none() {
                 info["rows"] = Value::Null;
                 return Ok(info);

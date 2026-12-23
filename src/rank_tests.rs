@@ -494,7 +494,7 @@ fn sync_rounds_reports_progress_and_can_be_stopped() {
     let mut log = |message: &str| said.push(message.to_string());
     let report = sync_rounds(&job(&cache, &api, (MIDNIGHT + 1700) as f64, 2), &starts, Some(&mut log), Some(&mut progress), None).unwrap();
     // 两轮已结算, 一轮没结算, 一轮拉取失败, 最后一轮查不到(结束还不到 1 小时, 先不记为不存在)
-    assert_eq!(report, SyncReport { fetched: 2, open: 1, failed: 1, absent: 1 });
+    assert_eq!(report, SyncReport { fetched: 2, open: 1, failed: 1, absent: 1, foreign: 0 });
     assert_eq!(seen, (1..=5).map(|done| (done, 5)).collect::<Vec<_>>());
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said.contains(&format!("[注意] {}-{} 拉取失败: boom", SERIES, MIDNIGHT + 900)), "{said:?}");
@@ -690,4 +690,30 @@ fn command_line_options() {
     assert!(parse(&["--da", "today"]).is_err(), "--date 还是 --days?");
     assert!(parse(&["--days", "two"]).is_err());
     assert!(parse(&["--nonsense"]).is_err());
+}
+
+/// 平台把轮次换到新协议上以后, 老接口给的成交是空的: 说一声有几轮读不了, 不当成没人交易, 也不存。
+#[test]
+fn rounds_on_the_new_protocol_are_said_and_not_stored() {
+    let cache = Cache::memory().unwrap();
+    let moved = || {
+        let mut api = today_api();
+        api.rounds.lock().unwrap().remove(&slug_of(MIDNIGHT + 300));
+        api.categories.insert(
+            slug_of(MIDNIGHT + 300),
+            json!({"protocol": "PREDICT", "markets": [make_market(2, MIDNIGHT + 300, Some("Down"))]}),
+        );
+        api
+    };
+    let out = run_cli(&[], &moved(), &cache).out;
+    assert!(out.contains("已结算 1 / 288 轮"), "{out}");
+    assert!(out.contains("[注意] 有 1 轮在 Predict 的新协议上成交, 这一版还读不了它们的成交, 未计入"), "{out}");
+    let api = moved();
+    let data: Value = serde_json::from_str(&run_cli(&["--json", "--quiet"], &api, &cache).out).unwrap();
+    assert_eq!((&data["foreignRounds"], &data["settledRounds"]), (&json!(1), &json!(1)));
+    assert!(api.asked_rounds().contains(&slug_of(MIDNIGHT + 300)), "没存进缓存: 换一个读得了的版本, 下次就能补上");
+    // 又能读了(或者换了新版本): 照常算进去, 提示也没了
+    let back = run_cli(&["--json", "--quiet"], &today_api(), &cache).out;
+    let data: Value = serde_json::from_str(&back).unwrap();
+    assert_eq!((&data["foreignRounds"], &data["settledRounds"]), (&Value::Null, &json!(2)));
 }

@@ -4,7 +4,7 @@
 // - 效果复盘: 报警后收益追踪与规则复核转化 (#/research?tab=postalert)
 (function () {
   'use strict';
-  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt;
+  var PB = window.PB, h = PB.h, ui = PB.ui, fmt = PB.fmt, calc = PB.calc;
   PB.views = PB.views || {};
 
   var WATCH_LIMIT = 300;
@@ -1081,8 +1081,8 @@
   function exportSmartMoneyCsv(data, rows) {
     var headers = [
       '序号', '钱包地址', '名称/备注', '类型', '区间净盈亏(U)', '剔除最赚3轮后盈亏(U)', '未上榜日盈亏(U)',
-      'ROI', '活跃天数', '盈利天数', '盈利日占比', '总轮数', '胜率', '方向胜率', '价格优势(胜率-均买价)',
-      '均买价', '吃单占比', '最大回撤(U)', '成交额(U)', '账龄(小时)', 'API标记', '已在观察列表'
+      'ROI', '活跃天数', '盈利天数', '盈利日占比', '总轮数', '胜率', '方向胜率', '超额胜率(每买 1 份比成交价多拿回多少)',
+      '均买价', '吃单占比', '最大回撤(U)', '成交额(U)', '账龄(小时)', 'API标记', '已在观察列表', '超额胜率误差(±)'
     ];
     var typeMeta = SM_TYPES.filter(function (x) { return x.key === data.type; })[0];
     var notes = [
@@ -1112,7 +1112,8 @@
         (r.volume / 1e6).toFixed(2),
         r.ageHours != null ? r.ageHours.toFixed(1) : '',
         r.apiFlag || '',
-        (r.watched || (PB.watch && PB.watch.has(r.address))) ? '是' : '否'
+        (r.watched || (PB.watch && PB.watch.has(r.address))) ? '是' : '否',
+        r.priceEdgeError != null ? (calc.EDGE.sigma * r.priceEdgeError * 100).toFixed(2) + '%' : ''
       ];
     });
     var fname = 'smartmoney-' + (data.type || 'steady') + '-' + (data.end || PB.today()) + '-' + (data.days || 14) + 'd.csv';
@@ -1236,7 +1237,7 @@
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '主动吃单 ≥', numInput(s.minTakerPct, 0, 100, 5, 62, function (v) { s.minTakerPct = v; }), '%'));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '有效方向场次 ≥', numInput(s.minDirRounds, 1, 5000, 10, 68, function (v) { s.minDirRounds = Math.round(v); })));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 >', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
-        paramRow.appendChild(h('span', { class: 'muted small' }, '且要求 方向胜率 − 买入均价 > 0（扣成本后仍有真实优势）'));
+        paramRow.appendChild(h('span', { class: 'muted small' }, '且要求 超额胜率 > 0（平均每买 1 份, 比成交价多拿回来的, 未扣手续费; 有没有超过误差看表里的 ±）'));
       } else if (s.type === 'reversal') {
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '均买价 ≤', numInput(s.maxPrice, 1, 95, 2, 60, function (v) { s.maxPrice = v; }), '¢'));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '参与轮数 ≥', numInput(s.minRounds, 1, 5000, 5, 66, function (v) { s.minRounds = Math.round(v); })));
@@ -1425,13 +1426,15 @@
         },
         {
           key: 'dirRate',
-          title: '方向胜率 / 优势',
+          title: '方向胜率 / 超额',
+          tip: '超额胜率: 合计毛利(未扣手续费) ÷ 一共买了多少份, 平均每买 1 份比成交价多拿回多少。± 是误差, 光凭运气也会差这么多; 超过它、又不少于 30 轮的才上颜色',
           sort: true,
           align: 'right',
           cell: function (r) {
             return h('div', { class: 'num' },
               h('div', null, pctStr(r.dirRate, 1) + ' ', h('span', { class: 'muted small' }, '(' + r.dirRounds + ')')),
-              h('div', { class: 'small ' + ((r.priceEdge || 0) > 0 ? 'gain' : 'muted') }, r.priceEdge != null ? '优势 ' + fmt.signedPct(r.priceEdge, 1) : '–')
+              h('div', { class: 'small nowrap ' + (calc.beyondLuck(r.priceEdge, r.priceEdgeError, r.rounds) ? ui.tone(r.priceEdge) : 'muted') },
+                r.priceEdge != null ? '超额 ' + fmt.signedPct(r.priceEdge, 1) + (r.priceEdgeError != null ? ' ±' + fmt.pct(calc.EDGE.sigma * r.priceEdgeError, 1) : '') : '–')
             );
           }
         },

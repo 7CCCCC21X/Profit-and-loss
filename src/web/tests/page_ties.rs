@@ -200,5 +200,5 @@ fn page_glue_for_tie_alerts_is_in_place() {
     let data = embedded("js/data.js");
     assert!(data.contains("      ties: function (days) { return request('/api/ties?days=' + days); },"));
     let css = embedded("app.css");
-    assert!(css.contains(".banner.tie-note.bad strong { color: var(--red-text); }"));
+    assert!(css.contains(".banner.tie-note.bad strong, .banner.health-note.bad strong { color: var(--red-text); }"));
 }

@@ -50,13 +50,15 @@ fn selfcheck_reports_predict_telegram_and_etherscan_in_plain_words() {
 
     let reply = board.get_json("/api/selfcheck");
     let got = states(&reply);
-    assert_eq!(got.len(), 3, "{reply}");
+    assert_eq!(got.len(), 4, "{reply}");
     assert_eq!(got[0].0, "ok", "{reply}");
     assert!(got[0].1.contains("接口正常") && got[0].1.contains("读出了结果"), "{reply}");
     assert_eq!(got[1].0, "ok", "{reply}");
-    assert!(got[1].1.contains("2 个会话") && got[1].1.contains("还没发过测试消息"), "{reply}");
-    assert_eq!(got[2].0, "off", "{reply}");
-    assert!(got[2].1.contains("没配置"), "{reply}");
+    assert!(got[1].1.contains("后台同步都在正常走") && got[1].1.contains("最新"), "{reply}");
+    assert_eq!(got[2].0, "ok", "{reply}");
+    assert!(got[2].1.contains("2 个会话") && got[2].1.contains("还没发过测试消息"), "{reply}");
+    assert_eq!(got[3].0, "off", "{reply}");
+    assert!(got[3].1.contains("没配置"), "{reply}");
     assert!(!reply.to_string().contains("SelfCheckSecretToken"), "Bot Token 不能出现在回答里");
     let asked = |calls: Vec<(String, Vec<(String, String)>)>| calls.iter().filter(|(path, _)| path.starts_with("/categories/")).count();
     assert_eq!(asked(board.api().calls()), 1);
@@ -76,12 +78,12 @@ fn selfcheck_reports_predict_telegram_and_etherscan_in_plain_words() {
     let got = states(&denied.get_json("/api/selfcheck"));
     assert_eq!(got[0].0, "bad");
     assert!(got[0].1.contains("API Key 被拒绝"), "{got:?}");
-    assert_eq!(got[1].0, "off");
+    assert_eq!(got[2].0, "off");
 
     // 离线看板: 都写明没连
     let offline = Board::offline("selfcheck-offline");
     let got = states(&offline.get_json("/api/selfcheck"));
-    assert_eq!((got[0].0.as_str(), got[2].0.as_str()), ("off", "off"));
+    assert_eq!((got[0].0.as_str(), got[1].0.as_str(), got[3].0.as_str()), ("off", "off", "off"));
     assert!(got[0].1.contains("离线"), "{got:?}");
 }
 

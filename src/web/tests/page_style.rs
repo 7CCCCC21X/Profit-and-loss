@@ -477,12 +477,13 @@ fn several_days_add_up_the_kind_counts() {
     assert_eq!(found.get("error"), None, "{found}");
     let at = |name: &str| fields.iter().position(|field| *field == name).unwrap();
     let (last, style_at) = (at("last"), at("both_rounds"));
-    // 合计列是 列号 × (各天的 scale 加起来); 判断类型的几列是各天的相加; 最后两格是有成交的天数、盈利的天数
+    // 合计列(连同 last 后面算超额胜率的三列)是 列号 × (各天的 scale 加起来); 判断类型的几列是各天的相加; 最后两格是有成交的天数、盈利的天数
     let merged = |address: &str, scales: i64, pnl: i64, last_trade: i64, style: [i64; 6], active: i64, won: i64| {
         let mut row = vec![json!(address)];
         row.extend((1..last).map(|i| json!(if i == at("pnl") { pnl } else { i as i64 * scales })));
         row.push(json!(last_trade));
         row.extend(style.iter().map(|value| json!(value)));
+        row.extend((at("oversold")..fields.len()).map(|i| json!(i as i64 * scales)));
         row.extend([json!(active), json!(won)]);
         row
     };
@@ -502,6 +503,7 @@ fn several_days_add_up_the_kind_counts() {
     let mut day3 = vec![json!(a)];
     day3.extend((1..last).map(|i| json!(i as i64 * 3)));
     day3.extend([json!(50), json!(5), json!(0), json!(4), json!(3), json!(7), json!(2)]);
+    day3.extend((at("oversold")..fields.len()).map(|i| json!(i as i64 * 3)));
     assert_eq!(found["single"], json!([day3, [1, 10, 10, 7, rounds * 3, 4, 3]]));
 }
 

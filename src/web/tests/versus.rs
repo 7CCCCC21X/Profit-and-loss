@@ -1,15 +1,17 @@
 //! 对手方的测试: 一个地址一天里和谁成交过、和某一个对手逐轮的往来; 按需一批批去拉, 拉过的只读缓存;
 //! 没拉成的轮次怎么告诉页面、什么时候再试。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+use indexmap::IndexMap;
 use jiff::civil::Date;
 use serde_json::{json, Value};
 
+use super::page::{page, run_node};
 use super::support::*;
 use crate::rounds::p;
-use crate::web::versus::{Versus, Want};
+use crate::web::versus::{level_ev, Versus, Want};
 use crate::web::{level_fields, meeting_fields, round_peer_fields, versus_fields, SharedApi, LEVEL_EV_FIELDS, VERSUS_RETRY};
 
 /// ME 在第一轮(7 号市场)的四笔成交(外加一笔和它无关的), 都在开盘后第 60 ~ 100 秒。
@@ -524,9 +526,10 @@ fn maker_buy(start: i64, winner: &'static str, outcome: i64, shares: &str, price
     )
 }
 
-/// 按价位的"预期对实际"(按五五开, 和 huice 的"预挂按价格档位"一样算, 只算买入的): 一轮当一次抛硬币, 在 p 买的一份值 0.5 − p;
-/// 一轮的方差按 (Up 份数 − Down 份数)²(配成对的不算); 两边都成交的配成对那部分的盈亏, 只成交一边(含两边不等时多出的)的
-/// 那边赢没赢、那部分的盈亏。不分方向(每个价位)、分 Up / Down、各价位合计; 全部买入的和只算挂单被吃到的。
+/// 按价位的"预期对实际"(只算买入的): 开盘前买的一轮按五五开(和 huice 的"预挂按价格档位"一样算), 在 p 买的一份值 0.5 − p,
+/// 方差是 (Up 份数 − Down 份数)² ÷ 4(配成对的不算); 开盘后买的按成交价算, 预期是 0, 方差是 q(1 − q)(Up 份数 − Down 份数)²。
+/// 两边都成交的配成对那部分的盈亏, 只成交一边(含两边不等时多出的)的那边赢没赢、那部分的盈亏。
+/// 不分方向(每个价位)、分 Up / Down、各价位合计; 全部买入的和只算挂单被吃到的。
 #[test]
 fn expected_against_actual_by_price_level() {
     let mut desk = Desk::new("versus-level-ev");
@@ -545,43 +548,102 @@ fn expected_against_actual_by_price_level() {
     assert_eq!(json!([day["rounds"], day["levelsDone"]]), json!([5, 5]));
     let ev = &day["levelEv"];
     assert_eq!(ev["fields"], json!(LEVEL_EV_FIELDS));
-    // 价位, 方向(不分方向的是 −1), 轮数, 份数, 花了, 值多少, Σ(Up − Down)², 两边都成交的轮数、配对的盈亏, 只成交一边的轮数、赢了几轮、那部分的盈亏
+    // 价位, 方向(不分方向的是 −1), 轮数, 份数, 花了, 值多少, Σ(Up − Down)², 两边都成交的轮数、配对的盈亏, 只成交一边的轮数、赢了几轮、那部分的盈亏,
+    // 预期的盈亏、方差、按五五开算的轮数: 0 点、0:05 那两轮是开盘后买的(预期 0, 0.60 买 100 份的方差 0.24 × 100²), A、B、C 是开盘前买的
     assert_eq!(
         ev["all"]["merged"],
         json!([
-            [600, -1, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40")],
-            [500, -1, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0],
+            [600, -1, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40"), 0, 2400.0, 0],
+            [500, -1, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0, 0, 5000.0, 0],
             // A 轮 30 对 × (1 − 0.45 − 0.45) = 3, C 轮 10 对 = 1; C 轮多出的 20 份 Up 赢: (30 − 18) − 1 = 11
-            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11")],
-            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11"), usd("5"), 100.0, 2],
+            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6"), usd("2.4"), 400.0, 1],
         ])
     );
     // 分 Up / Down: 每个价位每个方向单算, 都是只成交一边
     assert_eq!(
         ev["all"]["split"],
         json!([
-            [600, 0, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40")],
-            [500, 0, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0],
-            [450, 0, 2, usd("60"), usd("27"), usd("60"), 1800.0, 0, 0, 2, 2, usd("33")],
-            [450, 1, 2, usd("40"), usd("18"), 0, 1000.0, 0, 0, 2, 0, -usd("18")],
-            [440, 0, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+            [600, 0, 1, usd("100"), usd("60"), usd("100"), 10000.0, 0, 0, 1, 1, usd("40"), 0, 2400.0, 0],
+            [500, 0, 2, usd("200"), usd("100"), usd("100"), 20000.0, 0, 0, 2, 1, 0, 0, 5000.0, 0],
+            [450, 0, 2, usd("60"), usd("27"), usd("60"), 1800.0, 0, 0, 2, 2, usd("33"), usd("3"), 450.0, 2],
+            [450, 1, 2, usd("40"), usd("18"), 0, 1000.0, 0, 0, 2, 0, -usd("18"), usd("2"), 250.0, 2],
+            [440, 0, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6"), usd("2.4"), 400.0, 1],
         ])
     );
     // 合计: 一轮里各价位的 Up、Down 加起来配对。0 点那轮 Up 200 份(花 110)押对 +90, 0:05 那轮 −50, B 轮 −17.6, C 轮多出的 +11, 配对 3 + 1
-    assert_eq!(ev["all"]["total"], json!([-1, -1, 5, usd("440"), usd("222.6"), usd("260"), 52000.0, 2, usd("4"), 4, 2, usd("33.4")]));
+    // 预期: A 轮 3、B 轮 2.4、C 轮 2; 方差: 0 点那轮均价 0.55, 0.2475 × 200² = 9900, 0:05 那轮 2500, B 轮 400, C 轮 100
+    assert_eq!(ev["all"]["total"], json!([-1, -1, 5, usd("440"), usd("222.6"), usd("260"), 52000.0, 2, usd("4"), 4, 2, usd("33.4"), usd("7.4"), 12900.0, 3]));
     // 只算挂单被吃到的: 0 点、0:05 那两轮是吃单买的, 不算
     assert_eq!(
         ev["maker"]["merged"],
         json!([
-            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11")],
-            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6")],
+            [450, -1, 2, usd("100"), usd("45"), usd("60"), 400.0, 2, usd("4"), 1, 1, usd("11"), usd("5"), 100.0, 2],
+            [440, -1, 1, usd("40"), usd("17.6"), 0, 1600.0, 0, 0, 1, 0, -usd("17.6"), usd("2.4"), 400.0, 1],
         ])
     );
-    assert_eq!(ev["maker"]["total"], json!([-1, -1, 3, usd("140"), usd("62.6"), usd("60"), 2000.0, 2, usd("4"), 2, 1, -usd("6.6")]));
+    assert_eq!(ev["maker"]["total"], json!([-1, -1, 3, usd("140"), usd("62.6"), usd("60"), 2000.0, 2, usd("4"), 2, 1, -usd("6.6"), usd("7.4"), 500.0, 3]));
     // 各部分加起来就是实际的盈亏(值多少 − 花了多少)
     let total = &ev["all"]["total"];
     let at = |name: &str| LEVEL_EV_FIELDS.iter().position(|field| *field == name).unwrap();
     assert_eq!(total[at("hedged")].as_i64().unwrap() + total[at("excess")].as_i64().unwrap(), total[at("worth")].as_i64().unwrap() - total[at("usd")].as_i64().unwrap());
+}
+
+/// 开盘后买的按成交价算: 0.9 买 100 轮赢 85 轮(亏 500)不能说成"比预期好", 0.1 买 100 轮赢 12 轮(赚 200)不能说成"比预期差",
+/// 都还在运气范围里; 赢得明显比价格多 / 少的才说不像运气。开盘前买的照旧按五五开(0.45 买的一份值 +5¢)。
+/// 两边都买、价格来回走出来的那种: 配对的赚赔也算进方差, 不会说成"没有风险"。看板算的交给页面写结论。
+#[test]
+fn late_buys_are_judged_by_their_own_price() {
+    // 一行: 价位(千分之一)、方向(0 Up / 1 Down)、买、笔数、份数、花了多少、结算时值多少、其中吃单的份数
+    let levels = |price: i64, shares: i64, rounds: i64, won: i64| -> IndexMap<i64, Vec<Vec<i64>>> {
+        (0..rounds)
+            .map(|round| {
+                let worth = if round < won { shares } else { 0 };
+                (MIDNIGHT + round * 300, vec![vec![price, 0, 1, 1, shares, shares / 1000 * price, worth, shares]])
+            })
+            .collect()
+    };
+    let pairs: IndexMap<i64, Vec<Vec<i64>>> = (0..40)
+        .map(|round| {
+            // 一半的轮次两边各买到 100 份 @0.40(每对赚 0.2), 另一半只买到 Up, 从 0.40 一路跌没了(每份亏 0.4)
+            let up = vec![400, 0, 1, 1, usd("100"), usd("40"), 0, usd("100")];
+            let down = vec![400, 1, 1, 1, usd("100"), usd("40"), usd("100"), usd("100")];
+            (MIDNIGHT + round * 300, if round % 2 == 0 { vec![up, down] } else { vec![up] })
+        })
+        .collect();
+    let reply = |levels: &IndexMap<i64, Vec<Vec<i64>>>, early: bool| {
+        let early = if early { levels.keys().copied().collect() } else { HashSet::new() };
+        json!({"levelEv": {"fields": LEVEL_EV_FIELDS, "all": level_ev(levels, &early, false)}})
+    };
+    let hundred = usd("100");
+    let input = json!({
+        "dear": reply(&levels(900, hundred, 100, 85), false),
+        "cheap": reply(&levels(100, hundred, 100, 12), false),
+        "sharp": reply(&levels(900, hundred, 400, 384), false),
+        "dull": reply(&levels(300, hundred, 400, 90), false),
+        "early": reply(&levels(450, hundred, 100, 50), true),
+        "earlyLate": reply(&levels(450, hundred, 100, 50), false),
+        "pairs": reply(&pairs, false),
+    });
+    let body = r#"
+        const seen = {};
+        Object.keys(input).forEach((name) => {
+          const total = PB.calc.levelEv([input[name]], 'all', true).total, verdict = PB.calc.evVerdict(total);
+          seen[name] = [verdict.kind, Math.round(total.ev / 1e6), Math.round(total.pnl / 1e6), Math.round(total.sigma / 1e6), Math.round(total.z * 100) / 100];
+        });
+        output(seen);
+    "#;
+    let Some(found) = run_node(&page(body), &input) else {
+        return;
+    };
+    assert_eq!(found["dear"], json!(["luck", 0, -500, 300, -1.67]), "0.9 买的赢 85%: 以前按五五开算是比预期多 3500, 写成绿色的");
+    assert_eq!(found["cheap"], json!(["luck", 0, 200, 300, 0.67]), "0.1 买的赢 12%: 以前按五五开算是比预期少 3800, 写成红色的");
+    assert_eq!(found["sharp"], json!(["high", 0, 2400, 600, 4]));
+    assert_eq!(found["dull"], json!(["low", 0, -3000, 917, -3.27]));
+    assert_eq!(found["early"], json!(["luck", 500, 500, 500, 0]), "开盘前买的: 照旧按五五开");
+    assert_eq!(found["earlyLate"], json!(["luck", 0, 500, 497, 1.01]));
+    // 20 轮配成对各赚 20、20 轮只有一边各亏 40: 方差 = 20 × 20² + 20 × 0.24 × 100²
+    assert_eq!(found["pairs"], json!(["luck", 0, -400, 237, -1.69]));
 }
 
 /// 以前的版本拉过的对手方数据没有按价位的账: 问价位时重新拉一次(以后就有了); 只看缓存(peek)的不拉; 只问对手方的照旧不拉。

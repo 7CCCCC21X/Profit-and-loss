@@ -1,6 +1,7 @@
 //! 联网自检: 部署以后在页面"设置"里点一下, 看看 Predict 接口、Telegram 机器人、Etherscan 这几样连不连得上、配得对不对。
 //!
-//! Predict 问一次刚收盘的那一轮(和平局快探测同一个请求); Etherscan 用配置的 Key 问一次 BNB 链;
+//! Predict 问一次刚收盘的那一轮(和平局快探测同一个请求); 数据更新看各个市场的后台同步有没有停住(见 health.rs, 不请求接口);
+//! Etherscan 用配置的 Key 问一次 BNB 链;
 //! Telegram 不发消息, 只看配置和最近一次发送(要真发一条用旁边的"发测试消息")。15 秒内再点给上次的结果。
 
 use std::time::Instant;
@@ -54,6 +55,15 @@ fn telegram(app: &App) -> Value {
     item("ok", format!("已配置 {chats} 个会话{paused}, 推过 {sent} 次, {tested}"))
 }
 
+/// 各个市场的后台同步在不在往前走(不请求接口, 看自己的记录)。
+fn updates(app: &App) -> Value {
+    match app.health.summary() {
+        None => item("off", "没有后台同步(离线模式)"),
+        Some((true, text)) => item("ok", text),
+        Some((false, text)) => item("bad", text),
+    }
+}
+
 /// 跑一遍自检(15 秒内再跑给上次的)。
 pub fn run(app: &App) -> Value {
     let now = app.engine.now();
@@ -66,6 +76,7 @@ pub fn run(app: &App) -> Value {
         "checkedAt": now as i64,
         "items": [
             {"name": "Predict 接口", "result": predict(app, now)},
+            {"name": "数据更新", "result": updates(app)},
             {"name": "Telegram 机器人", "result": telegram(app)},
             {"name": "Etherscan(链上资金)", "result": app.anomaly.etherscan_selfcheck()},
         ],

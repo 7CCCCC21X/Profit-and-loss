@@ -206,9 +206,10 @@
         var rate = calc.dirRate(r);
         return rate == null ? '–' : h('span', null, fmt.pct(rate), h('small', { class: 'muted dir-count' }, ' ' + fmt.int(r[R.dir_wins]) + '/' + fmt.int(r[R.dir_rounds])));
       } },
-      { key: 'edge', title: '超额胜率', tip: '方向胜率 − 均买价(未扣手续费): 正数表示实际猜对的频率高于买入价隐含的市场胜率, 用来区分真实选向优势与低赔率高价追涨', value: calc.edge, cell: function (r) {
-        var v = calc.edge(r);
-        return v == null ? h('span', { class: 'muted' }, '–') : h('span', { class: ui.tone(v) }, fmt.signedPct(v, 1));
+      { key: 'edge', title: '超额胜率', tip: '合计毛利(未扣手续费) ÷ 一共买了多少份: 平均每买 1 份, 比成交价多拿回多少。一直拿到结算的, 就是按份数算的"押中几成 − 均买价"。后面的 ± 是误差, 光凭运气也会差这么多; 没超过误差、样本少(不到 ' + calc.EDGE.rounds + ' 轮)的不上颜色。从大到小排: 先是超出误差的(按超出多少), 再是看不出来的, 样本少的放在最后', value: calc.edgeRank, cell: function (r) {
+        var e = calc.edgeOf(r);
+        return e == null ? h('span', { class: 'muted' }, '–') : h('span', { class: 'nowrap ' + (e.level === 'good' ? 'gain' : e.level === 'bad' ? 'loss' : '') },
+          fmt.signedPct(e.mean, 1), h('small', { class: 'muted dir-count' }, ' ±' + fmt.pct(calc.EDGE.sigma * e.error, 1)));
       } },
       { key: 'pf', title: '盈亏比', tip: '盈利轮次的总盈利 ÷ 亏损轮次的总亏损, 大于 1 才是赚的', value: calc.profitFactor, cell: function (r) { return fmt.ratio(calc.profitFactor(r)); } },
       { key: 'volume', title: '成交额', tip: '买入额 + 卖出额', value: calc.volume, cell: function (r) { return fmt.usd(calc.volume(r)); } },
@@ -343,7 +344,7 @@
     var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
     var header = ['序号', '地址', '名称', '净盈亏', '轮数', '盈利轮数', '亏损轮数', '胜率', '方向胜率', '有方向的轮数', '方向押中的轮数', '盈亏比', '成交额', '买入额', '卖出额',
       '均买价', '利润率', '挂单占比', '手续费', '返佣', '买入Up金额', '买入Down金额', '最近活跃', '交易类型', '投入', 'ROI', '盘前买入'];
-    header.push('超额胜率', '仓位回报');
+    header.push('超额胜率', '仓位回报', '超额胜率误差(±)');
     var body = rows.map(function (row, index) {
       var line = [index + 1, row[0], PB.nameOf(row[0]), usd(row[R.pnl]), row[R.rounds], row[R.wins], row[R.losses], ratio(calc.winRate(row)),
         ratio(calc.dirRate(row)), row[R.dir_rounds], row[R.dir_wins], ratio(calc.profitFactor(row)), usd(calc.volume(row)), usd(calc.buy(row)), usd(calc.sell(row)),
@@ -351,7 +352,8 @@
         usd(row[R.buy_a]), usd(row[R.buy_b]), fmt.dateTimeSeconds(row[R.last], range.offsetFor(row[R.last])),
         calc.STYLE_NAMES[kindOf(range, row)] + (range.styleOf(row).verdict.level === 'weak' ? '(仅供参考)' : ''),
         usd(range.stakeOf(row).invested), ratio(range.roi(row)), usd(row[R.buy_pre])];
-      line.push(ratio(calc.edge(row)), ratio(calc.capReturn(row)));
+      var edge = calc.edgeOf(row);
+      line.push(ratio(calc.edge(row)), ratio(calc.capReturn(row)), ratio(edge ? calc.EDGE.sigma * edge.error : null));
       return line;
     });
     var filters = activeFilters().map(function (item) { return item.text; });
@@ -1516,7 +1518,7 @@
         ['ROI', '净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入就是买入花掉的钱(不管后来卖没卖); 极少数卖出的份额比买入还多的地址(先把 1 USDT 铸造成一对 Up + Down 再卖出去, 多是做市商, 数字后面带 *), 铸造的本金也算进投入, 不然会虚高。一笔买入都没有的写"–"。"ROI 榜"只排至少 10 轮、成交额 1000 以上的, 免得只碰对一两次的排在前面。"显示列"里还有"利润率"(净盈亏 ÷ 成交额), 默认收着。'],
         ['胜率', '盈利的轮数 ÷ 参与的轮数。'],
         ['方向胜率', '只看净方向(买得多的那一边)有没有押对, 和仓位大小无关。平局和两边一样多的轮次不计。'],
-        ['超额胜率', '方向胜率 − 均买价(未扣手续费)。正数说明实际猜对的比例高于市场买入价隐含的概率, 用来识别真正的选向优势而非高价追涨。'],
+        ['超额胜率', '合计毛利(没扣手续费) ÷ 一共买了多少份: 平均每买 1 份, 比成交价多拿回多少。0.8 买的押中拿回 1、多拿 0.2, 押错少拿 0.8: 价格公平的话, 不管怎么加仓、止损、反手, 平均下来都是 0。一直拿到结算的, 它就是按份数算的"押中几成 − 均买价"。后面的 ± 是误差(2 个标准差): 就算没有任何本事, 光凭运气也会差这么多, 所以没超过误差的、样本少的(不到 ' + calc.EDGE.rounds + ' 轮)都不上颜色。按这一列从大到小排时, 先是超出误差的(按超出多少), 再是看不出来的, 样本少的放在最后。看几千个地址时, 每一百个里本来就有两三个会凭运气超出误差, 多看几天才可靠。'],
         ['仓位回报', '净盈亏 ÷ 每轮平均买入额(默认收在"显示列"中)。衡量同样单轮本金规模下撬动了多少倍净盈亏。'],
         ['盈亏比', '盈利轮次的总盈利 ÷ 亏损轮次的总亏损。大于 1 说明整体是赚的。'],
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],

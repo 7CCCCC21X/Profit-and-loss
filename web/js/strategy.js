@@ -841,15 +841,15 @@
     return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
   }
   function bucketName(bucket, interval) { return bucket === 0 ? '开盘前' : mmss((bucket - 1) * interval / 10) + '–' + mmss(bucket * interval / 10); }
-  var GROUP_LABEL = { pre: '开盘前', mid: '盘中', late: '收盘前' };
-  // 开盘前的几种(表里前面有"开盘前"的标签, 名字里就不再写; full 为 true 时写全, 给上面的大白话用)
+  var GROUP_LABEL = { pre: '开盘前', open: '刚开盘', mid: '盘中', late: '收盘前' };
+  // 开盘前、刚开盘的几种(表里前面有"开盘前""刚开盘"的标签, 名字里就不再写; full 为 true 时写全, 给上面的大白话用)
   var PLAY_TEXT = {
     preUp: '买 Up', preDown: '买 Down', follow: '买上一轮赢的一边', fade: '买上一轮输的一边',
     runFade: '连着 3 轮同一边以后, 买反过来的一边', runFollow: '连着 3 轮同一边以后, 接着买这一边'
   };
   // 盘中、收盘前的: 看第 look 段结束时谁领先(那一段的成交均价), 在下一段买
   function playName(play, interval, full) {
-    if (PLAY_TEXT[play.key]) return (full ? '开盘前' : '') + PLAY_TEXT[play.key];
+    if (PLAY_TEXT[play.key]) return (full ? GROUP_LABEL[play.group] : '') + PLAY_TEXT[play.key];
     var at = play.look * interval / 10, which = play.key.indexOf('lag') === 0 ? '落后' : '领先';
     return (play.group === 'late' ? '最后 ' + PB.spanText(interval - at) : '开盘 ' + PB.spanText(at) + '时') + '买' + which + '的一边';
   }
@@ -910,7 +910,7 @@
     return ui.card('这段时间的规律', sub, h('ul', { class: 'facts-list' }, items));
   }
 
-  // 常见打法的成绩: 一种一行, 按开盘前 / 盘中 / 收盘前排
+  // 常见打法的成绩: 一种一行, 按开盘前 / 刚开盘 / 盘中 / 收盘前排
   function playsCard(stats, interval) {
     var table = ui.table({
       rows: stats.plays,
@@ -935,7 +935,7 @@
       ]
     });
     return ui.card('常见打法的成绩', '每轮最多进一次, 吃单买、扣手续费、拿到结算', table,
-      h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 盘中、收盘前的先看上一段(' + PB.spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
+      h('p', { class: 'note card-body' }, '开盘前的按开盘前那段时间的成交均价买; 刚开盘的要看上一轮谁赢, 开盘时才知道, 按开盘后第一段的成交均价买; 盘中、收盘前的先看上一段(' + PB.spanText(interval / 10) + ')谁领先, 再按下一段的成交均价买,' +
         ' 不拿还没发生的价格挑边(赢的时候多半比真去买的价格贵一点, 所以偏保守)。吃单手续费按 ' + fmt.pct(calc.TAKER_FEE, 0) + ' × min(价格, 1 − 价格) 扣。' +
         '这里只是按成交均价粗算: 样本是所选日期里有结果、那一段有成交的轮次, 不管当时盘口有没有那么多量; 下面"订单簿"里的回测按录到的' +
         '真实盘口逐档吃单、按每轮记的费率, 只算录过盘口的轮次 —— 两边的样本、成交价、费用都不一样, 总收益不能直接拿来比。'));

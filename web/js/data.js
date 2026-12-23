@@ -167,8 +167,9 @@
       // 同周期跨市场同向联动统计(如 BTC 5m vs ETH 5m)
       correlate: function (end, days) { return request('/api/correlate?end=' + end + '&days=' + days); },
       // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
-      copycheck: function (address, end, days, budget, win) {
-        var qs = '?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : '');
+      // fetch: 它卖过、两边都买过的轮次, 缺的逐笔成交去拉(一轮一次请求); 不然只看拉过的
+      copycheck: function (address, end, days, budget, win, fetch) {
+        var qs = '?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : '') + (fetch ? '&fetch=1' : '');
         if (win && win.first > 0 && win.end > win.first) qs += '&from=' + win.first + '&to=' + win.end;
         return request('/api/copycheck' + qs);
       },
@@ -2750,19 +2751,89 @@
     return item;
   };
 
-  // 等额跟单的理论回报: 每轮在对方的净方向上、按对方的均价吃单买 1 USDT(手续费按 feeRate), 持有到结算。
-  // 返回每 1 USDT 的盈亏; fade 为 true 时买相反方向(价格按 1 - p 估)。
-  // 吃单手续费是 费率 × min(p, 1 - p) × 份数(折成 USDT); 买入时从拿到的份额里扣, 所以要再除以 p 折成份数:
-  // 1 USDT 买到 1 / p 份, 净得 (1 / p) × (1 - 费率 × min(p, 1 - p) / p) 份。和回测里的算法(settle_return)是同一个式子。
-  calc.copyReturn = function (item, fade, feeRate) {
-    if (item.side == null || item.sidePrice == null || item.win == null) return null;
-    var price = fade ? 1 - item.sidePrice : item.sidePrice;
-    if (!(price > 0.001 && price < 0.999)) return null;
-    var side = fade ? 1 - item.side : item.side;
-    var shares = (1 / price) * (1 - feeRate * Math.min(price, 1 - price) / price);
-    var payout = item.win === 2 ? 0.5 : item.win === side ? 1 : 0;
-    return shares * payout - 1;
+  // 照着它做一轮, 投入多少(spent)、赚亏多少(profit)、价格公平时输赢的方差(luck, 算误差用), 单位和 item 里的钱一样:
+  // 份数、价格、进出都和它一样(它中途卖了、反手了也照做),
+  // 每一笔都按吃单扣手续费(费率 feeRate), 剩下的拿到结算。fade 为 true 时全程反着做: 它按 p 买 Up, 就按 1 − p 买一样多的 Down; 它卖, 也跟着卖。
+  // 几轮合起来的收益率要用"合计赚亏 ÷ 合计投入"(按比例缩小了跟也是这个数), 不能把每一轮的收益率平均: 那等于每一轮都投一样多, 可它这一轮
+  // 一共要买多少, 收盘了才知道 —— 价格公平时, 越跌越买的地址那样算也有 +18%。
+  // 有买入的轮次都算: 以前只看"最后的净方向", 平掉了的轮次不算、减过仓的当成一直拿着, 止损型的地址就显得很赚钱。
+  // 吃单手续费是 费率 × min(p, 1 − p) × 份数(折成 USDT): 买入时从拿到的份额里扣, 要再除以 p 折成份数; 卖出时从卖得的钱里扣。
+  // 1 USDT 买到 1 / p 份, 净得 (1 / p) × (1 − 费率 × min(p, 1 − p) / p) 份: 和回测里的算法(settle_return)是同一个式子。
+  calc.copyRound = function (item, fade, feeRate) {
+    if (item.win == null) return null;
+    var legs = [], spent = 0, back = 0, odd = false, held = [0, 0], cost = [0, 0], got = [0, 0];
+    [[item.buyA, item.buySharesA, item.sellA, item.sellSharesA], [item.buyB, item.buySharesB, item.sellB, item.sellSharesB]].forEach(function (cells, side) {
+      var bought = cells[1] || 0, sold = cells[3] || 0, over = Math.max(0, sold - bought);
+      if (bought > 0) legs.push({ side: side, buy: true, price: cells[0] / bought, shares: bought });
+      if (sold > over) legs.push({ side: side, buy: false, price: cells[2] / sold, shares: sold - over });
+      // 卖得比买得多: 多出来的是拆分份额得来的, 等于按 1 − 价 买另一边
+      if (over > 0) legs.push({ side: 1 - side, buy: true, price: 1 - cells[2] / sold, shares: over });
+    });
+    legs.forEach(function (leg) {
+      var price = fade ? 1 - leg.price : leg.price, worth = payoutOf(fade ? 1 - leg.side : leg.side, item.win);
+      if (!(price > 0.001 && price < 0.999)) { odd = true; return; }
+      var fee = feeRate * Math.min(price, 1 - price) * leg.shares;
+      held[leg.side] += leg.buy ? leg.shares : -leg.shares;
+      if (leg.buy) {
+        cost[leg.side] += price * leg.shares;
+        got[leg.side] += leg.shares;
+        spent += price * leg.shares;
+        back += (leg.shares - fee / price) * worth;
+      } else back += price * leg.shares - fee - leg.shares * worth;
+    });
+    if (!(spent > 0) || odd) return null;
+    var lean = held[0] - held[1], on = lean > 0 ? 0 : 1, paid = got[on] > 0 ? cost[on] / got[on] : 0;
+    return { spent: spent, profit: back - spent, luck: lean * lean * paid * (1 - paid) };
   };
+  // 几轮的 copyRound 合起来(算不了的那几轮是 null, 不算): n 轮数、wins 赚的轮数、spent / profit 合计投入和赚亏、roi 收益率、
+  // error 误差(1 个标准差: 光凭运气会差多少; 和 calc.edgeOf 一样, 实际每一轮的起伏、按价格推出来的取大的)
+  calc.copySum = function (results) {
+    var out = { n: 0, wins: 0, spent: 0, profit: 0, roi: null, error: null }, square = 0, luck = 0;
+    results.forEach(function (one) {
+      if (!one) return;
+      out.n++;
+      if (one.profit > 0) out.wins++;
+      out.spent += one.spent;
+      out.profit += one.profit;
+      square += one.profit * one.profit;
+      luck += one.luck;
+    });
+    if (out.spent > 0) {
+      out.roi = out.profit / out.spent;
+      out.error = Math.sqrt(Math.max(square, luck)) / out.spent;
+    }
+    return out;
+  };
+  // 收益率、超额胜率看不看得出好坏: 至少 30 轮、超出误差(2 个标准差)才算。看不出的, 页面上不上颜色
+  calc.beyondLuck = function (roi, error, rounds) {
+    return roi != null && error > 0 && rounds >= calc.EDGE.rounds && Math.abs(roi) >= calc.EDGE.sigma * error;
+  };
+  // 跟单实测(/api/copycheck)该说什么: { kind, text }。kind: off 没有录制 / none 没得算 / need 缺逐笔, 先不给结论 / table 有结果。
+  // 缺的都是它中途卖过、反过手的轮次: 只算剩下的, 等于事后把它止损的那些剔掉, 数会偏
+  calc.copyCheckLook = function (reply) {
+    function count(value) { return PB.fmt.int(value || 0); }
+    if (!reply || !reply.available) return { kind: 'off', text: '还没有录下来的订单簿(启动时加 --record 就会录), 有了才能按当时的盘口算。' };
+    if (!reply.totalDirectional) return { kind: 'none', text: '所选日期里它没有已结算的成交。' };
+    if (!reply.totalRecorded) return { kind: 'none', text: '它成交过的 ' + count(reply.totalDirectional) + ' 轮都没有录下盘口, 没法实测。' };
+    if (!reply.complete) {
+      return {
+        kind: 'need',
+        text: '要算的 ' + count(reply.scannedRounds) + ' 轮里, 有 ' + count(reply.missing) + ' 轮它中途卖过、或者两边都买过, 要拉它在这几轮的逐笔成交才知道怎么跟(一轮一次请求)。缺着这些先不给结论: 只算剩下的, 等于把它止损、反手的轮次剔掉, 数会偏。'
+      };
+    }
+    if (!reply.recordedMatched) {
+      return { kind: 'none', text: '录了盘口的 ' + count(reply.scannedRounds) + ' 轮里, 它成交的那一刻都没录到盘口(多半是开盘前很早就成交的), 没法实测。' };
+    }
+    var most = Math.max.apply(null, reply.delays.map(function (row) { return row.follow.exits || 0; }));
+    return {
+      kind: 'table',
+      text: '按 ' + count(reply.recordedMatched) + ' 轮算(它一共成交 ' + count(reply.totalDirectional) + ' 轮, 录了盘口的 ' + count(reply.totalRecorded) + ' 轮' +
+        (reply.totalRecorded > reply.scannedRounds ? ', 只算最近 ' + count(reply.scannedRounds) + ' 轮' : '') + ')' +
+        (most ? ', 其中 ' + count(most) + ' 轮跟着它中途卖过' : '') + (reply.missing ? ' · 还缺 ' + count(reply.missing) + ' 轮的逐笔' : '') +
+        (reply.recordedMatched < calc.COPY_ROUNDS ? '。不到 ' + calc.COPY_ROUNDS + ' 轮, 运气成分大, 先别当真。' : '。')
+    };
+  };
+  calc.COPY_ROUNDS = 30;        // 跟单实测不到这么多轮: 注明样本少
 
   // ---------- 交易类型: 一个地址像哪类交易者 ----------
   // 按成交行为推断, 不是平台标的身份。门槛照着真实数据里各类地址的分布定(见 README"地址的交易类型")。
@@ -2965,7 +3036,7 @@
   calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];
   calc.TAKER_FEE = 0.02;        // 吃单费率(平台目前是 2%): 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣
   calc.STREAK_MAX = 6;          // 连续几轮: 1 ~ 5 轮各算各的, 6 轮以上合在一起
-  // 按价格 price 吃单买 1 USDT、拿到结算, 兑付 payout(赢 1 / 平局 0.5 / 输 0)时的盈亏。和 calc.copyReturn、回测里的式子一样
+  // 按价格 price 吃单买 1 USDT、拿到结算, 兑付 payout(赢 1 / 平局 0.5 / 输 0)时的盈亏。和 calc.copyRound、回测里的式子一样
   calc.betReturn = function (price, payout, fee) {
     var shares = (1 / price) * (1 - fee * Math.min(price, 1 - price) / price);
     return shares * payout - 1;
@@ -2984,16 +3055,18 @@
     if (typeof up !== 'number' || up === 0.5 || !(up > 0 && up < 1)) return null;
     return priceAt(round, fill, (up > 0.5) === leader ? 0 : 1);
   }
-  // 常见打法: pick(这一轮, 紧挨着的上一轮, 到上一轮为止的连续 { side, length }) -> 买哪边、什么价, 或者不买。
-  // 开盘前的按开盘前那一格的均价买; 盘中的看上一格谁领先, 在下一格按均价买(不用还没发生的价格挑边; 赢的时候多半比真去买贵一点, 偏保守)。
+  // 常见打法: pick(这一轮, 紧挨着的上一轮, 到上一轮为止的连续 { side, length }) -> 买哪边、什么价, 或者不买。只用下单那一刻已经知道的:
+  // 开盘前的按开盘前那一格的均价买; 看上一轮谁赢(连着几轮)的, 要等上一轮收盘、也就是这一轮开盘时才知道, 按开盘后第一格的均价买
+  // (以前按开盘前的均价: 那时候上一轮还没出结果, 等知道了, 那个价格已经买不到了, 会把亏钱的打法算成赚钱);
+  // 盘中的看上一格谁领先, 在下一格按均价买(赢的时候多半比真去买贵一点, 偏保守)。
   // name 里的时刻按一轮多长算(5 分钟一轮: 一格 30 秒)
   calc.PATTERN_PLAYS = [
     { key: 'preUp', group: 'pre', pick: function (r) { return priceAt(r, 0, 0); } },
     { key: 'preDown', group: 'pre', pick: function (r) { return priceAt(r, 0, 1); } },
-    { key: 'follow', group: 'pre', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 0, prev.win) : null; } },
-    { key: 'fade', group: 'pre', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 0, 1 - prev.win) : null; } },
-    { key: 'runFade', group: 'pre', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 0, 1 - run.side) : null; } },
-    { key: 'runFollow', group: 'pre', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 0, run.side) : null; } },
+    { key: 'follow', group: 'open', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 1, prev.win) : null; } },
+    { key: 'fade', group: 'open', pick: function (r, prev) { return prev && prev.win !== 2 ? priceAt(r, 1, 1 - prev.win) : null; } },
+    { key: 'runFade', group: 'open', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 1, 1 - run.side) : null; } },
+    { key: 'runFollow', group: 'open', run: 3, pick: function (r, prev, run) { return run.length >= 3 ? priceAt(r, 1, run.side) : null; } },
     { key: 'lead', group: 'mid', look: 2, pick: function (r) { return leaderAt(r, 2, 3, true); } },
     { key: 'lag', group: 'mid', look: 2, pick: function (r) { return leaderAt(r, 2, 3, false); } },
     { key: 'leadMid', group: 'mid', look: 6, pick: function (r) { return leaderAt(r, 6, 7, true); } },
@@ -3236,6 +3309,53 @@
       : book ? '能写的空间只剩 ' + room + ', 录制器现在不存新的订单簿(每一轮的结算结果照常记), 腾出空间以后自动接着存。' + tip
       : '能写的空间只剩 ' + room + ': 新的轮次先不拉了(在录订单簿的话, 订单簿也先不存), 已经缓存的照常能看; 腾出空间以后自动接着来。' + tip;
     return { title: '磁盘快满了', text: text, full: full };
+  };
+  // 停更、换新协议的横幅写什么(health: /api/status 里的 health, 见看板的 health.rs; series: 正在看的市场; now: 现在, 秒):
+  // stopped 哪几个市场停在几点、为什么、什么时候自动再试; waiting 正在看的这个市场在等平台结算;
+  // moved 换到(要换到)看板读不了的新协议上的市场, key 是"知道了"记的是哪几个, here 是正在看的市场已经换过去了(一直写着, 不能收起)。
+  // 没有的是 null; 磁盘快满了另有横幅(diskNote)。正在看的市场排在前面
+  var STOPPED = { key: 1, store: 1, api: 1, data: 1, empty: 1, stuck: 1 }, HEALTH_SHOWN = 4;
+  calc.stamp = function (seconds, offset, now) {
+    var fmt = PB.fmt;
+    return fmt.monthDay(seconds, offset) === fmt.monthDay(now, offset) ? fmt.clock(seconds, offset) : fmt.dateTime(seconds, offset);
+  };
+  calc.stopped = function (market) { return !!(market && market.trouble && (STOPPED[market.trouble.cause] || market.trouble.cause === 'disk')); };
+  calc.healthNotes = function (health, series, offset, now) {
+    var notes = { stopped: null, waiting: null, moved: null }, stamp = function (at) { return calc.stamp(at, offset, now); };
+    var markets = ((health && health.markets) || []).slice().sort(function (a, b) { return (b.series === series) - (a.series === series); });
+    function some(list, write) {
+      return list.slice(0, HEALTH_SHOWN).map(write).join('、') + (list.length > HEALTH_SHOWN ? ' 等 ' + list.length + ' 个市场' : '');
+    }
+    var groups = [], again = Infinity;
+    markets.forEach(function (market) {
+      var trouble = market.trouble;
+      if (!trouble || !STOPPED[trouble.cause]) return;
+      if (trouble.retryAt > now) again = Math.min(again, trouble.retryAt);
+      // 同一个原因的写在一起(接口出错的报错文字各不一样, 也算一个原因, 写第一个的)
+      var same = groups.filter(function (group) { return group.cause === trouble.cause && (trouble.cause === 'api' || group.reason === trouble.reason); })[0];
+      if (same) same.markets.push(market);
+      else groups.push({ cause: trouble.cause, reason: trouble.reason, markets: [market] });
+    });
+    if (groups.length) {
+      notes.stopped = { title: '数据停更了', text: groups.map(function (group) {
+        return some(group.markets, function (market) { return market.label + (market.latest ? '停在 ' + stamp(market.latest) : '还没有数据'); }) + ': ' + group.reason;
+      }).join('; ') + '。看板会自动再试' + (again < Infinity ? '(下一次 ' + stamp(again) + ')' : '') + ', 好了这条自己消失。这段时间榜单和各种提醒都停在上面的时间, 先别照着它下单。' };
+    }
+    var mine = markets[0] && markets[0].series === series ? markets[0] : null;
+    if (mine && mine.trouble && mine.trouble.cause === 'unsettled') {
+      notes.waiting = { title: '在等平台结算', text: mine.trouble.reason + ', 收盘已经 ' + Math.max(1, Math.round((now - mine.trouble.since) / 60)) + ' 分钟了。结算出来会自动补上。' };
+    }
+    var moved = markets.filter(function (market) { return market.switch; });
+    if (moved.length) {
+      var gone = moved.filter(function (market) { return market.switch.at <= now; }), here = !!(mine && mine.switch && mine.switch.at <= now);
+      notes.moved = {
+        title: gone.length ? '有市场换到 Predict 新协议上了' : '有市场要换到 Predict 新协议上',
+        text: some(moved, function (market) { return market.label + '(' + stamp(market.switch.at) + ' 开盘的一轮起' + (market.switch.at > now ? '要换' : '已经换') + ')'; }) +
+          '。这一版看板读不到新协议上的成交: 从那一轮起没有新的榜单、对手方和实时成交, 不是没人交易; 以前的数据不受影响。',
+        key: moved.map(function (market) { return market.series + '@' + market.switch.at; }).sort().join(','), here: here
+      };
+    }
+    return notes;
   };
   // 实时监控顶上那一句(data: /api/live 的回答, now: 现在, 秒)。后台上一次去取成交出错了(data.error): 一直写着
   // "成交更新中断", 外加上次取成功是多久以前(round.polledAt; 一次都没成功过就不写), 出错的原因放在 title 里;
@@ -3561,14 +3681,14 @@
   };
 
   // 价位写成 0.49(整分的写两位, 不是整分的写三位: 0.485)
-  // 按价位的"预期对实际"(按五五开, 只算买入的; 看板按天算好的 levelEv, 各列见它的 fields): 几天合起来。
+  // 按价位的"预期对实际"(只算买入的; 看板按天算好的 levelEv, 各列见它的 fields): 几天合起来。
   // scope: 'all' 全部买入的 / 'maker' 只算挂单被吃到的; merge: 不分方向(每个价位一行) / 分 Up / Down(每个价位每个方向一行)。
-  // 每一行和合计: rounds 有成交的轮数, shares / usd / worth(百万分之一), pnl 实际 = worth − usd, ev 预期 = 0.5 × shares − usd
-  // (一轮当一次抛硬币, 在 p 买的一份值 0.5 − p), diff = pnl − ev, sigma = 0.5 × √Σ(Up − Down)²(配成对的没有风险; 百万分之一 USDT),
-  // z = diff ÷ sigma, avg 均价, perEv / perPnl 每份的预期 / 实际(USDT), size 平均每次(一轮一个方向)成交多少份(百万分之一),
+  // 每一行和合计: rounds 有成交的轮数, shares / usd / worth(百万分之一), pnl 实际 = worth − usd, ev 预期(看板一轮一轮算好的:
+  // 几乎都在开盘前买的那几轮按五五开, 在 p 买的一份值 0.5 − p; 开盘后买的按成交价, 是 0), pre 按五五开算的轮数, diff = pnl − ev,
+  // sigma = √var 光凭运气正常会晃多大(也是看板一轮一轮加的; 百万分之一 USDT), z = diff ÷ sigma, avg 均价, perEv / perPnl 每份的预期 / 实际(USDT), size 平均每次(一轮一个方向)成交多少份(百万分之一),
   // both / hedged 两边都成交的轮数和配成对那部分的盈亏, one / won / excess 只成交一边(含两边不等时多出的)而且分出输赢的轮数、
   // 其中那一边赢的轮数、那部分的盈亏。found: 看板给了(旧看板没有)
-  calc.LEVEL_EV_SUMS = ['rounds', 'shares', 'usd', 'worth', 'sq', 'both', 'hedged', 'one', 'won', 'excess'];
+  calc.LEVEL_EV_SUMS = ['rounds', 'shares', 'usd', 'worth', 'both', 'hedged', 'one', 'won', 'excess', 'ev', 'var', 'pre'];
   calc.levelEv = function (replies, scope, merge) {
     var rows = new Map(), sides = new Map(), found = false;
     function blank() { var out = {}; calc.LEVEL_EV_SUMS.forEach(function (key) { out[key] = 0; }); return out; }
@@ -3592,9 +3712,8 @@
     });
     function finish(item, times) {
       item.pnl = item.worth - item.usd;
-      item.ev = item.shares / 2 - item.usd;
       item.diff = item.pnl - item.ev;
-      item.sigma = Math.sqrt(item.sq) / 2 * PB.MICRO;
+      item.sigma = Math.sqrt(item.var) * PB.MICRO;
       item.z = item.sigma > 0 ? item.diff / item.sigma : null;
       item.avg = item.shares > 0 ? item.usd / item.shares : null;
       item.perEv = item.shares > 0 ? item.ev / item.shares : null;
@@ -3607,16 +3726,24 @@
     list.sort(function (a, b) { return b.price - a.price || (a.side || 0) - (b.side || 0); });
     return { found: found, rows: list, total: finish(total, 0) };
   };
-  // 偏离几个 σ 的说法(和 huice 一样): −2σ 以下、+2σ 以上不像运气; 中间的还在运气范围内
+  // 预期是怎么算的: 几乎都在开盘前买的那几轮按五五开, 开盘后买的按成交价(价格里已经带着当时的胜率, 平均下来不赚不亏)
+  calc.evBasis = function (total) {
+    var fmt = PB.fmt, late = total.rounds - total.pre;
+    if (!late) return '都是开盘前买的, 按五五开: 一份值 0.5 − 均价';
+    var fair = '价格里已经带着当时的胜率(0.9 买的本来就该赢九成), 平均下来应当不赚不亏, 预期是 0';
+    return total.pre ? fmt.int(total.pre) + ' 轮是开盘前买的, 按五五开(一份值 0.5 − 均价); ' + fmt.int(late) + ' 轮是开盘后买的, ' + fair : '开盘后买的: ' + fair;
+  };
+  // 偏离几个 σ 的说法(和 huice 一样): −2σ 以下、+2σ 以上不像运气; 中间的还在运气范围内。有成交的不到 30 轮的, 差得再多也只说样本少
   calc.evVerdict = function (total) {
     var fmt = PB.fmt;
     if (!total || !total.rounds) return null;
     if (!(total.sigma > 0)) return { kind: 'flat', text: '这些轮次都是两边配得正好的对子, 没有押方向的部分: 赚的是 1 减去两边的价钱' };
-    var z = total.z, sig = calc.sigmaText(z);
-    if (z <= -2) return { kind: 'low', text: '实际比五五开的预期少 ' + fmt.usd(-total.diff) + '(偏离 ' + sig + '): 不像运气, 看下面是哪几个档位亏的' };
-    if (z >= 2) return { kind: 'high', text: '实际比五五开的预期多 ' + fmt.usd(total.diff) + '(偏离 ' + sig + '): 不像运气, 接到的单比抛硬币好' };
-    return { kind: 'luck', text: '实际和五五开的预期差 ' + fmt.signed(total.diff) + ', 偏离 ' + sig + ', 还在运气范围内(±2σ)' +
-      (total.rounds < 30 ? '; 有成交的不到 30 轮, 样本少' : '') };
+    var z = total.z, sig = calc.sigmaText(z), few = total.rounds < 30, wide = Math.abs(z) >= 2;
+    var gap = z <= -2 ? '实际比预期少 ' + fmt.usd(-total.diff) + '(偏离 ' + sig + ')' : z >= 2 ? '实际比预期多 ' + fmt.usd(total.diff) + '(偏离 ' + sig + ')'
+      : '实际和预期差 ' + fmt.signed(total.diff) + ', 偏离 ' + sig + ', 还在运气范围内(±2σ)';
+    if (few) return { kind: 'few', text: gap + (wide ? ', 但' : '; ') + '有成交的不到 30 轮, 样本少' + (wide ? ', 先别当真' : '') };
+    if (!wide) return { kind: 'luck', text: gap };
+    return z < 0 ? { kind: 'low', text: gap + ': 不像运气, 看下面是哪几个档位亏的' } : { kind: 'high', text: gap + ': 不像运气, 买到的比价格里隐含的机会好' };
   };
   calc.sigmaText = function (z) { return z == null || !isFinite(z) ? '–' : (z >= 0 ? '+' : '−') + Math.abs(z).toFixed(1) + 'σ'; };
   // 每份多少: +5.0¢ 这样(1 USDT = 100¢)
@@ -3980,13 +4107,32 @@
   };
 
   // ---------- 进阶交易质量与资金效率指标 ----------
-  // 超额胜率(Edge): 方向胜率 − 均买价。正数说明实际猜对的频率高于买入价隐含的市场概率(未扣手续费)
-  calc.edge = function (row) {
-    var R = PB.R;
-    if (!row || !(row[R.dir_rounds] >= 1)) return null;
-    var rate = calc.dirRate(row), avg = calc.avgBuy(row);
-    if (rate == null || avg == null) return null;
-    return rate - avg;
+  // 超额胜率(Edge): 合计毛利(没扣手续费) ÷ 一共买进多少份 —— 平均每买 1 份, 比成交价多拿回多少。一直拿到结算的, 就是按份数算的"押中几成 − 均买价"。
+  // 只把钱和份数加起来除, 不按轮平均: 价格公平时, 随便怎么加仓、止损、反手, 合计的期望都是 0。按轮平均(每一轮算一个"押没押中 − 均价")的话,
+  // 那一轮的均价、最后的方向都是事后才定下来的: 越跌越买的、止损的没有优势也会算出 +10% 上下, 越涨越买的、止盈的算出负数。
+  // 行里的 oversold(卖得比买得多的份数) / edge_sq / edge_var 是看板一轮一轮加好的(服务端 EDGE_FIELDS)。
+  // 返回 { rounds 轮数, shares 一共买进多少份, gross 合计毛利(都是百万分之一), mean 超额胜率, error 误差(1 个标准差: 价格完全公平时光凭运气会差多少),
+  //        sigma 差了几个标准差, level: 'few' 不到 30 轮, 'luck' 在运气的范围里, 'good' / 'bad' 明显比成交价多 / 少拿回来 };
+  // 误差取两个里大的: 实际每一轮的起伏, 和按价格推出来的(全买在 0.95 以上又还没输过的, 实际起伏很小, 其实只是还没碰上输的那一轮)。
+  // 没买过的、以前导出的快照里没有这几列的是 null
+  calc.EDGE = { rounds: 30, sigma: 2 };
+  calc.edgeOf = function (row) {
+    var R = PB.R, shares = row && R.oversold != null ? row[R.buy_shares_a] + row[R.buy_shares_b] + row[R.oversold] : 0;
+    if (!(shares > 0)) return null;
+    var gross = row[R.pnl] + row[R.fees] - row[R.rebates], mean = gross / shares;
+    var error = Math.sqrt(Math.max(row[R.edge_sq] || 0, row[R.edge_var] || 0) / 100) * 1e6 / shares, sigma = error > 0 ? mean / error : null;
+    return {
+      rounds: row[R.rounds], shares: shares, gross: gross, mean: mean, error: error, sigma: sigma,
+      level: row[R.rounds] < calc.EDGE.rounds || sigma == null ? 'few' : Math.abs(sigma) < calc.EDGE.sigma ? 'luck' : sigma > 0 ? 'good' : 'bad'
+    };
+  };
+  calc.edge = function (row) { var found = calc.edgeOf(row); return found ? found.mean : null; };
+  // 排行榜按超额胜率排时用的数。从大到小: 先是超出误差、多拿回来的(按超出多少), 再是看不出来的(按数的大小), 然后是超出误差、少拿回来的;
+  // 样本少的当作没有数, 怎么排都在最后。只按数的大小排的话, 最前面全是误差很大、靠一两轮撞上的
+  calc.edgeRank = function (row) {
+    var found = calc.edgeOf(row), out = found ? calc.EDGE.sigma * found.error : 0;
+    if (!found || found.level === 'few') return null;
+    return found.level === 'good' ? 2 + found.mean - out : found.level === 'bad' ? found.mean + out - 2 : found.mean;
   };
   // 仓位回报倍数: 净盈亏 ÷ 每轮平均买入额。衡量同样单轮本金规模下的产出效率
   calc.capReturn = function (row) {
@@ -4034,7 +4180,7 @@
       pnl: pnl, maxStake: maxStake, p90Stake: p90Stake, estCapital: estCapital, daysActive: daysActive,
       totalCapEff: totalCapEff, dailyCapEff: dailyCapEff, turnover: turnover, calmar: calmar,
       top3Share: top3Share, top3Sum: top3Sum, trimmedPnl: trimmedPnl, winRounds: winPnls.length,
-      roundsCount: list.length, edge: calc.edge(row)
+      roundsCount: list.length, edge: calc.edgeOf(row)
     };
   };
   // 观察列表「近期状态对比」: 当前 vs 近 N 天基线(判断近期是升温、转弱还是稳健)

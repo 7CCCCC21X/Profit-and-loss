@@ -17,11 +17,11 @@ use crate::clock::{shift_date, Zone};
 use crate::error::Res;
 use crate::py::{self, dumps, dumps_into, Json};
 use crate::rank::day_slots;
-use crate::rounds::{add_record, f, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
+use crate::rounds::{add_record, exposure, f, gross_pnl, lean_price, oversold_shares, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
 use super::{
-    gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, HOUR_FIELDS, MAX_ADDRESS_DAYS, PAIR_LOW, ROUND_FIELDS,
-    SMART_COUNT, STYLE_FIELDS, TAKER_SLACK,
+    eg, gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, EDGE_FIELDS, HOUR_FIELDS, MAX_ADDRESS_DAYS, PAIR_LOW,
+    ROUND_FIELDS, SMART_COUNT, STYLE_FIELDS, TAKER_SLACK,
 };
 
 /// 一轮的写入标记(Cache::round_stamps): (写入序号, 状态, 写入时间)。
@@ -33,7 +33,7 @@ pub type Payload = (String, Arc<Vec<u8>>);
 /// 一天的排行榜数据。合计放在内存里, 每多结算一轮就把这一轮加进去, 不用整天重算。
 #[derive(Default)]
 pub struct DayBoard {
-    /// 小写地址 -> SUM_FIELDS 合计 + 最后成交的那一轮 + STYLE_FIELDS(有成交的钟点先记成位图, 写出去时换成个数, 见 add_style)
+    /// 小写地址 -> SUM_FIELDS 合计 + 最后成交的那一轮 + STYLE_FIELDS(有成交的钟点先记成位图, 写出去时换成个数, 见 add_style) + EDGE_FIELDS
     totals: IndexMap<String, Vec<i64>>,
     spelling: HashMap<String, String>,
     /// 开始时间 -> ROUND_FIELDS
@@ -83,7 +83,7 @@ impl DayBoard {
                 indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
                 indexmap::map::Entry::Vacant(entry) => {
                     self.spelling.insert(entry.key().clone(), address);
-                    entry.insert(vec![0; width + 1 + STYLE_FIELDS.len()])
+                    entry.insert(vec![0; width + 1 + STYLE_FIELDS.len() + EDGE_FIELDS.len()])
                 }
             };
             add_record(total, &values, win);
@@ -96,6 +96,7 @@ impl DayBoard {
             if hour > 23 {
                 total[width + 1 + st::ACTIVE_HOURS] = prev_hours | (1i64 << hour.clamp(0, 62));
             }
+            add_edge(&mut total[width + 1 + STYLE_FIELDS.len()..], &values);
         }
         let field = |name: &str| meta.get(name).cloned().unwrap_or(Value::Null);
         let number = |name: &str| meta.get(name).cloned().unwrap_or_else(|| json!(0));
@@ -200,6 +201,18 @@ pub(crate) fn add_style(style: &mut [i64], values: &[i64], hour: i64) {
     }
 }
 
+/// 算超额胜率用的三项(EDGE_FIELDS), 一个地址的一轮加一次, 每一轮都算(平局、两边一样多、平掉了的也算: 毛利里有它们)。
+/// `edge` 是合计里 EDGE_FIELDS 那一段, `values` 是这一轮的记录(FIELDS)。平方只记到 0.01 USDT²(每天的数据小一些), 太大的加满为止, 不溢出。
+pub(crate) fn add_edge(edge: &mut [i64], values: &[i64]) {
+    let whole = |micro: i64| micro as f64 / 1e6;
+    let mut add = |at: usize, value: f64| edge[at] = edge[at].saturating_add((value * 100.0).round() as i64);
+    add(eg::SQUARE, whole(gross_pnl(values)).powi(2));
+    if let Some(price) = lean_price(values).map(whole) {
+        add(eg::VAR, whole(exposure(values)).powi(2) * price * (1.0 - price));
+    }
+    edge[eg::OVERSOLD] += oversold_shares(values);
+}
+
 /// 合计写到排行榜那一行里的样子: 有成交的钟点从位图换成个数, 别的照抄。
 fn written(total: &[i64]) -> impl Iterator<Item = i64> + '_ {
     let hours_at = SUM_FIELDS.len() + 1 + st::ACTIVE_HOURS;
@@ -251,7 +264,7 @@ impl<'de> Deserialize<'de> for SlimRow {
 }
 
 /// 汇总页(全部市场合起来)与按日 Top N 提取要的几格, 下标是排行榜一行里的(第 0 格是地址, 所以 SUM_FIELDS 里的要再加 1)。
-const PEOPLE_CELLS: [usize; 19] = [
+const PEOPLE_CELLS: [usize; 22] = [
     1 + s::PNL,
     1 + s::ROUNDS,
     1 + s::WINS,
@@ -271,7 +284,13 @@ const PEOPLE_CELLS: [usize; 19] = [
     1 + s::DIR_WINS,
     1 + s::MAKER_VOLUME,
     1 + SUM_FIELDS.len(),
+    EDGE_AT + eg::OVERSOLD,
+    EDGE_AT + eg::SQUARE,
+    EDGE_AT + eg::VAR,
 ];
+
+/// EDGE_FIELDS 在排行榜一行里从第几格开始: 地址、SUM_FIELDS、最后成交的时间、STYLE_FIELDS 的后面。
+const EDGE_AT: usize = 1 + SUM_FIELDS.len() + 1 + STYLE_FIELDS.len();
 
 /// 排行榜的一行里只取地址和 PEOPLE_CELLS 那几格, 别的格子跳过不读。
 struct PeopleRow {
@@ -351,6 +370,10 @@ pub struct PersonDay {
     pub dir_rounds: i64,
     /// 净方向押中的轮数(算方向胜率用)
     pub dir_wins: i64,
+    /// 算超额胜率用的三项(见 EDGE_FIELDS): 卖得比买得多的份数、每一轮毛利的平方、价格公平时每一轮输赢的方差
+    pub oversold: i64,
+    pub edge_sq: i64,
+    pub edge_var: i64,
     /// 挂单成交额(算挂单占比用)
     pub maker_volume: i64,
     /// 两个方向买入总额与买入总份额(算买入均价用)
@@ -1329,7 +1352,7 @@ impl Engine {
             .into_iter()
             .filter_map(|row| {
                 let address = row.address?;
-                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds, dir_wins, maker_volume, last] =
+                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds, dir_wins, maker_volume, last, oversold, edge_sq, edge_var] =
                     row.cells;
                 let minted = (sold_a - bought_a).max(sold_b - bought_b).max(0);
                 Some(PersonDay {
@@ -1345,6 +1368,9 @@ impl Engine {
                     invested: buy_a + buy_b + minted,
                     dir_rounds,
                     dir_wins,
+                    oversold,
+                    edge_sq,
+                    edge_var,
                     maker_volume,
                     buy_usd: buy_a + buy_b,
                     buy_shares: bought_a + bought_b,

@@ -100,6 +100,16 @@ const SCHEMA: &str = "
         data BLOB NOT NULL,
         PRIMARY KEY (series, address, start)
     );
+    -- 一个地址在一轮里自己的每一笔(和对手方数据同一次拉的, 每行见 TRADE_FIELDS), 带着拉的时候照着的那份记录。
+    -- 跟单实测要知道它先买后卖还是反手, 每轮的合计里没有。单独一张表: 旧版本不认识它, 照样读写 pairs
+    CREATE TABLE IF NOT EXISTS pair_trades (
+        series TEXT NOT NULL,
+        address TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        basis TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (series, address, start)
+    );
     -- 刚收盘就拉下来、还要再核对一次的轮次(看板重启了也接着核对): 什么时候核对、拉的时候最新那笔成交、出错后又试了几次
     CREATE TABLE IF NOT EXISTS round_checks (
         series TEXT NOT NULL,
@@ -201,6 +211,8 @@ const SCHEMA: &str = "
         ON pair_basis(series, start, address);
     CREATE INDEX IF NOT EXISTS idx_pair_levels_prune
         ON pair_levels(series, start, address);
+    CREATE INDEX IF NOT EXISTS idx_pair_trades_prune
+        ON pair_trades(series, start, address);
     CREATE INDEX IF NOT EXISTS idx_api_users_source
         ON api_users(source, fetched_at);
     CREATE INDEX IF NOT EXISTS idx_anomaly_alerts_addr_time
@@ -1135,6 +1147,58 @@ impl Cache {
         })
     }
 
+    /// 缓存里最新一轮已结算轮次的开始时间(走索引, 很快: 每个市场的"更新到几点"用)。
+    pub fn last_settled(&self, series: &str) -> Res<Option<i64>> {
+        self.with_reader(|db| {
+            db.prepare_cached("SELECT MAX(start) FROM rounds WHERE series = ? AND version = ? AND state = ?")
+                .and_then(|mut query| query.query_row(params![series, CACHE_VERSION, State::Settled.as_str()], |row| row.get(0)))
+                .map_err(db_error)
+        })
+    }
+
+    /// `start` 以前最近 `count` 轮已结算轮次各有多少笔成交, 新的在前。
+    pub fn events_before(&self, series: &str, start: i64, count: usize) -> Res<Vec<i64>> {
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached(
+                    "SELECT events FROM rounds WHERE series = ? AND version = ? AND state = ? AND start < ? ORDER BY start DESC LIMIT ?",
+                )
+                .map_err(db_error)?;
+            let rows = query
+                .query_map(params![series, CACHE_VERSION, State::Settled.as_str(), start, count as i64], |row| row.get(0))
+                .map_err(db_error)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+        })
+    }
+
+    /// `start` 以后有没有存下来的、有成交的轮次。
+    pub fn traded_after(&self, series: &str, start: i64) -> Res<bool> {
+        self.with_reader(|db| {
+            db.prepare_cached("SELECT EXISTS(SELECT 1 FROM rounds WHERE series = ? AND version = ? AND state = ? AND start > ? AND events > 0)")
+                .and_then(|mut query| query.query_row(params![series, CACHE_VERSION, State::Settled.as_str(), start], |row| row.get(0)))
+                .map_err(db_error)
+        })
+    }
+
+    /// `first` 起(含)存下来的已结算轮次的开始时间, 新的在前, 最多 `most` 个。
+    pub fn settled_since(&self, series: &str, first: i64, most: usize) -> Res<Vec<i64>> {
+        self.with_reader(|db| {
+            let mut query = db
+                .prepare_cached("SELECT start FROM rounds WHERE series = ? AND version = ? AND state = ? AND start >= ? ORDER BY start DESC LIMIT ?")
+                .map_err(db_error)?;
+            let rows =
+                query.query_map(params![series, CACHE_VERSION, State::Settled.as_str(), first, most as i64], |row| row.get(0)).map_err(db_error)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+        })
+    }
+
+    /// 试着往库里真写一笔再删掉: 写入出过错(磁盘满了、库被占着、只读了)以后, 拿它看是不是好了。
+    pub fn probe_write(&self) -> Res<()> {
+        const NOBODY: &str = "-";
+        self.save_round_check(NOBODY, 0, 0.0, None, 0)?;
+        self.drop_round_check(NOBODY, 0)
+    }
+
     /// 清理过期的缓存: 删掉开始时间早于 `before` 的轮次 —— 但只删在 `fetched_before`(Unix 秒)之前拉的
     /// (刚在页面上点"拉取这一天"重新拉回来的旧日子, 至少留一天), 连同这些轮次的对手方数据; 轮次都删光了的日子,
     /// 整天的汇总也删掉。一次最多删 `most` 轮(一批是一个事务), 删完一批就把库让出来, 别的线程不用等太久。
@@ -1172,8 +1236,8 @@ impl Cache {
                 )
                 .map_err(db_error)?;
             pruned.more |= pruned.pairs >= limit;
-            // 对手方数据照着的记录、按价位的账: 对手方数据删了的就不用留着(没有 fetched_at, 按对应的那条还在不在)
-            for table in ["pair_basis", "pair_levels"] {
+            // 对手方数据照着的记录、按价位的账、逐笔: 对手方数据删了的就不用留着(没有 fetched_at, 按对应的那条还在不在)
+            for table in ["pair_basis", "pair_levels", "pair_trades"] {
                 batch
                     .execute(
                         &format!(
@@ -1393,7 +1457,7 @@ impl Cache {
         Ok(())
     }
 
-    /// 同一次事务写入对手方、对照 basis 与按价位账，减少写锁争用。
+    /// 同一次事务写入对手方、对照 basis、按价位账与逐笔，减少写锁争用。
     #[allow(clippy::too_many_arguments)]
     pub fn save_pairs_and_levels(
         &self,
@@ -1406,9 +1470,11 @@ impl Cache {
         now: f64,
         basis: &str,
         levels: &[Vec<i64>],
+        trades: &[Vec<i64>],
     ) -> Res<()> {
         let pairs_blob = encode_stats(pairs);
         let levels_blob = compress(&serde_json::to_string(levels).map_err(|err| data_error("按价位的账", err))?);
+        let trades_blob = compress(&serde_json::to_string(trades).map_err(|err| data_error("逐笔成交", err))?);
         let key = address.to_lowercase();
         let mut db = self.db();
         let batch = db.transaction().map_err(db_error)?;
@@ -1424,18 +1490,31 @@ impl Cache {
         batch
             .execute("INSERT OR REPLACE INTO pair_levels VALUES (?, ?, ?, ?, ?)", params![series, key, start, basis, levels_blob])
             .map_err(db_error)?;
+        batch
+            .execute("INSERT OR REPLACE INTO pair_trades VALUES (?, ?, ?, ?, ?)", params![series, key, start, basis, trades_blob])
+            .map_err(db_error)?;
         batch.commit().map_err(db_error)
     }
 
     /// 一个地址在这几轮里按价位的账(存过的才有)。照着的记录对不对得上由调用方比(见 [`Cache::save_levels`])。
     pub fn get_levels(&self, series: &str, address: &str, starts: &[i64]) -> Res<LevelRows> {
+        self.pair_rows_in("pair_levels", "按价位的账", series, address, starts)
+    }
+
+    /// 一个地址在这几轮里自己的每一笔(TRADE_FIELDS; 存过的才有)。照着的记录对不对得上由调用方比。
+    pub fn get_trades(&self, series: &str, address: &str, starts: &[i64]) -> Res<LevelRows> {
+        self.pair_rows_in("pair_trades", "逐笔成交", series, address, starts)
+    }
+
+    /// 和对手方数据一起存的那几张表(每轮一份 `[[整数, ...], ...]`): 开始时间 -> (照着的那份记录, 这几行)。
+    fn pair_rows_in(&self, table: &str, what: &str, series: &str, address: &str, starts: &[i64]) -> Res<LevelRows> {
         let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
             return Ok(IndexMap::new());
         };
         let wanted: HashSet<i64> = starts.iter().copied().collect();
         let raw: Vec<(i64, String, Vec<u8>)> = self.with_reader(|db| {
             let mut query = db
-                .prepare_cached("SELECT start, basis, data FROM pair_levels WHERE series = ? AND address = ? AND start BETWEEN ? AND ?")
+                .prepare_cached(&format!("SELECT start, basis, data FROM {table} WHERE series = ? AND address = ? AND start BETWEEN ? AND ?"))
                 .map_err(db_error)?;
             let rows = query
                 .query_map(params![series, address.to_lowercase(), first, last], |row| {
@@ -1451,18 +1530,24 @@ impl Cache {
             }
             Ok(raw)
         })?;
-        let mut levels = IndexMap::new();
+        let mut found = IndexMap::new();
         for (start, basis, blob) in raw {
-            let rows: Vec<Vec<i64>> = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error("按价位的账", err))?;
-            levels.insert(start, (basis, rows));
+            let rows: Vec<Vec<i64>> = serde_json::from_slice(&decompress(&blob)?).map_err(|err| data_error(what, err))?;
+            found.insert(start, (basis, rows));
         }
-        Ok(levels)
+        Ok(found)
     }
 
     /// 去掉一个地址按价位的账(测试里装作是以前的版本拉的对手方数据: 那时候还没有这份账)。
     #[cfg(test)]
     pub fn drop_levels(&self, series: &str, address: &str) {
         self.db().execute("DELETE FROM pair_levels WHERE series = ? AND address = ?", params![series, address.to_lowercase()]).unwrap();
+    }
+
+    /// 去掉一个地址的逐笔(测试里装作是以前的版本拉的对手方数据: 那时候还没有这一份)。
+    #[cfg(test)]
+    pub fn drop_trades(&self, series: &str, address: &str) {
+        self.db().execute("DELETE FROM pair_trades WHERE series = ? AND address = ?", params![series, address.to_lowercase()]).unwrap();
     }
 
     /// 去掉对手方数据照着的记录(测试里装作是旧版本存的)。

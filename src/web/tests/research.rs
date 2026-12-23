@@ -379,7 +379,8 @@ fn smart_money_four_categories_and_ex_top3_and_non_top_days() {
         .expect("w_dir 应入围方向预测型");
     assert!(d_row["takerShare"].as_f64().unwrap() >= 0.99);
     assert_eq!(d_row["dirRounds"], json!(56));
-    assert!(d_row["priceEdge"].as_f64().unwrap() > 0.15, "{d_row}");
+    assert!((d_row["priceEdge"].as_f64().unwrap() - (40.0 / 56.0 - 0.5)).abs() < 1e-9, "56 轮押中 40 轮, 每轮都是 0.5 买的: {d_row}");
+    assert!((d_row["priceEdgeError"].as_f64().unwrap() - (56.0f64 * 0.25).sqrt() / 56.0).abs() < 1e-9, "{d_row}");
 
     // 3) 低价反转型: w_rev 入围且 avgBuyPrice ~ 0.35
     let rev_rep = board.get_json(&format!("/api/smartmoney?type=reversal&scope=all&end={}&days=14", day()));

@@ -449,7 +449,7 @@ fn the_thread_sleeps_until_the_next_thing_to_do() {
 }
 
 #[test]
-fn bad_api_key_stops_auto_sync_until_the_user_retries() {
+fn bad_api_key_stops_auto_sync_for_a_while() {
     let bench = Bench::new("sync-key");
     bench.clock.set((MIDNIGHT + 300 + WEB_MARGIN) as f64);
     let api = Arc::new(Remote(RwLock::new(FakeApi::new().round(MIDNIGHT, usual(MIDNIGHT)).failing(slug_of(MIDNIGHT), 401))));
@@ -460,7 +460,7 @@ fn bad_api_key_stops_auto_sync_until_the_user_retries() {
     assert_eq!(last_job(&status)["state"], "error");
     assert_eq!(status["blocked"], "boom"); // 假接口的报错文字; 真接口是"HTTP 401: API Key 无效…"
     assert!(logs.all().iter().any(|line| line.contains("boom")));
-    assert!(!syncer.step().unwrap()); // Key 有问题: 不再自动重试, 免得刷屏
+    assert!(!syncer.step().unwrap()); // Key 有问题: 先停下, 隔一阵子才自动再试(见 tests/health.rs), 免得刷屏
     assert_eq!(api.0.read().unwrap().count("/orders/matches"), 1);
 
     api.0.write().unwrap().fail.clear(); // 用户换好了 Key, 点"拉取数据"
@@ -703,7 +703,8 @@ fn the_last_two_days_go_ahead_but_older_days_wait() {
     assert_eq!(bench.cache.cached_starts(SERIES, &[last, MIDNIGHT]).unwrap(), HashSet::from([last, MIDNIGHT]));
 }
 
-/// API Key 有问题(先补的那一轮拉的时候报 401)以后, 就不再先补了(和自动补拉一样); 排着的照拉。
+/// API Key 有问题(先补的那一轮拉的时候报 401)以后, 就不再先补了(和自动补拉一样); 正在拉的那天照拉,
+/// 拉成了说明 Key 没问题: 不再停着, 刚才没补上的马上再试。
 #[test]
 fn catching_up_stops_when_the_api_key_is_refused() {
     let bench = Bench::new("sync-ahead-key");
@@ -715,7 +716,8 @@ fn catching_up_stops_when_the_api_key_is_refused() {
     let past = shift_date(day(), -3).unwrap();
     syncer.request(past).unwrap();
     assert!(syncer.step().unwrap());
-    assert_eq!(syncer.status()["blocked"], "boom");
+    assert!(logs.joined().contains("同步先停下: boom") && logs.joined().contains("同步恢复了"), "{}", logs.joined());
+    assert_eq!(syncer.status()["blocked"], Value::Null);
     let asked = api.asked_rounds();
     // 今天这一轮刚收盘: 先问了一下, 问的时候就报了 401, 没去拉全; 以后也不再先补
     assert_eq!(api.peeked_rounds(), [slug_of(MIDNIGHT)], "报了 401 就不再先补");
@@ -724,6 +726,11 @@ fn catching_up_stops_when_the_api_key_is_refused() {
     assert_eq!(asked.len(), 288, "排着的那天照拉");
     let states: Vec<Value> = jobs(&syncer).iter().map(|job| json!([job[0], job[1], job[2]])).collect();
     assert_eq!(states, [json!([past.to_string(), "manual", "done"]), json!(["2026-12-03", "auto", "error"])]);
+    // 再试还是 401: 这回没有别的能拉成, 停下等到点
+    assert!(syncer.step().unwrap());
+    assert_eq!(syncer.status()["blocked"], "boom");
+    assert!(!syncer.step().unwrap());
+    assert_eq!(api.peeked_rounds().len(), 2);
 }
 
 /// 先补的那一步出了意料之外的毛病: 说一次(不是每段都说), 排着的照拉, 这个任务剩下的段就不再先补了。

@@ -368,6 +368,27 @@
     }
   }
 
+  // 停更、等平台结算、换新协议的横幅(见 calc.healthNotes)。停更说的是全部市场: 正在看的市场好好的, 别的停了也要知道
+  function healthBanners(sync) {
+    if (PB.meta.snapshot) return [];
+    var notes = PB.calc.healthNotes(PB.status.health, PB.meta.series, PB.meta.utcOffset || 0, PB.now()), out = [];
+    if (notes.stopped) {
+      out.push(h('div', { class: 'banner health-note bad' }, h('strong', null, notes.stopped.title), h('span', null, notes.stopped.text)));
+    } else if (sync.blocked) {
+      out.push(h('div', { class: 'banner' }, h('strong', { class: 'loss' }, '数据同步停了'), sync.blocked));
+    }
+    if (notes.waiting) out.push(h('div', { class: 'banner' }, h('strong', null, notes.waiting.title), h('span', null, notes.waiting.text)));
+    // 正在看的市场已经换过去了: 一直写着(不然会以为没人交易); 别的可以收起, 又有新的市场要换时再出来
+    if (notes.moved && (notes.moved.here || PB.store.get('switch-dismissed', '') !== notes.moved.key)) {
+      var done = null;
+      if (!notes.moved.here) {
+        done = h('button', { class: 'btn small', type: 'button', title: '收起这条; 又有别的市场要换时再出来' }, '知道了');
+        done.addEventListener('click', function () { PB.store.set('switch-dismissed', notes.moved.key); drawBanner(); });
+      }
+      out.push(h('div', { class: 'banner health-note' + (notes.moved.here ? ' bad' : '') }, h('strong', null, notes.moved.title), h('span', null, notes.moved.text), done));
+    }
+    return out;
+  }
   function drawBanner() {
     // 横幅隔几秒就重画一次: 焦点在横幅的按钮上(用键盘的人)时, 重画以后放回同一个按钮上
     var focused = document.activeElement && nodes.banner.contains(document.activeElement) ? document.activeElement.textContent : null;
@@ -383,9 +404,7 @@
       nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', null, '只读模式'),
         '没有 API Key 或用了 --offline: 只能看已经缓存的日期, 不能拉取新数据, 也没有实时监控。'));
     }
-    if (sync.blocked) {
-      nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: 'loss' }, '数据同步停了'), sync.blocked));
-    }
+    healthBanners(sync).forEach(function (node) { nodes.banner.appendChild(node); });
     var disk = meta.snapshot ? null : PB.calc.diskNote(PB.status.disk, sync.held, false);
     if (disk) nodes.banner.appendChild(h('div', { class: 'banner' }, h('strong', { class: disk.full ? 'loss' : null }, disk.title), disk.text));
     // 看板换了新版本(重新部署过), 这个页面还是之前打开的: 提示刷新(旧页面配新服务, 有的功能可能对不上)

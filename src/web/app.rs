@@ -18,6 +18,7 @@ use super::anomaly::AnomalyEngine;
 use super::assets::Assets;
 use super::engine::{DayPeople, DayRounds, DayTotals, Engine, MarketVolume, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
+use super::health::{self, Health};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
@@ -176,6 +177,8 @@ pub struct Market {
     log: Log,
     /// (算的时间, /api/status 的结果): 页面问得勤, 一两秒内不用重算
     status_cache: StatusCache,
+    /// 各个市场有没有停更(全部市场共用一份, 见 health.rs)
+    health: Arc<Health>,
     /// 按 (日期, 当日签名) 缓存单日尾盘大额扫描结果，避免 /api/suspicious 重复解压整月轮次 BLOB
     pub(crate) late_day_cache: LateDayCache,
 }
@@ -194,6 +197,8 @@ impl Market {
         ties: &Arc<Ties>,
         telegram: &Arc<TelegramNotifier>,
         anomaly: &Arc<AnomalyEngine>,
+        health: &Arc<Health>,
+        key_ok: &Arc<Mutex<f64>>,
     ) -> Market {
         let MarketParts { engine, lab, rebate_rate } = parts;
         let label = market_label(&engine.series, engine.interval);
@@ -218,6 +223,7 @@ impl Market {
             Arc::new(
                 Syncer::new(engine.clone(), api.clone(), settings, log.clone())
                     .with_yield_backfill(!main)
+                    .with_key_ok(key_ok.clone())
                     .with_hooks(Some(on_settled), Some(on_early_tie)),
             )
         });
@@ -225,7 +231,7 @@ impl Market {
         let book = api.as_ref().map(|api| Arc::new(BookTracker::new(engine.clone(), api.clone())));
         let versus = Versus::new(engine.clone(), api.clone(), settings.workers, log.clone());
         let late_day_cache = Mutex::new(HashMap::new());
-        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache, late_day_cache }
+        Market { engine, label, rebate_rate, lab, syncer, live, book, versus, log, status_cache, health: health.clone(), late_day_cache }
     }
 
     pub fn series(&self) -> &str {
@@ -272,7 +278,11 @@ impl Market {
         // 缓存所在的盘还剩多少(读不出来是 null): 快满了页面上会提醒
         let disk = engine.cache.space().map(|space| space.json());
         let build = crate::version::build().id();
-        let data = Arc::new(json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk, "build": build}));
+        // 每个市场更新到几点、有没有停更、要不要换到新协议(没有后台同步时是 null)
+        let health = self.health.json();
+        let data = Arc::new(
+            json!({"now": now, "today": today.to_string(), "days": days, "sync": sync, "disk": disk, "build": build, "health": health}),
+        );
         *locked(&self.status_cache) = Some((began, data.clone()));
         Ok(data)
     }
@@ -503,6 +513,8 @@ pub struct App {
     pub ties: Arc<Ties>,
     /// 平局 Telegram 机器人提醒
     pub telegram: Arc<TelegramNotifier>,
+    /// 各个市场有没有停更、要不要换到新协议: 页面横幅和 Telegram 提醒
+    pub health: Arc<Health>,
     /// 全站异常盈利钱包检测、策略分析与持续追踪引擎
     pub anomaly: Arc<AnomalyEngine>,
     /// 钱包研究配置持久化与阶段 2–4 研究引擎存储
@@ -547,13 +559,24 @@ impl App {
             log.clone(),
         ));
         let research = Arc::new(super::research::ResearchStore::open(research_path, log.clone()));
+        let health = Arc::new(Health::new(telegram.clone(), engine.zone.clone(), engine.clock.clone(), log.clone()));
+        let key_ok = Arc::new(Mutex::new(f64::MIN));
         let mut markets = Vec::with_capacity(market_count);
         for (index, parts) in std::iter::once(MarketParts { engine: engine.clone(), lab, rebate_rate }).chain(more).enumerate() {
             // 同时管几个市场时, 运行窗口里的话前面写上是哪个市场的
             let label = market_label(&parts.engine.series, parts.engine.interval);
             let market_log = if several { tagged(&log, &label) } else { log.clone() };
-            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS, &ties, &telegram, &anomaly));
+            markets.push(Market::new(parts, &api, &settings, market_log, index < MAIN_MARKETS, &ties, &telegram, &anomaly, &health, &key_ok));
         }
+        health.bind(
+            markets
+                .iter()
+                .filter_map(|market| {
+                    let syncer = market.syncer.clone()?;
+                    Some(health::Source { series: market.engine.series.clone(), label: market.label.clone(), interval: market.engine.interval, syncer })
+                })
+                .collect(),
+        );
         anomaly.bind_markets(&markets);
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
         let check = api.is_some() && api_check;
@@ -579,6 +602,7 @@ impl App {
             overall_locks: Mutex::new(HashMap::new()),
             ties,
             telegram,
+            health,
             anomaly,
             research,
             memo: super::memo::Memo::default(),
@@ -1089,6 +1113,10 @@ impl App {
             let sources: Vec<TieSource> = self.markets.iter().map(TieSource::from_market).collect();
             self.telegram.start(sources);
         }
+        if self.api.is_some() {
+            let health = self.health.clone();
+            launch("predict-health", Box::new(move || health.run()));
+        }
         self.anomaly.start(self.engine.clock.clone());
         let tidy = self.tidy.clone();
         launch(
@@ -1110,6 +1138,7 @@ impl App {
         }
         self.flags.stop();
         self.telegram.stop();
+        self.health.stop();
         self.anomaly.stop();
         self.tidy.stop();
     }

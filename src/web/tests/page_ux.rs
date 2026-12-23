@@ -381,29 +381,29 @@ fn price_levels_on_the_page() {
     assert_eq!(found["empty"], json!([[], [], []]));
 }
 
-/// 按价位的"预期对实际"(按五五开): 看板按天算好的(levelEv)几天合起来 —— 预期 = 0.5 × 份数 − 花了多少, 偏离几个 σ
-/// (σ = 0.5 × √Σ(Up − Down)²), 每份的预期 / 实际, 平均每次(一轮一个方向)成交多少份, 两边都成交、只成交一边; 不分方向 / 分 Up、Down;
-/// 只算挂单被吃到的; 旧看板没给的认得出来; 结论的说法(±2σ 以内算运气)。
+/// 按价位的"预期对实际": 看板按天算好的(levelEv)几天合起来 —— 预期、方差是看板一轮一轮算好加起来的(开盘前买的按五五开, 开盘后买的按成交价),
+/// 偏离几个 σ(σ = √方差), 每份的预期 / 实际, 平均每次(一轮一个方向)成交多少份, 两边都成交、只成交一边; 不分方向 / 分 Up、Down;
+/// 只算挂单被吃到的; 旧看板没给的认得出来; 结论的说法(±2σ 以内算运气; 不到 30 轮的差得再多也只说样本少)、预期怎么算的说法。
 #[test]
 fn expected_against_actual_on_the_page() {
     let body = r#"
-        const M = 1e6, fields = ['price', 'side', 'rounds', 'shares', 'usd', 'worth', 'sq', 'both', 'hedged', 'one', 'won', 'excess'];
+        const M = 1e6, fields = ['price', 'side', 'rounds', 'shares', 'usd', 'worth', 'sq', 'both', 'hedged', 'one', 'won', 'excess', 'ev', 'var', 'pre'];
         // 第一天和服务端测试里的一样; 第二天只有一轮: 0.45 两边各 30 份, Down 赢(配成 30 对 +3)
         const day1 = { levelEv: { fields, all: {
-            merged: [[600, -1, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M], [500, -1, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0],
-              [450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
-            split: [[600, 0, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M], [500, 0, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0],
-              [450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M],
-              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
-            total: [-1, -1, 5, 440 * M, 222.6 * M, 260 * M, 52000, 2, 4 * M, 4, 2, 33.4 * M] },
+            merged: [[600, -1, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M, 0, 2400, 0], [500, -1, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0, 0, 5000, 0],
+              [450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M, 5 * M, 100, 2], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M, 2.4 * M, 400, 1]],
+            split: [[600, 0, 1, 100 * M, 60 * M, 100 * M, 10000, 0, 0, 1, 1, 40 * M, 0, 2400, 0], [500, 0, 2, 200 * M, 100 * M, 100 * M, 20000, 0, 0, 2, 1, 0, 0, 5000, 0],
+              [450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M, 3 * M, 450, 2], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M, 2 * M, 250, 2],
+              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M, 2.4 * M, 400, 1]],
+            total: [-1, -1, 5, 440 * M, 222.6 * M, 260 * M, 52000, 2, 4 * M, 4, 2, 33.4 * M, 7.4 * M, 12900, 3] },
           maker: {
-            merged: [[450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
-            split: [[450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M],
-              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M]],
-            total: [-1, -1, 3, 140 * M, 62.6 * M, 60 * M, 2000, 2, 4 * M, 2, 1, -6.6 * M] } } };
-        const both = { merged: [[450, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0]],
-          split: [[450, 0, 1, 30 * M, 13.5 * M, 0, 900, 0, 0, 1, 0, -13.5 * M], [450, 1, 1, 30 * M, 13.5 * M, 30 * M, 900, 0, 0, 1, 1, 16.5 * M]],
-          total: [-1, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0] };
+            merged: [[450, -1, 2, 100 * M, 45 * M, 60 * M, 400, 2, 4 * M, 1, 1, 11 * M, 5 * M, 100, 2], [440, -1, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M, 2.4 * M, 400, 1]],
+            split: [[450, 0, 2, 60 * M, 27 * M, 60 * M, 1800, 0, 0, 2, 2, 33 * M, 3 * M, 450, 2], [450, 1, 2, 40 * M, 18 * M, 0, 1000, 0, 0, 2, 0, -18 * M, 2 * M, 250, 2],
+              [440, 0, 1, 40 * M, 17.6 * M, 0, 1600, 0, 0, 1, 0, -17.6 * M, 2.4 * M, 400, 1]],
+            total: [-1, -1, 3, 140 * M, 62.6 * M, 60 * M, 2000, 2, 4 * M, 2, 1, -6.6 * M, 7.4 * M, 500, 3] } } };
+        const both = { merged: [[450, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0, 3 * M, 0, 1]],
+          split: [[450, 0, 1, 30 * M, 13.5 * M, 0, 900, 0, 0, 1, 0, -13.5 * M, 1.5 * M, 225, 1], [450, 1, 1, 30 * M, 13.5 * M, 30 * M, 900, 0, 0, 1, 1, 16.5 * M, 1.5 * M, 225, 1]],
+          total: [-1, -1, 1, 60 * M, 27 * M, 30 * M, 0, 1, 3 * M, 0, 0, 0, 3 * M, 0, 1] };
         const day2 = { levelEv: { fields, all: both, maker: both } };
         const round = (value, digits) => value == null ? null : Math.round(value * Math.pow(10, digits)) / Math.pow(10, digits);
         const pick = (row) => [row.price == null ? null : PB.calc.levelPrice(row.price), row.side, row.rounds, row.shares / M, round(row.pnl / M, 4), round(row.ev / M, 4),
@@ -415,7 +415,9 @@ fn expected_against_actual_on_the_page() {
           merged: merged.rows.map(pick), total: pick(merged.total), found: merged.found,
           split: split.rows.map(pick), maker: pick(maker.total),
           old: PB.calc.levelEv([{ levels: [] }, null], 'all', true),
-          verdicts: [PB.calc.evVerdict(merged.total), verdict(-2.34, -150, 40), verdict(2.1, 80, 40), verdict(0.5, 0, 0), verdict(null, 0, 3, 0)],
+          verdicts: [PB.calc.evVerdict(merged.total), verdict(-2.34, -150, 40), verdict(2.1, 80, 40), verdict(0.5, 0, 0), verdict(null, 0, 3, 0), verdict(1.2, 30, 40),
+            verdict(-2.34, -150, 12), verdict(3.5, 80, 29)],
+          basis: [merged.total, maker.total, { rounds: 8, pre: 0 }].map(PB.calc.evBasis),
           cents: [PB.calc.cents(0.05), PB.calc.cents(-0.44), PB.calc.cents(0), PB.calc.cents(null)],
           sigma: [PB.calc.sigmaText(0.3508), PB.calc.sigmaText(-2.04), PB.calc.sigmaText(null)]
         });
@@ -427,19 +429,20 @@ fn expected_against_actual_on_the_page() {
     assert_eq!(
         found["merged"],
         json!([
-            ["0.60", null, 1, 100, 40, -10, 50, 50, 1, -0.1, 0.4, 100, 0, 0, 1, 1, 1],
+            // 开盘后买的: 预期是 0, σ = √(0.6 × 0.4) × 100
+            ["0.60", null, 1, 100, 40, 0, 40, 48.9898, 0.8165, 0, 0.4, 100, 0, 0, 1, 1, 1],
             ["0.50", null, 2, 200, 0, 0, 0, 70.7107, 0, 0, 0, 100, 0, 0, 2, 1, 0.5],
             // 两天合起来: 0.45 一共 3 轮(两边各成交 6 次: 平均每次 26.67 份), 配成对的 3 轮 +7, 多出来押方向的 1 轮赢
             ["0.45", null, 3, 160, 18, 8, 10, 10, 1, 0.05, 0.1125, 26.6667, 3, 7, 1, 1, 1],
             ["0.44", null, 1, 40, -17.6, 2.4, -20, 20, -1, 0.06, -0.44, 40, 0, 0, 1, 0, 0],
         ])
     );
-    assert_eq!(found["total"], json!([null, null, 6, 500, 40.4, 0.4, 40, 114.0175, 0.3508, 0.0008, 0.0808, null, 3, 7, 4, 2, 0.5]));
+    assert_eq!(found["total"], json!([null, null, 6, 500, 40.4, 10.4, 30, 113.5782, 0.2641, 0.0208, 0.0808, null, 3, 7, 4, 2, 0.5]));
     assert_eq!(found["found"], true);
     assert_eq!(
         found["split"],
         json!([
-            ["0.60", 0, 1, 100, 40, -10, 50, 50, 1, -0.1, 0.4, 100, 0, 0, 1, 1, 1],
+            ["0.60", 0, 1, 100, 40, 0, 40, 48.9898, 0.8165, 0, 0.4, 100, 0, 0, 1, 1, 1],
             ["0.50", 0, 2, 200, 0, 0, 0, 70.7107, 0, 0, 0, 100, 0, 0, 2, 1, 0.5],
             ["0.45", 0, 3, 90, 19.5, 4.5, 15, 25.9808, 0.5774, 0.05, 0.2167, 30, 0, 0, 3, 2, 0.6667],
             ["0.45", 1, 3, 70, -1.5, 3.5, -5, 21.7945, -0.2294, 0.05, -0.0214, 23.3333, 0, 0, 3, 1, 0.3333],
@@ -451,9 +454,20 @@ fn expected_against_actual_on_the_page() {
     assert_eq!(found["maker"], json!([null, null, 4, 200, 0.4, 10.4, -10, 22.3607, -0.4472, 0.052, 0.002, null, 3, 7, 2, 1, 0.5]));
     assert_eq!(json!([found["old"]["found"], found["old"]["rows"], found["old"]["total"]["rounds"]]), json!([false, [], 0]), "旧看板没给: 认得出来, 页面不画");
     let verdicts: Vec<Value> = found["verdicts"].as_array().unwrap().iter().map(|item| json!([item["kind"], item["text"]])).collect();
-    assert_eq!(verdicts[0], json!(["luck", "实际和五五开的预期差 +40.00, 偏离 +0.4σ, 还在运气范围内(±2σ); 有成交的不到 30 轮, 样本少"]));
-    assert_eq!(verdicts[1], json!(["low", "实际比五五开的预期少 150.00(偏离 −2.3σ): 不像运气, 看下面是哪几个档位亏的"]));
-    assert_eq!(verdicts[2], json!(["high", "实际比五五开的预期多 80.00(偏离 +2.1σ): 不像运气, 接到的单比抛硬币好"]));
+    assert_eq!(verdicts[0], json!(["few", "实际和预期差 +30.00, 偏离 +0.3σ, 还在运气范围内(±2σ); 有成交的不到 30 轮, 样本少"]));
+    assert_eq!(verdicts[1], json!(["low", "实际比预期少 150.00(偏离 −2.3σ): 不像运气, 看下面是哪几个档位亏的"]));
+    assert_eq!(verdicts[2], json!(["high", "实际比预期多 80.00(偏离 +2.1σ): 不像运气, 买到的比价格里隐含的机会好"]));
+    assert_eq!(verdicts[5], json!(["luck", "实际和预期差 +30.00, 偏离 +1.2σ, 还在运气范围内(±2σ)"]));
+    assert_eq!(verdicts[6], json!(["few", "实际比预期少 150.00(偏离 −2.3σ), 但有成交的不到 30 轮, 样本少, 先别当真"]));
+    assert_eq!(verdicts[7][0], json!("few"), "样本少的不上颜色");
+    assert_eq!(
+        found["basis"],
+        json!([
+            "4 轮是开盘前买的, 按五五开(一份值 0.5 − 均价); 2 轮是开盘后买的, 价格里已经带着当时的胜率(0.9 买的本来就该赢九成), 平均下来应当不赚不亏, 预期是 0",
+            "都是开盘前买的, 按五五开: 一份值 0.5 − 均价",
+            "开盘后买的: 价格里已经带着当时的胜率(0.9 买的本来就该赢九成), 平均下来应当不赚不亏, 预期是 0",
+        ])
+    );
     assert_eq!(found["verdicts"][3], Value::Null, "一轮都没有: 不说");
     assert_eq!(verdicts[4][0], json!("flat"), "两边都配得正好(σ 是 0): 没有押方向的部分");
     assert_eq!(found["cents"], json!(["+5.0¢", "−44.0¢", "+0.0¢", "–"]));
@@ -500,7 +514,7 @@ fn page_glue_for_price_levels_is_in_place() {
     assert!(!address.contains("innerHTML"));
     let data = embedded("js/data.js");
     assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));"));
-    // 预期对实际(按五五开): 在分不分方向那一排下面、明细表上面; 看板没给(旧版)就不画; 全部买入 / 只算挂单成交的; 每一列都能升降序
+    // 预期对实际: 在分不分方向那一排下面、明细表上面; 看板没给(旧版)就不画; 全部买入 / 只算挂单成交的; 每一列都能升降序
     for line in [
         "      var ev = evBlock(list, levelView.merge, function () { ui.keepFocus(body, paint); });",
         "        body.appendChild(h('h3', { class: 'level-detail-head' }, '每个价位的明细(含卖出)'));",

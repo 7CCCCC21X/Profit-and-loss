@@ -610,19 +610,38 @@ fn the_book_card_says_when_a_book_may_be_out_of_date() {
 fn the_copy_return_charges_the_same_fee_as_the_backtest() {
     let prices = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90];
     let script = page(
-        "const out = [];\
+        "const back = (item, fade, rate) => { const one = PB.calc.copyRound(item, fade, rate); return one && one.profit / one.spent; };\
+         const legs = (list, win) => {\
+           const item = {win: win, buyA: 0, buySharesA: 0, sellA: 0, sellSharesA: 0, buyB: 0, buySharesB: 0, sellB: 0, sellSharesB: 0};\
+           for (const [way, side, shares, price] of list) {\
+             item[way + 'AB'[side]] += shares * price;\
+             item[way + 'Shares' + 'AB'[side]] += shares;\
+           }\
+           return item;\
+         };\
+         const buy = (side, price, win) => legs([['buy', side, 80, price]], win);\
+         const out = [];\
          for (const price of input.prices) for (const side of [0, 1]) for (const win of [0, 1, 2]) for (const fade of [false, true]) {\
-           out.push({price, side, win, fade, found: PB.calc.copyReturn({side: side, sidePrice: price, win: win}, fade, input.rate)});\
+           out.push({price, side, win, fade, found: back(buy(side, price, win), fade, input.rate)});\
          }\
          output({rows: out, blank: [\
-           PB.calc.copyReturn({side: null, sidePrice: 0.5, win: 1}, false, input.rate),\
-           PB.calc.copyReturn({side: 0, sidePrice: null, win: 1}, false, input.rate),\
-           PB.calc.copyReturn({side: 0, sidePrice: 0.5, win: null}, false, input.rate),\
-           PB.calc.copyReturn({side: 0, sidePrice: 0.0005, win: 0}, false, input.rate),\
-           PB.calc.copyReturn({side: 0, sidePrice: 0.0005, win: 0}, true, input.rate)\
-         ], free: PB.calc.copyReturn({side: 0, sidePrice: 0.25, win: 0}, false, 0)});",
+           back(legs([], 1), false, input.rate),\
+           back(buy(0, 0.5, null), false, input.rate),\
+           back(buy(0, 0.0005, 0), false, input.rate),\
+           back(buy(0, 0.0005, 0), true, input.rate)\
+         ], free: back(buy(0, 0.25, 0), false, 0),\
+         moves: input.moves.map(([list, win, fade, rate]) => back(legs(list, win), fade, rate))});",
     );
-    let Some(found) = run_node(&script, &json!({"prices": prices, "rate": 0.02})) else {
+    // 中途卖了、反手了、两边都买的, 都照做: [成交, 谁赢, 反着做吗, 费率]
+    let moves = json!([
+        [[["buy", 0, 100, 0.5], ["sell", 0, 100, 0.3]], 0, false, 0],                      // 止损平掉了: 后来赢了也和它无关
+        [[["buy", 0, 100, 0.5], ["sell", 0, 100, 0.3]], 0, true, 0],                       // 反着做: 0.5 买 Down, 0.7 卖掉
+        [[["buy", 0, 100, 0.5], ["sell", 0, 40, 0.7]], 1, false, 0],                       // 卖了四成, 剩下的输光
+        [[["buy", 0, 100, 0.4], ["buy", 1, 100, 0.5]], 1, false, 0],                       // 两边配成对: 稳拿 1
+        [[["sell", 1, 100, 0.45]], 0, false, 0],                                           // 只卖 Down(拆分来的)= 按 0.55 买 Up
+        [[["buy", 0, 100, 0.5], ["sell", 0, 100, 0.3]], 1, false, 0.02],                   // 两头都扣手续费
+    ]);
+    let Some(found) = run_node(&script, &json!({"prices": prices, "rate": 0.02, "moves": moves})) else {
         return;
     };
     let rows = found["rows"].as_array().cloned().unwrap_or_default();
@@ -647,8 +666,21 @@ fn the_copy_return_charges_the_same_fee_as_the_backtest() {
     // 价格在 0.5 以上时手续费按 1 - p 算: 0.75 买入、押中, 净得 (1 / 0.75) × (1 - 0.02 × 0.25 / 0.75) 份
     let high = rows.iter().find(|row| row["price"] == json!(0.75) && row["side"] == json!(1) && row["win"] == json!(1) && row["fade"] == json!(false)).unwrap();
     assert!((high["found"].as_f64().unwrap() - ((1.0 / 0.75) * (1.0 - 0.02 * 0.25 / 0.75) - 1.0)).abs() < 1e-12, "{high}");
-    // 缺方向、缺价格、还没结算、价格贴着 0 或 1 的, 不估
-    assert_eq!(found["blank"], json!([null, null, null, null, null]));
+    // 没有成交、还没结算、价格贴着 0 或 1 的, 不估
+    assert_eq!(found["blank"], json!([null, null, null, null]));
+    let expected = [
+        30.0 / 50.0 - 1.0,
+        70.0 / 50.0 - 1.0,
+        28.0 / 50.0 - 1.0,
+        100.0 / 90.0 - 1.0,
+        100.0 / 55.0 - 1.0,
+        // 买入的手续费从份额里扣(押错了就不值钱), 卖出的扣 0.02 × 0.3 × 100 = 0.6 USDT
+        (30.0 - 0.6) / 50.0 - 1.0,
+    ];
+    for (at, wanted) in expected.iter().enumerate() {
+        let got = found["moves"][at].as_f64().unwrap_or(f64::NAN);
+        assert!((got - wanted).abs() < 1e-12, "第 {} 个: 页面算出 {got}, 应该是 {wanted}", at + 1);
+    }
     assert!((found["free"].as_f64().unwrap() - 3.0).abs() < 1e-12, "不收手续费时 0.25 买入押中是 3 倍: {}", found["free"]);
 }
 

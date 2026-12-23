@@ -13,13 +13,13 @@ use crate::web::engine::PATTERN_FIELDS;
 const ROUNDS: &str = r#"
     const S = 1796083200, P = (cells) => { const path = Array(11).fill(null); Object.keys(cells).forEach((k) => { path[k] = cells[k]; }); return path; };
     const line = (start, win, cells) => [start, win, 100000, 100010, 5000000, P(cells), Array(11).fill(0)];
-    const R1 = line(S, 0, { 0: 0.5, 2: 0.6, 3: 0.62, 6: 0.7, 7: 0.72, 8: 0.8, 9: 0.85, 10: 0.95 });
-    const R2 = line(S + 300, 0, { 0: 0.4, 2: 0.3, 3: 0.35, 8: 0.6, 9: 0.7, 10: 0.9 });
-    const R3 = line(S + 600, 0, { 0: 0.52 });
-    const R4 = line(S + 900, 1, { 0: 0.55, 2: 0.5, 3: 0.45, 8: 0.2, 9: 0.1, 10: 0.05 });
-    const R5 = line(S + 1200, 2, { 0: 0.5, 2: 0.6, 3: 0.6 });
-    const R6 = line(S + 1500, 1, { 0: 0.45 });
-    const R7 = line(S + 2100, 1, { 0: 0.6 });
+    const R1 = line(S, 0, { 0: 0.5, 1: 0.53, 2: 0.6, 3: 0.62, 6: 0.7, 7: 0.72, 8: 0.8, 9: 0.85, 10: 0.95 });
+    const R2 = line(S + 300, 0, { 0: 0.4, 1: 0.44, 2: 0.3, 3: 0.35, 8: 0.6, 9: 0.7, 10: 0.9 });
+    const R3 = line(S + 600, 0, { 0: 0.52, 1: 0.56 });
+    const R4 = line(S + 900, 1, { 0: 0.55, 1: 0.6, 2: 0.5, 3: 0.45, 8: 0.2, 9: 0.1, 10: 0.05 });
+    const R5 = line(S + 1200, 2, { 0: 0.5, 1: 0.48, 2: 0.6, 3: 0.6 });
+    const R6 = line(S + 1500, 1, { 0: 0.45, 1: 0.42 });
+    const R7 = line(S + 2100, 1, { 0: 0.6, 1: 0.58 });
     const R8 = line(S + 2400, null, { 0: 0.5 });
     const reply = { end: '2026-12-02', pending: 0, fields: input.fields, days: [
       { date: '2026-12-01', utcOffset: 28800, interval: 300, slots: 288, settled: 6, complete: false, rounds: [R4, R2, R6, R1, R5, R3] },
@@ -64,7 +64,7 @@ fn rounds_and_who_leads_when() {
     assert_eq!(
         found["lead"],
         json!([
-            [5, 2, 2.82], [0, 0, 0], [2, 1, 1.3], [3, 2, 1.82], [0, 0, 0], [0, 0, 0],
+            [5, 2, 2.82], [6, 3, 3.41], [2, 1, 1.3], [3, 2, 1.82], [0, 0, 0], [0, 0, 0],
             [1, 1, 0.7], [1, 1, 0.72], [3, 3, 2.2], [3, 3, 2.45], [3, 3, 2.8]
         ]),
         "开盘前: R1 正好 0.5 不算, R2 Down 领先输了, R3 Up 领先赢了, R4 Up 领先输了, R6 Down 领先赢了, R7 Up 领先输了; 平局的 R5 哪一段都不算"
@@ -104,7 +104,45 @@ fn what_follows_a_streak() {
     assert_eq!(found["long"], json!([[1, 1, 1], [2, 1, 1], [3, 1, 1], [4, 1, 1], [5, 1, 1], [6, 2, 1]]), "连 6 轮、连 7 轮都算在最后一行");
 }
 
-/// 常见打法挑哪边、按什么价买: 开盘前的按开盘前那一段; 跟着 / 反着上一轮要紧挨着、上一轮不是平局; 连着 3 轮以后的;
+/// 公平的市场(价格就是到那一刻为止的胜率)里, 哪种打法都只该亏掉手续费: 上一轮的结果会影响下一轮(接着的机会 60%),
+/// 但开盘时大家都知道了, 价格也跟着变成 0.6。按开盘前的 0.5 去算"买上一轮赢的一边"会凭空赚 17%, 其实买不到那个价。
+#[test]
+fn a_fair_market_leaves_only_the_fee() {
+    let body = r#"
+        let seed = 20261223;
+        const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+        const rounds = [];
+        let last = 0;
+        for (let i = 0; i < 20000; i++) {
+          const up = i === 0 ? 0.5 : last === 0 ? 0.6 : 0.4;        // 知道上一轮结果以后, Up 的胜率
+          const path = Array(11).fill(null), win = random() < up ? 0 : 1;
+          path[0] = 0.5; path[1] = up;
+          // 盘中: 走到第 k 格时的胜率(鞅: 往上往下的机会按胜率来, 价格就是胜率)
+          let p = up;
+          for (let k = 2; k <= 10; k++) {
+            const step = Math.min(p, 1 - p) * 0.4, rise = win === 0 ? (p + step) / (2 * p) : (1 - p - step) / (2 * (1 - p));
+            p += random() < rise ? step : -step;
+            path[k] = p;
+          }
+          rounds.push({ start: i * 300, win, date: 'd' + Math.floor(i / 288), interval: 300, path, volume: 1 });
+          last = win;
+        }
+        const fee = (p) => -0.02 * Math.min(p, 1 - p) / p;          // 公平的价格下每 1 USDT 正好亏这么多
+        output(PB.calc.patterns(rounds).plays.map((play) => [play.key, play.n, play.mean, play.err, fee(play.price)]));
+        "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    for play in found.as_array().unwrap() {
+        let number = |at: usize| play[at].as_f64().unwrap();
+        assert!(number(1) > 3000.0, "{play}");
+        // 手续费按每一笔的价格算, 不是按均价: 价格变动大的打法差一点点(0.5 个百分点以内); 其余是抽样误差
+        assert!((number(2) - number(4)).abs() < 3.5 * number(3) + 0.005, "公平的市场里不该有别的盈亏: {play}");
+    }
+}
+
+/// 常见打法挑哪边、按什么价买: 开盘前的按开盘前那一段; 跟着 / 反着上一轮要紧挨着、上一轮不是平局, 连着 3 轮以后的也一样,
+/// 按开盘后第一段的价格买(上一轮收盘才知道谁赢, 开盘前的价格那时候已经买不到了);
 /// 盘中、收盘前的看上一段谁领先(正好 0.5 不买), 按下一段的价格买。成绩: 次数、胜率(平局算半次)、平均买入价、每 1 USDT 的平均和标准误、
 /// 每次 100 USDT 的合计和最大回撤、赚钱的天数。
 #[test]
@@ -119,10 +157,10 @@ fn common_plays_and_their_scores() {
         const want = {
           preUp: [[0.5, 1], [0.4, 1], [0.52, 1], [0.55, 0], [0.5, 0.5], [0.45, 0], [0.6, 0]],
           preDown: [[0.5, 0], [0.6, 0], [0.48, 0], [0.45, 1], [0.5, 0.5], [0.55, 1], [0.4, 1]],
-          follow: [[0.4, 1], [0.52, 1], [0.55, 0], [0.5, 0.5]],
-          fade: [[0.6, 0], [0.48, 0], [0.45, 1], [0.5, 0.5]],
-          runFade: [[0.45, 1]],
-          runFollow: [[0.55, 0]],
+          follow: [[0.44, 1], [0.56, 1], [0.6, 0], [0.52, 0.5]],
+          fade: [[0.56, 0], [0.44, 0], [0.4, 1], [0.48, 0.5]],
+          runFade: [[0.4, 1]],
+          runFollow: [[0.6, 0]],
           lead: [[0.62, 1], [0.65, 0], [0.6, 0.5]],
           lag: [[0.38, 0], [0.35, 1], [0.4, 0.5]],
           leadMid: [[0.72, 1]],
@@ -159,7 +197,7 @@ fn common_plays_and_their_scores() {
         found["keys"],
         json!(["preUp", "preDown", "follow", "fade", "runFade", "runFollow", "lead", "lag", "leadMid", "leadLate", "leadLast", "lagLate"])
     );
-    assert_eq!(found["groups"], json!(["pre", "pre", "pre", "pre", "pre", "pre", "mid", "mid", "mid", "late", "late", "late"]));
+    assert_eq!(found["groups"], json!(["pre", "pre", "open", "open", "open", "open", "mid", "mid", "mid", "late", "late", "late"]));
     assert_eq!(found["wrong"], json!([]), "每个打法买的几笔、成绩都要对得上");
     // 开盘前买 Up: 第一天合计赚、第二天亏, 赚钱的天 1 / 2; 累计盈亏从 329.76 跌到 27.76, 回撤 302
     assert_eq!(found["preUp"], json!([2, 1, 302]));

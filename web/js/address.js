@@ -5,6 +5,8 @@
   PB.views = PB.views || {};
 
   var FEE = 0.02;      // 估算跟单回报时用的吃单费率(平台目前是 2%)
+  var COPY_BUDGET = 100;         // 跟单实测: 每轮跟多少 USDT
+  var LEVEL_TRIES = 80;          // 拉逐笔成交时最多问几次(一次最多等两三秒), 还没拉完就停下, 写明还差几轮
   var state = fresh('', 50);
   // 换了地址: 都回到默认(每页几行留着)。hour / hourDate: 下面的明细只看哪个钟点(哪一天的; null 是每一天的);
   // hourDay: 只看哪个星期几的这个钟点(0 = 周一 … 6 = 周日; null 是不分星期几, "账号与活跃"的格子图里点的);
@@ -54,7 +56,8 @@
       sides: [{ rounds: 0, right: 0, judged: 0, pnl: 0, buy: 0 }, { rounds: 0, right: 0, judged: 0, pnl: 0, buy: 0 }],
       flat: { rounds: 0, pnl: 0 },
       buckets: PRICE_BUCKETS.map(function (bucket) { return { label: bucket.label, hint: bucket.hint, top: bucket.top, buy: 0, rounds: 0, right: 0, judged: 0, pnl: 0 }; }),
-      follow: { sum: 0, n: 0, wins: 0 }, fade: { sum: 0, n: 0, wins: 0 }, firsts: []
+      follow: calc.copySum(rounds.map(function (item) { return calc.copyRound(item, false, FEE); })),
+      fade: calc.copySum(rounds.map(function (item) { return calc.copyRound(item, true, FEE); })), firsts: []
     };
     out.drawdown = calc.drawdown(rounds);
     var run = 0, sign = 0;
@@ -91,13 +94,6 @@
           }
         }
       }
-      [[out.follow, false], [out.fade, true]].forEach(function (pair) {
-        var result = calc.copyReturn(item, pair[1], FEE);
-        if (result == null) return;
-        pair[0].sum += result;
-        pair[0].n++;
-        if (result > 0) pair[0].wins++;
-      });
       if (item.buy > 0) out.firsts.push(item.first);
     });
     return out;
@@ -289,9 +285,10 @@
     var capSub = [];
     if (q.dailyCapEff != null) capSub.push((range.rolling ? '24H ' : '日均 ') + fmt.signedPct(q.dailyCapEff, 1));
     if (q.turnover != null) capSub.push('周转 ' + fmt.num(q.turnover, 1) + '×');
-    var edgeSub = q.edge == null ? '无有效方向样本'
-      : q.edge > 0.02 ? '方向胜率显著高于均买价'
-        : q.edge < -0.02 ? '方向胜率低于隐含概率' : '接近市场隐含概率';
+    var edge = q.edge, luck = edge ? '±' + fmt.pct(calc.EDGE.sigma * edge.error, 1) : '';
+    var edgeSub = !edge ? '没有买入过'
+      : { few: '样本还少(' + fmt.int(edge.rounds) + ' 轮), 先别当真', luck: '在误差 ' + luck + ' 以内, 看不出优势',
+        good: '超出误差 ' + luck + ', 拿回来的比成交价多', bad: '超出误差 ' + luck + ', 拿回来的比成交价少' }[edge.level];
     var topVal = q.top3Share == null ? '–' : q.winRounds <= 3 ? '仅 ' + fmt.int(q.winRounds) + ' 轮盈利' : 'Top3 占 ' + fmt.pct(q.top3Share, 0);
     var topSub = q.trimmedPnl != null
       ? h('span', null, '剔除最赚 3 轮后 ', ui.pnl(q.trimmedPnl, { compact: true }))
@@ -311,9 +308,10 @@
           fmt.usd(q.estCapital) + ' USDT(90 分位单轮下注 ' + fmt.usd(q.p90Stake) + ')。区间总资金效率 ' +
           (q.totalCapEff == null ? '–' : fmt.signedPct(q.totalCapEff, 1)) + ', ' + (range.rolling ? '按近 ' + range.rolling + 'H 折算' : '活跃 ' + q.daysActive + ' 天') + '。'
       }),
-      ui.kpi('超额胜率 Edge', q.edge == null ? '–' : fmt.signedPct(q.edge, 1), edgeSub, {
-        tone: q.edge == null ? '' : ui.tone(q.edge),
-        title: '超额胜率 = 方向胜率(' + fmt.pct(calc.dirRate(row), 1) + ') − 均买价(' + fmt.price(calc.avgBuy(row), 3) + '), 未扣手续费。正数代表选向能力跑赢买入成本隐含的市场概率。'
+      ui.kpi('超额胜率 Edge', !edge ? '–' : fmt.signedPct(edge.mean, 1), edgeSub, {
+        tone: edge && (edge.level === 'good' || edge.level === 'bad') ? ui.tone(edge.mean) : '',
+        title: !edge ? '一份都没买过, 算不了' : '没扣手续费的合计盈亏 ' + fmt.signed(edge.gross) + ' USDT ÷ 一共买了 ' + fmt.usd(edge.shares, 0) +
+          ' 份: 平均每买 1 份, 比成交价' + (edge.mean < 0 ? '少' : '多') + '拿回 ' + fmt.price(Math.abs(edge.mean), 3) + ' USDT。一直拿到结算的, 就是按份数算的"押中几成 − 均买价"。价格公平时, 光凭运气也会差 ' + luck + ', 超过它才不像运气。'
       }),
       ui.kpi('盈利稳定性', topVal, topSub, {
         title: '盈利最多的 3 轮合计 ' + fmt.signed(q.top3Sum) + ' USDT, 占全部盈利轮次总盈利的 ' + fmt.pct(q.top3Share, 1) +
@@ -490,84 +488,101 @@
 
     // 跟单参考
     function copyLine(label, result) {
-      var mean = result.n ? result.sum / result.n : null;
       return [h('td', { class: 'left' }, label), h('td', { class: 'num' }, fmt.int(result.n)),
         h('td', { class: 'num' }, result.n ? fmt.pct(result.wins / result.n, 0) : '–'),
-        h('td', { class: 'num ' + ui.tone(result.sum) }, result.n ? (result.sum > 0 ? '+' : '') + result.sum.toFixed(2) : '–'),
-        h('td', { class: 'num ' + ui.tone(mean || 0) }, mean == null ? '–' : fmt.signedPct(mean, 1))];
+        h('td', { class: 'num ' + ui.tone(result.profit), title: result.n ? '一共投入 ' + fmt.usd(result.spent) + ' USDT' : null }, result.n ? fmt.compact(result.profit, true) : '–'),
+        copyRate(result.roi, result.error, result.n)];
     }
-    // 已录订单簿延迟跟单实测(+0s / +2s / +5s / +10s): 仅在线且非快照时异步读取, 不阻塞页面
-    function copyCheckBox() {
-      var wrap = h('div', { class: 'copycheck-box' });
-      if (!address || !range || PB.meta.snapshot) return null;
-      if (PB.meta.lab && PB.meta.lab.hasBook === false && !PB.meta.lab.managed) {
-        wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 尚未启用订单簿录制（启动时加 --record 可按真实逐档盘口测算 +0s/+2s/+5s/+10s 延迟跟单滑点与收益）。'));
-        return wrap;
-      }
-      var seq = 0;
-      function loadCopy() {
-        var my = ++seq;
-        PB.clear(wrap).appendChild(h('p', { class: 'note', role: 'status' }, '正在对照已录盘口测算 +0s / +2s / +5s / +10s 延迟跟单…'));
-        var daysCount = range.rolling ? (range.rollingDates ? range.rollingDates.length : 2) : range.dates.length;
-        PB.source.copycheck(address, range.end, daysCount, 100, range.rolling ? range.rollingWindow : null).then(function (reply) {
-          if (!wrap.isConnected || my !== seq) return;
-          PB.clear(wrap);
-          if (!reply || !reply.available) {
-            wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 尚未启用订单簿录制（启动时加 --record 可按真实逐档盘口测算 +0s/+2s/+5s/+10s 延迟跟单滑点与收益）。'));
-            return;
-          }
-          var skipped = reply.skippedAmbiguousRounds || 0;
-          var skipNote = skipped ? ' · 已跳过 ' + fmt.int(skipped) + ' 轮双边/卖出调仓轮次(防前视偏差)' : '';
-          if (!reply.recordedMatched) {
-            wrap.appendChild(h('p', { class: 'note' }, '已录盘口实测: 所选区间内它的 ' + fmt.int(reply.totalDirectional || 0) + ' 轮纯单边定向交易与本地已录订单簿暂无重叠轮次' + skipNote + '。'));
-            return;
-          }
-          var rows = reply.delays || [];
-          var hitLabel = (reply.totalRecorded > reply.recordedMatched
-            ? '回放最近 ' + fmt.int(reply.recordedMatched) + ' 轮（共命中 ' + fmt.int(reply.totalRecorded) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮纯单边交易）'
-            : '命中 ' + fmt.int(reply.recordedMatched) + ' / ' + fmt.int(reply.totalDirectional) + ' 轮纯单边交易') + skipNote;
-          wrap.appendChild(h('div', { class: 'copycheck-head' },
-            h('b', null, '已录盘口延迟实测（每轮 ' + fmt.num(reply.budget || 100, 0) + ' USDT 真实逐档吃单 · 严格因果口径）'),
-            h('span', { class: 'note' }, hitLabel)));
-          wrap.appendChild(h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
-            h('thead', null, h('tr', null,
-              h('th', { class: 'left' }, '延迟'),
-              h('th', null, '成交轮数'),
-              h('th', null, '胜率'),
-              h('th', { title: '按当时卖盘逐档吃单均价 − 该地址当轮买入均价' }, '平均滑点'),
-              h('th', { title: '扣真实吃单费率后的累计净收益率' }, '跟单 ROI'),
-              h('th', { title: '延迟同样秒数反向买对立面的净收益率' }, '反买 ROI'))),
-            h('tbody', null, rows.map(function (d) {
-              var f = d.follow || {}, r = d.fade || {};
-              var slipVal = f.avgSlippage;
-              var slip = slipVal == null ? '–' : (slipVal > 0 ? '+' : '') + slipVal.toFixed(3);
-              return h('tr', null,
-                h('td', { class: 'left num' }, '+' + d.delay + 's'),
-                h('td', { class: 'num' }, fmt.int(f.filled || 0)),
-                h('td', { class: 'num' }, f.winRate == null ? '–' : fmt.pct(f.winRate, 0)),
-                h('td', { class: 'num ' + (slipVal > 0.01 ? 'loss' : slipVal < -0.005 ? 'gain' : '') }, slip),
-                h('td', { class: 'num ' + ui.tone(f.roi || 0) }, f.roi == null ? '–' : fmt.signedPct(f.roi, 1)),
-                h('td', { class: 'num ' + ui.tone(r.roi || 0) }, r.roi == null ? '–' : fmt.signedPct(r.roi, 1)));
-            })))));
-        }, function (error) {
-          if (!wrap.isConnected || my !== seq) return;
-          var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
-          retry.addEventListener('click', loadCopy);
-          PB.clear(wrap).appendChild(h('p', { class: 'note' }, '已录盘口实测读取失败: ' + (error && error.message ? error.message : '请求失败') + ' ', retry));
-        });
-      }
-      loadCopy();
-      return wrap;
-    }
-    var copy = ui.card('跟单参考', '每一轮跟 1 USDT, 理论上会怎样',
+    var copy = ui.card('跟单参考', '它买多少你也买多少, 理论上会怎样',
       h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
-        h('thead', null, h('tr', null, h('th', { class: 'left' }, '做法'), h('th', null, '轮数'), h('th', null, '胜率'), h('th', { title: '每轮 1 USDT, 合计赚或亏多少 USDT' }, '合计'), h('th', null, '平均每轮'))),
-        h('tbody', null, h('tr', null, copyLine('跟它的净方向', prof.follow)), h('tr', null, copyLine('反着买', prof.fade))))),
+        h('thead', null, h('tr', null, h('th', { class: 'left' }, '做法'), h('th', null, '轮数'), h('th', null, '胜率'),
+          h('th', { title: '份数和它一样时, 合计赚或亏多少 USDT' }, '合计盈亏'), h('th', { title: '合计盈亏 ÷ 合计投入。按同一个比例缩小了跟, 收益率不变。± 是误差: 光凭运气也会差这么多' }, '收益率'))),
+        h('tbody', null, h('tr', null, copyLine('照着它做', prof.follow)), h('tr', null, copyLine('全程反着做', prof.fade))))),
       h('p', { class: 'note', style: { 'margin-top': '8px' } },
-        '假设每轮按它的平均买入价吃单买 1 USDT(吃单费率按 ' + (FEE * 100) + '% 估: 手续费 = 费率 × min(价格, 1 − 价格) × 份数, 从买到的份额里扣), 拿到结算。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。'),
-      copyCheckBox());
+        '假设份数、价格、进出都和它一样(它中途卖了、反手了也照做), 剩下的拿到结算; 每一笔都按吃单扣手续费(费率按 ' + (FEE * 100) + '% 估: 费率 × min(价格, 1 − 价格) × 份数)。按同一个比例缩小了跟, 收益率不变。这是上限: 真去跟的话会比它晚、价格更差, 它挂单成交的价格你也吃不到。± 是误差: 光凭运气也会差这么多; 没超出它的、不到 30 轮的看不出好坏, 不上颜色。'),
+      PB.meta.snapshot ? null : copyCheckBox(address, range));
 
     return [h('div', { class: 'cols-3' }, direction, prices, timing), h('div', { class: 'cols-2' }, habit, copy)];
+  }
+
+  // 跟单收益率的一格: 后面写着误差(手机上写在下面), 看得出好坏的才上颜色
+  function copyRate(roi, error, rounds) {
+    if (roi == null) return h('td', { class: 'num' }, '–');
+    var margin = calc.EDGE.sigma * error;
+    return h('td', { class: 'num copy-rate ' + (calc.beyondLuck(roi, error, rounds) ? ui.tone(roi) : '') }, fmt.signedPct(roi, 1),
+      error > 0 ? h('small', { class: 'muted' }, ' ±' + fmt.pct(margin, margin < 0.0995 ? 1 : 0)) : null);
+  }
+
+  // ---------- 跟单实测 ----------
+  // 按录下来的盘口, 隔 0 / 2 / 5 / 10 秒照着它进出会怎样。它卖过、两边都买过的轮次要有逐笔成交才算得了: 缺着就先不给结论, 点一下去拉
+  function copyCheckBox(address, range) {
+    var wrap = h('div', { class: 'copycheck-box' }), tries = 0;
+    var days = range.rolling ? (range.rollingDates ? range.rollingDates.length : 2) : range.dates.length;
+    function show() {
+      PB.clear(wrap).appendChild(h('div', { class: 'copycheck-head' }, h('b', null, '按录下来的盘口实测'),
+        h('span', { class: 'note' }, '每轮固定 ' + COPY_BUDGET + ' USDT, 它第一笔成交后隔几秒市价跟满; 它减仓、反手也照跟')));
+      Array.prototype.forEach.call(arguments, function (node) { if (node) wrap.appendChild(node); });
+    }
+    // 没录过订单簿、看板也没在录: 不用问, 直接说怎么开
+    if (PB.meta.lab && PB.meta.lab.hasBook === false && !PB.meta.lab.managed) {
+      show(h('p', { class: 'note' }, calc.copyCheckLook(null).text));
+      return wrap;
+    }
+    function ask(fetch) {
+      PB.source.copycheck(address, range.end, days, COPY_BUDGET, range.rolling ? range.rollingWindow : null, fetch).then(function (reply) {
+        if (!wrap.isConnected) return;
+        var waiting = fetch && reply.pending > 0 && tries++ < LEVEL_TRIES;
+        paint(reply, waiting);
+        if (waiting) setTimeout(function () { if (wrap.isConnected) ask(true); }, document.hidden ? 2000 : 500);
+      }, function (error) {
+        if (!wrap.isConnected) return;
+        var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+        retry.addEventListener('click', function () { ask(fetch); });
+        show(h('p', { class: 'note' }, '没读出来: ' + ((error && error.message) || '请求失败') + ' ', retry));
+      });
+    }
+    function paint(reply, waiting) {
+      var look = calc.copyCheckLook(reply), line = h('p', { class: 'note', role: 'status' }, look.text);
+      if (look.kind !== 'table') {
+        if (look.kind === 'need') {
+          if (waiting) line.appendChild(document.createTextNode(' 正在拉, 还差 ' + fmt.int(reply.missing) + ' 轮…'));
+          else if (!reply.online) line.appendChild(document.createTextNode(' 看板没联网, 拉不了。'));
+          else {
+            if (reply.error) line.appendChild(document.createTextNode(' 没拉成: ' + reply.error + ' '));
+            var go = h('button', { class: 'btn small', type: 'button', title: '和"按成交价位的盈亏"、对手方页是同一次拉的, 拉过的以后直接用' }, '拉取这 ' + fmt.int(reply.missing) + ' 轮');
+            go.addEventListener('click', function () { tries = 0; paint(reply, true); ask(true); });
+            line.appendChild(document.createTextNode(' '));
+            line.appendChild(go);
+          }
+        }
+        show(line);
+        return;
+      }
+      var table = h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' },
+        h('thead', null, h('tr', null,
+          h('th', { class: 'left', title: '它成交以后隔多少秒才跟' }, '隔几秒'),
+          h('th', { title: '跟得进去的轮数: 它成交时离收盘太近的跟不上' }, '轮数'),
+          h('th', null, '胜率'),
+          h('th', { title: '跟单的买入均价 − 它自己建仓的均价: 每份多付多少 USDT' }, '买贵了'),
+          h('th', { title: '合计盈亏 ÷ 一共买入多少(已扣吃单手续费)。± 是误差: 光凭运气也会差这么多, 没超出它的看不出好坏' }, '跟单收益率'),
+          h('th', { title: '同样的时刻全程反着做: 它买 Up 就买 Down, 它卖也跟着卖' }, '反着做'))),
+        h('tbody', null, reply.delays.map(function (row) {
+          var follow = row.follow, slip = follow.avgSlippage;
+          return h('tr', null,
+            h('td', { class: 'left num' }, '+' + row.delay + ' 秒'),
+            h('td', { class: 'num' }, fmt.int(follow.filled)),
+            h('td', { class: 'num' }, follow.winRate == null ? '–' : fmt.pct(follow.winRate, 0)),
+            h('td', { class: 'num ' + (slip > 0.01 ? 'loss' : slip < -0.005 ? 'gain' : '') }, slip == null ? '–' : (slip > 0 ? '+' : '') + slip.toFixed(3)),
+            copyRate(follow.roi, follow.roiError, follow.filled), copyRate(row.fade.roi, row.fade.roiError, row.fade.filled));
+        }))));
+      function own(value) { return value == null ? '–' : h('b', { class: ui.tone(value) }, fmt.signedPct(value, 1)); }
+      show(line, table, h('p', { class: 'note copycheck-own' }, '对照它自己的收益率(净盈亏 ÷ 投入): 这 ' + fmt.int(reply.own.rounds) + ' 轮 ', own(reply.own.roi),
+        ', 所选日期全部 ' + fmt.int(reply.ownAll.rounds) + ' 轮 ', own(reply.ownAll.roi), '。'));
+    }
+    show(h('p', { class: 'note', role: 'status' }, '正在对照录下来的盘口…'));
+    // 先只看拉过的: 打开页面不占接口额度
+    Promise.resolve().then(function () { if (wrap.isConnected) ask(false); });
+    return wrap;
   }
 
   // ---------- 每小时盈亏 ----------
@@ -801,7 +816,6 @@
   // 用的是它在每一轮里的逐笔成交(和对手方同一份): 看板拉过的直接用; 没拉过的要人点"拉取"才去拉(一轮一次请求, 和对手方页一样)。
   // 不分方向 / 分 Up、Down 和排序记着(换了地址、日期照旧)
   var levelView = { merge: true, sort: 'price', dir: 'desc' };
-  var LEVEL_TRIES = 80;          // 拉取时最多问几次(一次最多等两三秒), 还没拉完就停下, 写明还差几轮
   function levelSorted(rows) {
     var key = levelView.sort, sign = levelView.dir === 'asc' ? 1 : -1;
     var value = function (row) {
@@ -840,7 +854,7 @@
     );
     return ui.table({ columns: columns, rows: rows, sort: onSort ? { key: levelView.sort, dir: levelView.dir } : null, onSort: onSort || null });
   }
-  // ---------- 预期对实际(按五五开, 只算买入的; 和 huice 的"预挂按价格档位"一样算) ----------
+  // ---------- 预期对实际(只算买入的): 开盘前买的按五五开, 和 huice 的"预挂按价格档位"一样算; 开盘后买的按成交价算 ----------
   // 全部买入还是只算挂单被吃到的、按哪一列排(记着: 换日期、重画都照旧)
   var evView = { scope: 'all', sort: 'price', dir: 'desc' };
   var EV_SORT = {
@@ -858,12 +872,12 @@
     columns.push(
       { key: 'rounds', title: '有成交', sort: true, tip: '在几轮里在这个档位成交过', cell: function (row) { return fmt.int(row.rounds) + ' 轮'; } },
       { key: 'shares', title: '份数', sort: true, cell: function (row) { return fmt.usd(row.shares, 0); } },
-      { key: 'per', title: '每份: 预期 → 实际', sort: true, tip: '一份按五五开值 0.5 − 均价; 实际 = 盈亏 ÷ 份数(按实际排)', cell: function (row) {
+      { key: 'per', title: '每份: 预期 → 实际', sort: true, tip: '预期: 开盘前买的一份按五五开值 0.5 − 均价, 开盘后买的按成交价算是 0; 实际 = 盈亏 ÷ 份数(按实际排)', cell: function (row) {
         return h('span', { class: 'nowrap' }, calc.cents(row.perEv) + ' → ' + calc.cents(row.perPnl));
       } },
-      { key: 'ev', title: '预期', sort: true, tip: '按五五开: 份数 × (0.5 − 均价)', cell: function (row) { return ui.pnl(row.ev); } },
+      { key: 'ev', title: '预期', sort: true, tip: '开盘前买的按五五开: 份数 × (0.5 − 均价); 开盘后买的按成交价算, 平均下来不赚不亏, 是 0', cell: function (row) { return ui.pnl(row.ev); } },
       { key: 'pnl', title: '实际', sort: true, tip: '结算时值多少 − 花了多少(不含手续费和返佣)', cell: function (row) { return ui.pnl(row.pnl); } },
-      { key: 'diff', title: '实际 − 预期(偏离)', sort: true, tip: '偏离几个 σ: 一轮当一次抛硬币, 方差 = (这一轮 Up 份数 − Down 份数)² ÷ 4, 配成对的没有风险; ±2σ 以内算运气', cell: function (row) {
+      { key: 'diff', title: '实际 − 预期(偏离)', sort: true, tip: '偏离几个 σ(光凭运气正常会晃多大): 一轮算一次, 看多出来押方向的那部分有多少、当时的胜率是多少; ±2σ 以内算运气', cell: function (row) {
         return h('span', { class: 'nowrap' }, ui.pnl(row.diff), h('span', { class: 'muted' }, ' (' + calc.sigmaText(row.z) + ')'));
       } }
     );
@@ -888,19 +902,26 @@
       { value: 'all', label: '全部买入' },
       { value: 'maker', label: '只算挂单成交的', title: '只算它挂着的单被人吃到的(挂单成交), 不算它主动吃单买的: 看它"挂的档位"' }
     ], evView.scope, function (value) { evView.scope = value; repaint(); }, '算哪些买入');
-    box.appendChild(h('div', { class: 'ev-head' }, h('h3', null, '预期对实际(按五五开)'), scope));
+    box.appendChild(h('div', { class: 'ev-head' }, h('h3', null, '预期对实际'), scope));
     var t = data.total;
     if (!t.rounds) {
       box.appendChild(h('p', { class: 'note' }, evView.scope === 'maker' ? '这几轮里它没有挂着的买单被人吃到(买入都是它主动吃单的)。' : '这几轮里它没有买入。'));
       return box;
     }
     var verdict = calc.evVerdict(t);
+    // 这几轮它自己的手续费、返佣(全部成交的, 含卖出): 上面的盈亏都没算进来, 写出来免得把手续费前的当成到手的
+    var covered = list.map(function (reply) { return reply.levelsCovered; }).filter(Boolean);
+    var fees = PB.sum(covered, function (sum) { return sum.fees; }), rebates = PB.sum(covered, function (sum) { return sum.rebates; });
     box.appendChild(h('dl', { class: 'ev-facts' },
+      h('dt', null, '预期怎么算'),
+      h('dd', null, calc.evBasis(t)),
       h('dt', null, '预期对实际'),
-      h('dd', null, '按五五开预期 ', ui.pnl(t.ev), ', 实际 ', ui.pnl(t.pnl), ', 差 ', ui.pnl(t.diff), t.z != null ? ' (偏离 ' + calc.sigmaText(t.z) + ')' : ''),
+      h('dd', null, '预期 ', ui.pnl(t.ev), ', 实际 ', ui.pnl(t.pnl), ', 差 ', ui.pnl(t.diff), t.z != null ? ' (偏离 ' + calc.sigmaText(t.z) + ')' : ''),
       h('dt', null, '差在哪'),
       h('dd', null, '两边都成交 ' + fmt.int(t.both) + ' 轮(配成对的部分) ', ui.pnl(t.hedged),
         ' · 只成交一边(含两边不等时多出的) ' + fmt.int(t.one) + ' 轮, 那边赢 ' + fmt.int(t.won) + ' 轮(' + fmt.pct(t.winRate, 0) + ') ', ui.pnl(t.excess)),
+      fees || rebates ? h('dt', null, '没算进来的') : null,
+      fees || rebates ? h('dd', null, '这几轮全部成交的手续费 ' + fmt.usd(fees) + (rebates ? ', 返佣 ' + fmt.usd(rebates) : '')) : null,
       verdict ? h('dt', null, '怎么看') : null,
       verdict ? h('dd', { class: verdict.kind === 'low' ? 'loss' : verdict.kind === 'high' ? 'gain' : null }, verdict.text) : null));
     var rows = calc.sortBy(data.rows, EV_SORT[evView.sort] || EV_SORT.price, evView.dir, function (row) { return row.price; });
@@ -912,8 +933,8 @@
         repaint();
       }
     }));
-    box.appendChild(h('p', { class: 'note' }, '一轮当一次抛硬币: 在 p 买的一份按五五开值 0.5 − p(0.45 买的一份值 +5¢); 同一轮两边都买的配成对, 不管结果每对拿 1, 没有风险, ' +
-      '偏离只看多出来押方向的那部分(和 huice 的"预挂按价格档位"一样算)。只算买入的, 不含手续费和返佣; 卖出的见下面的明细。'));
+    box.appendChild(h('p', { class: 'note' }, '一轮算一次。开盘前(买入的钱九成五以上在开盘前花的)谁也不知道往哪边走, 按五五开: 0.45 买的一份值 +5¢; 同一轮两边都买的配成对, 不管结果每对拿 1, 没有风险' +
+      '(和 huice 的"预挂按价格档位"一样算)。开盘后买的按成交价算: 0.9 买的本来就该赢九成, 赢得比九成多才算好。只算买入的, 不含手续费和返佣; 卖出的见下面的明细。'));
     return box;
   }
 
@@ -1041,7 +1062,7 @@
       }, '方向分不分开');
       body.appendChild(h('div', { class: 'toolbar' }, mode, h('span', { class: 'spacer' }),
         h('span', { class: 'note' }, '价位是它成交的价格; 买入的盈亏 = 结算时值 − 花了多少')));
-      // 预期对实际(按五五开): 每个档位接的单比抛硬币好还是差(下面两张表都跟着上面分不分方向)
+      // 预期对实际: 每个档位接的单比该有的好还是差(下面两张表都跟着上面分不分方向)
       var ev = evBlock(list, levelView.merge, function () { ui.keepFocus(body, paint); });
       if (ev) {
         body.appendChild(ev);

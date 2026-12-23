@@ -19,8 +19,10 @@ pub mod analytics;
 pub mod anomaly;
 pub mod app;
 pub mod assets;
+pub mod copycheck;
 pub mod engine;
 pub mod flags;
+pub mod health;
 pub mod http;
 pub mod lab;
 pub mod live;
@@ -44,8 +46,9 @@ pub mod watch;
 pub const APP_VERSION: &str = crate::version::NUMBER;
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
-/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS; 3: 加了 taker_rounds; 4: last 精确到最后一次成交秒时间戳)
-pub const DAY_VERSION: i64 = 4;
+/// 按天汇总的格式变了就加 1, 存下来的旧汇总会自动重算(2: 排行榜每一行加了 STYLE_FIELDS; 3: 加了 taker_rounds; 4: last 精确到最后一次成交秒时间戳;
+/// 5: 加了 EDGE_FIELDS)
+pub const DAY_VERSION: i64 = 5;
 /// 一轮收盘后过这么多秒就去问结果(比命令行积极得多)。
 ///
 /// 实测平台收盘后五六秒就结算了, 最后几笔成交收盘后八秒内都能在接口里查到(之后 [`VERIFY_AFTER`] 秒还会再核对一次)。
@@ -172,6 +175,23 @@ pub mod st {
     pub const TAKER_ROUNDS: usize = 5;
 }
 
+/// 算超额胜率(页面的 PB.calc.edgeOf)要用的三项, 每一轮加一次:
+/// 卖得比买得多的份数([`crate::rounds::oversold_shares`], 百万分之一份; 绝大多数地址是 0); 这一轮没扣手续费的盈亏的平方;
+/// 价格公平时, 最后剩的净仓位输赢的方差: 份数² × p × (1 − p)(p 见 [`crate::rounds::lean_price`])。后两项算误差用, 单位是百分之一 USDT²。
+///
+/// 超额胜率 = 合计毛利 ÷ 合计买进的份数(两边买的 + 卖得比买得多的): 平均每买 1 份, 比成交价多拿回多少。
+/// 一直拿到结算的, 就是按份数算的"押中几成 − 均买价"。
+/// 只把钱和份数加起来除, 不按轮平均: 价格公平时, 随便怎么加仓、止损、反手, 合计的期望都是 0; 按轮平均的话, 每一轮的均价、
+/// 最后的方向都是事后才定下来的, 越跌越买的、止损的没有优势也会算出正数, 越涨越买的、止盈的算出负数。
+pub const EDGE_FIELDS: [&str; 3] = ["oversold", "edge_sq", "edge_var"];
+
+/// [`EDGE_FIELDS`] 里各项的位置。
+pub mod eg {
+    pub const OVERSOLD: usize = 0;
+    pub const SQUARE: usize = 1;
+    pub const VAR: usize = 2;
+}
+
 /// 一轮里成交额比挂单成交额多出不超过这么多(百万分之一 USDT)的, 算没有主动吃单: 这一轮的几项各自四舍五入到
 /// 百万分之一, 差出来的最多几个; 一笔真的吃单少说也有几千个百万分之一。按轮算, 不会因为轮数多就把小的吃单放过去。
 pub const TAKER_SLACK: i64 = 3;
@@ -180,12 +200,13 @@ pub const TAKER_SLACK: i64 = 3;
 /// 页面上写的门槛(PB.calc.STYLE.pair)要和它一样(有测试盯着)。
 pub const PAIR_LOW: (i64, i64) = (97, 100);
 
-/// 排行榜的一行: 地址 + 合计 + 最后一次成交的时间(Unix 秒) + 判断交易类型用的几项
+/// 排行榜的一行: 地址 + 合计 + 最后一次成交的时间(Unix 秒) + 判断交易类型用的几项 + 算超额胜率用的三项
 pub fn row_fields() -> Vec<&'static str> {
     let mut fields = vec!["address"];
     fields.extend(SUM_FIELDS);
     fields.push("last");
     fields.extend(STYLE_FIELDS);
+    fields.extend(EDGE_FIELDS);
     fields
 }
 
@@ -222,10 +243,12 @@ pub fn round_peer_fields() -> Vec<&'static str> {
     fields
 }
 
-/// 按价位的"预期对实际"(按五五开, 只算买入的; 见 versus.rs 的 level_ev)每一行的各列: 价位(千分之一)、方向(不分方向的和合计是 −1)、
+/// 按价位的"预期对实际"(只算买入的; 见 versus.rs 的 level_ev)每一行的各列: 价位(千分之一)、方向(不分方向的和合计是 −1)、
 /// 有成交的轮数、份数、花了多少、结算时值多少(这三项百万分之一)、Σ 每一轮(Up 份数 − Down 份数)²(整份的平方, 带小数)、
-/// 两边都成交的轮数、配成对那部分的盈亏、只成交一边(含两边不等时多出的)而且分出输赢的轮数、其中那一边赢的轮数、那部分的盈亏(百万分之一)
-pub const LEVEL_EV_FIELDS: [&str; 12] = ["price", "side", "rounds", "shares", "usd", "worth", "sq", "both", "hedged", "one", "won", "excess"];
+/// 两边都成交的轮数、配成对那部分的盈亏、只成交一边(含两边不等时多出的)而且分出输赢的轮数、其中那一边赢的轮数、那部分的盈亏(百万分之一);
+/// 后来加的: 预期的盈亏(百万分之一)、实际盈亏的方差(USDT 的平方, 带小数)、其中按五五开算的轮数(几乎都在开盘前买的, 其余的按成交价算)
+pub const LEVEL_EV_FIELDS: [&str; 15] =
+    ["price", "side", "rounds", "shares", "usd", "worth", "sq", "both", "hedged", "one", "won", "excess", "ev", "var", "pre"];
 
 /// 按价位的账(几轮合起来): 价位、方向、买卖、有这个价位的轮数, 后面是 LEVEL_FIELDS 里可以相加的几项
 pub fn level_fields() -> Vec<&'static str> {

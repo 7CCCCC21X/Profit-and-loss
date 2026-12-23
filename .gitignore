@@ -25,8 +25,19 @@ watchlist.json
 # 网页看板的备注名(里面是你给地址起的名字)
 remarks.json
 
-# 网页看板的 Telegram 平局提醒运行设置(开关和监控范围)
+# 网页看板的 Telegram 平局提醒运行设置(开关和监控范围)、已经推过哪些(里面有接收会话的指纹)
 telegram.json
+telegram_sent.json
+
+# 异常盈利监控的设置(门槛、白名单里的地址)
+anomaly.json
+
+# 钱包研究的设置和复核记录(里面有"我的地址"), 以及读不懂时留的备份
+research.json
+research.json.corrupt.*
+
+# 上面这些 JSON 写到一半的临时文件(先写它再改名, 中途断电才会留下)
+.*.tmp
 
 # Rust 编译产物
 target/

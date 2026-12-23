@@ -9,7 +9,7 @@
 //! - 支持多个 chat_id(逗号或空格分隔), 支持群组话题(`chat_id:thread_id`); 每个目标单独去重和重试,
 //!   429 限流按 retry_after 等待, 401/403/400 不反复重试; 日志和接口错误里始终屏蔽 Bot Token。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -669,7 +669,9 @@ struct TgState {
     last_test_at: Option<f64>,
     /// 上次运行存下来的已推送记录(第一次建基线时用一次就清掉)
     restored: Option<RestoredSent>,
-    /// delivered 改过、还没写进文件
+    /// 只推一次的提醒(比如某个市场要换到新协议): 名字 -> 推的是哪一轮(Unix 秒)。和已推送记录存在一起, 重启也不重复推
+    notices: BTreeMap<String, i64>,
+    /// delivered / notices 改过、还没写进文件
     persist_dirty: bool,
 }
 
@@ -677,6 +679,8 @@ struct TgState {
 struct RestoredSent {
     scope: TieScope,
     chats: HashMap<String, Vec<(String, i64, i64)>>,
+    /// 只推一次的提醒(1.15.0 起才有)
+    notices: BTreeMap<String, i64>,
 }
 
 /// 接收会话的指纹(FNV-1a 64 位): 认得出是不是同一个会话, 文件里又看不出 chat_id。
@@ -724,7 +728,11 @@ fn load_sent(path: &Path) -> Result<Option<RestoredSent>, String> {
         }
         chats.insert(key.clone(), rows);
     }
-    Ok(Some(RestoredSent { scope, chats }))
+    let notices = match data.get("notices").and_then(Value::as_object) {
+        Some(items) => items.iter().filter_map(|(key, at)| Some((key.clone(), at.as_i64()?))).collect(),
+        None => BTreeMap::new(),
+    };
+    Ok(Some(RestoredSent { scope, chats, notices }))
 }
 
 enum SendOutcome {
@@ -823,6 +831,7 @@ impl TelegramNotifier {
             }
             None => None,
         };
+        let notices = restored.as_ref().map(|saved| saved.notices.clone()).unwrap_or_default();
         let poster = match (config.is_some(), poster) {
             (true, Some(poster)) => Some(poster),
             (true, None) => UreqPoster::new().ok().map(|p| Arc::new(p) as Arc<dyn Poster>),
@@ -848,6 +857,7 @@ impl TelegramNotifier {
                 last_error: None,
                 last_test_at: None,
                 restored,
+                notices,
                 persist_dirty: false,
             }),
             signal: Arc::new(Signal::new()),
@@ -868,7 +878,8 @@ impl TelegramNotifier {
         let _queue = locked(&self.persist_lock);
         let doc = {
             let mut state = locked(&self.state);
-            if !state.persist_dirty {
+            // 基线还没建好的时候 delivered 是空的: 先不写, 不然把上次存下来的记录盖没了(留着 dirty, 建好以后一起写)
+            if !state.persist_dirty || !state.primed {
                 return;
             }
             state.persist_dirty = false;
@@ -883,7 +894,7 @@ impl TelegramNotifier {
                 rows.sort();
                 chats.insert(chat_fingerprint(target), Value::from(rows.into_iter().map(|(series, start, end)| json!([series, start, end])).collect::<Vec<_>>()));
             }
-            json!({ "version": 1, "savedAt": now as i64, "scope": state.scope.as_str(), "chats": chats })
+            json!({ "version": 1, "savedAt": now as i64, "scope": state.scope.as_str(), "chats": chats, "notices": state.notices })
         };
         if let Err(err) = write_json(path, &doc, "telegram-sent") {
             locked(&self.state).persist_dirty = true;
@@ -893,6 +904,26 @@ impl TelegramNotifier {
 
     pub fn is_configured(&self) -> bool {
         self.config.is_some()
+    }
+
+    /// 配置了、也没在页面上暂停推送。
+    pub fn active(&self) -> bool {
+        self.config.is_some() && locked(&self.state).enabled
+    }
+
+    /// 这条只推一次的提醒推过没有(重启以前推的也算)。
+    pub fn noticed(&self, key: &str) -> bool {
+        locked(&self.state).notices.contains_key(key)
+    }
+
+    /// 记下这几条提醒推过了。
+    pub fn note(&self, items: &[(String, i64)], now: f64) {
+        {
+            let mut state = locked(&self.state);
+            state.notices.extend(items.iter().cloned());
+            state.persist_dirty = true;
+        }
+        self.persist_sent(now);
     }
 
     pub fn stop(&self) {
@@ -1539,13 +1570,11 @@ impl TelegramNotifier {
     }
 
     /// 看板对外访问地址(用于构造消息里的可点击链接)。
-    #[allow(dead_code)]
     pub fn board_url(&self) -> Option<&str> {
         self.config.as_ref().and_then(|cfg| cfg.board_url.as_deref())
     }
 
-    /// 复用同一套 Bot Token、多会话列表、并发投递、429 退避与脱敏逻辑发送自定义 HTML 告警。
-    #[allow(dead_code)]
+    /// 复用同一套 Bot Token、多会话列表、并发投递、429 退避与脱敏逻辑发送自定义 HTML 告警(停更、换协议的提醒用, 见 health.rs)。
     pub fn send_custom(&self, kind: &str, text: &str, buttons: &[Vec<(String, String)>], now: f64) -> Out<usize> {
         let Some(config) = &self.config else {
             return Err(Fail::bad("Telegram 机器人未配置(请设置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
