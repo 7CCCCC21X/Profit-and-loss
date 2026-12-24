@@ -865,6 +865,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 max_age_hours: parse_f("maxAgeHours", 72.0, 1.0, 8_760.0)?,
                 min_pnl_usd: parse_f("minPnl", default_min_pnl, -1_000_000.0, 100_000_000.0)?,
                 min_roi_pct: parse_f("minRoiPct", 25.0, 0.0, 10_000.0)?,
+                clear_edge: matches!(given(query, "clearEdge"), "1" | "true"),
                 limit: parse_i("limit", 100, 1, 200)? as usize,
             };
             let key = format!("smartmoney|{req:?}");
@@ -1005,13 +1006,19 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
         }
         // 拉哪个市场的: 地址里的 series(不给就是第一个市场)
         "sync" => json!({"job": app.market(given(query, "series"))?.sync(parse_iso_day_value(field("date"))?)?}),
-        // Telegram 平局提醒: {"action": "test"} 发测试消息; {"enabled": bool, "scope": "crypto"|"all"} 切换开关或监控范围
+        // Telegram: {"action": "test"} 发测试消息, {"action": "digest"} 现在就发一条昨天的小结;
+        // {"enabled": bool, "scope": "crypto"|"all"} 平局提醒的开关、监控范围;
+        // {"digest": {"enabled": bool, "time": "08:00", "groupWatch": bool}} 每天早上那条小结的设置(只写要改的)
         "telegram" => {
             let Some(fields) = body.as_object() else {
                 return Err(Fail::bad("请求体应当是一个对象"));
             };
             if field("action").as_str() == Some("test") {
                 app.telegram.send_test(app.engine.now())?
+            } else if field("action").as_str() == Some("digest") {
+                app.digest.send_now()?
+            } else if !field("digest").is_null() {
+                app.telegram.update_digest(super::telegram::DigestPatch::parse(field("digest")).map_err(Fail::bad)?)?
             } else {
                 let enabled = match fields.get("enabled") {
                     None | Some(Value::Null) => None,
@@ -1024,7 +1031,7 @@ fn api_post(site: &Site, exchange: &mut Exchange, name: &str, query: &Params) ->
                     _ => return Err(Fail::bad("scope 应当是 crypto 或 all")),
                 };
                 if enabled.is_none() && scope.is_none() {
-                    return Err(Fail::bad("请指定 action: \"test\"、enabled 或 scope"));
+                    return Err(Fail::bad("请指定 action(test 或 digest)、enabled、scope 或 digest"));
                 }
                 app.telegram.update(enabled, scope)?
             }

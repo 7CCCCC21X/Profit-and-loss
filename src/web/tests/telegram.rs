@@ -23,30 +23,30 @@ use super::site::*;
 
 const ETH: &str = "eth-updown-5m";
 const XAU: &str = "xau-updown-15m";
-const SECRET_TOKEN: &str = "123456789:AAFakeSecretTokenValueForTests999";
+pub(super) const SECRET_TOKEN: &str = "123456789:AAFakeSecretTokenValueForTests999";
 
 #[derive(Clone)]
-struct RecordedCall {
-    url: String,
-    body: Value,
+pub(super) struct RecordedCall {
+    pub url: String,
+    pub body: Value,
 }
 
 #[derive(Clone, Default)]
-struct FakeTelegram {
+pub(super) struct FakeTelegram {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     replies: Arc<Mutex<VecDeque<Result<HttpReply, String>>>>,
 }
 
 impl FakeTelegram {
-    fn ok() -> FakeTelegram {
+    pub fn ok() -> FakeTelegram {
         FakeTelegram::default()
     }
 
-    fn push_reply(&self, reply: Result<HttpReply, String>) {
+    pub fn push_reply(&self, reply: Result<HttpReply, String>) {
         self.replies.lock().unwrap().push_back(reply);
     }
 
-    fn calls(&self) -> Vec<RecordedCall> {
+    pub fn calls(&self) -> Vec<RecordedCall> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -62,7 +62,7 @@ impl Poster for FakeTelegram {
     }
 }
 
-fn settle_in(cache: &Cache, series: &str, interval: i64, start: i64, winner: &'static str, start_price: f64, end_price: f64) {
+pub(super) fn settle_in(cache: &Cache, series: &str, interval: i64, start: i64, winner: &'static str, start_price: f64, end_price: f64) {
     let trade = Trade { winner: Some(winner), ..Trade::default() };
     let api = FakeApi::new().round(start, round_events(start, &trade));
     let mut result = fetch_round(&api, SERIES, start, &rate(), None, interval).unwrap();
@@ -72,7 +72,7 @@ fn settle_in(cache: &Cache, series: &str, interval: i64, start: i64, winner: &'s
     cache.save_round(&result, (start + interval + 30) as f64).unwrap();
 }
 
-fn multi_market_board(name: &str, chats: &str, scope: &str, poster: FakeTelegram) -> Board {
+pub(super) fn multi_market_board(name: &str, chats: &str, scope: &str, poster: FakeTelegram) -> Board {
     let mut kit = Kit::new(name);
     let common_for = |series: &str| Common {
         series: Some(series.into()),
@@ -853,7 +853,7 @@ fn telegram_settings_persist_across_restart_and_handle_errors() {
     assert!(!saved_text.contains(SECRET_TOKEN), "设置文件不能包含 Bot Token");
     assert!(!saved_text.contains("-10099"), "设置文件不能包含 chat_id");
     let saved_json: Value = serde_json::from_str(&saved_text).unwrap();
-    assert_eq!(saved_json, json!({"enabled": true, "scope": "all"}));
+    assert_eq!(saved_json, json!({"enabled": true, "scope": "all", "digest": {"enabled": true, "time": "08:00", "groupWatch": false}}));
 
     // 3) 模拟重新部署/重启(环境变量仍为默认 crypto): 自动恢复"全部市场"
     let log2 = Lines::default();

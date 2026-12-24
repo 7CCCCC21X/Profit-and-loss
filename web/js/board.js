@@ -16,7 +16,7 @@
     preset: 'profit', sort: 'pnl', dir: 'desc', page: 1, size: saved.size || 50,
     quick: 'all', query: '', minRounds: 0, maxRounds: 0, minDir: 0, minVolume: 0, maxVolume: 0,
     minPnl: null, maxPnl: null, minAvgBuy: null, maxAvgBuy: null, minMaker: null, maxMaker: null,
-    role: 'all', kind: 'all', band: -1, api: 'all', who: 'kind',
+    role: 'all', kind: 'all', band: -1, api: 'all', sure: false, who: 'kind',
     hidden: hiddenColumns
   };
   var SAVED_VIEWS_MAX = 12;
@@ -77,6 +77,8 @@
     while ((m = re.exec(String(note || '')))) if (m[1].toLowerCase() === want) return true;
     return false;
   }
+  // "只看明显超出误差的"(见 calc.clearEdge): 以前导出的快照里没有算误差的那几列, 就没有这个开关
+  function canTell() { return PB.R.oversold != null; }
   function parseOptNum(raw, min, max) {
     if (raw == null || raw === '') return null;
     var text = String(raw).trim();
@@ -110,7 +112,7 @@
   // 刷新页面不丢, 链接发给别人打开是同一张榜; 看完一个地址后退回来还是原来的那一页。
   // 只写和默认不一样的: list 榜单(自己点表头排过序、改过条件的写 -), sort / dir 排序和 rounds 至少几轮、maxrounds 最多几轮、vol 最低成交额
   // (和榜单本身的不一样时才写), show 快速筛选, kind 交易类型, role 成交方式, pnl 盈亏分布的哪一档, api 是不是 API 用户(yes / no),
-  // page 第几页。搜的字只留在这个页面里, 不写进网址
+  // sure=1 只看明显超出误差的, page 第几页。搜的字只留在这个页面里, 不写进网址
   function boardParams() {
     var base = presetOf(state.preset) || NO_PRESET, out = {};
     if (state.preset !== 'profit') out.list = state.preset || '-';
@@ -131,6 +133,7 @@
     if (state.role !== 'all') out.role = state.role;
     if (state.band >= 0) out.pnl = calc.BUCKETS[state.band].key;
     if (state.api !== 'all') out.api = API_PARAMS[state.api];
+    if (state.sure) out.sure = 1;
     if (state.page > 1) out.page = state.page;
     return out;
   }
@@ -141,7 +144,7 @@
     Object.assign(state, {
       preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, maxRounds: 0, minDir: base.minDir || 0, minVolume: base.minVolume, maxVolume: 0,
       minPnl: null, maxPnl: null, minAvgBuy: null, maxAvgBuy: null, minMaker: null, maxMaker: null,
-      quick: 'all', kind: 'all', role: 'all', band: -1, api: 'all', page: 1
+      quick: 'all', kind: 'all', role: 'all', band: -1, api: 'all', sure: params.sure === '1' && canTell(), page: 1
     });
     if (/^[a-zA-Z]{1,12}$/.test(params.sort || '')) { state.sort = params.sort; state.dir = params.dir === 'asc' ? 'asc' : 'desc'; }
     if (params.rounds != null && /^\d{1,5}$/.test(String(params.rounds))) state.minRounds = +params.rounds;
@@ -268,7 +271,7 @@
   function filtering(s) {
     return s.quick !== 'all' || !!s.query.trim() || !!s.minRounds || !!s.maxRounds || !!s.minDir || !!s.minVolume || !!s.maxVolume ||
       s.minPnl != null || s.maxPnl != null || s.minAvgBuy != null || s.maxAvgBuy != null || s.minMaker != null || s.maxMaker != null ||
-      s.role !== 'all' || s.kind !== 'all' || s.band >= 0 || s.api !== 'all';
+      s.role !== 'all' || s.kind !== 'all' || s.band >= 0 || s.api !== 'all' || s.sure;
   }
   function listRows(range, cols) {
     var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind, state.band, state.api,
@@ -276,6 +279,7 @@
     if (state.quick === 'remark') key += '~r:' + namesSeen + '/' + watchSeen;
     if (state.quick === 'anomaly') key += '~a:' + anomSeen;
     if (state.maxRounds) key += '~mx:' + state.maxRounds;
+    if (state.sure) key += '~sure';
     var advOn = state.maxVolume > 0 || state.minPnl != null || state.maxPnl != null ||
       state.minAvgBuy != null || state.maxAvgBuy != null || state.minMaker != null || state.maxMaker != null;
     if (advOn) key += '~adv:' + [state.maxVolume, state.minPnl, state.maxPnl, state.minAvgBuy, state.maxAvgBuy, state.minMaker, state.maxMaker].join(',');
@@ -316,6 +320,7 @@
           if (state.maxMaker != null && mkPct > state.maxMaker + 1e-6) return false;
         }
         if (state.role !== 'all' && calc.roleOf(row) !== state.role) return false;     // 和"谁在赚钱"按成交方式分的组一样
+        if (state.sure && !calc.clearEdge(row)) return false;
         if (query) {
           var lower = row[0].toLowerCase();
           if (lower.indexOf(query) < 0 && PB.nameText(row[0]).indexOf(query) < 0) return false;
@@ -1117,6 +1122,7 @@
       var byFlag = state.api !== 'all' && range.rows.length;
       holder.appendChild(ui.empty(range.rows.length ? '没有符合条件的地址' : '这段时间还没有已结算的轮次',
         byFlag ? '按"是不是 API 用户"筛只认已经查明标记的地址(现在知道 ' + fmt.int(PB.flags.size) + ' 个)。标记查不了的时候, 可以照"设置"里的引导自己查了再导入。'
+          : state.sure && range.rows.length ? '没有明显超出误差的: 轮数少的时候误差大, 看几天的比看一天的容易看出来。'
           : range.rows.length ? '放宽筛选条件或清空搜索再试试。' : (PB.meta.online ? '可以点右上方的"拉取数据"。' : ''), clear));
       drawBatchBar();
       return;
@@ -1160,6 +1166,7 @@
     if (state.role !== 'all') list.push({ text: '成交方式: ' + ROLE_NAMES[state.role], clear: { role: 'all' } });
     if (state.band >= 0) list.push({ text: '盈亏: ' + calc.BUCKETS[state.band].label, clear: { band: -1 } });
     if (state.api !== 'all') list.push({ text: API_NAMES[state.api] + '(已查明的)', clear: { api: 'all' } });
+    if (state.sure) list.push({ text: '超额胜率明显超出误差', clear: { sure: false } });
     if (state.minRounds) list.push({ text: '至少 ' + state.minRounds + ' 轮', clear: lift({ minRounds: 0 }, 'minRounds') });
     if (state.maxRounds) list.push({ text: '最多 ' + state.maxRounds + ' 轮', clear: { maxRounds: 0 } });
     if (state.minDir) list.push({ text: '有效方向 ≥ ' + state.minDir + ' 次', clear: lift({ minDir: 0 }, 'minDir') });
@@ -1177,7 +1184,7 @@
     var preset = presetOf(state.preset);
     activeViewName = '';
     change(Object.assign({
-      quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all',
+      quick: 'all', query: '', kind: 'all', role: 'all', band: -1, api: 'all', sure: false,
       minRounds: 0, maxRounds: 0, minDir: 0, minVolume: 0, maxVolume: 0,
       minPnl: null, maxPnl: null, minAvgBuy: null, maxAvgBuy: null, minMaker: null, maxMaker: null
     }, preset && (preset.minRounds || preset.minDir || preset.minVolume) ? { preset: '' } : {}));
@@ -1191,7 +1198,7 @@
       minPnl: state.minPnl, maxPnl: state.maxPnl,
       minAvgBuy: state.minAvgBuy, maxAvgBuy: state.maxAvgBuy,
       minMaker: state.minMaker, maxMaker: state.maxMaker,
-      role: state.role, kind: state.kind, band: state.band, api: state.api
+      role: state.role, kind: state.kind, band: state.band, api: state.api, sure: state.sure
     };
   }
   function defaultViewName() {
@@ -1201,6 +1208,7 @@
     else if (state.minRounds) parts.push('≥' + state.minRounds + '轮');
     if (state.maxAvgBuy != null) parts.push('买价≤' + state.maxAvgBuy.toFixed(2));
     if (state.minPnl != null) parts.push('赚≥' + state.minPnl + 'U');
+    if (state.sure) parts.push('明显超出误差');
     if (state.role !== 'all') parts.push(ROLE_NAMES[state.role].replace(/\(.*\)/, ''));
     if (state.quick !== 'all') parts.push(QUICK_NAMES[state.quick].replace(/^只看/, ''));
     return parts.slice(0, 3).join(' · ') || '自定义方案 ' + (savedViews.length + 1);
@@ -1250,7 +1258,8 @@
       role: ROLES.indexOf(c.role) >= 0 ? c.role : 'all',
       kind: c.kind === 'all' || calc.STYLE_KINDS.indexOf(c.kind) >= 0 ? (c.kind || 'all') : 'all',
       band: typeof c.band === 'number' ? c.band : -1,
-      api: (c.api === 'api' || c.api === 'human') ? c.api : 'all'
+      api: (c.api === 'api' || c.api === 'human') ? c.api : 'all',
+      sure: c.sure === true && canTell()
     });
   }
   function drawSavedViews() {
@@ -1395,7 +1404,7 @@
   // 手机上"筛选"按钮: 写着那一行里有几个条件在生效
   var filtersOpen = false;
   function paintFold() {
-    var count = [state.quick !== 'all', state.minRounds, state.maxRounds, state.minDir, state.minVolume, advCount() > 0, state.kind !== 'all', state.role !== 'all', state.api !== 'all'].filter(Boolean).length;
+    var count = [state.quick !== 'all', state.minRounds, state.maxRounds, state.minDir, state.minVolume, advCount() > 0, state.kind !== 'all', state.role !== 'all', state.api !== 'all', state.sure].filter(Boolean).length;
     page.fold.textContent = '筛选' + (count ? ' ' + count : '') + (filtersOpen ? ' ▴' : ' ▾');
     page.fold.setAttribute('aria-expanded', String(filtersOpen));
     page.fold.title = filtersOpen ? '收起筛选条件' : '展开筛选条件' + (count ? '(' + count + ' 个在生效)' : '');
@@ -1432,6 +1441,8 @@
       all.addEventListener('click', clearAll);
       box.appendChild(all);
     }
+    // 留下的里面最多有几个是碰巧的(按这段时间全部的地址算, 不随别的筛选变)
+    if (state.sure && !page.range.brief) box.appendChild(h('span', { class: 'note luck-note' }, calc.luckNote(page.range.luck || (page.range.luck = calc.edgeTally(page.range.rows)))));
   }
   // 工具栏上的控件照现在的条件摆好(条件不是在控件上改的时候用: 点了 ×、清空、点了"谁在赚钱"的一行……)
   function syncControls() {
@@ -1447,6 +1458,8 @@
     controls.kind.value = state.kind;
     controls.role.value = state.role;
     controls.api.value = state.api;
+    controls.sure.setAttribute('aria-pressed', String(state.sure));
+    controls.sure.classList.toggle('is-active', state.sure);
     if (document.activeElement !== controls.search) controls.search.value = state.query;
   }
   // 改了条件: 回到第一页, 只重画受影响的几块, 地址栏跟着改
@@ -1565,8 +1578,13 @@
           state.role, function (value) { activeViewName = ''; change({ role: value }); }, '成交方式'),
         // 只认已经查明的标记: 不会为了筛选去批量查
         api: ui.select([{ value: 'all', label: 'API 用户不限' }, { value: 'api', label: '只看 API 用户' }, { value: 'human', label: '只看非 API' }],
-          state.api, function (value) { activeViewName = ''; change({ api: value }); }, '是不是 API 用户(只认已经查明的)')
+          state.api, function (value) { activeViewName = ''; change({ api: value }); }, '是不是 API 用户(只认已经查明的)'),
+        sure: h('button', {
+          class: 'btn' + (state.sure ? ' is-active' : '') + (canTell() ? '' : ' hidden'), type: 'button', 'aria-pressed': String(state.sure),
+          title: '只留超额胜率超过 ± 误差一倍半、又不少于 ' + calc.EDGE.rounds + ' 轮的地址(多拿回的、少拿回的都留)。只超出 ± 一点点的不留: 几千个地址里, 光凭运气也会有上百个'
+        }, '只看明显超出误差的')
       };
+      controls.sure.addEventListener('click', function () { activeViewName = ''; change({ sure: !state.sure }); });
       controls.preset.classList.add('presets-seg');
       // 手机上第二行的筛选条件收在"筛选"后面(宽屏上一直摆着, 这个按钮不出现): 打开排行榜第一屏能看到榜单;
       // 生效中的条件照样在下面一行列着(可以点 × 去掉)
@@ -1596,7 +1614,7 @@
       // 第一行: 看哪张榜、搜索、列和导出; 第二行: 筛选条件; 第三行: 常用方案 / 生效中的条件 / 批量操作条
       var toolbar = h('div', { class: 'toolbar' }, controls.preset, search, foldButton, mobilePickBtn, h('span', { class: 'spacer' }), topNButton, columnMenu, everyoneButton, exportButton);
       var filters = h('div', { class: 'toolbar filters', id: 'board-filters', role: 'group', 'aria-label': '筛选条件' },
-        controls.quick, controls.rounds.node, controls.adv.node, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
+        controls.quick, controls.sure, controls.rounds.node, controls.adv.node, controls.dirs, controls.volume, controls.kind, controls.role, controls.api);
       controls.dirs.classList.toggle('hidden', !(state.sort === 'dirRate' || state.minDir));
       var savedBar = h('div', { class: 'saved-views-bar hidden' });
       var chips = h('div', { class: 'filter-chips hidden' });
@@ -1620,7 +1638,7 @@
         ['ROI', '净盈亏 ÷ 投入: 投进去的钱赚(亏)了百分之几。投入就是买入花掉的钱(不管后来卖没卖); 极少数卖出的份额比买入还多的地址(先把 1 USDT 铸造成一对 Up + Down 再卖出去, 多是做市商, 数字后面带 *), 铸造的本金也算进投入, 不然会虚高。一笔买入都没有的写"–"。"ROI 榜"只排至少 10 轮、成交额 1000 以上的, 免得只碰对一两次的排在前面。"显示列"里还有"利润率"(净盈亏 ÷ 成交额), 默认收着。'],
         ['胜率', '盈利的轮数 ÷ 参与的轮数。'],
         ['方向胜率', '只看净方向(买得多的那一边)有没有押对, 和仓位大小无关。平局和两边一样多的轮次不计。'],
-        ['超额胜率', '合计毛利(没扣手续费) ÷ 一共买了多少份: 平均每买 1 份, 比成交价多拿回多少。0.8 买的押中拿回 1、多拿 0.2, 押错少拿 0.8: 价格公平的话, 不管怎么加仓、止损、反手, 平均下来都是 0。一直拿到结算的, 它就是按份数算的"押中几成 − 均买价"。后面的 ± 是误差(2 个标准差): 就算没有任何本事, 光凭运气也会差这么多, 所以没超过误差的、样本少的(不到 ' + calc.EDGE.rounds + ' 轮)都不上颜色。按这一列从大到小排时, 先是超出误差的(按超出多少), 再是看不出来的, 样本少的放在最后。看几千个地址时, 每一百个里本来就有两三个会凭运气超出误差, 多看几天才可靠。'],
+        ['超额胜率', '合计毛利(没扣手续费) ÷ 一共买了多少份: 平均每买 1 份, 比成交价多拿回多少。0.8 买的押中拿回 1、多拿 0.2, 押错少拿 0.8: 价格公平的话, 不管怎么加仓、止损、反手, 平均下来都是 0。一直拿到结算的, 它就是按份数算的"押中几成 − 均买价"。后面的 ± 是误差(2 个标准差): 就算没有任何本事, 光凭运气也会差这么多, 所以没超过误差的、样本少的(不到 ' + calc.EDGE.rounds + ' 轮)都不上颜色。按这一列从大到小排时, 先是超出误差的(按超出多少), 再是看不出来的, 样本少的放在最后。看几千个地址时, 光凭运气的每 100 个里也有 5 个左右会碰巧超出误差(多拿回的、少拿回的各一半), 多看几天才可靠。点榜单上面的"只看明显超出误差的", 只留超过 ± 一倍半的(多拿回的、少拿回的都在): 光凭运气能到的, 一千个里最多一两个, 旁边会写这段时间最多有几个是碰巧的。'],
         ['仓位回报', '净盈亏 ÷ 每轮平均买入额(默认收在"显示列"中)。衡量同样单轮本金规模下撬动了多少倍净盈亏。'],
         ['盈亏比', '盈利轮次的总盈利 ÷ 亏损轮次的总亏损。大于 1 说明整体是赚的。'],
         ['均买价', '买入金额 ÷ 买入份额。0.5 附近多是开盘就进场; 接近 1 多是临近收盘、结果快确定时追进去。'],

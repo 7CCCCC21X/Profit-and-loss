@@ -9,6 +9,7 @@ mod book;
 mod brief;
 mod cli;
 mod copycheck;
+mod digest;
 mod engine;
 mod fair_market;
 mod flags;

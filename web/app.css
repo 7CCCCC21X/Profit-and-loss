@@ -246,9 +246,11 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .tie-log td.nowrap, .tie-log td .nowrap { white-space: nowrap; }
 .tie-scope { margin: 2px 4px 6px; }
 .tg-settings { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
-.tg-settings .tg-actions { justify-content: flex-start; flex-wrap: wrap; gap: 6px 10px; }
+.popover .tg-settings .tg-actions { justify-content: flex-start; flex-wrap: wrap; gap: 6px 10px; }
 .tg-settings .tg-meta { margin: 0 4px 2px; line-height: 1.4; }
 .tg-settings .tg-hint { margin: 2px 4px 4px; }
+.tg-settings label.digest-sub { margin-left: 27px; }
+.digest-sub .digest-time { width: auto; min-width: 0; height: 28px; padding: 0 6px; }
 .selfcheck-list { list-style: none; margin: 4px 4px 2px; padding: 0; }
 .selfcheck-item { display: flex; gap: 6px; align-items: baseline; margin: 4px 0; line-height: 1.45; font-size: 13px; }
 .selfcheck-mark { flex: none; width: 1em; text-align: center; font-weight: 600; }
@@ -290,6 +292,7 @@ select.input.market-pick { padding: 0 4px 0 8px; }
 .btn.small { height: 26px; padding: 0 8px; font-size: 13px; border-radius: 6px; }
 .btn.icon { width: 32px; padding: 0; justify-content: center; }
 .btn.icon.small { width: 26px; }
+.btn.is-active { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
 kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 4px; color: var(--text-2); }
 .input, select.input {
   height: 32px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 8px;
@@ -386,6 +389,7 @@ button.tag.ask:hover { text-decoration: underline; }
 /* 只有前几百名、现在的条件要从全部地址里挑: 上面一行写着正在取, 原来的行淡着留在下面(高度不跳) */
 .list-wait { margin: 0; padding: 10px 15px; }
 .is-waiting > .table-wrap, .is-waiting > .pager { opacity: 0.4; pointer-events: none; }
+.res-body.is-loading { opacity: 0.5; }
 .filter-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px 0 10px; border: 1px solid var(--border-strong); border-radius: 13px;
   background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
 .filter-chip:hover { border-color: var(--text-2); }

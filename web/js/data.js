@@ -169,10 +169,11 @@
       live: function () { return request('/api/live'); },
       // 平局提醒: 看板管的各个市场到今天为止 days 天判了平局的轮次, 每天结算了几轮、平了几轮(和看的是哪个市场无关)
       ties: function (days) { return request('/api/ties?days=' + days); },
-      // Telegram 平局提醒: 查状态、切换开关/范围、发测试消息(凭据只留在看板服务端)
+      // Telegram: 查状态, 改平局提醒的开关/范围和每天小结的设置(digest), 发测试消息, 现在就发一条昨天的小结(凭据只留在看板服务端)
       telegram: function () { return request('/api/telegram'); },
       setTelegram: function (patch) { return post('/api/telegram', patch); },
       testTelegram: function () { return post('/api/telegram', { action: 'test' }); },
+      sendDigest: function () { return post('/api/telegram', { action: 'digest' }); },
       // 联网自检: Predict 接口、Telegram、Etherscan Key(服务端 15 秒内再问给上次的结果)
       selfcheck: function () { return request('/api/selfcheck'); },
       // 全站异常盈利钱包检测: 排行榜、轻量徽章表、15 维深度策略分析、参数配置持久化、重点追踪
@@ -532,6 +533,7 @@
       telegram: function () { return ok({ configured: false, enabled: false, scope: 'crypto', chats: 0, sent: 0, lastSentAt: null, lastError: null }); },
       setTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能修改 Telegram 提醒')); },
       testTelegram: function () { return Promise.reject(new Error('快照是离线文件, 不能发送 Telegram 测试消息')); },
+      sendDigest: function () { return Promise.reject(new Error('快照是离线文件, 不能往 Telegram 发小结')); },
       anomalies: function () { return Promise.reject(new Error('快照是离线文件, 里面没有全站异常盈利监控数据。请运行 predict web 查看。')); },
       anomalyBadges: function () { return ok({}); },
       anomalyProfile: function () { return Promise.reject(new Error('快照是离线文件, 里面没有全站异常盈利分析数据。请运行 predict web 查看。')); },
@@ -4382,7 +4384,9 @@
   //        sigma 差了几个标准差, level: 'few' 不到 30 轮, 'luck' 在运气的范围里, 'good' / 'bad' 明显比成交价多 / 少拿回来 };
   // 误差取两个里大的: 实际每一轮的起伏, 和按价格推出来的(全买在 0.95 以上又还没输过的, 实际起伏很小, 其实只是还没碰上输的那一轮)。
   // 没买过的、以前导出的快照里没有这几列的是 null
-  calc.EDGE = { rounds: 30, sigma: 2 };
+  // clear: "只看明显超出误差的"要差几个标准差。± 写的是 2 个, 光凭运气一边也有 2.3% 会超出: 几千个地址里就是一百来个, 和真有优势的
+  // 分不开(真实数据 3 天: 超出 ± 的 111 个, 光凭运气最多 117 个)。3 个标准差(± 的一倍半)以外, 光凭运气一边最多 luck 这么多
+  calc.EDGE = { rounds: 30, sigma: 2, clear: 3, luck: 0.00135 };
   calc.edgeOf = function (row) {
     var R = PB.R, shares = row && R.oversold != null ? row[R.buy_shares_a] + row[R.buy_shares_b] + row[R.oversold] : 0;
     if (!(shares > 0)) return null;
@@ -4394,6 +4398,27 @@
     };
   };
   calc.edge = function (row) { var found = calc.edgeOf(row); return found ? found.mean : null; };
+  // "只看明显超出误差的"留不留这个地址: 明显多拿回的、明显少拿回的都留(亏损榜上看的就是后一种)
+  calc.clearEdge = function (row) { var found = calc.edgeOf(row); return !!found && found.level !== 'few' && Math.abs(found.sigma) >= calc.EDGE.clear; };
+  // 这些地址里: enough 够 30 轮的几个, good / bad 明显多 / 少拿回的各几个
+  calc.edgeTally = function (rows) {
+    var out = { enough: 0, good: 0, bad: 0 };
+    rows.forEach(function (row) {
+      var found = calc.edgeOf(row);
+      if (!found || found.level === 'few') return;
+      out.enough++;
+      if (Math.abs(found.sigma) >= calc.EDGE.clear) out[found.sigma > 0 ? 'good' : 'bad']++;
+    });
+    return out;
+  };
+  // "只看明显超出误差的"旁边那句话: 留下的里面最多有几个是碰巧的。tally 见上(没有 bad 的只说多拿回的)
+  calc.luckNote = function (tally) {
+    var luck = tally.enough * calc.EDGE.luck, int = PB.fmt.int, both = tally.bad != null;
+    if (!tally.enough) return '这段时间没有够 ' + calc.EDGE.rounds + ' 轮的地址';
+    return '够 ' + calc.EDGE.rounds + ' 轮的 ' + int(tally.enough) + ' 个地址里, 明显多拿回的 ' + int(tally.good) + ' 个' + (both ? '、明显少拿回的 ' + int(tally.bad) + ' 个' : '') +
+      '; 光凭运气, ' + (both ? '一边' : '') + (luck < 1 ? '不到 1 个' : '最多 ' + int(luck) + ' 个左右') +
+      (tally.good && luck >= tally.good / 2 ? '。多拿回的这几个可能是碰巧的, 多看几天' : '');
+  };
   // 排行榜按超额胜率排时用的数。从大到小: 先是超出误差、多拿回来的(按超出多少), 再是看不出来的(按数的大小), 然后是超出误差、少拿回来的;
   // 样本少的当作没有数, 怎么排都在最后。只按数的大小排的话, 最前面全是误差很大、靠一两轮撞上的
   calc.edgeRank = function (row) {

@@ -41,6 +41,7 @@
       minDays: 7,
       minWinDayPct: 70,
       requireExTop3: true,
+      clearEdge: false,          // 只看超额胜率明显超出误差的(4 类共用, 换类别不变)
       minTakerPct: 80,
       minDirRounds: 50,
       maxPrice: 40,
@@ -1061,6 +1062,7 @@
       p.minPnl = s.minPnl;
       p.minRoiPct = s.minRoiPct;
     }
+    if (s.clearEdge) p.clearEdge = 1;
     return p;
   }
 
@@ -1089,6 +1091,7 @@
       ['报表', '钱包研究 - 聪明钱分榜 (' + (typeMeta ? typeMeta.label : data.type) + ')'],
       ['范围', (data.scopeLabel || data.scope) + ' | ' + (data.start || '') + ' ~ ' + (data.end || '') + ' (' + data.days + '天, 有效 ' + data.validDays + ' 天)']
     ];
+    if (data.params && data.params.clearEdge) notes.push(['只看明显超出误差的', '是(至少 ' + calc.EDGE.rounds + ' 轮、超额胜率超过 ± 误差的一倍半)']);
     var body = rows.map(function (r, idx) {
       return [
         idx + 1,
@@ -1220,7 +1223,7 @@
         h('label', { class: 'res-inline-lbl' }, '截止', endIn),
         dayPills,
         h('button', { type: 'button', class: 'btn small', onclick: function () { loadSm(); } }, '刷新'),
-        h('button', { type: 'button', class: 'btn small', onclick: function () { resetSmDefaults(state.sm.type); drawControls(counts); loadSm(); } }, '恢复建议参数')
+        h('button', { type: 'button', class: 'btn small', onclick: function () { resetSmDefaults(state.sm.type); state.sm.clearEdge = false; drawControls(counts); loadSm(); } }, '恢复建议参数')
       ));
 
       // 3. 当前类别的专属参数微调条
@@ -1237,7 +1240,7 @@
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '主动吃单 ≥', numInput(s.minTakerPct, 0, 100, 5, 62, function (v) { s.minTakerPct = v; }), '%'));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '有效方向场次 ≥', numInput(s.minDirRounds, 1, 5000, 10, 68, function (v) { s.minDirRounds = Math.round(v); })));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 >', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
-        paramRow.appendChild(h('span', { class: 'muted small' }, '且要求 超额胜率 > 0（平均每买 1 份, 比成交价多拿回来的, 未扣手续费; 有没有超过误差看表里的 ±）'));
+        paramRow.appendChild(h('span', { class: 'muted small' }, '且要求 超额胜率 > 0（平均每买 1 份, 比成交价多拿回来的, 未扣手续费）'));
       } else if (s.type === 'reversal') {
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '均买价 ≤', numInput(s.maxPrice, 1, 95, 2, 60, function (v) { s.maxPrice = v; }), '¢'));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '参与轮数 ≥', numInput(s.minRounds, 1, 5000, 5, 66, function (v) { s.minRounds = Math.round(v); })));
@@ -1248,6 +1251,9 @@
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, '净利 ≥', numInput(s.minPnl, 0, 1000000, 100, 76, function (v) { s.minPnl = v; }), 'U'));
         paramRow.appendChild(h('label', { class: 'res-inline-lbl' }, 'ROI ≥', numInput(s.minRoiPct, 0, 1000, 5, 62, function (v) { s.minRoiPct = v; }), '%'));
       }
+      var clearCb = h('input', { type: 'checkbox', checked: s.clearEdge ? true : null });
+      clearCb.addEventListener('change', function () { s.clearEdge = clearCb.checked; loadSm(); });
+      paramRow.appendChild(h('label', { class: 'res-check-lbl', title: '超额胜率超过 ± 误差一倍半、又不少于 ' + calc.EDGE.rounds + ' 轮的才留下。只超出 ± 一点点的不留: 几千个地址里, 光凭运气也会有上百个' }, clearCb, '只看明显超出误差的'));
       ctrlSlot.appendChild(paramRow);
     }
 
@@ -1276,7 +1282,7 @@
       var singleSeries = (data.scope && data.scope !== 'all' && data.scope.indexOf('asset:') !== 0) ? data.scope : '';
 
       // 概览提示条(结构化统计胶囊, 一眼看清样本覆盖与筛选入围数)
-      var ageCov = data.newBurstAgeCoverage || {};
+      var ageCov = data.newBurstAgeCoverage || {}, clearOnly = !!(data.params && data.params.clearEdge);
       bodySlot.appendChild(h('div', { class: 'res-cov-bar is-cat-' + (data.type || 'steady') },
         h('div', { class: 'res-cov-main' },
           h('span', { class: 'res-cat-dot is-' + (data.type || 'steady'), 'aria-hidden': 'true' }),
@@ -1284,8 +1290,11 @@
           h('span', { class: 'res-stat-chip' }, (data.scopeLabel || data.scope) + ' · ' + (data.start || '') + ' ~ ' + (data.end || '')),
           h('span', { class: 'res-stat-chip num' }, '有效 ' + data.validDays + '/' + data.days + ' 天'),
           h('span', { class: 'res-stat-chip num' }, '扫描 ' + fmt.int(data.totalWalletsScanned || 0) + ' 个'),
-          h('span', { class: 'res-stat-chip is-hi num' }, '入围 ' + fmt.int(data.matchedTotal || 0) + ' 个')
+          h('span', { class: 'res-stat-chip is-hi num' }, '入围 ' + fmt.int(data.matchedTotal || 0) + ' 个'),
+          clearOnly ? null : h('span', { class: 'res-stat-chip num', title: '超额胜率超过 ± 误差一倍半、又不少于 ' + calc.EDGE.rounds + ' 轮的, 多半不是碰巧。勾上"只看明显超出误差的"就只列这些' },
+            '其中明显超出误差 ' + fmt.int(data.clearEdge || 0) + ' 个')
         ),
+        clearOnly && data.edgeTally ? h('span', { class: 'muted small luck-note' }, '扫描的里面, ' + calc.luckNote(data.edgeTally)) : null,
         data.exTop3TimedOut
           ? h('span', { class: 'warn small' }, '全站跨期轮次过多，「剔除最赚3轮」本次超时未核算（可缩小范围或天数）')
           : data.exTop3Unchecked > 0
@@ -1336,6 +1345,7 @@
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'empty' }, data.type === 'newburst' && ageCov.ageUnknown > 0
             ? '当前区间暂无已确认账龄 ≤ ' + state.sm.maxAgeHours + 'h 的新号入围（有 ' + ageCov.ageUnknown + ' 个高收益钱包尚未在地址页查询过首次交易时间）。'
+            : clearOnly ? '没有明显超出误差的：这段时间够得上门槛的钱包，光凭运气也做得到。天数多一点更容易看出来，或者去掉上面的「只看明显超出误差的」。'
             : '当前筛选条件下暂无符合的聪明钱钱包，可适当放宽上方门槛或切换范围/天数。')
         ));
         return;
@@ -1498,13 +1508,17 @@
         PB.clear(bodySlot);
         bodySlot.appendChild(h('p', { class: 'empty' }, '正在扫描多日聪明钱榜单…'));
       }
+      // 天数多、市场多的要算一两秒: 这时候表里还是改条件之前的, 先变淡
+      bodySlot.classList.add('is-loading');
       PB.source.smartMoney(smQueryParams()).then(function (res) {
         if (!bodySlot.isConnected || seq !== reqSeq) return;
+        bodySlot.classList.remove('is-loading');
         lastData = res;
         drawControls(res.counts);
         drawResult(res);
       }, function (err) {
         if (!bodySlot.isConnected || seq !== reqSeq) return;
+        bodySlot.classList.remove('is-loading');
         PB.clear(bodySlot);
         bodySlot.appendChild(h('div', { class: 'card' },
           h('p', { class: 'loss' }, '加载聪明钱榜失败：' + ((err && err.message) || String(err))),

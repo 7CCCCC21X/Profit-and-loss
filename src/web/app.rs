@@ -16,6 +16,7 @@ use crate::{clock, rank};
 use super::account::Accounts;
 use super::anomaly::AnomalyEngine;
 use super::assets::Assets;
+use super::digest::Digest;
 use super::engine::{DayPeople, DayRounds, DayTotals, Engine, MarketVolume, Seen, PATTERN_FIELDS};
 use super::flags::{ApiUsers, Poster, UreqPoster, FLAG_NO, FLAG_NONE, FLAG_YES, GRAPHQL_URL};
 use super::health::{self, Health};
@@ -495,8 +496,8 @@ pub struct App {
     pub engine: Arc<Engine>,
     /// 看板管的市场, 第一个是默认的(页面没说看哪个市场时就是它)。至少有一个
     pub markets: Vec<Market>,
-    pub watchlist: Watchlist,
-    pub remarks: Remarks,
+    pub watchlist: Arc<Watchlist>,
+    pub remarks: Arc<Remarks>,
     pub api: Option<SharedApi>,
     pub workers: usize,
     pub assets: Assets,
@@ -515,6 +516,8 @@ pub struct App {
     pub telegram: Arc<TelegramNotifier>,
     /// 各个市场有没有停更、要不要换到新协议: 页面横幅和 Telegram 提醒
     pub health: Arc<Health>,
+    /// 每天早上往 Telegram 发一条昨天的小结
+    pub digest: Arc<Digest>,
     /// 全站异常盈利钱包检测、策略分析与持续追踪引擎
     pub anomaly: Arc<AnomalyEngine>,
     /// 钱包研究配置持久化与阶段 2–4 研究引擎存储
@@ -578,6 +581,17 @@ impl App {
                 .collect(),
         );
         anomaly.bind_markets(&markets);
+        let (watchlist, remarks) = (Arc::new(watchlist), Arc::new(remarks));
+        let digest = Arc::new(Digest::new(
+            telegram.clone(),
+            health.clone(),
+            markets.iter().map(TieSource::from_market).collect(),
+            watchlist.clone(),
+            remarks.clone(),
+            engine.zone.clone(),
+            engine.clock.clone(),
+            log.clone(),
+        ));
         // 没有联网(离线模式 / 没有 API Key)时不去网站查 API 用户标记, 只用已经存下来的和导入的
         let check = api.is_some() && api_check;
         let poster = match poster {
@@ -603,6 +617,7 @@ impl App {
             ties,
             telegram,
             health,
+            digest,
             anomaly,
             research,
             memo: super::memo::Memo::default(),
@@ -1117,6 +1132,10 @@ impl App {
             let health = self.health.clone();
             launch("predict-health", Box::new(move || health.run()));
         }
+        if self.api.is_some() && self.telegram.is_configured() {
+            let digest = self.digest.clone();
+            launch("predict-digest", Box::new(move || digest.run()));
+        }
         self.anomaly.start(self.engine.clock.clone());
         let tidy = self.tidy.clone();
         launch(
@@ -1139,6 +1158,7 @@ impl App {
         self.flags.stop();
         self.telegram.stop();
         self.health.stop();
+        self.digest.stop();
         self.anomaly.stop();
         self.tidy.stop();
     }

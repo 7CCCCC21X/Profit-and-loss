@@ -218,6 +218,11 @@ impl Health {
         json!({"markets": markets})
     }
 
+    /// 这个市场的后台同步现在是不是卡着(停更了、换到了看板读不了的协议): 等也等不来新的。
+    pub fn stuck(&self, series: &str) -> bool {
+        self.sources().iter().any(|source| source.series == series && source.syncer.report().trouble.is_some())
+    }
+
     /// 自检里的一行: (没毛病吗, 说明)。
     pub fn summary(&self) -> Option<(bool, String)> {
         let sources = self.sources();
@@ -462,7 +467,7 @@ impl Health {
 }
 
 /// 列出前几个, 多了写"等 N 个"。
-fn list_some<T: AsRef<str>>(items: &[T], most: usize, between: &str) -> String {
+pub fn list_some<T: AsRef<str>>(items: &[T], most: usize, between: &str) -> String {
     let shown: Vec<&str> = items.iter().take(most).map(AsRef::as_ref).collect();
     let text = shown.join(between);
     if items.len() > most { format!("{text} 等 {} 个", items.len()) } else { text }

@@ -612,6 +612,7 @@ pub fn run(options: &Options) -> Result<(), Halt> {
             } else {
                 log(&format!("平局 Telegram 机器人提醒已暂停(按已保存设置): 监控{scope_label} · {chats} 个接收会话(可在网页设置里重新开启)"));
             }
+            log(&app.digest.intro());
         } else {
             log("[注意] 已配置 Telegram 平局提醒, 但看板处于离线模式/无 API Key: 不会自动推送新平局");
         }

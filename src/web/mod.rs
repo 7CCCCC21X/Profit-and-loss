@@ -21,6 +21,7 @@ pub mod app;
 pub mod assets;
 pub mod brief;
 pub mod copycheck;
+pub mod digest;
 pub mod engine;
 pub mod flags;
 pub mod health;

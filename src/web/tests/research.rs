@@ -399,6 +399,25 @@ fn smart_money_four_categories_and_ex_top3_and_non_top_days() {
     assert!(nb_addrs.contains(&w_new.to_string()), "w_new (20h) 应入围新号爆发型: {nb_rep}");
     assert!(!nb_addrs.contains(&w_old.to_string()), "w_old (200h) 绝不可入围新号爆发型: {nb_rep}");
 
+    // 4b) 只看明显超出误差的: w_dir(56 轮, 超额 21.4%, 是误差 6.7% 的 3.2 倍)留下, 它天天赚, 稳定盈利型里也有它;
+    // w_steady 只有 16 轮, w_rev 24 轮, w_new 6 轮, 都不够 30 轮, 去掉
+    let only = |kind: &str| board.get_json(&format!("/api/smartmoney?type={kind}&scope=all&end={}&days=14&clearEdge=1", day()));
+    let sure = only("direction");
+    let kept: Vec<&str> = sure["rows"].as_array().unwrap().iter().map(|r| r["address"].as_str().unwrap()).collect();
+    assert_eq!(kept.len(), 1, "{sure}");
+    assert!(kept[0].eq_ignore_ascii_case(w_dir), "{sure}");
+    assert_eq!((sure["matchedTotal"].clone(), sure["clearEdge"].clone(), sure["params"]["clearEdge"].clone()), (json!(1), json!(1), json!(true)));
+    assert_eq!(sure["counts"], json!({"steady": 1, "direction": 1, "reversal": 0, "newburst": 0}), "4 类的个数都按这个条件算");
+    assert!(steady["matchedTotal"].as_u64().unwrap() > 1, "没勾上的时候 w_steady 也在: {steady}");
+    let sure_steady = only("steady");
+    assert_eq!(sure_steady["rows"].as_array().unwrap().len(), 1, "{sure_steady}");
+    assert!(sure_steady["rows"][0]["address"].as_str().unwrap().eq_ignore_ascii_case(w_dir), "{sure_steady}");
+    assert_eq!(only("newburst")["rows"], json!([]));
+    // 没勾上的时候照旧列全部, 只写明其中明显超出误差的有几个; 够 30 轮的只有 w_dir 和做市的, 做市的是亏的
+    assert_eq!((dir_rep["clearEdge"].clone(), dir_rep["params"]["clearEdge"].clone()), (json!(1), json!(false)));
+    assert_eq!((steady["clearEdge"].clone(), nb_rep["clearEdge"].clone()), (json!(1), json!(0)));
+    assert_eq!((&dir_rep["edgeTally"], &sure["edgeTally"]), (&json!({"enough": 2, "good": 1}), &json!({"enough": 2, "good": 1})));
+
     // 5) 认证保护
     let locked = board.serve(Listen { password: Some("secret-pass-2026"), ..Listen::default() });
     assert_eq!(locked.ask("GET", "/api/smartmoney").send().status, 401);

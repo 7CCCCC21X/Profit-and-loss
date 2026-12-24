@@ -1012,65 +1012,109 @@
       }
       // 服务端 Telegram 机器人平局提醒(关闭网页后后台依然会推)
       var tgBox = h('div', { class: 'tg-settings' }), tgToken = 0, testToken = 0;
+      // 改一项: 存上了照看板回的重画(焦点留在原来那一项上), 没存上恢复原样。holding 是正在改的输入框: 它还占着焦点时先不重画
+      function focusedTg() { var at = document.activeElement; return at && tgBox.contains(at) ? at.getAttribute('data-tg') : null; }
+      function saveTg(patch, said, holding) {
+        var mine = ++tgToken, from = focusedTg();
+        function redraw(tg) {
+          if (!tgBox.isConnected) return;
+          // 等回答时那个开关是禁用的, 浏览器会把焦点拿走: 这期间没去点别的, 就还给它(用键盘的能接着按)
+          var at = document.activeElement, focused = focusedTg() || (!at || at === document.body ? from : null);
+          drawTg(tg);
+          var again = focused && tgBox.querySelector('[data-tg="' + focused + '"]');
+          if (again) again.focus();
+        }
+        PB.source.setTelegram(patch).then(function (next) {
+          if (mine !== tgToken) return;
+          PB.meta.telegram = next;
+          if (!holding || document.activeElement !== holding) redraw(next);
+          PB.toast(said(next));
+        }, function (error) {
+          if (mine !== tgToken) return;
+          redraw(PB.meta.telegram);
+          PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
+        });
+      }
+      // 每天早上的小结: 开关、几点发; 有群或频道时多一项"群里也写观察地址"
+      function digestRows(digest) {
+        var toggle = h('input', { type: 'checkbox', 'data-tg': 'digest' });
+        toggle.checked = !!digest.enabled;
+        toggle.addEventListener('change', function () {
+          saveTg({ digest: { enabled: toggle.checked } }, function (next) { return next.digest.enabled ? '以后每天 ' + next.digest.time + ' 发昨天的小结' : '不再发每天的小结'; });
+          toggle.disabled = true;
+        });
+        var time = h('input', { type: 'time', class: 'input num digest-time', value: digest.time, 'data-tg': 'digest-time', 'aria-label': '每天几点发小结', title: '按看板的时区(' + PB.meta.timezone + ')' });
+        // 改一次时间会连着触发好几下(先改小时再改分钟): 停手一会儿再存
+        var timer = null, saved = digest.time;
+        function save() {
+          clearTimeout(timer);
+          timer = null;
+          if (!time.value) { time.value = saved; return; }
+          if (time.value.slice(0, 5) === saved) return;
+          saved = time.value.slice(0, 5);
+          saveTg({ digest: { time: saved } }, function (next) { return '小结改到每天 ' + next.digest.time + ' 发'; }, time);
+        }
+        time.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(save, 900); });
+        time.addEventListener('blur', save);
+        var rows = [h('label', { title: '昨天各市场的成交额、观察地址的赚亏、平局几轮。看板后台发, 关掉网页照常发; 用的是已经有的数据, 不多占接口额度' }, toggle, '每天发一条昨天的小结')];
+        if (digest.enabled) rows.push(h('label', { class: 'digest-sub' }, '几点发', time));
+        if (digest.enabled && digest.groups) {
+          var group = h('input', { type: 'checkbox', 'data-tg': 'digest-group' });
+          group.checked = !!digest.groupWatch;
+          group.addEventListener('change', function () {
+            saveTg({ digest: { groupWatch: group.checked } }, function (next) { return next.digest.groupWatch ? '群和频道里的小结也写观察地址' : '群和频道里的小结不写观察地址'; });
+            group.disabled = true;
+          });
+          rows.push(h('label', { class: 'digest-sub', title: '默认不写: 写了的话, 群里的人都看得到你在盯哪些地址、它们赚了多少' }, group, '发到群里的也写观察地址的赚亏'));
+        }
+        return rows;
+      }
       function drawTg(tg) {
         PB.clear(tgBox);
         if (!tg || !tg.configured) {
           tgBox.appendChild(h('p', { class: 'note tg-hint' }, 'Telegram 机器人推送未配置(设 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID 后启用, 关掉网页也会推送)。'));
           return;
         }
-        var tgToggle = h('input', { type: 'checkbox' });
+        var tgToggle = h('input', { type: 'checkbox', 'data-tg': 'ties' });
         tgToggle.checked = !!tg.enabled;
         tgToggle.addEventListener('change', function () {
-          var mine = ++tgToken;
+          saveTg({ enabled: tgToggle.checked }, function (next) { return next.enabled ? '已开启 Telegram 平局提醒' : '已暂停 Telegram 平局提醒'; });
           tgToggle.disabled = true;
-          PB.source.setTelegram({ enabled: tgToggle.checked }).then(function (next) {
-            if (mine !== tgToken) return;
-            PB.meta.telegram = next;
-            if (tgBox.isConnected) drawTg(next);
-            PB.toast(next.enabled ? '已开启 Telegram 平局提醒' : '已暂停 Telegram 平局提醒');
-          }, function (error) {
-            if (mine !== tgToken) return;
-            tgToggle.disabled = false;
-            tgToggle.checked = !tgToggle.checked;
-            PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
-          });
         });
         tgBox.appendChild(h('label', { title: '看板后台监控新结算平局并通过 Telegram 机器人推送(关闭网页照常生效)' }, tgToggle, '平局时发 Telegram 机器人消息'));
         if (severalMarkets() && cryptoNames()) {
           tgBox.appendChild(h('div', { class: 'row tie-scope' }, ui.seg([{ value: 'crypto', label: '只看 ' + cryptoNames() }, { value: 'all', label: '全部市场' }], tg.scope === 'all' ? 'all' : 'crypto',
             function (value) {
-              var mine = ++tgToken;
-              PB.source.setTelegram({ scope: value }).then(function (next) {
-                if (mine !== tgToken) return;
-                PB.meta.telegram = next;
-                if (tgBox.isConnected) drawTg(next);
-                PB.toast('Telegram 平局提醒范围已改为' + (value === 'all' ? '全部市场' : cryptoNames() + ' 的市场'));
-              }, function (error) {
-                if (mine !== tgToken) return;
-                if (tgBox.isConnected) drawTg(PB.meta.telegram);
-                PB.toast('修改失败: ' + ((error && error.message) || '请求失败'), 'bad');
-              });
+              saveTg({ scope: value }, function () { return 'Telegram 平局提醒范围已改为' + (value === 'all' ? '全部市场' : cryptoNames() + ' 的市场'); });
             }, 'Telegram 平局提醒范围')));
         }
+        if (tg.digest) digestRows(tg.digest).forEach(function (row) { tgBox.appendChild(row); });
         var testBtn = h('button', { class: 'btn small', type: 'button', title: '立刻向已配置的 Telegram 会话发一条测试消息' }, '发测试消息');
-        testBtn.addEventListener('click', function () {
-          var mine = ++testToken;
-          testBtn.disabled = true;
-          testBtn.textContent = '发送中…';
-          PB.source.testTelegram().then(function (reply) {
-            if (mine !== testToken) return;
-            if (reply && reply.status) PB.meta.telegram = reply.status;
-            if (tgBox.isConnected && testBtn.isConnected) drawTg(PB.meta.telegram);
-            PB.toast(reply && reply.warning ? '部分会话发送成功(' + reply.delivered + '/' + reply.total + '): ' + reply.warning : 'Telegram 测试消息已发送');
-          }, function (error) {
-            if (mine !== testToken) return;
-            if (tgBox.isConnected && testBtn.isConnected) { testBtn.disabled = false; testBtn.textContent = '发测试消息'; }
-            PB.toast((error && error.message) || '发送失败', 'bad', 8000);
+        var digestBtn = h('button', { class: 'btn small', type: 'button', title: '现在就把昨天的小结发到 Telegram 看看样子; 不影响每天定时的那条' }, '现在发一条小结');
+        function sender(button, send, done) {
+          var label = button.textContent;
+          button.addEventListener('click', function () {
+            var mine = ++testToken;
+            testBtn.disabled = digestBtn.disabled = true;
+            button.textContent = '发送中…';
+            send().then(function (reply) {
+              if (mine !== testToken) return;
+              if (reply && reply.status) PB.meta.telegram = reply.status;
+              if (tgBox.isConnected && button.isConnected) drawTg(PB.meta.telegram);
+              PB.toast(reply && reply.warning ? '部分会话发送成功(' + reply.delivered + '/' + reply.total + '): ' + reply.warning : done(reply));
+            }, function (error) {
+              if (mine !== testToken) return;
+              testBtn.disabled = digestBtn.disabled = false;
+              button.textContent = label;
+              PB.toast((error && error.message) || '发送失败', 'bad', 8000);
+            });
           });
-        });
+        }
+        sender(testBtn, function () { return PB.source.testTelegram(); }, function () { return 'Telegram 测试消息已发送'; });
+        sender(digestBtn, function () { return PB.source.sendDigest(); }, function (reply) { return reply.day.slice(5) + ' 的小结已发到 Telegram'; });
         var metaBits = [(tg.chats || 0) + ' 个会话', '已推 ' + fmt.int(tg.sent || 0) + ' 次'];
         if (tg.lastSentAt) metaBits.push('最近 ' + fmt.dateTime(Math.round(tg.lastSentAt), PB.meta.utcOffset || 0));
-        tgBox.appendChild(h('div', { class: 'row tg-actions' }, testBtn, h('span', { class: 'note tg-meta' }, metaBits.join(' · '))));
+        tgBox.appendChild(h('div', { class: 'row tg-actions' }, testBtn, tg.digest ? digestBtn : null, h('span', { class: 'note tg-meta' }, metaBits.join(' · '))));
         if (tg.lastError) tgBox.appendChild(h('p', { class: 'note loss tg-meta' }, '最近失败: ' + tg.lastError));
       }
       drawTg(PB.meta.telegram);

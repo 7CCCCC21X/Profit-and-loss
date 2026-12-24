@@ -1628,6 +1628,8 @@ pub struct SmartMoneyRequest {
     pub max_age_hours: f64,
     pub min_pnl_usd: f64,
     pub min_roi_pct: f64,
+    /// 只要超额胜率明显超出误差的(见 [`SmAcc::clear_edge`])
+    pub clear_edge: bool,
     pub limit: usize,
 }
 
@@ -1716,6 +1718,16 @@ impl SmAcc {
     fn price_edge_error(&self) -> Option<f64> {
         let shares = self.buy_shares + self.oversold;
         (shares > 0).then(|| (self.edge_sq.max(self.edge_var).max(0) as f64 / 100.0).sqrt() * 1e6 / shares as f64)
+    }
+
+    /// 轮数够不够看超额胜率: 至少 30 轮、误差算得出来(和页面的 calc.EDGE 一样)。
+    fn enough(&self) -> bool {
+        self.rounds >= 30 && self.price_edge_error().is_some_and(|error| error > 0.0)
+    }
+
+    /// 超额胜率是正的, 而且多半不是运气: 超过 3 个标准差(和页面的 calc.clearEdge 一样, 那里写了为什么是 3 个)。
+    fn clear_edge(&self) -> bool {
+        self.enough() && matches!((self.price_edge(), self.price_edge_error()), (Some(edge), Some(error)) if edge >= 3.0 * error)
     }
 }
 
@@ -1891,6 +1903,8 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
 
     let (as_of_sec, as_of_ms) = as_of_cutoff(&app.engine.zone, req.end, app.engine.now() as i64);
     let min_pnl_micro = (req.min_pnl_usd * 1e6).round() as i64;
+    // 只看明显超出误差的: 4 类都先去掉别的(在截到前几名、核算"剔除最赚 3 轮"之前, 不然够格的排不进来)
+    let wanted = |acc: &SmAcc| !req.clear_edge || acc.clear_edge();
 
     // 2. 分别初筛 4 类候选, 并计算每类数量给前端切换标签展示(非当前页签使用该类默认门槛, 避免切换至新号500U门槛时误伤其他3类计数)
     let steady_min_pnl = if req.kind == SmartMoneyKind::Steady { min_pnl_micro } else { 0 };
@@ -1900,6 +1914,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             a.active_days >= req.min_days
                 && a.profit_day_ratio() * 100.0 >= req.min_win_day_pct - 1e-9
                 && a.pnl > steady_min_pnl
+                && wanted(a)
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1912,6 +1927,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
                 && a.dir_rounds >= req.min_dir_rounds
                 && a.pnl > dir_min_pnl
                 && a.price_edge().is_some_and(|e| e > 0.0)
+                && wanted(a)
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1924,6 +1940,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             a.rounds >= rev_min_rounds
                 && a.pnl > rev_min_pnl
                 && a.avg_buy_price().is_some_and(|p| p * 100.0 <= req.max_price_cents + 1e-9)
+                && wanted(a)
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1938,6 +1955,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             a.rounds >= nb_min_rounds
                 && a.pnl >= nb_min_pnl
                 && a.roi().is_some_and(|r| r * 100.0 >= req.min_roi_pct - 1e-9)
+                && wanted(a)
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1990,6 +2008,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         }
     }
     let matched_total = active_keys.len();
+    let clear_total = active_keys.iter().filter(|key| accs.get(*key).is_some_and(SmAcc::clear_edge)).count();
     active_keys.truncate(req.limit.clamp(1, 200));
 
     let first_trades_all = app.engine.cache.get_first_trades_batch(&active_keys).unwrap_or_default();
@@ -2065,6 +2084,13 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
         "validDays": valid_days,
         "totalWalletsScanned": accs.len(),
         "matchedTotal": matched_total,
+        // 入围的里面, 超额胜率明显超出误差的有几个(只看这些的时候两个数一样)
+        "clearEdge": clear_total,
+        // 扫描的全部地址里: 够 30 轮的几个, 明显多拿回的几个(页面拿来写"光凭运气最多有几个")
+        "edgeTally": {
+            "enough": accs.values().filter(|acc| acc.enough()).count(),
+            "good": accs.values().filter(|acc| acc.clear_edge()).count(),
+        },
         "exTop3TimedOut": ex_top3_timed_out,
         "exTop3Unchecked": ex_top3_unchecked,
         "counts": {
@@ -2089,6 +2115,7 @@ pub fn smart_money(app: &App, req: &SmartMoneyRequest) -> Out<Value> {
             "maxAgeHours": req.max_age_hours,
             "minPnlUsd": req.min_pnl_usd,
             "minRoiPct": req.min_roi_pct,
+            "clearEdge": req.clear_edge,
         },
         "rows": rows,
     }))

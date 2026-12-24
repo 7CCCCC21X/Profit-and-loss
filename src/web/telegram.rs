@@ -111,6 +111,16 @@ pub struct ChatTarget {
     pub thread_id: Option<i64>,
 }
 
+impl ChatTarget {
+    /// 是不是和机器人的私聊: 私聊的 id 是正数, 群和超级群、频道是负数, 公开的频道和群写成 @名字。
+    pub fn is_private(&self) -> bool {
+        self.chat_id.parse::<i64>().is_ok_and(|id| id > 0)
+    }
+}
+
+/// 没配置机器人时, 改设置、发测试消息的回答
+const NOT_CONFIGURED: &str = "尚未配置 Telegram 机器人(需要环境变量 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)";
+
 /// Telegram 平局提醒的静态配置。
 #[derive(Clone, Debug)]
 pub struct TelegramConfig {
@@ -290,7 +300,7 @@ fn escape_html_attr(text: &str) -> String {
     out
 }
 
-fn html_link(url: &str, label: &str) -> String {
+pub fn html_link(url: &str, label: &str) -> String {
     format!("<a href=\"{}\">{}</a>", escape_html_attr(url), escape_html(label))
 }
 
@@ -653,6 +663,8 @@ struct TgState {
     epoch: u64,
     /// 建立基线时刻(Unix 秒): 快探测只盯这一刻之后才收盘的轮次
     started_at: f64,
+    /// 每天早上那条小结的设置(见 digest.rs)
+    digest: DigestPrefs,
     /// (series, start) -> 快探测状态(等待重试 / 已出结果或过期放弃)
     probed: HashMap<(String, i64), ProbeMark>,
     /// 401/403 鉴权失败时的快探测冷却截止时刻
@@ -681,6 +693,10 @@ struct RestoredSent {
     chats: HashMap<String, Vec<(String, i64, i64)>>,
     /// 只推一次的提醒(1.15.0 起才有)
     notices: BTreeMap<String, i64>,
+}
+
+fn digest_key(target: &ChatTarget) -> String {
+    format!("{DIGEST_KEY}{}", chat_fingerprint(target))
 }
 
 /// 接收会话的指纹(FNV-1a 64 位): 认得出是不是同一个会话, 文件里又看不出 chat_id。
@@ -735,12 +751,22 @@ fn load_sent(path: &Path) -> Result<Option<RestoredSent>, String> {
     Ok(Some(RestoredSent { scope, chats, notices }))
 }
 
-enum SendOutcome {
+pub enum SendOutcome {
     Ok,
     /// 4xx 永久性失败(Token 无效、Bot 被拉黑、chat_id 不存在), 不再反复重试
     Permanent(String),
     /// 临时性网络/限流/5xx 错误, 下个周期在 30 分钟窗口内再试
     Transient(String),
+}
+
+impl SendOutcome {
+    /// 没发成的话, 为什么。
+    pub fn error(&self) -> Option<String> {
+        match self {
+            SendOutcome::Ok => None,
+            SendOutcome::Permanent(err) | SendOutcome::Transient(err) => Some(err.clone()),
+        }
+    }
 }
 
 pub struct TelegramNotifier {
@@ -762,6 +788,71 @@ pub struct TelegramNotifier {
 struct SavedPrefs {
     enabled: Option<bool>,
     scope: Option<TieScope>,
+    digest: DigestPatch,
+}
+
+/// 小结默认几点发: 早上 8 点(从零点起的分钟数)
+pub const DIGEST_MINUTE: i64 = 8 * 60;
+/// 已推送记录里, 每个会话的小结发到哪一天了, 记在 `digest:<会话指纹>` 这个名字下(值是 20261223 这样的日期)
+const DIGEST_KEY: &str = "digest:";
+
+/// 每天早上那条小结的设置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DigestPrefs {
+    pub enabled: bool,
+    /// 几点发: 从零点起的分钟数(看板的时区)
+    pub minute: i64,
+    /// 群和频道里也写观察地址的赚亏(默认不写: 群里的人都看得到)
+    pub group_watch: bool,
+}
+
+/// 小结的设置里要改的那几项(没给的不动)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DigestPatch {
+    pub enabled: Option<bool>,
+    pub minute: Option<i64>,
+    pub group_watch: Option<bool>,
+}
+
+impl DigestPatch {
+    /// `{"enabled": bool, "time": "08:00", "groupWatch": bool}`, 都可以不给。设置文件和页面交上来的都是这个样子。
+    pub fn parse(value: &Value) -> Result<DigestPatch, String> {
+        let Some(map) = value.as_object() else {
+            return Err("digest 应当是一个对象".into());
+        };
+        let switch = |key: &str| match map.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(on)) => Ok(Some(*on)),
+            _ => Err(format!("digest.{key} 应当是 true 或 false")),
+        };
+        let minute = match map.get("time") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().and_then(parse_clock).ok_or("digest.time 应当是 08:00 这样的时间(00:00 ~ 23:59)")?),
+        };
+        Ok(DigestPatch { enabled: switch("enabled")?, minute, group_watch: switch("groupWatch")? })
+    }
+
+    fn apply(self, now: DigestPrefs) -> DigestPrefs {
+        DigestPrefs {
+            enabled: self.enabled.unwrap_or(now.enabled),
+            minute: self.minute.unwrap_or(now.minute),
+            group_watch: self.group_watch.unwrap_or(now.group_watch),
+        }
+    }
+}
+
+/// "08:00" -> 从零点起的分钟数。
+fn parse_clock(text: &str) -> Option<i64> {
+    let (hour, minute) = text.split_once(':')?;
+    let part = |text: &str, most: i64| {
+        (text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit())).then(|| text.parse::<i64>().ok()).flatten().filter(|value| *value <= most)
+    };
+    Some(part(hour, 23)? * 60 + part(minute, 59)?)
+}
+
+/// 从零点起的分钟数 -> "08:00"。
+pub fn clock_text(minute: i64) -> String {
+    format!("{:02}:{:02}", minute.div_euclid(60), minute.rem_euclid(60))
 }
 
 fn load_saved_prefs(path: &Path) -> Result<Option<SavedPrefs>, String> {
@@ -783,13 +874,19 @@ fn load_saved_prefs(path: &Path) -> Result<Option<SavedPrefs>, String> {
         Some(Value::String(text)) => Some(TieScope::parse(text)?),
         _ => return Err("scope 应当是 crypto 或 all".into()),
     };
-    Ok(Some(SavedPrefs { enabled, scope }))
+    // 1.18.0 起才有
+    let digest = match map.get("digest") {
+        None | Some(Value::Null) => DigestPatch::default(),
+        Some(value) => DigestPatch::parse(value)?,
+    };
+    Ok(Some(SavedPrefs { enabled, scope, digest }))
 }
 
-fn save_prefs(path: &Path, enabled: bool, scope: TieScope) -> Out<()> {
+fn save_prefs(path: &Path, enabled: bool, scope: TieScope, digest: DigestPrefs) -> Out<()> {
     let doc = json!({
         "enabled": enabled,
         "scope": scope.as_str(),
+        "digest": { "enabled": digest.enabled, "time": clock_text(digest.minute), "groupWatch": digest.group_watch },
     });
     write_json(path, &doc, "telegram").map_err(|err| Fail::internal(format!("Telegram 设置写不进 {}: {err}", path.display())))
 }
@@ -806,6 +903,7 @@ impl TelegramNotifier {
     ) -> TelegramNotifier {
         let mut scope = config.as_ref().map(|c| c.scope).unwrap_or(TieScope::Crypto);
         let mut enabled = config.is_some();
+        let mut digest = DigestPatch::default();
         if let Some(path) = config.as_ref().and_then(|c| c.settings_path.as_deref()) {
             match load_saved_prefs(path) {
                 Ok(Some(saved)) => {
@@ -815,6 +913,7 @@ impl TelegramNotifier {
                     if let Some(sc) = saved.scope {
                         scope = sc;
                     }
+                    digest = saved.digest;
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -837,6 +936,8 @@ impl TelegramNotifier {
             (true, None) => UreqPoster::new().ok().map(|p| Arc::new(p) as Arc<dyn Poster>),
             (false, _) => None,
         };
+        // 小结没单独设过的话, 跟着平局提醒那时的开关: 已经暂停了推送的, 更新以后不会自己开始发
+        let digest = digest.apply(DigestPrefs { enabled, minute: DIGEST_MINUTE, group_watch: false });
         TelegramNotifier {
             config,
             poster,
@@ -847,6 +948,7 @@ impl TelegramNotifier {
                 primed: false,
                 epoch: 0,
                 started_at: 0.0,
+                digest,
                 probed: HashMap::new(),
                 probe_blocked_until: 0.0,
                 delivered: HashMap::new(),
@@ -953,7 +1055,9 @@ impl TelegramNotifier {
     /// 暴露给前端的非敏感状态(绝不包含 Bot Token 或完整 chat_id)。
     pub fn status(&self) -> Value {
         let state = locked(&self.state);
-        let chats = self.config.as_ref().map(|c| c.chats.len()).unwrap_or(0);
+        let targets = self.config.as_ref().map(|c| c.chats.as_slice()).unwrap_or_default();
+        let chats = targets.len();
+        let last_day = targets.iter().filter_map(|target| state.notices.get(&digest_key(target)).copied()).max();
         json!({
             "configured": self.config.is_some(),
             "enabled": self.config.is_some() && state.enabled,
@@ -963,14 +1067,83 @@ impl TelegramNotifier {
             "lastSentAt": state.last_sent_at,
             "lastError": state.last_error,
             "lastTestAt": state.last_test_at,
+            // 每天早上的小结: 开着没有、几点发、群里写不写观察地址; groups 是有几个会话是群或频道, lastDay 是最近发到哪一天
+            "digest": {
+                "enabled": self.config.is_some() && state.digest.enabled,
+                "time": clock_text(state.digest.minute),
+                "groupWatch": state.digest.group_watch,
+                "groups": targets.iter().filter(|target| !target.is_private()).count(),
+                "lastDay": last_day.map(|day| format!("{:04}-{:02}-{:02}", day / 10_000, day / 100 % 100, day % 100)),
+            },
         })
+    }
+
+    /// 平局提醒看哪些市场(小结里数平局也按它)。
+    pub fn tie_scope(&self) -> TieScope {
+        locked(&self.state).scope
+    }
+
+    /// 每天早上那条小结的设置(没配置 Telegram 时当作关着)。
+    pub fn digest_prefs(&self) -> DigestPrefs {
+        let prefs = locked(&self.state).digest;
+        DigestPrefs { enabled: prefs.enabled && self.config.is_some(), ..prefs }
+    }
+
+    /// 改小结的设置, 存进设置文件(和平局提醒的开关、范围在一个文件里)。存不进去就不改。
+    pub fn update_digest(&self, patch: DigestPatch) -> Out<Value> {
+        let Some(config) = &self.config else {
+            return Err(Fail::bad(NOT_CONFIGURED));
+        };
+        {
+            let mut state = locked(&self.state);
+            let next = patch.apply(state.digest);
+            if let Some(path) = config.settings_path.as_deref() {
+                if next != state.digest || !path.exists() {
+                    save_prefs(path, state.enabled, state.scope, next)?;
+                }
+            }
+            state.digest = next;
+        }
+        Ok(self.status())
+    }
+
+    /// 配置的每个会话是不是私聊(群和频道里, 别人也看得到)。
+    pub fn private_chats(&self) -> Vec<bool> {
+        self.config.as_ref().map(|config| config.chats.iter().map(ChatTarget::is_private).collect()).unwrap_or_default()
+    }
+
+    /// 这个会话(第几个)以前收到过小结没有。
+    pub fn digest_known(&self, chat: usize) -> bool {
+        let target = self.config.as_ref().and_then(|config| config.chats.get(chat));
+        target.is_some_and(|target| self.noticed(&digest_key(target)))
+    }
+
+    /// 还没收到过 `day`(20261223 这样的日期)那天小结的会话(第几个)。
+    pub fn digest_left(&self, day: i64) -> Vec<usize> {
+        let Some(config) = &self.config else {
+            return Vec::new();
+        };
+        let state = locked(&self.state);
+        let done = |target: &ChatTarget| state.notices.get(&digest_key(target)).is_some_and(|last| *last >= day);
+        config.chats.iter().enumerate().filter(|(_, target)| !done(target)).map(|(index, _)| index).collect()
+    }
+
+    /// 记下这几个会话的小结发到 `day` 了(重启也不再发这一天的)。
+    pub fn digest_done(&self, chats: &[usize], day: i64, now: f64) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        let items: Vec<(String, i64)> = chats.iter().filter_map(|index| config.chats.get(*index)).map(|target| (digest_key(target), day)).collect();
+        if !items.is_empty() {
+            self.note(&items, now);
+        }
     }
 
     /// 运行时开关或切换监控范围(页面设置里操作), 并持久化到设置文件(重新部署/重启后保持生效)。
     /// 切范围后重新建立基线, 避免历史旧平局立刻刷屏。
     pub fn update(&self, enabled: Option<bool>, scope: Option<TieScope>) -> Out<Value> {
         let Some(config) = &self.config else {
-            return Err(Fail::bad("尚未配置 Telegram 机器人(需要环境变量 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
+            return Err(Fail::bad(NOT_CONFIGURED));
         };
         {
             let mut state = locked(&self.state);
@@ -979,7 +1152,7 @@ impl TelegramNotifier {
             let changed = next_enabled != state.enabled || next_scope != state.scope;
             if let Some(path) = config.settings_path.as_deref() {
                 if changed || !path.exists() {
-                    save_prefs(path, next_enabled, next_scope)?;
+                    save_prefs(path, next_enabled, next_scope, state.digest)?;
                 }
             }
             if next_enabled != state.enabled {
@@ -1006,7 +1179,7 @@ impl TelegramNotifier {
     /// 发送一条测试消息, 验证 Bot Token 和 Chat ID 配置可用。
     pub fn send_test(&self, now: f64) -> Out<Value> {
         let Some(config) = &self.config else {
-            return Err(Fail::bad("尚未配置 Telegram 机器人(需要环境变量 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
+            return Err(Fail::bad(NOT_CONFIGURED));
         };
         let scope = {
             let mut state = locked(&self.state);
@@ -1579,59 +1752,64 @@ impl TelegramNotifier {
         let Some(config) = &self.config else {
             return Err(Fail::bad("Telegram 机器人未配置(请设置 PREDICT_TG_BOT_TOKEN 和 PREDICT_TG_CHAT_ID)"));
         };
+        let items: Vec<(usize, &str)> = (0..config.chats.len()).map(|index| (index, text)).collect();
+        let outcomes = self.send_each(kind, &items, buttons, TG_ATTEMPTS, now);
+        let ok_count = outcomes.iter().filter(|(_, outcome)| matches!(outcome, SendOutcome::Ok)).count();
+        if ok_count > 0 {
+            return Ok(ok_count);
+        }
+        Err(Fail::internal(outcomes.into_iter().find_map(|(_, outcome)| outcome.error()).unwrap_or_else(|| "发送失败".into())))
+    }
+
+    /// 往指定的几个会话(第几个, 正文)各发一条, 每个会话的正文可以不一样。返回每个会话发得怎么样;
+    /// 发出去几条、最近一次的错误记进状态, 结果写进运行窗口。
+    pub fn send_each(
+        &self,
+        kind: &str,
+        items: &[(usize, &str)],
+        buttons: &[Vec<(String, String)>],
+        attempts: usize,
+        now: f64,
+    ) -> Vec<(usize, SendOutcome)> {
+        let Some(config) = &self.config else {
+            return Vec::new();
+        };
         let safe_buttons: Vec<Vec<(String, String)>> = buttons
             .iter()
             .map(|row| row.iter().filter(|(_, url)| is_tg_button_url(url)).cloned().collect())
             .filter(|row: &Vec<(String, String)>| !row.is_empty())
             .collect();
-        let outcomes: Vec<SendOutcome> =
-            if config.chats.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = config
-                        .chats
-                        .iter()
-                        .map(|target| {
-                            let btns = &safe_buttons;
-                            scope.spawn(move || {
-                                guarded(|| self.deliver(config, target, text, btns, TG_ATTEMPTS))
-                                    .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}")))
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
-                })
-            } else {
-                config
-                    .chats
-                    .iter()
-                    .map(|target| self.deliver(config, target, text, &safe_buttons, TG_ATTEMPTS))
+        let send = |index: usize, text: &str| match config.chats.get(index) {
+            Some(target) => guarded(|| self.deliver(config, target, text, &safe_buttons, attempts))
+                .unwrap_or_else(|detail| SendOutcome::Transient(format!("发送异常: {detail}"))),
+            None => SendOutcome::Permanent("没有这个会话".into()),
+        };
+        let outcomes: Vec<(usize, SendOutcome)> = if items.len() > 1 && self.poster.as_ref().is_some_and(|p| p.supports_concurrent()) {
+            std::thread::scope(|scope| {
+                let send = &send;
+                let handles: Vec<_> = items.iter().map(|&(index, text)| (index, scope.spawn(move || send(index, text)))).collect();
+                handles
+                    .into_iter()
+                    .map(|(index, handle)| (index, handle.join().unwrap_or_else(|_| SendOutcome::Transient("发送线程异常".into()))))
                     .collect()
-            };
-        let mut ok_count = 0usize;
-        let mut first_err: Option<String> = None;
-        for outcome in outcomes {
-            match outcome {
-                SendOutcome::Ok => ok_count += 1,
-                SendOutcome::Permanent(err) | SendOutcome::Transient(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
+            })
+        } else {
+            items.iter().map(|&(index, text)| (index, send(index, text))).collect()
+        };
+        let ok_count = outcomes.iter().filter(|(_, outcome)| matches!(outcome, SendOutcome::Ok)).count();
+        let first_err = outcomes.iter().find_map(|(_, outcome)| outcome.error());
         if ok_count > 0 {
-            (self.log)(&format!("[Telegram] 已推送{kind}({ok_count}/{} 个会话)", config.chats.len()));
-            let mut state = locked(&self.state);
+            (self.log)(&format!("[Telegram] 已推送{kind}({ok_count}/{} 个会话)", items.len()));
+        } else {
+            (self.log)(&format!("[注意] Telegram {kind}发送失败: {}", first_err.as_deref().unwrap_or("发送失败")));
+        }
+        let mut state = locked(&self.state);
+        if ok_count > 0 {
             state.sent += ok_count as u64;
             state.last_sent_at = Some(now);
-            state.last_error = first_err;
-            Ok(ok_count)
-        } else {
-            let err = first_err.unwrap_or_else(|| "发送失败".into());
-            (self.log)(&format!("[注意] Telegram {kind}发送失败: {err}"));
-            locked(&self.state).last_error = Some(err.clone());
-            Err(Fail::internal(err))
         }
+        state.last_error = first_err;
+        outcomes
     }
 
     fn deliver(
