@@ -2939,8 +2939,10 @@
     window.addEventListener('hashchange', onHash);
     document.body.appendChild(backdrop);
     closeBtn.focus();
+    var shut = PB.layer ? PB.layer(function () { closeEvidenceDrawer(); state.tr.selectedId = ''; }) : function () {};    // 后退先关它
 
     activeDrawerCleanup = function () {
+      shut();
       document.removeEventListener('keydown', onKey);
       window.removeEventListener('hashchange', onHash);
       if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);

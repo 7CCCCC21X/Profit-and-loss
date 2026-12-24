@@ -383,6 +383,9 @@ button.tag.ask:hover { text-decoration: underline; }
 /* 生效中的筛选条件: 一个个小标签, 点 × 去掉 */
 .filter-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 0 15px 10px; font-size: 13px; color: var(--text-2); }
 .filter-chips .filter-count b { color: var(--text); font-variant-numeric: tabular-nums; }
+/* 只有前几百名、现在的条件要从全部地址里挑: 上面一行写着正在取, 原来的行淡着留在下面(高度不跳) */
+.list-wait { margin: 0; padding: 10px 15px; }
+.is-waiting > .table-wrap, .is-waiting > .pager { opacity: 0.4; pointer-events: none; }
 .filter-chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px 0 10px; border: 1px solid var(--border-strong); border-radius: 13px;
   background: var(--surface-2); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
 .filter-chip:hover { border-color: var(--text-2); }
@@ -881,6 +884,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
 .fill-row .early { display: grid; line-height: 1.25; font-size: 12px; }
 .fill-row .body { min-width: 0; }
 .fill-row .what { overflow-wrap: anywhere; }
+.fill-row .what .chip + .chip { margin-left: 4px; }      /* 加了星的聪明钱: "观察""聪明钱"两个标签 */
 .fill-row .what .tag { margin-left: 4px; vertical-align: 1px; }
 .fill-row .peer { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-2); overflow: hidden; white-space: nowrap; }
 
@@ -1616,6 +1620,7 @@ html.flow-max .back-top { display: none; }
 .flow-consensus.up { color: var(--up); background: color-mix(in srgb, var(--up) 14%, transparent); border-color: color-mix(in srgb, var(--up) 35%, transparent); }
 .flow-consensus.down { color: var(--down); background: color-mix(in srgb, var(--down) 14%, transparent); border-color: color-mix(in srgb, var(--down) 35%, transparent); }
 .flow-consensus.split { color: var(--text-2); }
+.flow-consensus.few { color: var(--text-2); font-weight: 500; }
 
 .quality-card .quality-kpis { margin-bottom: 8px; }
 .quality-card .quality-verify { margin: 4px 0 0; font-size: 12px; line-height: 1.5; }
@@ -1881,6 +1886,10 @@ html.flow-max .back-top { display: none; }
 .anom-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
 .anom-field-in { display: inline-flex; align-items: center; gap: 3px; }
 .anom-num { width: 72px; padding: 3px 6px; font-size: 12px; }
+.anom-num.is-bad { border-color: var(--loss); box-shadow: 0 0 0 1px var(--loss); }
+.anom-wrong { color: var(--loss-text); }
+.anom-wrong:empty { display: none; }
+.anom-wrong-sum { flex: 1; align-self: center; font-size: 12.5px; color: var(--loss-text); }
 
 @media (max-width: 1120px) {
   .anom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -3095,6 +3104,8 @@ a.market-pill:hover {
 /* 全部市场统一顶部工具条 + 观察列表紧凑对比条与表格列宽优化 */
 .all-top-card { padding: 10px 14px; }
 .all-top-row { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
+/* 里面有长的下拉框: 窄屏上跟着屏幕缩, 不把整页撑宽 */
+.all-top-row > *, .all-filters, .all-filter-group { min-width: 0; max-width: 100%; }
 .all-top-row .all-filters { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; }
 .all-top-row .toolbar.finder { padding: 0; border: 0; flex-wrap: wrap; }
 .all-top-row .all-filters + .toolbar.finder { margin-left: auto; }

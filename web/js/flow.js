@@ -866,8 +866,10 @@
       setMax(false);
     }
     function onLeave() { if (state.max) setMax(false); }
-    var watch = null;
+    var watch = null, shut = null;
     function setMax(on) {
+      if (shut) shut();
+      shut = on && PB.layer ? PB.layer(onLeave) : null;          // 铺满的时候后退: 先回到原来的大小
       state.max = on;
       root.classList.toggle('is-max', on);
       document.documentElement.classList.toggle('flow-max', on);
@@ -875,13 +877,11 @@
       maxButton.title = on ? '回到原来的大小(Esc)' : '铺满整个窗口(按 Esc 退出)';
       if (on) {
         window.addEventListener('keydown', onKey, true);
-        window.addEventListener('popstate', onLeave);
         window.addEventListener('hashchange', onLeave);
         // 页面换掉了(这张图不在页面上了)还开着的话: 收起来, 不然整页都滚不动
         watch = setInterval(function () { if (!root.isConnected) setMax(false); }, 800);
       } else {
         window.removeEventListener('keydown', onKey, true);
-        window.removeEventListener('popstate', onLeave);
         window.removeEventListener('hashchange', onLeave);
         clearInterval(watch);
       }

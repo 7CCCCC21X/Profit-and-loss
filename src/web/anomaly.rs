@@ -436,6 +436,27 @@ impl AnomalySettings {
         Ok(())
     }
 
+    /// 改了却没改进去的: 特殊规则里超出范围的数, `apply_patch` 会跳过(手工改过的配置文件里有一个不对的数, 看板不能就起不来)。
+    /// 从页面上改的要说出来, 不能当成存好了。返回的是 "lowReversal.maxPrice" 这样的名字。
+    fn left_out(&self, patch: &Value) -> Vec<String> {
+        let now = self.to_json();
+        let mut names = Vec::new();
+        for rule in ["newWallet", "lowReversal", "ultraLow", "streak", "shortBurst", "oldShift"] {
+            let Some(wanted) = patch.get(rule).and_then(Value::as_object) else { continue };
+            for (key, value) in wanted {
+                let Some(kept) = now[rule].get(key) else { continue };
+                let same = match kept.as_f64() {
+                    Some(kept) => float_of(value).is_some_and(|value| (value - kept).abs() < 1e-9),
+                    None => value == kept,
+                };
+                if !same {
+                    names.push(format!("{rule}.{key}"));
+                }
+            }
+        }
+        names
+    }
+
     pub fn load(path: &Path) -> Result<AnomalySettings, String> {
         let mut cfg = AnomalySettings::default();
         if !path.exists() {
@@ -2030,6 +2051,10 @@ impl AnomalyEngine {
     pub fn update_settings(&self, patch: &Value) -> Out<Value> {
         let mut next = locked(&self.settings).clone();
         next.apply_patch(patch)?;
+        let left_out = next.left_out(patch);
+        if !left_out.is_empty() {
+            return Err(Fail::bad(format!("这几项超出范围, 没有保存: {}", left_out.join("、"))));
+        }
         if let Some(path) = &self.settings_path {
             next.save(path)?;
         }

@@ -15,12 +15,15 @@
   var bookData = null, bookTimer = null, bookBusy = false, bookFailed = false, bookKey = '';
   var bookLook = PB.calc.bookWatch();   // 这份盘口还能不能当实时的看(它记着两边的钟差, 所以整个页面只建一个)
   var BOOK_NEAR = 0.05;       // "盘口附近": 中间价上下这么多以内
+  var LEAN_LEAST = 3;         // "多头一致": 至少这么多个地址偏同一边才写(2 个对 1 个说不上一致)
 
   function moment(seconds) { return fmt.sinceOpen(seconds); }    // 距开盘的秒数 -> "2:31" / "开盘前 2.4 秒"
-  function groupChip(group, big) {
-    if (group === 'watch') return h('span', { class: 'chip ok', title: '在观察列表里' }, '观察');
-    if (group === 'smart') return h('span', { class: 'chip busy', title: '昨天和今天合计盈利最多的地址之一' }, '聪明钱');
-    return big ? h('span', { class: 'chip', title: '单笔 ' + fmt.int(PB.meta.bigFill) + ' USDT 以上' }, '大单') : null;
+  // 地址后面的小标签。item: 实时数据里的一行(group、smart); 加了星的聪明钱两个都写
+  function groupChip(item, big) {
+    var watched = item.group === 'watch', smart = PB.calc.isSmart(item);
+    if (!watched && !smart) return big ? h('span', { class: 'chip', title: '单笔 ' + fmt.int(PB.meta.bigFill) + ' USDT 以上' }, '大单') : null;
+    return [watched ? h('span', { class: 'chip ok', title: '在观察列表里' }, '观察') : null,
+      smart ? h('span', { class: 'chip busy', title: '昨天和今天合计盈利最多的地址之一' }, '聪明钱') : null];
   }
   // 细的两色条(钱往哪边走那几行): 条里不写字, 读屏念的是两边各占多少
   function slimBar(a, b, nameA, nameB) {
@@ -124,25 +127,16 @@
     }
     var rows = [row('全场主动成交', '吃单的人在推哪一边: 主动买 Up 或主动卖 Down 算看涨, 反过来算看跌', upPush, downPush,
       upPush + downPush ? [h('b', { class: 'num' }, '看涨 ' + fmt.pct(upPush / (upPush + downPush), 0)), ' · ' + fmt.compact(upPush) + ' / ' + fmt.compact(downPush)] : '还没有成交')];
-    [['smart', '聪明钱买入', '昨天和今天合计盈利最多的 ' + (data.smart || []).length + ' 个地址'], ['watch', '观察列表买入', '你关注的地址']].forEach(function (group) {
+    [['smart', '聪明钱买入', '昨天和今天合计盈利最多的 ' + (data.smart || []).length + ' 个地址(加了星的也算)', PB.calc.isSmart],
+      ['watch', '观察列表买入', '你关注的地址', function (position) { return position.group === 'watch'; }]].forEach(function (group) {
       var amounts = flow[group[0]] || [0, 0, 0, 0];
-      var members = (round.positions || []).filter(function (position) { return position.group === group[0]; });
-      var inRound = members.length, upCnt = 0, downCnt = 0;
-      members.forEach(function (p) {
-        var net = p.sharesA - p.sharesB;
-        if (net >= PB.MICRO) upCnt++;
-        else if (net <= -PB.MICRO) downCnt++;
-      });
-      var consensus = null;
-      if (upCnt + downCnt >= 2) {
-        if (downCnt === 0 || upCnt >= downCnt * 2) {
-          consensus = h('span', { class: 'chip flow-consensus up', title: '在场净持仓地址多数偏向 Up(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '多头一致');
-        } else if (upCnt === 0 || downCnt >= upCnt * 2) {
-          consensus = h('span', { class: 'chip flow-consensus down', title: '在场净持仓地址多数偏向 Down(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '空头一致');
-        } else {
-          consensus = h('span', { class: 'chip flow-consensus split', title: '在场净持仓地址方向分歧(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, '多空分歧');
-        }
-      }
+      var members = (round.positions || []).filter(group[3]);
+      var inRound = members.length, lean = PB.calc.leanOf(members, LEAN_LEAST), upCnt = lean.up, downCnt = lean.down;
+      var said = {
+        up: ['多头一致', '在场净持仓地址多数偏向 Up'], down: ['空头一致', '在场净持仓地址多数偏向 Down'], split: ['多空分歧', '在场净持仓地址方向分歧'],
+        few: ['人数太少', '有方向的地址太少, 说不上一致: 至少 ' + LEAN_LEAST + ' 个偏同一边、而且是另一边的两倍以上才写"一致"']
+      }[lean.look];
+      var consensus = said ? h('span', { class: 'chip flow-consensus ' + lean.look, title: said[1] + '(' + upCnt + ' 涨 / ' + downCnt + ' 跌)' }, said[0]) : null;
       var countPart = inRound + ' 个在场' + (upCnt + downCnt > 0 ? '(' + upCnt + ' 涨/' + downCnt + ' 跌)' : '');
       rows.push(row(group[1], group[2], amounts[0], amounts[1], inRound
         ? [consensus, consensus ? ' ' : null, h('b', { class: 'num' }, 'Up ' + fmt.compact(amounts[0]) + ' · Down ' + fmt.compact(amounts[1])), ' · ' + countPart + (amounts[2] + amounts[3] ? ' · 卖出 ' + fmt.compact(amounts[2] + amounts[3]) : '')]
@@ -158,7 +152,7 @@
       return amount ? h('span', null, fmt.usd(amount), shares > 0 ? h('small', { class: 'muted' }, ' @' + fmt.price(amount / shares, 3)) : null) : h('span', { class: 'muted' }, '–');
     }
     var list = [
-      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (p) { return h('span', { class: 'addr-row' }, ui.address(p.address), groupChip(p.group)); } },
+      { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (p) { return h('span', { class: 'addr-row' }, ui.address(p.address), groupChip(p)); } },
       { key: 'net', title: '净持仓', align: 'left', cls: 'left', tip: '手里 Up 和 Down 的份额相抵以后', cell: function (p) {
         var net = p.sharesA - p.sharesB;
         return Math.abs(net) < PB.MICRO ? h('span', { class: 'muted' }, '两边持平') : ui.side(net > 0 ? 0 : 1, (net > 0 ? 'Up ' : 'Down ') + fmt.usd(Math.abs(net), 0) + ' 份');
@@ -218,7 +212,7 @@
     var big = PB.meta.bigFill * PB.MICRO;
     var fills = (round.fills || []).filter(function (fill) {
       if (state.fills === 'watch') return fill.group === 'watch';
-      if (state.fills === 'smart') return fill.group === 'smart';
+      if (state.fills === 'smart') return PB.calc.isSmart(fill);
       if (state.fills === 'big') return fill.usd >= big;
       return true;
     });
@@ -241,7 +235,7 @@
           h('span', null, '开盘前'), h('span', null, fmt.beforeOpen(-fill.t))) : h('span', { class: 'num muted' }, moment(fill.t)),
         h('div', { class: 'body' },
           h('div', { class: 'what' },
-            groupChip(fill.group, fill.usd >= big), ' ',
+            groupChip(fill, fill.usd >= big), ' ',
             PB.link('/address/' + fill.address, { class: 'link', title: fill.address }, name), ui.apiTag(fill.address), ' ',
             h('span', { class: fill.buy ? '' : 'muted' }, fill.buy ? '买入 ' : '卖出 '), ui.side(fill.side), ' ',
             h('span', { class: 'num' }, fmt.usd(fill.shares, 0) + ' 份 @' + fmt.price(fill.price, 3))),
@@ -392,7 +386,8 @@
         row.usd = row.taker + row.maker;
         row.self = row.address.toLowerCase() === me;
         row.edge = win === 0 ? row.ifA : win === 1 ? row.ifB : win === 2 ? (row.ifA + row.ifB) / 2 : null;
-        row.group = PB.watch.has(row.address) ? 'watch' : smart.has(row.address.toLowerCase()) ? 'smart' : null;
+        row.group = PB.watch.has(row.address) ? 'watch' : null;
+        row.smart = smart.has(row.address.toLowerCase());
         return row;
       });
       var p = reply.position;
@@ -462,7 +457,7 @@
       }
       var columns = [
         { key: 'address', title: '对手', align: 'left', cls: 'left', cell: function (row) {
-          return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), groupChip(row.group), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
+          return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), groupChip(row), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
         } },
         { key: 'shares', title: '份额', sort: true, tip: '它和这个对手成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (row) { return fmt.usd(row.shares, 0); } }
       ];

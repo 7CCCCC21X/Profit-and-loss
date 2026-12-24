@@ -357,7 +357,7 @@ fn page_glue_for_the_hourly_volume_card_is_in_place() {
         &[
             "if (!started || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;",
             "if (!started || window.location.hash === lastHash) return;",
-            "    started = true;\n    drawBanner();\n    render({});",
+            "    started = true;\n    settleLayers();               // 开着弹窗时刷新的: 弹窗没了, 垫的那条浏览记录也退掉\n    drawBanner();\n    render({});",
         ],
     );
     expect(

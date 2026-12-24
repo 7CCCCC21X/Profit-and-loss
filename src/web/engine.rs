@@ -1,7 +1,7 @@
 //! 数据: 按天汇总、地址明细、单轮明细。只读缓存, 不发网络请求; 多个线程可以同时用。
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -20,7 +20,7 @@ use crate::rank::day_slots;
 use crate::rounds::{add_record, exposure, f, gross_pnl, lean_price, oversold_shares, s, win_of, State, CACHE_VERSION, FIELDS, SUM_FIELDS};
 
 use super::{
-    eg, gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, EDGE_FIELDS, HOUR_FIELDS, MAX_ADDRESS_DAYS, PAIR_LOW,
+    brief, eg, gunzip, gzip, locked, micros_of, row_fields, st, Clock, Fail, Out, DAY_VERSION, EDGE_FIELDS, HOUR_FIELDS, MAX_ADDRESS_DAYS, PAIR_LOW,
     ROUND_FIELDS, SMART_COUNT, STYLE_FIELDS, TAKER_SLACK,
 };
 
@@ -29,6 +29,8 @@ pub type Stamp = (i64, String, i64);
 
 /// 一天的看板数据: (数据签名, gzip 压缩的 JSON)。
 pub type Payload = (String, Arc<Vec<u8>>);
+/// 榜单的几行: 地址和它的那一排数。
+type Lines<'a> = Vec<(&'a str, &'a Vec<i64>)>;
 
 /// 一天的排行榜数据。合计放在内存里, 每多结算一轮就把这一轮加进去, 不用整天重算。
 #[derive(Default)]
@@ -41,8 +43,13 @@ pub struct DayBoard {
     missing: BTreeSet<i64>,
     /// 已经加进来的轮次 -> 当时的写入标记
     pub stamps: HashMap<i64, Stamp>,
+    /// 最近加进来的几轮(先后按加进来的)各动了哪些地址(totals 里的位置): 页面只要"从那以后变了的"时用, 见 changed_since
+    touched: VecDeque<(i64, Vec<u32>)>,
     rendered: Option<Payload>,
 }
+
+/// 记着最近多少轮各动了哪些地址。隔得更久的页面(电脑睡了几个小时)拿整份, 那时候变了的也占了大半
+const TOUCHED_ROUNDS: usize = 36;
 
 /// `值 or 默认` 之后取第 index 项。
 fn item_or(value: Option<&Value>, index: usize, fallback: [Value; 2]) -> Value {
@@ -66,6 +73,10 @@ impl DayBoard {
             return Ok(());
         }
         self.stamps.insert(start, stamp);
+        self.touched.push_back((start, Vec::new()));
+        if self.touched.len() > TOUCHED_ROUNDS {
+            self.touched.pop_front();
+        }
         match State::parse(&row.state) {
             Some(State::Missing) => {
                 self.missing.insert(start);
@@ -79,7 +90,11 @@ impl DayBoard {
         let width = SUM_FIELDS.len();
         for (address, values) in decode_stats(row.data.as_deref())? {
             let key = address.to_lowercase();
-            let total = match self.totals.entry(key) {
+            let entry = self.totals.entry(key);
+            if let Some((_, addresses)) = self.touched.back_mut() {
+                addresses.push(entry.index() as u32);
+            }
+            let total = match entry {
                 indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
                 indexmap::map::Entry::Vacant(entry) => {
                     self.spelling.insert(entry.key().clone(), address);
@@ -130,8 +145,12 @@ impl DayBoard {
     }
 
     /// 排行榜的全部行: (地址原来的写法, 各项合计), 按净盈亏从高到低; 盈亏相同时成交额大的在前(与命令行的排名一致)。
-    fn ranked(&self) -> Vec<(&str, &Vec<i64>)> {
-        let mut order: Vec<(&String, &Vec<i64>)> = self.totals.iter().collect();
+    fn ranked(&self) -> Lines<'_> {
+        self.in_order(self.totals.iter().collect())
+    }
+
+    /// 这几行按排行榜的先后排好(见 ranked)。
+    fn in_order<'a>(&'a self, mut order: Vec<(&'a String, &'a Vec<i64>)>) -> Vec<(&'a str, &'a Vec<i64>)> {
         let volume = |total: &[i64]| total[s::BUY_A] + total[s::SELL_A] + total[s::BUY_B] + total[s::SELL_B];
         order.sort_by(|(left_key, left), (right_key, right)| {
             (Reverse(left[s::PNL]), Reverse(volume(left)), left_key).cmp(&(Reverse(right[s::PNL]), Reverse(volume(right)), right_key))
@@ -158,21 +177,48 @@ impl DayBoard {
     /// 一天有一万多个地址、几十万个数: 先展开成一棵 JSON 树再写要多占几十 MB, 而这一天每新结算一轮都要重写一遍,
     /// 所以这里一个数一个数直接写。写出来的和把 `rows()` 整个交给 `dumps` 一个字不差(有测试盯着)。
     pub fn write_rows(&self, out: &mut String) {
+        write_lines(&self.ranked(), out);
+    }
+
+    /// 从签名是 `since` 的那一份到现在变了什么: (变了的轮次, 变了的地址的那几行)。说不准的给 None: 那一份的版本不一样,
+    /// 里面有的轮次后来删掉、重拉过(加出来的合计就对不上了), 隔了太多轮, 或者变了的比没变的还多 —— 都不如给整份。
+    fn changed_since(&self, since: &str) -> Option<(BTreeSet<i64>, Lines<'_>)> {
+        let serial: i64 = since.rsplit('.').next()?.parse().ok()?;
+        let known = |stamp: &Stamp| stamp.0 <= serial; // 写入序号只会往上走: 不比它大的就是那一份里有的
+        let before: HashMap<i64, Stamp> = self.stamps.iter().filter(|(_, stamp)| known(stamp)).map(|(start, stamp)| (*start, stamp.clone())).collect();
+        if stamps_signature(&before) != since {
+            return None;
+        }
+        let rounds: BTreeSet<i64> = self.stamps.iter().filter(|(_, stamp)| !known(stamp)).map(|(start, _)| *start).collect();
+        let recent: Vec<&Vec<u32>> = self.touched.iter().filter(|(start, _)| rounds.contains(start)).map(|(_, addresses)| addresses).collect();
+        if recent.len() < rounds.len() {
+            return None;
+        }
+        let addresses: BTreeSet<u32> = recent.into_iter().flatten().copied().collect();
+        if addresses.len() * 2 > self.totals.len() {
+            return None;
+        }
+        let rows = addresses.into_iter().filter_map(|position| self.totals.get_index(position as usize)).collect();
+        Some((rounds, self.in_order(rows)))
+    }
+}
+
+/// 排行榜的这几行写成 JSON: 每行是 [地址, 各项合计...]。
+fn write_lines(lines: &[(&str, &Vec<i64>)], out: &mut String) {
+    out.push('[');
+    for (position, (address, total)) in lines.iter().enumerate() {
+        if position > 0 {
+            out.push(',');
+        }
         out.push('[');
-        for (position, (address, total)) in self.ranked().into_iter().enumerate() {
-            if position > 0 {
-                out.push(',');
-            }
-            out.push('[');
-            dumps_into(out, &Value::from(address), Json::COMPACT);
-            for value in written(total) {
-                out.push(',');
-                let _ = write!(out, "{value}");
-            }
-            out.push(']');
+        dumps_into(out, &Value::from(*address), Json::COMPACT);
+        for value in written(total) {
+            out.push(',');
+            let _ = write!(out, "{value}");
         }
         out.push(']');
     }
+    out.push(']');
 }
 
 /// 判断交易类型用的几项(STYLE_FIELDS), 一个地址的一轮加一次。`style` 是合计里 STYLE_FIELDS 那一段, `values` 是这一轮的记录(FIELDS),
@@ -944,6 +990,8 @@ pub struct Engine {
     /// 滚动窗口单飞锁与按小时桶分槽缓存
     recent_lock: Mutex<()>,
     recent_cache: Mutex<IndexMap<i64, RecentEntry>>,
+    /// 截好的一小份(见 brief_of): 哪一天(哪个滚动窗口)/ 前几名 / 哪个地址 -> (从哪一份截的, 截好的), 最近用过的排在后面
+    brief_cache: Mutex<IndexMap<String, (Vec<u8>, Payload)>>,
 }
 
 struct RecentEntry {
@@ -975,6 +1023,7 @@ impl Engine {
             active_cache: Mutex::default(),
             recent_lock: Mutex::default(),
             recent_cache: Mutex::default(),
+            brief_cache: Mutex::default(),
         }
     }
 
@@ -1175,6 +1224,14 @@ impl Engine {
     }
 
     fn render_day(&self, day: Date, slots: &[i64], board: &DayBoard, signature: &str) -> Vec<u8> {
+        let mut text = self.day_head(day, slots, board, signature, board.rounds.values().collect());
+        board.write_rows(&mut text);
+        text.push('}');
+        gzip(text.as_bytes(), 5)
+    }
+
+    /// 一天的概况写成 JSON, 停在最后一个键 "rows" 后面: 每个地址一行的排行榜是最大的一块, 不放进这棵树, 由调用的接着写成文本。
+    fn day_head(&self, day: Date, slots: &[i64], board: &DayBoard, signature: &str, rounds: Vec<&Value>) -> String {
         let head = json!({
             "date": day.to_string(),
             "signature": signature,
@@ -1186,16 +1243,60 @@ impl Engine {
             "missing": board.missing.iter().collect::<Vec<_>>(),
             "complete": board.stamps.len() == slots.len(),
             "roundFields": ROUND_FIELDS,
-            "rounds": board.rounds.values().collect::<Vec<_>>(),
+            "rounds": rounds,
             "fields": row_fields(),
         });
-        // 最后一个键 "rows" 是每个地址一行的排行榜, 也是最大的一块: 不放进上面那棵树, 直接写成文本接在后面
         let mut text = dumps(&head, Json::COMPACT);
         text.pop(); // 去掉结尾的 "}", 接着写
         text.push_str(",\"rows\":");
-        board.write_rows(&mut text);
+        text
+    }
+
+    /// 从页面手上那一份(签名是 `since`)到现在变了的: 和整份一样的写法, 只是 `rounds`、`rows` 只有变了的那些(整行都给, 不是差多少),
+    /// 多一个 `since`; 页面自己合进去(web/js/data.js 的 calc.mergeDay), 合出来的和整份一模一样。
+    ///
+    /// 给 None 的时候页面拿整份: 说不准变了哪些(见 [`DayBoard::changed_since`]), 或者这一天已经收齐了(合计不在内存里了)。
+    pub fn day_delta(&self, day: Date, since: &str) -> Out<Option<Vec<u8>>> {
+        let slots = self.slots(day)?;
+        self.day_payload(day)?; // 有新结算的先加进来
+        let Some(shared) = locked(&self.boards).get(&day).cloned() else {
+            return Ok(None);
+        };
+        let board = locked(&shared);
+        let Some((rounds, rows)) = board.changed_since(since) else {
+            return Ok(None);
+        };
+        let changed = rounds.iter().filter_map(|start| board.rounds.get(start)).collect();
+        let mut text = self.day_head(day, &slots, &board, &stamps_signature(&board.stamps), changed);
+        write_lines(&rows, &mut text);
+        text.push_str(",\"since\":");
+        dumps_into(&mut text, &Value::from(since), Json::COMPACT);
         text.push('}');
-        gzip(text.as_bytes(), 5)
+        Ok(Some(gzip(text.as_bytes(), 5)))
+    }
+
+    /// 一天的汇总只给一小份: 前 `top` 名、全体地址的合计, 和 `asked` 这个地址自己的一行(见 [`brief::trim`])。
+    pub fn day_brief(&self, day: Date, top: usize, asked: Option<&str>) -> Out<Payload> {
+        self.brief_of(&day.to_string(), self.day_payload(day)?, top, asked)
+    }
+
+    /// 滚动近 `hours` 小时的, 同上。
+    pub fn recent_brief(&self, hours: i64, top: usize, asked: Option<&str>) -> Out<Payload> {
+        self.brief_of(&format!("near-{hours}"), self.recent_payload(hours)?, top, asked)
+    }
+
+    /// 截过的记着, 整份没变就直接用。整份变没变认它末尾的校验和(gzip 的最后 8 个字节): 滚动窗口往前挪了一格、
+    /// 没有新结算的轮次时, 签名一样而内容不一样, 光认签名会拿错。
+    fn brief_of(&self, what: &str, (signature, whole): Payload, top: usize, asked: Option<&str>) -> Out<Payload> {
+        let key = format!("{what}/{top}/{}", asked.unwrap_or_default().to_lowercase());
+        let sum = whole[whole.len().saturating_sub(8)..].to_vec();
+        if let Some((_, known)) = lru_get(&mut locked(&self.brief_cache), &key).filter(|(made_of, _)| *made_of == sum) {
+            return Ok(known);
+        }
+        let small = Arc::new(brief::trim(&whole, top, asked).map_err(Fail::internal)?);
+        let payload = (signature, small);
+        lru_put(&mut locked(&self.brief_cache), key, (sum, payload.clone()), 24);
+        Ok(payload)
     }
 
     /// 滚动近 `hours` 小时(默认 24H)的排行榜与轮次汇总, 输出结构与 `/api/day` 对齐。

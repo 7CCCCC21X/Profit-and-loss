@@ -81,11 +81,24 @@
     query = query.concat(paramsQuery(route.params));
     return text + (query.length ? '?' + query.join('&') : '');
   }
-  function syncHash() {
+  // 地址栏换成现在的页面(新的一条浏览记录); from 是从哪条记录过来的, 给"返回"按钮用
+  function syncHash(from) {
     lastHash = buildHash();
+    if (leaving) { waiting = function () { putHash(from); }; return; }      // 垫的那条正在退(见 PB.layer): 退完了再记, 不然会记错地方
+    putHash(from);
+  }
+  function putHash(from) {
     try {
-      if (window.location.hash !== lastHash) { window.location.hash = lastHash; tagEntry(); }
+      if (window.location.hash !== lastHash) {
+        if (padded()) {
+          // 从弹窗这类浮层里点开的: 垫的那条直接换成新的页面。这样换网址浏览器不发 hashchange, 补上(铺满窗口的流向图等着它收起来)
+          window.history.replaceState({}, '', lastHash);
+          setTimeout(function () { window.dispatchEvent(new Event('hashchange')); }, 0);
+        } else window.location.hash = lastHash;
+        tagEntry();
+      }
     } catch (error) { /* 有的环境不让改, 不影响使用 */ }
+    if (from && entryKey && entryKey !== from.key) came[entryKey] = from;
   }
   // ---------- 最近查看的地址 ----------
   var RECENT_MAX = 8;
@@ -130,8 +143,7 @@
     }
     if (patch) spanPatch = spanPatch ? Object.assign(spanPatch, patch) : patch;
     if (spanPatch) applySpan(spanPatch);
-    syncHash();
-    if (entryKey && entryKey !== from.key) came[entryKey] = from;
+    syncHash(from);
     render({ top: true });
   };
   // 页面改了自己的参数(换了榜单、筛选、翻了页): 只改地址栏里这一条记录, 不新增一条(后退不用一下一下退), 也不重画
@@ -155,7 +167,11 @@
       steps++;
       if (from.view === route.view && from.arg === route.arg && from.view !== view) { key = from.key; continue; }
       if (from.view !== view) break;
-      if (!from.arg) { window.history.go(-steps); return; }
+      if (!from.arg) {
+        if (leaving) waiting = function () { window.history.go(-steps); };
+        else window.history.go(-steps - (padded() ? 1 : 0));
+        return;
+      }
       key = from.key;
     }
     PB.go('/' + view);
@@ -192,8 +208,7 @@
   PB.setSpan = function (patch) {
     var from = { key: entryKey, view: route.view, arg: route.arg };
     applySpan(patch);
-    syncHash();
-    if (entryKey && entryKey !== from.key) came[entryKey] = from;
+    syncHash(from);
     render({});
   };
   PB.span = function () { return { end: endDate(), days: span.days, rolling: span.rolling }; };
@@ -207,6 +222,75 @@
     tagEntry();
     // 后退、前进回到看过的记录: 滚回当时的位置(先记下来, 加载的时候页面变矮会把记着的数挤掉)
     render({ top: true, scroll: scrolls[entryKey] });
+    settleLayers();
+  });
+
+  // ---------- 后退先关浮层 ----------
+  // 弹窗、抽屉、手机上的"设置"这类浮层开着时, 后退(手机的返回键)先关掉最上面的那个, 不离开这一页。
+  // 做法: 有浮层开着, 就在浏览记录里垫一条(网址不变, 名字和这一页的记录一样), 后退退掉的是垫的这条。自己关掉的(点了关闭、
+  // 按了 Esc), 把垫的那条也退掉, 跟没打开过一样; 从浮层里点开别的页面的, 垫的那条直接换成新的页面(见 putHash 和下面的 click)
+  var layers = [], layerTimer = null, leaving = null, waiting = null;
+  function padded() {
+    try { return !!(window.history.state && window.history.state.pbOver); } catch (error) { return false; }
+  }
+  // 打开浮层时说一声, 关上时再调用拿到的函数; close: 后退时怎么关它
+  PB.layer = function (close) {
+    var item = { close: close };
+    layers.push(item);
+    settleLayers();
+    return function () {
+      var at = layers.indexOf(item);
+      if (at >= 0) { layers.splice(at, 1); settleLayers(); }
+    };
+  };
+  // 有浮层就垫着, 没有就退掉。等手上这一下都做完了再看: 一个弹窗换成另一个、关了弹窗接着打开别的页面, 都不用来回折腾
+  function settleLayers() {
+    clearTimeout(layerTimer);
+    layerTimer = setTimeout(function () {
+      if (!started || leaving) return;
+      if (layers.length && !padded()) {
+        try { window.history.pushState({ pbKey: entryKey, pbOver: true }, ''); } catch (error) { /* 不让加: 后退照旧离开这一页 */ }
+      } else if (!layers.length && padded()) {
+        leaving = setTimeout(left, 1500);        // 退的那一下过一会儿才做(做完有 popstate); 万一没有动静, 也不能一直等着
+        window.history.back();
+      }
+    }, 0);
+  }
+  function left() {
+    clearTimeout(leaving);
+    leaving = null;
+    if (padded()) { try { window.history.replaceState({ pbKey: entryKey }, ''); } catch (error) { /* 不让改就算了 */ } }
+    var next = waiting;
+    waiting = null;
+    if (next) next(); else keepHash();
+    settleLayers();
+  }
+  // 浮层开着的时候换过筛选、翻过页(网址跟着变了): 退回来的这条还是之前的网址, 改成现在的
+  function keepHash() {
+    try {
+      var state = window.history.state;
+      if (state && state.pbKey === entryKey && window.location.hash !== lastHash) window.history.replaceState(state, '', lastHash);
+    } catch (error) { /* 不让改就算了 */ }
+  }
+  window.addEventListener('popstate', function () {
+    if (!started) return;
+    if (leaving) { left(); return; }
+    var state = window.history.state;
+    if (!state || state.pbKey !== entryKey) return;                   // 到别的记录去了: 网址不一样, hashchange 里画
+    keepHash();
+    if (!padded() && layers.length) layers[layers.length - 1].close();
+    settleLayers();                                                   // 下面还开着一层的接着垫; 前进到垫的那条上的, 退回来
+  });
+  window.addEventListener('pageshow', function (event) { if (event.persisted) settleLayers(); });
+  // 浮层里不经过 PB.go 的链接(比如去别的市场看那一轮): 也是把垫的那条换成要去的页面, 后退一下就回到这一页
+  window.addEventListener('click', function (event) {
+    if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !(padded() || leaving)) return;
+    var link = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+    if (!link || link.origin !== window.location.origin || (link.target && link.target !== '_self') || link.hasAttribute('download') ||
+      link.href === window.location.href) return;
+    event.preventDefault();
+    if (leaving) waiting = function () { window.location.assign(link.href); };
+    else window.location.replace(link.href);
   });
 
   // ---------- 外壳 ----------
@@ -530,6 +614,7 @@
   // ---------- 顶栏搜索 ----------
   function wireSearch() {
     var list = null, picks = [], active = 0, pickedFor = null;      // pickedFor: picks 是按框里哪段字找出来的
+    var fetching = false;         // 正在取全部地址, 到了会再找一遍
     var LIST_ID = 'search-results';
     function close() {
       if (list) { list.remove(); list = null; }
@@ -640,7 +725,7 @@
       list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': label });
       if (headNode) list.appendChild(headNode);
       if (!picks.length) {
-        list.appendChild(h('div', { class: 'empty', role: 'status' }, PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(支持地址、市场名、时间如 14:35 或 >页面)' : '没找到。可输入 0x 地址、市场(如 eth15 / 黄金)、时间(14:35) 或 >页面名。'));
+        list.appendChild(h('div', { class: 'empty', role: 'status' }, fetching ? '正在取全部地址, 稍等一下…' : PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(支持地址、市场名、时间如 14:35 或 >页面)' : '没找到。可输入 0x 地址、市场(如 eth15 / 黄金)、时间(14:35) 或 >页面名。'));
       }
       active = 0;
       picks.forEach(function (item, index) {
@@ -676,6 +761,7 @@
       var text = nodes.search.value.trim(), lower = text.toLowerCase();
       picks = [];
       pickedFor = text;
+      fetching = false;
       close();
       var seen = {}, MAX_PICKS = 10;
       function push(address, why) {
@@ -795,6 +881,21 @@
         });
         // 这一页看着的那几天(策略、实时监控这些不看日期的页面上没有: 别拿上一个页面留下的)
         var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;
+        // 手上只有前几百名(见 data.spanBrief): 去取整份, 到了照框里的字再找一遍; 没到之前不说"不在这一页的日期里"
+        var partial = range && range.brief && !range.whole ? range : null;
+        if (range && range.whole) range = range.whole;
+        if (partial && lower.length >= 2) {
+          fetching = true;
+          PB.data.wholeOf(partial).then(function () {
+            // 已经用方向键往下选了的不打断
+            if (pickedFor === text && active === 0 && document.activeElement === nodes.search && nodes.search.value.trim() === text) suggest();
+          }, function () {
+            // 没取到: 找得到的先就是这些, 接着打字会再取
+            fetching = false;
+            var note = pickedFor === text && list && list.querySelector('.empty');
+            if (note) note.textContent = '没取到全部地址, 只在前 ' + partial.rows.length + ' 名里找过: 没找到';
+          });
+        }
         // 起了备注名的(不一定在观察列表里): 按名字找; 榜上有的用榜上的写法
         PB.remarks.each(function (name, key) {
           if (picks.length < MAX_PICKS && name.toLowerCase().indexOf(lower) >= 0) push(range && range.index.has(key) ? range.index.get(key)[0] : key, '备注名');
@@ -815,10 +916,10 @@
         // 这一页的日期里没有的(看别的日子时出现过、或者在策略、实时监控这些不看日期的页面上): 从看板认得的全部昵称和地址里接着找,
         // 在哪个页面上搜都一样找得到(以前只认这一页榜单上的, 别的页面上直接"没找到")
         if (picks.length < MAX_PICKS && (lower.length >= 2 || hex)) {
-          var outside = range ? '昵称 · 不在这一页的日期里' : '昵称';
+          var outside = range && !partial ? '昵称 · 不在这一页的日期里' : '昵称';
           PB.names.forEach(function (name, key) {
             if (picks.length >= MAX_PICKS || (range && range.index.has(key))) return;
-            if ((lower.length >= 2 && name && name.toLowerCase().indexOf(lower) >= 0) || (hex && key.indexOf(lower) >= 0)) push(key, name ? outside : (range ? '不在这一页的日期里' : '地址'));
+            if ((lower.length >= 2 && name && name.toLowerCase().indexOf(lower) >= 0) || (hex && key.indexOf(lower) >= 0)) push(key, name ? outside : (range && !partial ? '不在这一页的日期里' : '地址'));
           });
         }
       }
@@ -1708,6 +1809,8 @@
   var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
   PB.openTieLog = function (days) {
     var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null, tgRefreshed = false;
+    // 看哪些市场: 只管这个窗口(记着上次的), 不动平局提醒的范围(那个在"设置"里); 没选过的先跟提醒的一样
+    var picked = PB.store.get('tie-log-scope', ''), scope = picked === 'all' || picked === 'crypto' ? picked : tieScope();
     var body = h('div', { class: 'tie-log' });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', function () { ui.closeModal(); });
@@ -1721,12 +1824,14 @@
       });
     }
     function draw(reply) {
-      var view = calc.tieView(reply, tieScope(), PB.now()), daysList = calc.tieDays(view), rows = calc.tieRows(view);
+      var view = calc.tieView(reply, scope, PB.now()), daysList = calc.tieDays(view), rows = calc.tieRows(view);
       PB.clear(body);
       var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(TIE_LOG_DAYS, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
       if (severalMarkets() && cryptoNames()) {
-        bar.appendChild(ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], tieScope(),
-          function (value) { PB.setTieScope(value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场'));
+        var which = ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], scope,
+          function (value) { scope = value; PB.store.set('tie-log-scope', value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场');
+        which.title = '只管这里看哪些市场; 平局提醒看哪些市场在"设置"里改';
+        bar.appendChild(which);
       }
       if (PB.meta.online) {
         bar.appendChild(h('span', { class: 'spacer' }));
@@ -1752,11 +1857,11 @@
       var total = daysList.reduce(function (sum, day) { return sum + day.ties; }, 0);
       var settled = daysList.reduce(function (sum, day) { return sum + day.settled; }, 0);
       var worst = daysList.reduce(function (best, day) { return !best || day.ties > best.ties ? day : best; }, null);
-      var scope = severalMarkets() ? (tieScope() === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场') : PB.marketLabel();
+      var where = severalMarkets() ? (scope === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场') : PB.marketLabel();
       body.appendChild(h('p', { class: 'tie-log-sum' }, total
-        ? (TIE_LOG_DAYS.filter(function (item) { return item.value === count; })[0] || { label: count + ' 天' }).label + ' ' + scope + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
+        ? (TIE_LOG_DAYS.filter(function (item) { return item.value === count; })[0] || { label: count + ' 天' }).label + ' ' + where + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
           PB.fmt.int(settled) + ' 轮, 占 ' + PB.fmt.part(total / Math.max(1, settled), 2) + ')' + (worst && worst.ties ? '; 最多的一天是 ' + worst.date + ', ' + PB.fmt.int(worst.ties) + ' 轮' : '') + '。'
-        : '这几天 ' + scope + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
+        : '这几天 ' + where + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
       body.appendChild(h('p', { class: 'note' }, '平局: 收盘价和开盘价一样, 两边每份各兑 0.5。正常行情里很少; 连着几轮平局、几个市场同一时刻收盘的都平, 多半是价格源停了。只算看板缓存里有的轮次。'));
       if (!total) return;
       body.appendChild(h('h3', null, '每天几轮'));
@@ -1907,6 +2012,7 @@
     }
     lastHash = window.location.hash;
     started = true;
+    settleLayers();               // 开着弹窗时刷新的: 弹窗没了, 垫的那条浏览记录也退掉
     drawBanner();
     render({});
     pollStatus();

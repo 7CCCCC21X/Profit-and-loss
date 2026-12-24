@@ -126,13 +126,32 @@
     var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭');
     closeBtn.addEventListener('click', ui.closeModal);
     var saveBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '保存配置');
-    var dialog = ui.modal('异常盈利检测与报警阈值配置', body, [closeBtn, saveBtn], 'table');
+    var wrongSum = h('span', { class: 'anom-wrong-sum', role: 'status' });
+    var dialog = ui.modal('异常盈利检测与报警阈值配置', body, [wrongSum, closeBtn, saveBtn], 'table');
 
-    function numInput(val, step, min, max) {
-      return h('input', { class: 'input num anom-num', type: 'number', value: val, step: step || '1', min: min != null ? min : null, max: max != null ? max : null });
+    // 每个数字框记着能填多少(和看板那边认的范围一样)、是不是只能填整数: 填错的当场在旁边写明白, 改好了才能保存
+    var numbers = [];
+    function numInput(val, step, min, max, whole) {
+      var node = h('input', { class: 'input num anom-num', type: 'number', value: val, step: step || '1', min: min, max: max });
+      numbers.push({ node: node, was: val, min: min, max: max, whole: !!whole });
+      node.addEventListener('change', checkNumbers);
+      node.addEventListener('input', function () { if (node.classList.contains('is-bad')) checkNumbers(); });
+      return node;
+    }
+    function checkNumbers() {
+      var wrong = numbers.filter(function (item) {
+        var why = PB.calc.numberWrong(item.node.value, item), box = item.node.closest('.anom-field'), note = box && box.querySelector('.anom-wrong');
+        item.node.classList.toggle('is-bad', !!why);
+        if (why) item.node.setAttribute('aria-invalid', 'true'); else item.node.removeAttribute('aria-invalid');
+        if (note) note.textContent = why;
+        return !!why;
+      });
+      wrongSum.textContent = wrong.length ? wrong.length + ' 项填得不对(标红的), 改好才能保存' : '';
+      return wrong;
     }
     function field(label, input, unit) {
-      return h('label', { class: 'anom-field' }, h('span', { class: 'muted' }, label), h('span', { class: 'anom-field-in' }, input, unit ? h('small', { class: 'muted' }, unit) : null));
+      return h('label', { class: 'anom-field' }, h('span', { class: 'muted' }, label), h('span', { class: 'anom-field-in' }, input, unit ? h('small', { class: 'muted' }, unit) : null),
+        h('small', { class: 'anom-wrong' }));
     }
 
     PB.source.anomalySettings().then(function (reply) {
@@ -144,7 +163,7 @@
       var enabled = h('input', { type: 'checkbox' }); enabled.checked = s.enabled !== false;
       var exTop = h('input', { type: 'checkbox' }); exTop.checked = s.requireExTopOpen !== false;
       var stratChg = h('input', { type: 'checkbox' }); stratChg.checked = s.alertOnStrategyChange !== false;
-      var cooldown = numInput(s.cooldownMins != null ? s.cooldownMins : 60, '5', 0, 1440);
+      var cooldown = numInput(s.cooldownMins != null ? s.cooldownMins : 60, '5', 0, 1440, true);
       var deltaPnl = numInput(s.deltaPnlU != null ? s.deltaPnlU : 500, '50', 0, 1000000);
       var roleFilter = ui.select([
         { value: 'all', label: 'Maker + Taker 全部' },
@@ -154,42 +173,42 @@
 
       function tierInputs(t) {
         return {
-          minRounds: numInput(t.minRounds || 6, '1', 1, 1000),
-          minOpenTimes: numInput(t.minOpenTimes || 4, '1', 1, 1000),
+          minRounds: numInput(t.minRounds || 6, '1', 1, 1000, true),
+          minOpenTimes: numInput(t.minOpenTimes || 4, '1', 1, 1000, true),
           minPnlU: numInput(t.minPnlU || 500, '50', 1, 10000000),
-          minRoiPct: numInput(t.minRoiPct || 20, '1', 0, 1000)
+          minRoiPct: numInput(t.minRoiPct != null ? t.minRoiPct : 20, '1', 0, 1000)
         };
       }
       var i1 = tierInputs(t1), i2 = tierInputs(t2), i3 = tierInputs(t3);
 
       var nwOn = h('input', { type: 'checkbox' }); nwOn.checked = nw.enabled !== false;
-      var nwAge = numInput(nw.maxAgeHours || 72, '6', 1, 720);
-      var nwRounds = numInput(nw.minRounds || 5, '1', 1, 500);
+      var nwAge = numInput(nw.maxAgeHours || 72, '6', 1, 720, true);
+      var nwRounds = numInput(nw.minRounds || 5, '1', 1, 500, true);
       var nwPnl = numInput(nw.minPnlU || 500, '50', 1, 1000000);
-      var nwRoi = numInput(nw.minRoiPct || 25, '1', 0, 1000);
+      var nwRoi = numInput(nw.minRoiPct != null ? nw.minRoiPct : 25, '1', 0, 1000);
 
       var lrOn = h('input', { type: 'checkbox' }); lrOn.checked = lr.enabled !== false;
       var lrPx = numInput(lr.maxPrice != null ? lr.maxPrice : 0.50, '0.01', 0.05, 0.95);
-      var lrSec = numInput(lr.maxOffsetSecs || 60, '5', 5, 600);
-      var lrRounds = numInput(lr.minRounds || 5, '1', 1, 500);
+      var lrSec = numInput(lr.maxOffsetSecs || 60, '5', 5, 600, true);
+      var lrRounds = numInput(lr.minRounds || 5, '1', 1, 500, true);
       var lrWr = numInput(lr.minWinRatePct || 75, '1', 1, 100);
       var lrPnl = numInput(lr.minPnlU || 800, '50', 1, 1000000);
 
       var ulOn = h('input', { type: 'checkbox' }); ulOn.checked = ul.enabled !== false;
       var ulPx = numInput(ul.maxPrice != null ? ul.maxPrice : 0.30, '0.01', 0.02, 0.50);
-      var ulRounds = numInput(ul.minRounds || 5, '1', 1, 500);
+      var ulRounds = numInput(ul.minRounds || 5, '1', 1, 500, true);
       var ulWr = numInput(ul.minWinRatePct || 60, '1', 1, 100);
       var ulPnl = numInput(ul.minPnlU || 500, '50', 1, 1000000);
 
       var stOn = h('input', { type: 'checkbox' }); stOn.checked = st.enabled !== false;
-      var stLen = numInput(st.minStreak || 6, '1', 2, 200);
+      var stLen = numInput(st.minStreak || 6, '1', 2, 200, true);
       var stPnl = numInput(st.minPnlU || 500, '50', 1, 1000000);
       var stPx = numInput(st.maxAvgPrice != null ? st.maxAvgPrice : 0.70, '0.01', 0.10, 0.99);
 
       var sbOn = h('input', { type: 'checkbox' }); sbOn.checked = sb.enabled !== false;
       var sbPnl = numInput(sb.minPnlU || 1000, '50', 1, 1000000);
-      var sbRounds = numInput(sb.minRounds || 5, '1', 1, 500);
-      var sbOpen = numInput(sb.minOpenTimes || 3, '1', 1, 500);
+      var sbRounds = numInput(sb.minRounds || 5, '1', 1, 500, true);
+      var sbOpen = numInput(sb.minOpenTimes || 3, '1', 1, 500, true);
 
       var osOn = h('input', { type: 'checkbox' }); osOn.checked = os.enabled !== false;
       var osPnl = numInput(os.minPnlU || 500, '50', 1, 1000000);
@@ -244,6 +263,13 @@
       saveBtn.disabled = false;
 
       saveBtn.addEventListener('click', function () {
+        var wrong = checkNumbers();
+        if (wrong.length) {
+          wrong[0].node.focus();
+          if (wrong[0].node.scrollIntoView) wrong[0].node.scrollIntoView({ block: 'center' });
+          PB.toast('没有保存: 有 ' + wrong.length + ' 项填得不对, 已经标红', 'bad');
+          return;
+        }
         saveBtn.disabled = true;
         saveBtn.textContent = '保存中…';
         var patch = {
@@ -425,7 +451,7 @@
           } },
           { key: 'address', title: '钱包地址', align: 'left', cls: 'left', sticky: !narrow, cell: function (r) {
             // 点整行看它的分析只有鼠标能用: 旁边放一个链接, 用键盘(Tab + 回车)也打得开
-            return h('span', { class: 'anom-addr-cell' }, ui.address(r.address, { link: false, anomaly: false, name: r.name || undefined }), ' ',
+            return h('span', { class: 'anom-addr-cell' }, ui.address(r.address, { link: false, anomaly: false, name: PB.nameOf(r.address) || r.name || undefined }), ' ',
               PB.link('/anomalies/' + r.address, { class: 'link small', title: '看这个钱包的 15 维策略分析' }, '诊断 →'));
           } },
           { key: 'pnl', title: '净利润', sort: true, tip: '所选滚动窗口内已结算净盈亏(含手续费与返佣)；悬停看剔除最高开盘时间组后的剩余净利', cell: function (r) {
@@ -484,7 +510,7 @@
             { key: 'time', title: '触发时间', align: 'left', cls: 'nowrap', cell: function (a) { return fmt.dateTime(a.triggeredAt, tzOffset()); } },
             { key: 'level', title: '等级', align: 'left', cell: function (a) { return levelTag(a.level, ''); } },
             { key: 'addr', title: '钱包', align: 'left', cls: 'left', cell: function (a) {
-              return h('span', { class: 'anom-addr-cell' }, ui.address(a.address, { link: false, anomaly: false, name: a.name || undefined }), ' ',
+              return h('span', { class: 'anom-addr-cell' }, ui.address(a.address, { link: false, anomaly: false, name: PB.nameOf(a.address) || a.name || undefined }), ' ',
                 PB.link('/anomalies/' + a.address, { class: 'link small', title: '看这个钱包的 15 维策略分析' }, '诊断 →'));
             } },
             { key: 'pnl', title: '窗口净利', cell: function (a) { return h('span', { class: 'num ' + ui.tone(a.windowPnl) }, usdMicro(a.windowPnl, true)); } },
@@ -574,13 +600,15 @@
     var windows = data.windows || {}, an = data.analysis || {};
     var fills = data.recentFills || [], openPos = data.openPositions || [], integrity = data.dataIntegrity || {}, onchain = data.onchain || {}, alerts = data.alerts || [];
     var status = watch ? watch.status : '';
+    var remark = PB.remarkOf(addr), nick = data.name || PB.names.get(addr.toLowerCase()) || '';      // 标题写自己起的备注名, 平台昵称放在旁边
     var copyBtn = h('button', { class: 'btn small', type: 'button' }, '复制地址');
     copyBtn.addEventListener('click', function () { PB.copy(addr); });
 
     root.appendChild(h('div', { class: 'page-head' },
       h('div', null,
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap', gap: '8px' } },
-          h('h1', null, data.name || PB.nameOf(addr) || fmt.short(addr)),
+          h('h1', null, remark || nick || fmt.short(addr)),
+          remark && nick && nick !== remark ? h('span', { class: 'chip' }, '平台昵称: ' + nick) : null,
           levelTag(ev.level, status),
           ev.strategy ? h('span', { class: 'chip ok' }, '疑似策略: ' + ev.strategy) : null),
         h('div', { class: 'addr-row', style: { 'margin-top': '6px', 'flex-wrap': 'wrap' } },

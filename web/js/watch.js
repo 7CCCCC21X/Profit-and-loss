@@ -657,6 +657,8 @@
         return box;
       } },
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (entry) {
+        // 备注名在旁边那一栏的输入框里, 这里只写和它不一样的平台昵称; 手机上那一栏要横着滑才看得到, 就直接写备注名
+        if (PB.narrow()) return ui.address(entry.address);
         var nick = PB.names.get(entry.key) || '';
         return ui.address(entry.address, { name: nick && nick !== PB.remarkOf(entry.address) ? nick : '' });
       } },

@@ -1891,8 +1891,8 @@
               return h('span', { class: 'addr-row' }, ui.address(row.address, { star: false }), row.self ? h('span', { class: 'chip', title: '吃到了自己挂的单' }, '自成交') : null);
             } },
             { key: 'kind', title: '类型', align: 'left', cls: 'left', cell: function (row) {
-              var line = range.row(row.address);
-              return line ? ui.kindTag(range, line) : h('span', { class: 'muted', title: '所选日期的排行榜里没有它, 判断不了' }, '–');
+              var line = range.row(row.address), coming = range.brief && !range.whole;
+              return line ? ui.kindTag(range, line) : h('span', { class: 'muted', title: coming ? '正在取全部地址, 到了就补上' : '所选日期的排行榜里没有它, 判断不了' }, coming ? '…' : '–');
             } },
             { key: 'shares', title: '份额', sort: true, tip: '它和这个对手在这一轮成交了多少份(每份结算时值 1 USDT 或 0)', cell: function (row) { return fmt.usd(row.shares, 0); } },
             { key: 'edge', title: '它的输赢', sort: true, tip: '按结算价算, 它和这个对手在这一轮的成交赚了还是亏了(不含手续费和返佣); 对方的输赢正好相反', cell: function (row) { return ui.pnl(row.edge); } },
@@ -1911,6 +1911,12 @@
         }));
       }
       drawTable();
+      // 对手像哪类交易者, 要从全部地址里查: 手上只有前几百名时去取整份, 到了补上
+      if (range.brief && !range.whole) PB.data.wholeOf(range).then(function () {
+        if (!tableBox.isConnected) return;
+        drawTable();
+        if (flowView) flowView.refresh();
+      }, function () { /* 没取到就先不写类型 */ });
     }
     ask();
   }
@@ -2068,7 +2074,7 @@
       return true;
     },
     load: function (ctx) {
-      return PB.data.spanRange(ctx).then(function (range) {
+      return PB.data.spanBrief(ctx, PB.isAddress(ctx.arg) ? ctx.arg : null).then(function (range) {
         if (!PB.isAddress(ctx.arg)) return { range: range, address: null };
         PB.data.wantNames([ctx.arg]);
         var data = { range: range, address: ctx.arg, detail: null };

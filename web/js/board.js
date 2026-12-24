@@ -26,9 +26,10 @@
   })();
   function persistViews() { PB.store.set('board-views', savedViews.slice(0, SAVED_VIEWS_MAX)); }
   var activeViewName = '';
-  // "市场概况"展开着没有, 记在本机。手机上默认收起(打开就先看到榜单), 宽一点的屏幕默认展开; 两种屏幕各记各的
+  // "市场概况"展开着没有, 记在本机。默认收起: 打开就先看到榜单(展开着的时候榜单在三张图下面, 电脑上要往下滚一屏多)。两种屏幕各记各的。
+  // 以前宽屏默认展开, 而且没点过也会记成"展开着"(saved.overview), 分不清是不是自己点的: 不认它, 从收起重新记
   function phoneScreen() { return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches); }
-  var overviewWide = saved.overview !== false, overviewPhone = saved.overviewPhone === true;
+  var overviewWide = saved.overviewWide === true, overviewPhone = saved.overviewPhone === true;
   var overviewOpen = phoneScreen() ? overviewPhone : overviewWide;
   var trendMetric = calc.TREND_METRICS.indexOf(saved.trend) >= 0 ? saved.trend : 'net';     // 30 天走势看哪一项(记在本机)
   // "谁在赚钱"那张表按哪一列排(点表头选的, 记在本机; 没选过就是本来的顺序)
@@ -37,7 +38,7 @@
   function persist() {
     PB.store.set('board-cols-v2', true);
     PB.store.set('board-cols-v3', true);
-    PB.store.set('board', { size: state.size, hidden: state.hidden, roi: true, overview: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });
+    PB.store.set('board', { size: state.size, hidden: state.hidden, roi: true, overviewWide: overviewWide, overviewPhone: overviewPhone, trend: trendMetric, whoSort: whoSort });
   }
 
   var PRESETS = [
@@ -134,8 +135,8 @@
     return out;
   }
   function paramsKey(params) { return Object.keys(params).sort().map(function (key) { return key + '=' + params[key]; }).join('&'); }
-  // 网址里的(认不得的值不管, 当没写)
-  function readParams(params) {
+  // 网址里的(认不得的值不管, 当没写), 写进 state, 返回它
+  function readParams(params, state) {
     var preset = params.list === '-' ? null : presetOf(params.list || 'profit') || presetOf('profit'), base = preset || NO_PRESET;
     Object.assign(state, {
       preset: preset ? preset.key : '', sort: base.sort, dir: base.dir, minRounds: base.minRounds, maxRounds: 0, minDir: base.minDir || 0, minVolume: base.minVolume, maxVolume: 0,
@@ -175,6 +176,7 @@
     state.band = bandOf(params.pnl);
     if (params.api === 'yes') state.api = 'api'; else if (params.api === 'no') state.api = 'human';
     if (/^[1-9]\d{0,4}$/.test(params.page || '')) state.page = +params.page;
+    return state;
   }
   var written = null;          // 网址里现在写着的(上一次写进去的, 或者从网址读进来的)
   function writeParams() {
@@ -262,6 +264,12 @@
     anomSeen++;
     if (live() && state.quick === 'anomaly') { drawTable(); drawChips(); }
   });
+  // 有没有在筛: 没有的话榜单就是全部地址
+  function filtering(s) {
+    return s.quick !== 'all' || !!s.query.trim() || !!s.minRounds || !!s.maxRounds || !!s.minDir || !!s.minVolume || !!s.maxVolume ||
+      s.minPnl != null || s.maxPnl != null || s.minAvgBuy != null || s.maxAvgBuy != null || s.minMaker != null || s.maxMaker != null ||
+      s.role !== 'all' || s.kind !== 'all' || s.band >= 0 || s.api !== 'all';
+  }
   function listRows(range, cols) {
     var key = [range.key, state.sort, state.dir, state.quick, state.query, state.minRounds, state.minDir, state.minVolume, state.role, state.kind, state.band, state.api,
       state.query.trim() ? namesSeen + '/' + watchSeen : '', state.quick === 'watch' ? watchSeen : '', state.api !== 'all' ? flagsSeen : ''].join('~');
@@ -276,7 +284,7 @@
     var minVolume = state.minVolume * PB.MICRO, maxVolume = state.maxVolume * PB.MICRO;
     var minPnlMicro = state.minPnl != null ? Math.round(state.minPnl * PB.MICRO) : null;
     var maxPnlMicro = state.maxPnl != null ? Math.round(state.maxPnl * PB.MICRO) : null;
-    if (state.quick !== 'all' || query || state.minRounds || state.maxRounds || state.minDir || minVolume || advOn || state.role !== 'all' || state.kind !== 'all' || state.band >= 0 || state.api !== 'all') {
+    if (filtering(state)) {
       rows = rows.filter(function (row) {
         if (state.quick === 'watch' && !PB.watch.has(row[0])) return false;
         if (state.quick === 'remark' && !PB.hasRemark(row[0])) return false;
@@ -441,7 +449,7 @@
     return [h('div', { class: 'cols-main overview-cols' }, distribution, who), drawTrend(range)];
   }
   // 收起时里面的图都不画(也不去要 30 天的合计), 展开时才画。手机上那一排指标卡也收在里面(收起时打开排行榜第一屏就是榜单),
-  // 宽一点的屏幕上指标卡一直在最上面
+  // 宽一点的屏幕上指标卡一直在最上面。盈亏分布、谁在赚钱要数全部地址: 手上只有前几百名时等整份到了再画(filled)
   function overviewBox(range, sum, kpis) {
     var phone = phoneScreen();
     var box = h('div', { class: 'stack', id: 'board-overview' });
@@ -456,12 +464,29 @@
       note.textContent = overviewOpen ? '盈亏分布 · 谁在赚钱 · 最近 30 天走势' : '已收起: ' + (phone ? '指标、' : '') + '盈亏分布、谁在赚钱、最近 30 天走势';
       jump.classList.toggle('hidden', !overviewOpen);
       kpis.classList.toggle('hidden', phone && !overviewOpen);
+      box.classList.toggle('hidden', !overviewOpen);
+      fill();
+    }
+    var waiting = false;         // 展开着, 整份还没到
+    function fill() {
+      var whole = range.brief ? range.whole : range;
       PB.clear(box);
       whoCard = null;
       distCard = null;
       trend = null;
-      box.classList.toggle('hidden', !overviewOpen);
-      if (overviewOpen) drawOverview(range, sum).forEach(function (part) { box.appendChild(part); });
+      waiting = overviewOpen && !whole;
+      if (waiting) box.appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' }, '正在取全部 ' + fmt.int(range.people()) + ' 个地址, 到了就画…')));
+      else if (overviewOpen) drawOverview(whole, sum).forEach(function (part) { box.appendChild(part); });
+    }
+    function ask() {
+      if (!waiting) return;
+      wantAll().catch(function (error) {
+        if (!waiting || !box.isConnected) return;
+        var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+        retry.addEventListener('click', function () { fill(); ask(); });
+        PB.clear(box).appendChild(h('div', { class: 'card' }, h('p', { class: 'note card-body', role: 'status' },
+          h('span', { class: 'loss' }, '没取到全部地址: ' + ((error && error.message) || String(error)) + ' '), retry)));
+      });
     }
     toggle.addEventListener('click', function () {
       overviewOpen = !overviewOpen;
@@ -469,11 +494,15 @@
       else overviewWide = overviewOpen;
       persist();
       show();
+      ask();
       PB.charts.flush();
     });
     show();
     var head = h('div', { class: 'section-head board-head' }, h('h2', null, '市场概况'), note, h('span', { class: 'spacer' }), jump, toggle);
-    return phone ? [head, kpis, box] : [kpis, head, box];
+    return {
+      parts: phone ? [head, kpis, box] : [kpis, head, box], ask: ask,
+      filled: function () { if (waiting) { fill(); PB.charts.flush(); } }
+    };
   }
   // 这几天一个有成交的地址都没有(刚过零点还没有结算的轮次、那几天看板没开着……): 最上面直接说清楚, 不然下面一排 0 像是真的;
   // 有更早的、有数据的日子就给一个"查看最近有数据的日期"(几天的范围照旧, 截止到那一天)
@@ -784,6 +813,55 @@
   var mobilePick = false;
   function live() { return !!(page && page.holder.isConnected); }
 
+  // ---------- 先只有前几百名(range.brief, 见 data.js 的 spanBrief) ----------
+  // 打开时先要前几百名画出来; 换榜、搜索、筛选、翻到后面、展开市场概况、导出这些要从全部地址里挑的, 到时候再取整份。
+  // 电脑上画完就在后台取(点了不用等); 手机上用到才取, 省流量: 碰到工具栏(多半要筛了)就先取着
+  // 前 have 名够不够画现在的这一页: 只够画盈利榜的前几页
+  function fitsTop(s, have) { return s.sort === 'pnl' && s.dir === 'desc' && !filtering(s) && s.page * s.size <= have; }
+  function enough() { return !page.range.brief || fitsTop(state, page.range.rows.length); }
+  function wantAll() {
+    var mine = page, range = page.range;
+    return PB.data.wholeOf(range).then(function (whole) {
+      if (page === mine && page.range === range && whole !== range) useAll(whole);
+      return whole;
+    });
+  }
+  function useAll(whole) {
+    page.range = whole;
+    page.all = columns(whole);
+    if (!live()) return;
+    PB.currentRange = whole;
+    if (page.waiting) { drawTable(); drawChips(); }      // 不在等的话, 眼前这几行整份里也是一样的, 不重画
+    else if (selected.size) drawBatchBar();
+    page.overview.filled();
+  }
+  // 榜单上写着"正在取全部地址", 原来的行淡着留在下面(高度不跳); 没取到给一个重试
+  function waitAll() {
+    var holder = page.holder, before = holder.querySelector('.list-wait');
+    page.waiting = true;
+    if (before) before.remove();
+    var note = h('p', { class: 'note list-wait', role: 'status' }, '正在取全部 ' + fmt.int(page.range.people()) + ' 个地址, 到了就按现在的条件排…');
+    holder.insertBefore(note, holder.firstChild);
+    holder.classList.add('is-waiting');
+    wantAll().catch(function (error) {
+      if (!note.isConnected) return;
+      var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+      retry.addEventListener('click', waitAll);
+      PB.clear(note).appendChild(h('span', { class: 'loss' }, '没取到全部地址: ' + ((error && error.message) || String(error)) + ' '));
+      note.appendChild(retry);
+    });
+  }
+  // 现在的条件挑得出几个; 整份还没到、数不出来时是 null
+  function matchCount() {
+    if (!page.range.brief) return listRows(page.range, page.all).length;
+    return filtering(state) ? null : page.range.people();
+  }
+  function matchText() {
+    if (!live()) return '';
+    var count = matchCount(), total = fmt.int(page.range.people());
+    return count == null ? '正在取全部 ' + total + ' 个地址…' : '符合 ' + fmt.int(count) + ' / ' + total + ' 个地址';
+  }
+
   function selectedList() {
     var list = [];
     selected.forEach(function (addr) { list.push(addr); });
@@ -873,7 +951,8 @@
     if (!list.length) return;
     var rows = listRows(page.range, page.all);
     var visibleKeys = new Set(rows.map(function (r) { return r[0].toLowerCase(); }));
-    var hiddenCnt = list.filter(function (a) { return !visibleKeys.has(a.toLowerCase()); }).length;
+    // 只有前几百名、又没有筛选: 都在榜上, 只是还没取到
+    var hiddenCnt = page.range.brief && !filtering(state) ? 0 : list.filter(function (a) { return !visibleKeys.has(a.toLowerCase()); }).length;
     var info = h('span', { class: 'batch-info' }, '已选 ', h('b', { class: 'num' }, fmt.int(list.length)), ' 个地址',
       hiddenCnt ? h('span', { class: 'muted' }, '（其中 ' + hiddenCnt + ' 个在当前筛选外）') : null);
 
@@ -957,9 +1036,13 @@
 
   function drawTable() {
     var holder = page.holder, range = page.range, all = page.all;
+    if (range.brief && !filtering(state)) state.page = Math.min(state.page, Math.max(1, Math.ceil(range.people() / state.size)));
+    if (!enough()) { waitAll(); return; }
+    page.waiting = false;
+    holder.classList.remove('is-waiting');
     var visible = all.filter(function (column) { return state.hidden.indexOf(column.key) < 0; });
-    var rows = listRows(range, all);
-    var pages = Math.max(1, Math.ceil(rows.length / state.size));
+    var rows = listRows(range, all), total = range.brief ? range.people() : rows.length;
+    var pages = Math.max(1, Math.ceil(total / state.size));
     if (state.page > pages) state.page = pages;
     var from = (state.page - 1) * state.size, slice = rows.slice(from, from + state.size);
     PB.data.wantNames(slice.map(function (row) { return row[0]; }));
@@ -1036,7 +1119,7 @@
         byFlag ? '按"是不是 API 用户"筛只认已经查明标记的地址(现在知道 ' + fmt.int(PB.flags.size) + ' 个)。标记查不了的时候, 可以照"设置"里的引导自己查了再导入。'
           : range.rows.length ? '放宽筛选条件或清空搜索再试试。' : (PB.meta.online ? '可以点右上方的"拉取数据"。' : ''), clear));
       drawBatchBar();
-      return rows;
+      return;
     }
     holder.appendChild(ui.table({
       columns: tableColumns, rows: slice, offset: from, stickyHead: true,
@@ -1055,7 +1138,7 @@
       }
     }));
     if (left) holder.querySelector('.table-wrap').scrollLeft = left;
-    holder.appendChild(ui.pager(rows.length, state, function (sizeChanged) {
+    holder.appendChild(ui.pager(total, state, function (sizeChanged) {
       if (sizeChanged) persist();
       lastPickIndex = -1;
       drawTable();
@@ -1063,7 +1146,6 @@
       writeParams();
     }));
     drawBatchBar();
-    return rows;
   }
 
   // ---------- 生效中的筛选条件 & 保存常用筛选方案 ----------
@@ -1229,7 +1311,7 @@
         return [lo, hi];
       }
       function updateCount() {
-        countSpan.textContent = live() ? '符合 ' + fmt.int(listRows(page.range, page.all).length) + ' / ' + fmt.int(page.range.rows.length) + ' 个地址' : '';
+        countSpan.textContent = matchText();
       }
       function commit(closeAfter) {
         var pnl = normPair(parseOptNum(minPnlIn.value, -1e8, 1e8), parseOptNum(maxPnlIn.value, -1e8, 1e8));
@@ -1326,8 +1408,9 @@
     var customSort = state.preset === '' || state.sort !== 'pnl' || state.dir !== 'desc';
     box.classList.toggle('hidden', !list.length && !customSort);
     if (!list.length && !customSort) return;
-    var rows = listRows(page.range, page.all);
-    box.appendChild(h('span', { class: 'filter-count', 'aria-live': 'polite' }, '符合 ', h('b', null, fmt.int(rows.length)), ' / ' + fmt.int(page.range.rows.length) + ' 个地址'));
+    var count = matchCount();
+    box.appendChild(h('span', { class: 'filter-count', 'aria-live': 'polite' }, count == null ? matchText() :
+      ['符合 ', h('b', null, fmt.int(count)), ' / ' + fmt.int(page.range.people()) + ' 个地址']));
     list.forEach(function (item, index) {
       var chip = h('button', { class: 'filter-chip', type: 'button', title: '去掉这个条件', 'aria-label': '去掉条件: ' + item.text },
         item.text, h('span', { class: 'x', 'aria-hidden': 'true' }, '×'));
@@ -1383,7 +1466,11 @@
     usesRange: true,
     usesRolling: true,
     keepsParams: true,
-    load: function (ctx) { return PB.data.spanRange(ctx); },
+    load: function (ctx) {
+      // 网址里写着的条件要从全部地址里挑(比如亏损榜): 直接要整份
+      var params = PB.params(), next = paramsKey(params) === written ? state : readParams(params, Object.assign({}, state));
+      return fitsTop(next, PB.data.BRIEF_ROWS) ? PB.data.spanBrief(ctx) : PB.data.spanRange(ctx);
+    },
     // 查到了昵称、备注名改了、查到了"API"标记: 只有榜单上的名字会变, 只重画榜单
     repaint: function () {
       if (!live()) return false;
@@ -1395,7 +1482,7 @@
       PB.currentRange = range;
       // 网址里的榜单和筛选变了(后退、前进、打开了别人发来的链接): 照网址的来
       var params = PB.params(), key = paramsKey(params);
-      if (key !== written) { readParams(params); written = key; }
+      if (key !== written) { readParams(params, state); written = key; }
       var all = columns(range);
       if (!all.some(function (column) { return column.key === state.sort && column.value && !column.fixed; })) {
         Object.assign(state, { sort: 'pnl', dir: 'desc', preset: 'profit', minRounds: 0, maxRounds: 0, minVolume: 0, maxVolume: 0, minPnl: null, maxPnl: null, minAvgBuy: null, maxAvgBuy: null, minMaker: null, maxMaker: null });
@@ -1403,7 +1490,8 @@
       var sum = range.summary();
       var empty = emptyNotice(range);
       if (empty) root.appendChild(empty);
-      root.appendChild(h('div', { class: 'stack' }, overviewBox(range, sum, drawKpis(range, sum))));
+      var overview = overviewBox(range, sum, drawKpis(range, sum));
+      root.appendChild(h('div', { class: 'stack' }, overview.parts));
 
       var holder = h('div');
       var search = h('input', { class: 'input toolbar-search', type: 'search', placeholder: '搜地址/昵称/备注', value: state.query, 'aria-label': '搜索地址' });
@@ -1433,7 +1521,13 @@
         });
       });
       var exportButton = h('button', { class: 'btn', type: 'button', title: '把当前筛选出来的全部地址导出成 CSV' }, '导出 CSV');
-      exportButton.addEventListener('click', function () { exportCsv(range, listRows(range, all)); });
+      exportButton.addEventListener('click', function () {
+        if (page.range.brief) PB.toast('正在取全部地址, 到了就下载…');
+        exportButton.disabled = true;
+        wantAll().then(function (whole) { exportCsv(whole, listRows(whole, columns(whole))); }).catch(function (error) {
+          PB.toast('没导出成: ' + ((error && error.message) || String(error)), 'bad');
+        }).then(function () { exportButton.disabled = false; });
+      });
       // 玩过的全部地址(去重): 看板这些天缓存里出现过的, 不用先把每一天都拉进页面(离线快照里没有这一项)
       var everyoneButton = PB.meta.snapshot ? null : h('button', { class: 'btn', type: 'button', title: '这些天玩过的全部地址, 同一个地址只算一次: 下载、复制, 或者拿去查 API 用户' }, '全部地址(去重)…');
       // 默认按这一页的日期范围算(在 12-03 当天打开的, 导出的就是 12-03 的); 窗口里也能改成近 30 天这样的历史范围
@@ -1456,7 +1550,7 @@
           state.quick, function (value) { activeViewName = ''; change({ quick: value }); }, '快速筛选'),
         rounds: ui.roundsFilter({
           min: state.minRounds, max: state.maxRounds, minPresets: ROUNDS, maxPresets: MAX_ROUNDS, label: '轮数范围筛选',
-          countText: function () { return live() ? '符合 ' + fmt.int(listRows(page.range, page.all).length) + ' / ' + fmt.int(page.range.rows.length) + ' 个地址' : ''; },
+          countText: matchText,
           onChange: function (min, max) { activeViewName = ''; change({ minRounds: min, maxRounds: max, preset: '' }); }
         }),
         adv: advFilterControl(),
@@ -1480,6 +1574,7 @@
       foldButton.addEventListener('click', function () {
         filtersOpen = !filtersOpen;
         if (live()) paintFold();
+        if (filtersOpen) soon();
       });
       var mobilePickBtn = h('button', { class: 'btn mobile-pick-toggle', type: 'button', 'aria-pressed': String(mobilePick) }, mobilePick ? '完成多选' : '多选');
       mobilePickBtn.addEventListener('click', function () {
@@ -1508,10 +1603,17 @@
       var batchBar = h('div', { class: 'board-batch-bar hidden' });
       // "跳到榜单"跳到这里(焦点也放过来, 键盘接着 Tab 就是榜单的工具栏)
       root.appendChild(h('section', { class: 'card flush board-list', id: 'board-list', tabindex: '-1', 'aria-label': '榜单', style: { 'margin-top': '14px' } }, toolbar, filters, savedBar, chips, batchBar, holder));
-      page = { range: range, all: all, holder: holder, chips: chips, savedBar: savedBar, batchBar: batchBar, controls: controls, filters: filters, fold: foldButton };
+      page = { range: range, all: all, holder: holder, chips: chips, savedBar: savedBar, batchBar: batchBar, controls: controls, filters: filters, fold: foldButton, overview: overview };
       drawTable();
       drawChips();
       writeParams();
+      overview.ask();
+      // 多半要用到全部地址了: 先取着, 真点下去时少等一会儿(没取到的不用说, 用到的时候会再取)
+      function soon() { if (live() && page.range.brief) wantAll().catch(function () {}); }
+      search.addEventListener('focus', soon);
+      filters.addEventListener('pointerdown', soon);
+      filters.addEventListener('focusin', soon);
+      if (!phoneScreen()) setTimeout(soon, 0);          // 等这一页放上去、画出来以后
 
       root.appendChild(h('div', { style: { 'margin-top': '14px' } }, ui.help('这些指标是怎么算的', [
         ['净盈亏', '每一轮: 卖出所得(扣手续费) + 返佣 − 买入花费 + 结算时手里份额的兑付。期间买了又卖的也都算进去。'],

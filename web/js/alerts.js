@@ -47,17 +47,23 @@
   calc.alertCount = function (rules) { return RULES.filter(function (name) { return rules[name]; }).length; };
 
   // ---------- 挑出新的成交 ----------
-  // 聪明钱里净持仓偏 Up 的几个、偏 Down 的几个; 一边不少于 least 个、而且是另一边的两倍以上, 才算一致(side: 0 看 Up, 1 看 Down)
-  calc.smartLean = function (positions, least) {
+  // 实时数据里的一行(持仓、成交)是不是聪明钱的: 加了星的聪明钱列在"观察"那一组, 但它还是聪明钱(看板给的 smart)
+  calc.isSmart = function (item) { return !!item && (item.smart === true || item.group === 'smart'); };
+  // 这几个地址里净持仓偏 Up 的几个、偏 Down 的几个; 一边不少于 least 个、而且是另一边的两倍以上, 才算一致(side: 0 看 Up, 1 看 Down)。
+  // look: 页面上写哪一句 —— 'up' / 'down' 一致, 'split' 两边都有人而且谁也没多出一倍, 'few' 有方向的人太少、说不上一致, null 有方向的不到 2 个
+  calc.leanOf = function (positions, least) {
     var up = 0, down = 0;
     (positions || []).forEach(function (position) {
-      if (position.group !== 'smart') return;
       var net = position.sharesA - position.sharesB;
       if (net >= PB.MICRO) up++;
       else if (net <= -PB.MICRO) down++;
     });
-    return { side: up >= least && up >= down * 2 ? 0 : down >= least && down >= up * 2 ? 1 : null, up: up, down: down };
+    var side = up >= least && up >= down * 2 ? 0 : down >= least && down >= up * 2 ? 1 : null;
+    var split = up + down >= least && Math.max(up, down) < Math.min(up, down) * 2;
+    return { side: side, up: up, down: down, look: side === 0 ? 'up' : side === 1 ? 'down' : split ? 'split' : up + down >= 2 ? 'few' : null };
   };
+  // 聪明钱(加了星的也算)偏哪一边
+  calc.smartLean = function (positions, least) { return calc.leanOf((positions || []).filter(calc.isSmart), least); };
   // 一份份实时数据(/api/live 的回答)看过去, 挑出以前没见过的成交。整个页面只建一个, 换页面不重来(离开实时监控再回来, 旧成交不会又报一遍)。
   // 按"哪一轮的第几笔"(seq)认, 上一轮也看: 收盘前最后几秒的成交要过十来秒才出现在接口里, 那时候页面已经换到下一轮了。
   // read(data, smartMin, since) 返回: fresh 新出来的成交, opening 刚换到这一轮时它开盘前就有的成交(都是 { fill, round, last: 是不是上一轮的 }),
@@ -412,7 +418,7 @@
       number('watchMin', '单笔 ≥', 'USDT'), watched || PB.watch.pending ? '0 是每一笔都提醒。' + (watched ? '现在观察着 ' + fmt.int(watched) + ' 个地址。' : '') : '观察列表还是空的: 先到排行榜点地址前面的 ☆ 收藏几个。'));
     box.appendChild(rule('big', '大单成交', '不管是谁的, 单笔达到这么多就提醒。一笔成交只提醒一次', number('bigMin', '单笔 ≥', 'USDT'),
       '最低 ' + fmt.int(calc.alertLimits().bigMin[0]) + ': 更小的成交看板不单独列出来。'));
-    box.appendChild(rule('smart', '聪明钱方向一致', '昨天和今天最赚钱的那些地址, 这一轮的净持仓多数偏同一边(是另一边的两倍以上), 一轮里变成一致时提醒一次', number('smartMin', '至少', '个')));
+    box.appendChild(rule('smart', '聪明钱方向一致', '昨天和今天最赚钱的那些地址(你加了星的也算), 这一轮的净持仓多数偏同一边(是另一边的两倍以上), 一轮里变成一致时提醒一次', number('smartMin', '至少', '个')));
     box.appendChild(rule('close', '快收盘了', '每一轮只剩这么多秒时提醒一次', number('closeSec', '还剩', '秒')));
 
     var hear = h('button', { class: 'btn small', type: 'button' }, '试听');

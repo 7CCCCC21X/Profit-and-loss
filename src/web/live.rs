@@ -346,6 +346,28 @@ impl Tracks {
     }
 }
 
+/// 实时监控里单独列出来的一个地址: 在不在观察列表里、是不是聪明钱。两样可以都是 —— 加了星的聪明钱还是聪明钱,
+/// 算"聪明钱往哪边走"时照样算进去(以前加了星就只算观察的, 给谁加个星, 聪明钱的方向就变了)。
+#[derive(Clone, Copy, Default, Hash)]
+struct Tag {
+    watch: bool,
+    smart: bool,
+}
+
+impl Tag {
+    /// 列在哪一组: 两样都是的算观察的(提醒按它认)
+    fn group(self) -> &'static str {
+        if self.watch {
+            "watch"
+        } else {
+            "smart"
+        }
+    }
+}
+
+/// 小写地址 -> [`Tag`]
+type Tagged = IndexMap<String, Tag>;
+
 type DescribeKey = (i64, u64, u64);
 
 #[derive(Default)]
@@ -579,18 +601,18 @@ impl LiveTracker {
     }
 
     pub fn view(&self, watch: &[String], smart: &[Value]) -> Out<Value> {
-        let mut groups: IndexMap<String, &'static str> = IndexMap::new();
+        let mut groups = Tagged::new();
         for item in smart {
-            groups.insert(py::text_of(&item["address"]).to_lowercase(), "smart");
+            groups.entry(py::text_of(&item["address"]).to_lowercase()).or_default().smart = true;
         }
         for address in watch {
-            groups.insert(address.to_lowercase(), "watch"); // 既在观察列表又是聪明钱的算观察
+            groups.entry(address.to_lowercase()).or_default().watch = true;
         }
         let mut hasher = DefaultHasher::new();
         groups.len().hash(&mut hasher);
-        for (key, group) in &groups {
+        for (key, tag) in &groups {
             key.hash(&mut hasher);
-            group.hash(&mut hasher);
+            tag.hash(&mut hasher);
         }
         let groups_hash = hasher.finish();
         let (current, mut previous) = {
@@ -663,7 +685,7 @@ fn win_of(book: &RoundBook) -> Value {
     json!(if won_a == won_b { 2 } else if won_a { 0 } else { 1 })
 }
 
-fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: bool) -> Res<Map<String, Value>> {
+fn describe(target: &LiveRound, groups: &Tagged, brief: bool) -> Res<Map<String, Value>> {
     let book = &target.book;
     let market = book.market.as_deref();
     let payouts = market.and_then(outcome_payouts);
@@ -708,8 +730,9 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
         for (slot, (index, buying)) in amounts.iter_mut().zip(pairs) {
             *slot = micro(&seat.activity.usd_of(index, buying))?;
         }
-        for name in [Some("all"), groups.get(key).copied()].into_iter().flatten() {
-            if let Some(total) = flow.get_mut(name) {
+        let tag = groups.get(key).copied().unwrap_or_default();
+        for (name, counted) in [("all", true), ("watch", tag.watch), ("smart", tag.smart)] {
+            if let Some(total) = flow.get_mut(name).filter(|_| counted) {
                 for (slot, amount) in total.iter_mut().zip(amounts) {
                     *slot += amount;
                 }
@@ -727,7 +750,7 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
     info.insert("taker".into(), json!(taker));
 
     let mut positions: Vec<(i64, Value)> = Vec::new();
-    for (key, group) in groups {
+    for (key, tag) in groups {
         let Some(seat) = book.seats.get(key) else {
             continue;
         };
@@ -739,7 +762,8 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
             buy_a + buy_b + sell_a + sell_b,
             json!({
                 "address": seat.spelling,
-                "group": group,
+                "group": tag.group(),
+                "smart": tag.smart,
                 "sharesA": micro(&held(side_a))?,
                 "sharesB": micro(&held(side_b))?,
                 "cash": micro(&ledger.cash_flow())?,
@@ -768,12 +792,12 @@ fn describe(target: &LiveRound, groups: &IndexMap<String, &'static str>, brief: 
 /// 聪明钱一多就把观察的地址挤掉, 提醒就漏了。
 ///
 /// `tail`(上一轮): 只给观察的地址和大单的 —— 页面拿来补报收盘前最后几秒的成交(它们要过几秒才出现在接口里, 那时候已经换轮了)。
-fn shown_fills(target: &LiveRound, groups: &IndexMap<String, &'static str>, tail: bool) -> Vec<Value> {
+fn shown_fills(target: &LiveRound, groups: &Tagged, tail: bool) -> Vec<Value> {
     let book = &target.book;
     let mut left = [LIVE_WATCH, if tail { 0 } else { LIVE_SMART }, LIVE_BIG];
     let shown = target.fills.iter().rev().filter(|fill| {
-        let pile = match groups.get(&fill.signer).copied() {
-            Some("watch") => 0,
+        let pile = match groups.get(&fill.signer) {
+            Some(tag) if tag.watch => 0,
             // 上一轮里聪明钱的大单也算大单
             Some(_) if !tail => 1,
             _ if fill.usd >= BIG_FILL * 1_000_000 => 2,
@@ -792,7 +816,8 @@ fn shown_fills(target: &LiveRound, groups: &IndexMap<String, &'static str>, tail
                 "event": fill.event, // 同一笔成交的几腿这个号一样(页面提醒时一笔只报一次)
                 "t": fill.offset,
                 "address": spelled(&fill.signer),
-                "group": groups.get(&fill.signer),
+                "group": groups.get(&fill.signer).map(|tag| tag.group()),
+                "smart": groups.get(&fill.signer).is_some_and(|tag| tag.smart),
                 "side": fill.side,
                 "buy": fill.buying,
                 "price": fill.price,

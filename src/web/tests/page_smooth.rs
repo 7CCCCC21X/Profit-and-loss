@@ -199,7 +199,7 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "if (--anchorsOff === 0) document.body.style.overflowAnchor = '';",
                 // "返回排行榜": 是从那里点进来的就像后退一样回去
                 // 回到那一页本身: 中间隔着同一页的子页面(连看了几轮回放)也一起退回去
-                "      if (!from.arg) { window.history.go(-steps); return; }",
+                "        else window.history.go(-steps - (padded() ? 1 : 0));",
                 // 记着自己参数的页面(排行榜)从导航进去时接着用上次的
                 "var params = explicit ? parsed.params : (keeps(parsed.view) && lastParams[parsed.view]) || {};",
                 // 查到了昵称、改了备注名: 页面自己能只重画名字那一块就不整页重画
@@ -216,7 +216,7 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "    drawChips();",
                 "    writeParams();",
                 "    keepsParams: true,",
-                "      if (key !== written) { readParams(params); written = key; }",
+                "      if (key !== written) { readParams(params, state); written = key; }",
                 "    PB.setParams(params);",
                 // 生效中的条件: 点 × 去掉一个, 焦点挪到下一个; 一个不剩就挪到搜索框
                 "        var next = left[Math.min(index, left.length - 1)] || (live() ? page.controls.search : null);",
@@ -254,6 +254,38 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "    function roam(node) { buttons.forEach(function (other) { other.setAttribute('tabindex', other === node ? '0' : '-1'); }); }",
             ],
         ),
+    ] {
+        let text = embedded(file);
+        for line in lines {
+            assert!(text.contains(line), "{file} 里没有这一句: {line}");
+        }
+    }
+}
+
+/// 后退(手机的返回键)先关浮层: 有浮层开着就在浏览记录里垫一条, 自己关掉的把它退掉, 从浮层里点开别的页面的直接换成新页面。
+/// 界面另用无头浏览器实际走过(手机和电脑: 弹窗、证据面板、铺满的流向图、设置、星标的小框、开着弹窗刷新、关掉的同时换页、去别的市场)。
+#[test]
+fn page_glue_for_back_closing_overlays_first_is_in_place() {
+    for (file, lines) in [
+        (
+            "js/app.js",
+            vec![
+                "        try { window.history.pushState({ pbKey: entryKey, pbOver: true }, ''); } catch (error) { /* 不让加: 后退照旧离开这一页 */ }",
+                "        leaving = setTimeout(left, 1500);        // 退的那一下过一会儿才做(做完有 popstate); 万一没有动静, 也不能一直等着",
+                "    if (leaving) { waiting = function () { putHash(from); }; return; }      // 垫的那条正在退(见 PB.layer): 退完了再记, 不然会记错地方",
+                "    if (!padded() && layers.length) layers[layers.length - 1].close();",
+                "    else window.location.replace(link.href);",
+            ],
+        ),
+        (
+            "js/ui.js",
+            vec![
+                "    if (PB.layer) modalShut = PB.layer(function () { ui.closeModal(); });       // 后退(手机的返回键)先关弹窗, 不离开这一页",
+                "      openPopover = { node: panel, button: button, align: align, shut: touchLayer(closePopover) };",
+            ],
+        ),
+        ("js/research.js", vec!["    var shut = PB.layer ? PB.layer(function () { closeEvidenceDrawer(); state.tr.selectedId = ''; }) : function () {};    // 后退先关它"]),
+        ("js/flow.js", vec!["      shut = on && PB.layer ? PB.layer(onLeave) : null;          // 铺满的时候后退: 先回到原来的大小"]),
     ] {
         let text = embedded(file);
         for line in lines {

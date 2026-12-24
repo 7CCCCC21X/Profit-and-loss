@@ -19,6 +19,7 @@ pub mod analytics;
 pub mod anomaly;
 pub mod app;
 pub mod assets;
+pub mod brief;
 pub mod copycheck;
 pub mod engine;
 pub mod flags;

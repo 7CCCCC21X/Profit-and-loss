@@ -320,6 +320,29 @@ fn smart_money_and_closing_are_told_once_a_round() {
     assert_eq!(found["rings"], json!([null, null, 29, null, null, null, null, 30, null]));
 }
 
+/// 加了星的聪明钱还是聪明钱: 算方向时照样算进去; 至少 3 个偏同一边、而且是另一边的两倍以上才写"一致",
+/// 2 个对 1 个只说人数太少(以前也写"多头一致")。
+#[test]
+fn starred_smart_money_and_small_crowds() {
+    let body = r#"
+        const smart = (net, starred) => ({ group: starred ? 'watch' : 'smart', smart: true, sharesA: Math.max(net, 0) * M, sharesB: Math.max(-net, 0) * M });
+        const watched = (net) => ({ group: 'watch', smart: false, sharesA: Math.max(net, 0) * M, sharesB: Math.max(-net, 0) * M });
+        const pick = (lean) => [lean.side, lean.up, lean.down, lean.look];
+        const plain = [smart(5), smart(5), smart(-5), smart(-5)], starred = [smart(5), smart(5), smart(-5), smart(-5, true)];
+        const looks = [[3, 0], [3, 1], [4, 2], [0, 3], [2, 1], [2, 0], [1, 1], [2, 2], [3, 2], [1, 0], [0, 0]].map(([up, down]) =>
+          PB.calc.leanOf(Array(up).fill(smart(5)).concat(Array(down).fill(smart(-5)), [smart(0)]), 3).look);
+        output({ plain: pick(PB.calc.smartLean(plain, 3)), starred: pick(PB.calc.smartLean(starred.concat(watched(9), watched(9), watched(9)), 3)), looks,
+          who: [smart(1), smart(1, true), watched(1), { group: 'smart' }, { group: null }, null].map(PB.calc.isSmart) });
+    "#;
+    let Some(found) = run_node(&alerts(body), &json!({"a": A})) else {
+        return;
+    };
+    assert_eq!(found["plain"], json!([null, 2, 2, "split"]));
+    assert_eq!(found["starred"], found["plain"], "给其中一个加了星, 方向不变; 只在观察列表里的不算");
+    assert_eq!(found["looks"], json!(["up", "up", "up", "down", "few", "few", "few", "split", "split", null, null]));
+    assert_eq!(found["who"], json!([true, true, false, true, false, false]));
+}
+
 /// 接到页面上的几处写法: 实时数据每来一份都交给提醒看(不管在看哪一页); 页面在后台时由单独线程喊着去问;
 /// 没在看这个窗口就发系统通知(以前要页面完全看不见才发), 安卓上经后台小程序发; 那两个小文件打进程序里、不缓存任何页面。
 #[test]

@@ -1,5 +1,7 @@
 //! 路由: 一个请求交给谁处理, 以及各个 `/api/*` 接口。
 
+use std::sync::Arc;
+
 use jiff::civil::Date;
 use serde_json::{json, Map, Value};
 
@@ -224,6 +226,25 @@ fn given<'a>(query: &'a Params, key: &str) -> &'a str {
     query.get(key).map(String::as_str).unwrap_or_default()
 }
 
+/// 压缩好的一份 JSON 原样发出去。
+fn packed(payload: Arc<Vec<u8>>) -> Reply {
+    Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() }
+}
+
+/// 页面是不是只要一小份(top=前几名), 要的话还想看哪个地址自己的一行(address, 可以不给)。没写 top 的给整份。
+fn brief_ask(query: &Params) -> Out<Option<(usize, Option<&str>)>> {
+    let text = given(query, "top");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let top = py::parse_int(text).filter(|top| (1..=1000).contains(top)).ok_or_else(|| Fail::bad("top 应当是 1 ~ 1000"))?;
+    let address = given(query, "address");
+    if !address.is_empty() && !is_address(address) {
+        return Err(Fail::bad(WRONG_ADDRESS));
+    }
+    Ok(Some((top as usize, Some(address).filter(|address| !address.is_empty()))))
+}
+
 /// 页面可以要的最晚的一天: 明天(时区不同, 页面那边可能已经是明天了)。
 fn too_late(site: &Site, day: Date) -> bool {
     shift_date(site.app.engine.today(), 1).is_none_or(|limit| day > limit)
@@ -289,8 +310,17 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }
-            let (_, payload) = market()?.engine.day_payload(day)?;
-            return Ok(Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() });
+            let engine = &market()?.engine;
+            // since: 页面手上那一份的签名 —— 说得准变了哪些就只给变了的, 说不准照旧给整份
+            let since = given(query, "since");
+            if let Some(changed) = if since.is_empty() { None } else { engine.day_delta(day, since)? } {
+                return Ok(packed(Arc::new(changed)));
+            }
+            let (_, payload) = match brief_ask(query)? {
+                Some((top, asked)) => engine.day_brief(day, top, asked)?,
+                None => engine.day_payload(day)?,
+            };
+            return Ok(packed(payload));
         }
         // 滚动近 N 小时(默认 24H)排行榜与轮次汇总, 与 /api/day 同结构
         "recent" => {
@@ -300,8 +330,12 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|h| (1..=48).contains(h))
                     .ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时"))?,
             };
-            let (_, payload) = market()?.engine.recent_payload(hours)?;
-            return Ok(Reply { status: 200, body: Body::Shared(payload), content_type: JSON_TYPE, gzipped: true, extra: Vec::new() });
+            let engine = &market()?.engine;
+            let (_, payload) = match brief_ask(query)? {
+                Some((top, asked)) => engine.recent_brief(hours, top, asked)?,
+                None => engine.recent_payload(hours)?,
+            };
+            return Ok(packed(payload));
         }
         // 同步下单关联地址识别(纯本地 SQLite)
         "cohorts" => {

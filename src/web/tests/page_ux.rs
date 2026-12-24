@@ -135,7 +135,7 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
         "js/board.js",
         &[
             "  var overviewOpen = phoneScreen() ? overviewPhone : overviewWide;",
-            "    return phone ? [head, kpis, box] : [kpis, head, box];",
+            "      parts: phone ? [head, kpis, box] : [kpis, head, box], ask: ask,",
             "      kpis.classList.toggle('hidden', phone && !overviewOpen);",
             "    var jump = h('button', { class: 'btn small jump-list', type: 'button', title: '跳过上面的图, 直接看榜单' }, '跳到榜单 ↓');",
             "      if (days[i].date < first && days[i].settled > 0) { found = days[i].date; break; }",
@@ -159,7 +159,7 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
     expect("js/live.js", &["      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs, modes),", "      var got = picker.resolve();"]);
     expect(
         "js/app.js",
-        &["      var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;", "        var outside = range ? '昵称 · 不在这一页的日期里' : '昵称';"],
+        &["      var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;", "          var outside = range && !partial ? '昵称 · 不在这一页的日期里' : '昵称';"],
     );
     expect("js/watch.js", &["sort: { key: state.sort, dir: state.dir }, stickyHead: true,"]);
     expect("js/address.js", &["sort: { key: state.sort, dir: state.dir }, stickyHead: true,"]);

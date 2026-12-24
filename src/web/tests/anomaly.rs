@@ -478,6 +478,24 @@ fn http_api_filters_sorts_profile_settings_persistence_and_auth() {
     let reloaded = AnomalySettings::load(&persisted_path).unwrap();
     assert!(!reloaded.tg_enabled);
     assert_eq!(reloaded.cooldown_mins, 45);
+    // 超出范围的不能悄悄跳过、当成存好了: 说出是哪几项, 一项都不存
+    let refused = board
+        .post("/api/anomalysettings", &json!({ "cooldownMins": 30, "lowReversal": { "enabled": false, "maxPrice": 95, "minRounds": 6 }, "streak": { "minStreak": 5.5 } }))
+        .send();
+    assert_eq!(refused.status, 400, "{}", refused.excerpt());
+    let why = refused.json()["error"].as_str().unwrap_or_default().to_string();
+    assert!(why.contains("lowReversal.maxPrice") && why.contains("streak.minStreak") && !why.contains("minRounds"), "{why}");
+    let kept = AnomalySettings::load(&persisted_path).unwrap();
+    assert!(kept.cooldown_mins == 45 && kept.low_reversal.enabled && kept.low_reversal.min_rounds == 5, "没存的话原来的一个都不能动");
+    // 范围里的照常存; 手工改过的配置文件里有一个超出范围的, 看板照样起得来(那一项用默认的)
+    let fine = board.post("/api/anomalysettings", &json!({ "lowReversal": { "maxPrice": 0.45, "minRounds": 6 } })).send();
+    assert_eq!(fine.status, 200, "{}", fine.excerpt());
+    assert_eq!(fine.json()["settings"]["lowReversal"]["maxPrice"], 0.45);
+    let mut by_hand = fine.json()["settings"].clone();
+    by_hand["ultraLow"]["maxPrice"] = json!(30);
+    std::fs::write(&persisted_path, by_hand.to_string()).unwrap();
+    let loaded = AnomalySettings::load(&persisted_path).unwrap();
+    assert!(loaded.ultra_low.max_price == 0.30 && loaded.low_reversal.max_price == 0.45);
     assert_eq!(reloaded.tier1.min_pnl_u, 650.0);
     assert_eq!(reloaded.tier1.min_rounds, 7);
 
@@ -999,4 +1017,28 @@ fn compact_wallet_round_keeps_every_value_exactly() {
         let round = WalletRound::new(Arc::clone(&market), WalletRoundParts { win: Some(code), ..WalletRoundParts::default() });
         assert_eq!(round.win(), Some(code));
     }
+}
+
+/// 阈值框填错的当场说怎么改(以前超出范围的也提示"已保存并生效", 再打开还是旧值); 没动过的不挑, 价格填成 95 的说清楚 95¢ 怎么填。
+#[test]
+fn thresholds_out_of_range_are_called_out_on_the_page() {
+    let script = super::page::page(
+        r#"
+        const price = { was: 0.5, min: 0.05, max: 0.95 }, count = { was: 5, min: 1, max: 500, whole: true }, roi = { was: 25, min: 0, max: 1000 };
+        output({
+          fine: ['0.95', '0.05', ' 0.4 '].map((text) => PB.calc.numberWrong(text, price)).concat(PB.calc.numberWrong('500', count), PB.calc.numberWrong('0', roi)),
+          cents: PB.calc.numberWrong('95', price), tiny: PB.calc.numberWrong('0.01', price), far: PB.calc.numberWrong('200', price),
+          many: PB.calc.numberWrong('501', count), none: PB.calc.numberWrong('0', count), part: PB.calc.numberWrong('5.5', count),
+          blank: PB.calc.numberWrong('', roi), word: PB.calc.numberWrong('abc', roi),
+          untouched: PB.calc.numberWrong('3000', { was: 3000, min: 1, max: 1000 }), touched: PB.calc.numberWrong('2999', { was: 3000, min: 1, max: 1000 }),
+        });
+    "#,
+    );
+    let Some(result) = super::page::run_node(&script, &json!({})) else { return };
+    assert_eq!(result["fine"], json!(["", "", "", "", ""]));
+    assert_eq!(result["cents"], "要在 0.05 ~ 0.95 之间(95¢ 填 0.95)");
+    assert_eq!((&result["tiny"], &result["far"]), (&json!("要在 0.05 ~ 0.95 之间"), &json!("要在 0.05 ~ 0.95 之间")));
+    assert_eq!((&result["many"], &result["none"], &result["part"]), (&json!("要在 1 ~ 500 之间"), &json!("要在 1 ~ 500 之间"), &json!("要填整数")));
+    assert_eq!((&result["blank"], &result["word"]), (&json!("要填数字"), &json!("要填数字")));
+    assert_eq!((&result["untouched"], &result["touched"]), (&json!(""), &json!("要在 1 ~ 1000 之间")));
 }

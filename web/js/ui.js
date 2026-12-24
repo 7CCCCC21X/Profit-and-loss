@@ -94,6 +94,7 @@
     var ask = starAsk;
     starAsk = null;
     ask.panel.remove();
+    ask.shut();
     ask.button.setAttribute('aria-expanded', 'false');
     if (refocus && ask.button.isConnected) ask.button.focus({ preventScroll: true });
   }
@@ -137,7 +138,7 @@
     panel.style.top = Math.round(Math.max(8, top)) + 'px';
     panel.style.left = Math.round(Math.max(8, Math.min(edge.left, room - 8 - width))) + 'px';
     button.setAttribute('aria-expanded', 'true');
-    starAsk = { panel: panel, button: button, address: address };
+    starAsk = { panel: panel, button: button, address: address, shut: touchLayer(function () { closeStarAsk(true); }) };
     keep.focus({ preventScroll: true });
   }
   // 移除, 提示里给"撤销"(观察备注一起放回来); 没存上的观察列表那边会说原因, 星标跟着 watch 事件改回去
@@ -967,6 +968,11 @@
   };
 
   // ---------- 浮层 ----------
+  // 小面板(设置、列、轮数区间这类)只在触屏和窄屏上占着"返回": 手机上按返回先关它; 电脑上点一下别处就收起来了, 后退照常后退
+  function touchLayer(close) {
+    var hand = !!(window.matchMedia && window.matchMedia('(max-width: 760px), (pointer: coarse)').matches);
+    return hand && PB.layer ? PB.layer(close) : function () {};
+  }
   var openPopover = null;
   function placePopover() {
     if (!openPopover) return;
@@ -994,6 +1000,7 @@
       // 从这里打开的弹窗关了也回不到原处
       var inside = openPopover.node.contains(document.activeElement), button = openPopover.button;
       openPopover.node.remove();
+      openPopover.shut();
       button.setAttribute('aria-expanded', 'false');
       openPopover = null;
       if (inside && button.isConnected) button.focus({ preventScroll: true });
@@ -1020,7 +1027,7 @@
       build(panel, closePopover);
       document.body.appendChild(panel);
       button.setAttribute('aria-expanded', 'true');
-      openPopover = { node: panel, button: button, align: align };
+      openPopover = { node: panel, button: button, align: align, shut: touchLayer(closePopover) };
       placePopover();
       var first = panel.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]');
       (first || panel).focus({ preventScroll: true });
@@ -1051,7 +1058,7 @@
       return !node.disabled && node.tabIndex >= 0 && node.getClientRects().length > 0;
     });
   }
-  var modalGuard = null;
+  var modalGuard = null, modalShut = null;
   ui.closeModal = function (force) {
     if (!openModal) return;
     if (!force && modalGuard && modalGuard() === false) return;
@@ -1060,6 +1067,8 @@
     openModal.remove();
     openModal = null;
     modalGuard = null;
+    if (modalShut) modalShut();
+    modalShut = null;
     setInert(false);
     var back = returnFocus;
     returnFocus = null;
@@ -1085,6 +1094,7 @@
       else if (!event.shiftKey && (at === last || !box.contains(at))) { event.preventDefault(); first.focus(); }
     });
     document.body.appendChild(openModal);
+    if (PB.layer) modalShut = PB.layer(function () { ui.closeModal(); });       // 后退(手机的返回键)先关弹窗, 不离开这一页
     returnFocus = opener && opener !== document.body ? opener : null;
     setInert(true);
     var first = box.querySelector('input, textarea, select, button');

@@ -80,6 +80,11 @@
       if (!PB.market || path.indexOf('/api/') !== 0 || /[?&]series=/.test(path)) return path;     // 指明了哪个市场的不改
       return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'series=' + encodeURIComponent(PB.market);
     }
+    function partOf(options) {
+      if (!options) return '';
+      if (options.since) return '&since=' + encodeURIComponent(options.since);
+      return (options.top ? '&top=' + options.top : '') + (options.top && options.address ? '&address=' + options.address : '');
+    }
     function request(path, options) {
       var name = path.split('?')[0], quick = QUICK[name], stopper = window.AbortController ? new AbortController() : null;
       var ticket = net.begin(Date.now(), quick || LIMIT[name] || PATIENT, !!quick, stopper && function () { stopper.abort(); });
@@ -123,7 +128,9 @@
     return {
       meta: function () { return request('/api/meta'); },
       status: function () { return request('/api/status'); },
-      day: function (date) { return request('/api/day?date=' + date); },
+      // options: { since: 手上那一份的签名 } 只要从那以后变了的(回答里带 since; 看板说不准变了哪些时照旧给整份, 就没有);
+      // { top, address } 先只要前几名、全体的合计和这个地址自己的一行(回答里带 brief)
+      day: function (date, options) { return request('/api/day?date=' + date + partOf(options)); },
       addresses: function (date, list) {
         return request('/api/address?date=' + date + '&address=' + list.join(',')).then(function (data) { return data.addresses; });
       },
@@ -223,7 +230,7 @@
       // 一个地址的真实活跃天数(Predict 全平台近 days 天 + 当前市场本地已缓存全部天数), 不受顶部所选日期限制
       activity: function (address, days) { return request('/api/activity?address=' + address + '&days=' + (days || 30)); },
       // 滚动近 N 小时(不按自然日截断): 刚过零点也能看过去 24 小时的完整排行和轮次
-      recent: function (hours) { return request('/api/recent?hours=' + (hours || 24)); },
+      recent: function (hours, options) { return request('/api/recent?hours=' + (hours || 24) + partOf(options)); },
       // 同向同步下单地址(疑似关联/同路地址): 和目标地址在同一轮、同方向、15 秒内同步进场
       cohorts: function (address, end, days) {
         return request('/api/cohorts?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days);
@@ -808,12 +815,16 @@
     if (!(raw.end > raw.first)) raw.end = raw.first + raw.slots * raw.interval;
     return raw;
   }
+  // held: 手上已经有的那一份 —— 只要从那以后变了的, 自己合起来(一天的榜单一兆多, 每结算一轮只动其中几百个地址)。
   // 请求还在路上时又结算了一轮(状态里已经有了, 带回来的这份里还没有): 再要一次, 不然要等到下一轮结算页面才会换上
-  function askDay(date, again) {
+  // part: 只要一小份(见下面"先只要前几百名")
+  function askDay(date, held, again, part) {
     var sent = Date.now();
-    return PB.source.day(date).then(function (raw) {
+    return PB.source.day(date, part || (held ? { since: held.signature } : null)).then(function (raw) {
+      if (raw.since != null) raw = held && raw.since === held.signature ? PB.calc.mergeDay(held, raw) : null;
+      if (!raw) return askDay(date, null, again);       // 合不起来: 整份重新要
       var info = PB.dayInfo(date);
-      return !again && info && PB.statusAt > sent && raw.signature !== info.signature && raw.settled < info.settled ? askDay(date, true) : raw;
+      return !again && info && PB.statusAt > sent && raw.signature !== info.signature && raw.settled < info.settled ? askDay(date, raw, true, part) : raw;
     });
   }
   data.day = function (date, force) {
@@ -823,7 +834,7 @@
       if (!stale) { dayCache.delete(date); dayCache.set(date, entry); return entry.promise; }
     }
     entry = { signature: null, fetchedAt: Date.now(), raw: null, old: entry ? (entry.raw ? entry : entry.old) : null };
-    entry.promise = askDay(date).then(function (raw) {
+    entry.promise = askDay(date, entry.old && !force ? entry.old.raw : null).then(function (raw) {
       entry.signature = raw.signature;
       entry.fetchedAt = Date.now();
       entry.old = null;
@@ -843,6 +854,56 @@
     var entry = dayCache.get(date), good = entry && (entry.raw ? entry : entry.old);
     return good ? { raw: good.raw, at: good.fetchedAt } : null;
   };
+
+  // ---------- 先只要前几百名 ----------
+  // 一天的榜单有一万多个地址、压缩后一兆多, 手机网慢时要等好几秒, 而打开排行榜先看到的只是盈利榜的头一页, 打开地址页要的只是它自己那一行。
+  // 所以手上还没有这一天的整份时, 先要前 BRIEF_ROWS 名、各轮的概况、全体地址的合计(和这个地址自己的一行), 几十 KB, 先画出来;
+  // 整份另外要(见 data.wholeOf): 到了以后换榜、搜索、筛选都是现成的, 以后每结算一轮只要变了的。
+  // 只有单独一天和滚动近 24 小时能这样: 几天合起来的前几百名, 不是每天的前几百名拼起来的
+  data.BRIEF_ROWS = 300;
+  var briefCache = new Map();        // 日期(或 recent|小时)|小写地址 -> { promise, signature, fetchedAt, raw }
+  function indexBrief(raw) {
+    indexDay(raw);
+    var asked = raw.brief && raw.brief.asked;
+    if (asked && asked.row) raw.index.set(asked.address, asked.row);
+    return raw;
+  }
+  // 这一份里说得准这个地址有没有成交、排第几
+  function briefKnows(raw, key) {
+    var asked = raw.brief && raw.brief.asked;
+    return !raw.brief || !key || raw.index.has(key) || !!(asked && asked.address === key);
+  }
+  function askBrief(what, address, fresh, ask) {
+    var key = address ? address.toLowerCase() : '', keys = [what + '|', what + '|' + key], entry = null;
+    keys.forEach(function (one) {
+      var known = briefCache.get(one);
+      if (!entry && known && (known.raw ? fresh(known) && briefKnows(known.raw, key) : one === keys[1])) entry = known;
+    });
+    if (entry) return entry.promise;
+    entry = { signature: null, fetchedAt: Date.now(), raw: null };
+    entry.promise = ask({ top: data.BRIEF_ROWS, address: key }).then(function (raw) {
+      entry.signature = raw.signature;
+      entry.fetchedAt = Date.now();
+      return entry.raw = indexBrief(raw);
+    });
+    entry.promise.catch(function () { if (briefCache.get(keys[1]) === entry) briefCache.delete(keys[1]); });
+    briefCache.set(keys[1], entry);
+    while (briefCache.size > 20) briefCache.delete(briefCache.keys().next().value);
+    return entry.promise;
+  }
+  // 这一天的一小份; 手上已经有整份的(过时了也算: 只要去问变了哪些)直接用整份
+  function dayWith(date, address) {
+    if (PB.meta.snapshot || data.keptDay(date)) return data.day(date);
+    return askBrief(date, address, function (entry) {
+      var info = PB.dayInfo(date);
+      return !(info && entry.signature !== info.signature && PB.statusAt > entry.fetchedAt);
+    }, function (part) { return askDay(date, null, false, part); }).then(function (raw) {
+      // 一共就没几个地址, 前几百名就是全部: 当整份存着
+      if (raw.brief && raw.brief.accounts === raw.rows.length) delete raw.brief;
+      if (!raw.brief && !dayCache.has(date)) dayCache.set(date, { signature: raw.signature, fetchedAt: Date.now(), raw: raw, old: null, promise: Promise.resolve(raw) });
+      return raw;
+    });
+  }
 
   // ---------- 区间(一天或连续多天) ----------
   function mergeDays(days) {
@@ -905,7 +966,10 @@
     var day = this.dayFor(start);
     return day ? day.utcOffset : (PB.meta.utcOffset || 0);
   };
-  Range.prototype.row = function (address) { return this.index.get(address.toLowerCase()) || null; };
+  // 只有前几百名的(brief): 整份到了以后, 别的地址从整份里查(见 data.wholeOf)
+  Range.prototype.row = function (address) { return this.index.get(address.toLowerCase()) || (this.whole ? this.whole.row(address) : null); };
+  // 一共多少个地址(只有前几百名的, 看板另外给了总数)
+  Range.prototype.people = function () { return this.brief ? this.brief.accounts : this.rows.length; };
   Range.prototype.rankOf = function (address) {
     if (!this.ranks) {
       this.ranks = new Map();
@@ -916,15 +980,18 @@
   // 这个地址在区间的全部地址里排在哪: rank 从赚得最多的数起(排行榜"盈利榜"上的名次), lossRank 从亏得最多的数起
   // ("亏损榜"上的名次: 那张榜按盈亏从低到高排, 一样多的保持原来的先后, 这里也这样数), total 一共多少个地址
   Range.prototype.standing = function (address) {
+    if (this.whole) return this.whole.standing(address);
+    var asked = this.brief && this.brief.asked, total = this.people();
+    if (asked && asked.row && asked.address === address.toLowerCase()) return { rank: asked.rank, lossRank: asked.lossRank, total: total, pnl: asked.row[PB.R.pnl] };
     var rank = this.rankOf(address);
     if (!rank) return null;
     var rows = this.rows, pnl = PB.R.pnl, at = rank - 1, value = rows[at][pnl], first = at, last = at;
     while (first > 0 && rows[first - 1][pnl] === value) first--;
     while (last + 1 < rows.length && rows[last + 1][pnl] === value) last++;
-    return { rank: rank, lossRank: rows.length - last + (at - first), total: rows.length, pnl: value };
+    return { rank: rank, lossRank: total - last + (at - first), total: total, pnl: value };
   };
   Range.prototype.summary = function () {
-    if (!this.summaryCache) this.summaryCache = PB.calc.summary(this.rows, this.rounds);
+    if (!this.summaryCache) this.summaryCache = PB.calc.summary(this.rows, this.rounds, this.brief);
     return this.summaryCache;
   };
   // 某个地址在区间里每一天的盈亏(没参与的那天是 null)
@@ -938,6 +1005,7 @@
   // 一个地址(它在这个区间里的那一行)像哪类交易者: { m: 判断用的数, verdict: PB.calc.style 的结果 }。排行榜和地址页都从这里取, 算过的记着
   Range.prototype.styleOf = function (row) {
     var key = row[0].toLowerCase();
+    if (this.whole && !this.index.has(key)) return this.whole.styleOf(row);
     if (!this.styles) this.styles = new Map();
     var known = this.styles.get(key);
     if (!known) {
@@ -996,17 +1064,49 @@
   };
 
   // 滚动近 N 小时(默认 24 小时): 直接从 /api/recent 取回精确截止到当前已结算轮次的合并榜单和轮次列表
+  function rollingRange(day, hours) {
+    var range = new Range(day.date, [day.date], [day]);
+    range.rolling = day.hours || hours;
+    range.rollingDates = day.dates && day.dates.length ? day.dates : [day.date];
+    range.rollingWindow = { first: day.first, end: day.end };
+    range.key = 'recent|' + range.rolling + '|' + day.signature;
+    return range;
+  }
   data.recent = function (hours) {
     var hCount = hours || 24;
-    return PB.source.recent(hCount).then(function (raw) {
-      var day = indexDay(raw);
-      var range = new Range(day.date, [day.date], [day]);
-      range.rolling = day.hours || hCount;
-      range.rollingDates = day.dates && day.dates.length ? day.dates : [day.date];
-      range.rollingWindow = { first: day.first, end: day.end };
-      range.key = 'recent|' + range.rolling + '|' + day.signature;
+    return PB.source.recent(hCount).then(function (raw) { return rollingRange(indexDay(raw), hCount); });
+  };
+  // 排行榜、地址页(address: 要看的地址)打开时: 手上没有整份就先用前几百名(range.brief, 见上面"先只要前几百名")
+  data.spanBrief = function (ctx, address) {
+    if (PB.meta.snapshot || (!ctx.rolling && (ctx.days !== 1 || data.keptDay(ctx.end)))) return data.spanRange(ctx);
+    var ask = ctx.rolling ? askBrief('recent|' + ctx.rolling, address, function (entry) {
+      // 滚动窗口跟着时间往前挪: 只在刚要到的十几秒里(从排行榜点进地址页)接着用
+      return Date.now() - entry.fetchedAt < 15000;
+    }, function (part) { return PB.source.recent(ctx.rolling, part); }) : dayWith(ctx.end, address);
+    return ask.then(function (raw) {
+      if (!raw.brief && !ctx.rolling) return data.spanRange(ctx);          // 已经是整份了
+      if (raw.range) return raw.range.whole || raw.range;
+      var range = raw.range = ctx.rolling ? rollingRange(raw, ctx.rolling) : new Range(ctx.end, [ctx.end], [raw]);
+      if (!raw.brief || raw.brief.accounts === raw.rows.length) return range;
+      range.brief = raw.brief;
+      range.key = 'top|' + range.key;
+      range.ask = { end: ctx.end, days: ctx.days, rolling: ctx.rolling };
       return range;
     });
+  };
+  // 一个区间的整份: 本来就是整份的原样给回; 只有前几百名的去要, 要到了记在 range.whole 上(一份只要一次, 没要到的下次再要)
+  data.wholeOf = function (range) {
+    if (!range.brief) return Promise.resolve(range);
+    if (range.whole) return Promise.resolve(range.whole);
+    if (!range.fetching) {
+      range.fetching = data.spanRange(range.ask).then(function (whole) {
+        if (whole.failed.length && !whole.days.length) throw new Error(whole.failed[0].error);
+        range.whole = whole;
+        return whole;
+      });
+      range.fetching.catch(function () { range.fetching = null; });
+    }
+    return range.fetching;
   };
   data.spanRange = function (ctx) {
     return ctx && ctx.rolling ? data.recent(ctx.rolling) : data.range(ctx.end, ctx.days);
@@ -1129,7 +1229,7 @@
     if (range.rolling && range.rollingDates && range.rollingWindow) {
       var win = range.rollingWindow;
       return mapLimit(range.rollingDates, 3, function (date) {
-        return data.day(date).then(function (day) {
+        return dayWith(date, address).then(function (day) {
           if (day.index && !day.index.has(key)) return { day: day, rows: [] };
           return data.addressDays([address], day).then(function (found) { return { day: day, rows: found.get(key) }; });
         }).catch(function (error) {
@@ -2227,12 +2327,14 @@
     return out;
   };
 
-  calc.summary = function (rows, rounds) {
+  // brief: rows 只有前几百名时, 全体地址的合计由看板给(见 data.spanBrief), 不从 rows 加
+  calc.summary = function (rows, rounds, brief) {
     var R = PB.R, D = PB.D, out = {
       accounts: rows.length, winners: 0, losers: 0, volume: 0, maker: 0, fees: 0, rebates: 0, net: 0, gain: 0,
       up: 0, down: 0, tie: 0, roundVolume: 0
     };
-    for (var i = 0; i < rows.length; i++) {
+    if (brief) ['accounts', 'winners', 'losers', 'volume', 'maker', 'fees', 'rebates', 'net', 'gain'].forEach(function (name) { out[name] = brief[name]; });
+    for (var i = 0; i < rows.length && !brief; i++) {
       var row = rows[i], pnl = row[R.pnl];
       if (pnl > 0) { out.winners++; out.gain += pnl; } else if (pnl < 0) out.losers++;
       out.net += pnl;
@@ -2257,6 +2359,31 @@
     out.preRounds = pre.preRounds;
     out.preShare = pre.preShare;
     return out;
+  };
+
+  // 手上那一天(old)合上看板给的"从那以后变了的"(delta: 变了的轮次和地址, 都是整行; 见 /api/day 的 since): 和重新要来的整份一模一样
+  // (先后也一样: 净盈亏从高到低, 一样多的成交额大的在前, 再一样的按地址)。old 不动, 别处可能还在用。对不上的返回 null
+  calc.mergeDay = function (old, delta) {
+    var R = PB.R, changed = new Set(), rows = [], next = 0, starts = new Set();
+    function before(a, b) {
+      if (a[R.pnl] !== b[R.pnl]) return a[R.pnl] > b[R.pnl];
+      var x = calc.volume(a), y = calc.volume(b);
+      return x !== y ? x > y : a[0].toLowerCase() < b[0].toLowerCase();
+    }
+    delta.rows.forEach(function (row) { changed.add(row[0].toLowerCase()); });
+    old.rows.forEach(function (row) {
+      if (changed.has(row[0].toLowerCase())) return;
+      while (next < delta.rows.length && before(delta.rows[next], row)) rows.push(delta.rows[next++]);
+      rows.push(row);
+    });
+    while (next < delta.rows.length) rows.push(delta.rows[next++]);
+    delta.rounds.forEach(function (round) { starts.add(round[0]); });
+    var rounds = old.rounds.filter(function (round) { return !starts.has(round[0]); }).concat(delta.rounds);
+    if (rounds.length !== delta.settled) return null;
+    rounds.sort(function (a, b) { return a[0] - b[0]; });
+    var day = Object.assign({}, delta, { rows: rows, rounds: rounds });
+    delete day.since;
+    return day;
   };
 
   // 一天里全体地址的合计(和看板 /api/totals 给的每一天一样), 快照里用
@@ -3510,6 +3637,20 @@
       parts.push(dates + ' 没刷新成功(' + reason + '), 用的还是 ' + calc.keptAt(oldest, offset, now) + ' 的数据');
     });
     return { title: failed.length ? '已计入 ' + range.days.length + ' / ' + range.dates.length + ' 天' : '数据没刷新成功', text: parts.join(' · ') };
+  };
+
+  // 数字框填得对不对(rule: { was 打开时的数, min, max, whole 只能是整数 }): 对的返回空, 不对的返回怎么改。
+  // 没动过的不挑: 配置文件里手工写成范围外的, 别拦着改别的
+  calc.numberWrong = function (text, rule) {
+    text = String(text == null ? '' : text).trim();
+    if (text !== '' && text === String(rule.was)) return '';
+    var value = Number(text);
+    if (text === '' || !isFinite(value)) return '要填数字';
+    if (value < rule.min || value > rule.max) {
+      // 价格按 0 ~ 1 填: 写 95 的多半是想填 95¢
+      return '要在 ' + rule.min + ' ~ ' + rule.max + ' 之间' + (rule.max < 1 && value >= rule.min * 100 && value <= rule.max * 100 ? '(' + value + '¢ 填 ' + value / 100 + ')' : '');
+    }
+    return rule.whole && value % 1 ? '要填整数' : '';
   };
 
   // ---------- 平局提醒 ----------

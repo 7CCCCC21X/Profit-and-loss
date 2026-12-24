@@ -6,6 +6,7 @@ mod analytics;
 mod anomaly;
 mod board_style;
 mod book;
+mod brief;
 mod cli;
 mod copycheck;
 mod engine;

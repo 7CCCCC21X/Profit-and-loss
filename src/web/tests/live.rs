@@ -167,6 +167,35 @@ fn positions_flows_and_fills_of_the_running_round() {
     assert_eq!(info["fills"][0]["seq"], json!(6));
 }
 
+/// 给聪明钱加了星: 它列在"观察"那一组(提醒按观察的来), 但还是聪明钱 —— 买卖、持仓、成交都照样算进聪明钱。
+/// 以前加了星就只算观察的: 同一轮里给其中一个加个星, "聪明钱往哪边走"就变了。
+#[test]
+fn starred_smart_money_still_counts_as_smart_money() {
+    let desk = Desk::new("live-starred");
+    desk.push(vec![
+        taker_buy_at(open_market(), ME, UP, "100", "0.5", &iso(MIDNIGHT + 10)),
+        taker_buy_from(open_market(), ME2, DOWN, "100", "0.4", OTHER2, &iso(MIDNIGHT + 20)),
+    ]);
+    desk.tracker.poll().unwrap();
+    let smart = [json!({"address": ME, "pnl": 9, "rounds": 3}), json!({"address": ME2, "pnl": 5, "rounds": 3})];
+    let before = desk.view(&[], &smart)["round"].clone();
+    let after = desk.view(&[ME], &smart)["round"].clone(); // 给 ME 加了星(同一份数据, 也不能拿刚才算好的来用)
+    assert_eq!(before["flow"]["smart"], json!([usd("50"), usd("40"), 0, 0]));
+    assert_eq!(after["flow"]["smart"], before["flow"]["smart"], "聪明钱各买了多少, 不因为加了星就变");
+    assert_eq!(json!([before["flow"]["watch"], after["flow"]["watch"]]), json!([[0, 0, 0, 0], [usd("50"), 0, 0, 0]]));
+    let tags = |info: &Value, list: &str, address: &str| {
+        let found = info[list].as_array().unwrap().iter().find(|item| item["address"] == address).unwrap().clone();
+        json!([found["group"], found["smart"]])
+    };
+    for list in ["positions", "fills"] {
+        assert_eq!(json!([tags(&before, list, ME), tags(&before, list, ME2)]), json!([["smart", true], ["smart", true]]), "{list}");
+        assert_eq!(json!([tags(&after, list, ME), tags(&after, list, ME2)]), json!([["watch", true], ["smart", true]]), "{list}");
+    }
+    // 只在观察列表里的不是聪明钱
+    let watched = desk.view(&[ME], &smart[1..])["round"].clone();
+    assert_eq!(json!([tags(&watched, "positions", ME), watched["flow"]["smart"]]), json!([["watch", false], [0, usd("40"), 0, 0]]));
+}
+
 #[test]
 fn selling_before_the_round_ends() {
     let desk = Desk::new("live-selling");
