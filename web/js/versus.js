@@ -1140,20 +1140,22 @@
   }
 
   // ---------- 同步下单地址(疑似关联 / 同路) ----------
-  // 扫描本地已缓存轮次中, 与目标地址在同一轮押同一净方向、且首笔下单时间高度接近的地址(不依赖慢速对手方拉取)
+  // 扫描本地已缓存轮次中, 与目标地址在同一轮押同一净方向、且首笔下单时间高度接近的地址(不依赖慢速对手方拉取)。
+  // cohortSort: 按哪一列排, 点表头换(见 calc.sortCohorts)。记在内存里: 换日期、换地址、页面自己刷新都照选的排, 重开页面回到默认
+  var cohortSort = { key: 'close15s', dir: 'desc' };
   function cohortsSection(address, range) {
     var box = h('div');
     if (!address || PB.meta.snapshot) return { node: box, refresh: function () {} };
     var key = address.toLowerCase() + '|' + range.key;
-    var seq = 0, lastReply = null;
+    var seq = 0, redraw = null;             // redraw: 只重画表格那一块(还没扫完、没扫到的时候没有表)
     function load() {
       var my = ++seq;
+      redraw = null;
       PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
         h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
       var spanDays = range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates.length : range.dates.length;
       PB.source.cohorts(address, range.end, spanDays).then(function (reply) {
         if (!box.isConnected || my !== seq) return;
-        lastReply = reply;
         paint(reply);
       }, function (error) {
         if (!box.isConnected || my !== seq) return;
@@ -1175,48 +1177,66 @@
         return;
       }
       PB.data.wantNames(rows.map(function (r) { return r.address; }));
-      var table = ui.table({
-        rows: rows,
-        columns: [
-          { key: 'address', title: '同路地址', align: 'left', cls: 'left', cell: function (r) { return ui.address(r.address); } },
-          { key: 'overlap', title: '重合场次', tip: '两个地址在同一轮都有净方向敞口的轮数；下方百分比为双方参与场次重合度 (Jaccard = 重合 / 并集)，越高说明两人几乎只打同一批场次', cell: function (r) {
-            var sub = r.jaccard != null
-              ? '重合度 ' + fmt.pct(r.jaccard, 0) + (r.peerRounds != null ? ' (对方 ' + fmt.int(r.peerRounds) + ' 轮)' : '')
-              : '';
-            return h('span', { class: 'nowrap', title: sub || ('占目标扫描轮次 ' + fmt.pct(r.overlapRate, 0)) },
-              fmt.int(r.overlap) + ' 轮',
-              r.jaccard != null ? [' ', h('small', { class: r.jaccard >= 0.65 ? 'gain' : 'muted' }, fmt.pct(r.jaccard, 0))] : null);
-          } },
-          { key: 'sameRate', title: '同向率', tip: '重合轮次里净敞口方向完全一致的比例', cell: function (r) {
-            return h('b', { class: 'num ' + (r.sameRate >= 0.85 ? 'gain' : '') }, fmt.pct(r.sameRate, 0));
-          } },
-          { key: 'close15s', title: '首 / 末笔同步 (≤15s)', tip: '同向且首笔/末笔成交时间差 ≤ 15 秒的轮数；标出"双同步"代表建仓和收手时刻都贴近', cell: function (r) {
-            var both = r.closeBoth15s || 0;
-            var last = r.closeLast15s || 0;
-            return h('span', { class: 'nowrap', title: '首笔 ≤15s: ' + fmt.int(r.close15s) + ' 轮 (' + fmt.pct(r.closeRate, 0) + ') · 末笔 ≤15s: ' + fmt.int(last) + ' 轮 (' + fmt.pct(r.closeLastRate || 0, 0) + ') · 首尾双 ≤15s: ' + fmt.int(both) + ' 轮' },
-              '首 ' + fmt.int(r.close15s) + ' · 末 ' + fmt.int(last),
-              both >= 2 ? [' ', h('span', { class: 'chip pair-same-up' }, '双 ' + fmt.int(both))] : null);
-          } },
-          { key: 'avgGap', title: '平均时差 (首 / 末)', tip: '对方时间 − 目标地址时间(秒): 负数代表对方更早, 正数代表对方更晚(疑似跟单)', cell: function (r) {
-            if (r.avgGap == null) return h('span', { class: 'muted' }, '–');
-            var fTxt = (r.avgGap > 0 ? '+' : '') + fmt.num(r.avgGap, 1) + 's';
-            var lTxt = r.avgGapLast != null ? (r.avgGapLast > 0 ? '+' : '') + fmt.num(r.avgGapLast, 1) + 's' : null;
-            return h('span', { class: 'nowrap num ' + (Math.abs(r.avgGap) <= 5 ? 'gain' : '') },
-              fTxt, lTxt ? h('small', { class: 'muted' }, ' / ' + lTxt) : null);
-          } },
-          { key: 'peerPnl', title: '对方重合盈亏', tip: '对方在重合轮次中的合计净盈亏', cell: function (r) { return ui.pnl(r.peerPnl); } },
-          { key: 'act', title: '', align: 'right', cell: function (r) {
-            return h('span', { class: 'pair-row-acts' },
-              PB.link('/versus?mode=pair&a=' + address + '&b=' + r.address, { class: 'btn small', title: '逐轮对比这两个钱包的成交时间、方向与集群特征' }, '比对时间'),
-              PB.link('/versus/' + r.address, { class: 'btn small', title: '切换到看这个地址的对手方' }, '查对手'));
-          } }
-        ],
-        onRow: function (r) { PB.go('/address/' + r.address); }
-      });
+      var columns = [
+        { key: 'address', title: '同路地址', align: 'left', cls: 'left', sticky: true, cell: function (r) { return ui.address(r.address); } },
+        { key: 'overlap', title: '重合场次', sort: true, tip: '两个地址在同一轮都有净方向敞口的轮数；下方百分比为双方参与场次重合度 (Jaccard = 重合 / 并集)，越高说明两人几乎只打同一批场次', cell: function (r) {
+          var sub = r.jaccard != null
+            ? '重合度 ' + fmt.pct(r.jaccard, 0) + (r.peerRounds != null ? ' (对方 ' + fmt.int(r.peerRounds) + ' 轮)' : '')
+            : '';
+          return h('span', { class: 'nowrap', title: sub || ('占目标扫描轮次 ' + fmt.pct(r.overlapRate, 0)) },
+            fmt.int(r.overlap) + ' 轮',
+            r.jaccard != null ? [' ', h('small', { class: r.jaccard >= 0.65 ? 'gain' : 'muted' }, fmt.pct(r.jaccard, 0))] : null);
+        } },
+        { key: 'sameRate', title: '同向率', sort: true, tip: '重合轮次里净敞口方向完全一致的比例', cell: function (r) {
+          return h('b', { class: 'num ' + (r.sameRate >= 0.85 ? 'gain' : '') }, fmt.pct(r.sameRate, 0));
+        } },
+        { key: 'close15s', title: '首 / 末笔同步 (≤15s)', sort: true, tip: '同向且首笔/末笔成交时间差 ≤ 15 秒的轮数；标出"双同步"代表建仓和收手时刻都贴近。默认按这一列排: 首尾双同步多、场次重合度高的在前', cell: function (r) {
+          var both = r.closeBoth15s || 0;
+          var last = r.closeLast15s || 0;
+          return h('span', { class: 'nowrap', title: '首笔 ≤15s: ' + fmt.int(r.close15s) + ' 轮 (' + fmt.pct(r.closeRate, 0) + ') · 末笔 ≤15s: ' + fmt.int(last) + ' 轮 (' + fmt.pct(r.closeLastRate || 0, 0) + ') · 首尾双 ≤15s: ' + fmt.int(both) + ' 轮' },
+            '首 ' + fmt.int(r.close15s) + ' · 末 ' + fmt.int(last),
+            both >= 2 ? [' ', h('span', { class: 'chip pair-same-up' }, '双 ' + fmt.int(both))] : null);
+        } },
+        { key: 'avgGap', title: '平均时差 (首 / 末)', sort: true, tip: '对方时间 − 目标地址时间(秒): 负数代表对方更早, 正数代表对方更晚(疑似跟单)。点表头按首笔时差排, 不分早晚, 最接近的在前', cell: function (r) {
+          if (r.avgGap == null) return h('span', { class: 'muted' }, '–');
+          var fTxt = (r.avgGap > 0 ? '+' : '') + fmt.num(r.avgGap, 1) + 's';
+          var lTxt = r.avgGapLast != null ? (r.avgGapLast > 0 ? '+' : '') + fmt.num(r.avgGapLast, 1) + 's' : null;
+          return h('span', { class: 'nowrap num ' + (Math.abs(r.avgGap) <= 5 ? 'gain' : '') },
+            fTxt, lTxt ? h('small', { class: 'muted' }, ' / ' + lTxt) : null);
+        } },
+        { key: 'peerPnl', title: '对方重合盈亏', sort: true, tip: '对方在重合轮次中的合计净盈亏。点表头从高到低排, 再点一次从低到高', cell: function (r) { return ui.pnl(r.peerPnl); } },
+        { key: 'act', title: '', align: 'right', cell: function (r) {
+          return h('span', { class: 'pair-row-acts' },
+            PB.link('/versus?mode=pair&a=' + address + '&b=' + r.address, { class: 'btn small', title: '逐轮对比这两个钱包的成交时间、方向与集群特征' }, '比对时间'),
+            PB.link('/versus/' + r.address, { class: 'btn small', title: '切换到看这个地址的对手方' }, '查对手'));
+        } }
+      ];
+      var holder = h('div'), drawn = null;                  // drawn: 上一次画的时候按哪一列排
+      function drawTable() {
+        // 点了表头、查到了昵称都只重画表格, 横着滑到哪还停在哪。手机上和排行榜一样: 正在排的那一列挪到地址旁边
+        // (决定先后的数不用横着滑才看得到), 换了一列就回到最左
+        var narrow = ui.narrowScreen(), moved = narrow && drawn !== cohortSort.key, shown = columns.slice();
+        var before = holder.firstElementChild, left = before && !moved ? before.scrollLeft : 0;
+        if (narrow) shown.splice(1, 0, shown.splice(columns.map(function (c) { return c.key; }).indexOf(cohortSort.key), 1)[0]);
+        drawn = cohortSort.key;
+        var table = ui.table({
+          columns: shown, rows: calc.sortCohorts(rows, cohortSort), sort: cohortSort,
+          onSort: function (picked) { cohortSort = calc.nextCohortSort(cohortSort, picked); drawTable(); },
+          onRow: function (r) { PB.go('/address/' + r.address); }
+        });
+        PB.clear(holder).appendChild(table);
+        if (left) table.scrollLeft = left;
+      }
+      drawTable();
+      redraw = drawTable;
+      // 服务端只给同步最强的前几个: 一共有多少个符合条件的也写明, 免得以为就这么多
+      var found = Math.max(reply.found || 0, rows.length), cut = found > rows.length;
       var card = ui.card('同步下单地址（疑似关联 / 同路）',
-        scanText + ' · 发现 ' + fmt.int(rows.length) + ' 个高频同向地址（按首尾双同步与场次重合度排序）',
-        table,
-        h('p', { class: 'note card-body' }, '提示: 同时满足高场次重合度（几乎只打同一批场次）和首尾双同步（建仓与收手都在 15 秒内）的地址，极可能是同一集群分仓或同源脚本。平均时差为负说明对方先动手，为正说明对方晚于当前地址。'));
+        scanText + ' · ' + (cut ? '符合条件的 ' + fmt.int(found) + ' 个，列出同步最强的 ' + fmt.int(rows.length) + ' 个' : '发现 ' + fmt.int(rows.length) + ' 个高频同向地址')
+          + (rows.length > 1 ? ' · 点表头排序' : ''),
+        holder,
+        h('p', { class: 'note card-body' }, '提示: 同时满足高场次重合度（几乎只打同一批场次）和首尾双同步（建仓与收手都在 15 秒内）的地址，极可能是同一集群分仓或同源脚本。平均时差为负说明对方先动手，为正说明对方晚于当前地址。'
+          + (cut ? '符合条件指至少重合 3 轮、同向率 ≥ 70%，且首笔或末笔常在 15 秒内；没列出来的同步更弱，参考价值低。' : '')));
       card.classList.add('cohorts-card');
       card.dataset.cohortsKey = key;
       box.appendChild(card);
@@ -1225,7 +1245,7 @@
     return {
       node: box,
       refresh: function () {
-        if (box.isConnected && lastReply) ui.keepFocus(box, function () { paint(lastReply); });
+        if (box.isConnected && redraw) ui.keepFocus(box, redraw);
       }
     };
   }

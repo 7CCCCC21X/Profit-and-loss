@@ -322,6 +322,66 @@ fn page_glue_for_analysis_is_in_place() {
     assert!(embedded("app.css").contains(".grid-detail {"), "app.css 里没有 .grid-detail");
 }
 
+/// 对手方页"同步下单地址"点表头排序: 换一列先从大到小(时差先从小到大, 不分早晚), 再点倒过来; 点回"首 / 末笔同步"就是服务端排好的
+/// 先后(默认), 再点正好反过来; 一样大的照默认的先后, 没有时差的两种排法都在最后。
+#[test]
+fn synced_addresses_sort_by_any_column() {
+    let body = r#"
+        const calc = PB.calc, M = 1000000;
+        const row = (address, overlap, sameRate, avgGap, pnl) => ({ address, overlap, sameRate, avgGap, peerPnl: pnl * M });
+        const rows = [row('a', 117, 0.98, 0.3, 1254), row('b', 119, 0.97, -3.1, 1199), row('c', 117, 0.99, 2.7, 5725), row('d', 114, 0.93, -7.9, -736), row('e', 110, 0.99, null, 0)];
+        const order = (sort) => calc.sortCohorts(rows, sort).map((r) => r.address).join('');
+        const both = (key) => [order({ key, dir: 'desc' }), order({ key, dir: 'asc' })];
+        let sort = { key: 'close15s', dir: 'desc' };
+        const clicks = ['peerPnl', 'peerPnl', 'peerPnl', 'avgGap', 'avgGap', 'overlap', 'sameRate', 'close15s', 'close15s'].map((key) => {
+          sort = calc.nextCohortSort(sort, key);
+          return sort.key + ':' + sort.dir + ' ' + order(sort);
+        });
+        output({ pnl: both('peerPnl'), overlap: both('overlap'), same: both('sameRate'), gap: both('avgGap'), sync: both('close15s'), none: order(null), clicks, kept: rows.map((r) => r.address).join('') });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({})) else {
+        return;
+    };
+    assert_eq!(found["pnl"], json!(["cabed", "debac"]), "对方重合盈亏: 赚得最多的在前 / 亏得最多的在前");
+    assert_eq!(found["overlap"], json!(["bacde", "edacb"]), "a 和 c 都是 117 轮: 照默认的先后");
+    assert_eq!(found["same"], json!(["ceabd", "dbace"]));
+    assert_eq!(found["gap"], json!(["dbcae", "acbde"]), "不分早晚, 没有时差的 e 总在最后");
+    assert_eq!((&found["sync"], &found["none"]), (&json!(["abcde", "edcba"]), &json!("abcde")));
+    assert_eq!(
+        found["clicks"],
+        json!([
+            "peerPnl:desc cabed",
+            "peerPnl:asc debac",
+            "peerPnl:desc cabed",
+            "avgGap:asc acbde",
+            "avgGap:desc dbcae",
+            "overlap:desc bacde",
+            "sameRate:desc ceabd",
+            "close15s:desc abcde",
+            "close15s:asc edcba"
+        ])
+    );
+    assert_eq!(found["kept"], json!("abcde"), "原来的数组不动");
+
+    let versus = embedded("js/versus.js");
+    for line in [
+        "  var cohortSort = { key: 'close15s', dir: 'desc' };",
+        // 手机上正在排的那一列挪到地址旁边(和排行榜一样)
+        "        if (narrow) shown.splice(1, 0, shown.splice(columns.map(function (c) { return c.key; }).indexOf(cohortSort.key), 1)[0]);",
+        "          columns: shown, rows: calc.sortCohorts(rows, cohortSort), sort: cohortSort,",
+        "          onSort: function (picked) { cohortSort = calc.nextCohortSort(cohortSort, picked); drawTable(); },",
+        "        if (left) table.scrollLeft = left;",
+        "        if (box.isConnected && redraw) ui.keepFocus(box, redraw);",
+    ] {
+        assert!(versus.contains(line), "versus.js 里没有这一句: {line}");
+    }
+    for key in ["overlap", "sameRate", "close15s", "avgGap", "peerPnl"] {
+        let head = format!("        {{ key: '{key}', title: '");
+        let line = versus.lines().find(|line| line.starts_with(&head)).unwrap_or_else(|| panic!("versus.js 里没有 {key} 这一列"));
+        assert!(line.contains(", sort: true,"), "{key} 这一列点不了表头: {line}");
+    }
+}
+
 /// 观察列表和地址页上的名次: 赚了的看盈利榜上第几(从赚得最多的数起), 亏了的看亏损榜上第几(从亏得最多的数起)。
 /// 盈亏一样多的, 和排行榜一样保持原来的先后, 所以和"亏损榜"(按盈亏从低到高、稳定排序)上的名次一个不差;
 /// 地址大小写不论; 这几天没有这个地址是 null。

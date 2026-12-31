@@ -79,6 +79,7 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
             "targetRounds": total_directional,
             "scannedRounds": scanned,
             "minOverlap": COHORT_MIN_OVERLAP,
+            "found": 0,
             "rows": [],
         }));
     }
@@ -171,6 +172,7 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                 && (first_ok || last_ok)
         })
         .collect();
+    let found = matched.len(); // 下面只留同步最强的 20 个, 一共有多少个符合条件的也告诉页面
 
     // 先粗排截取前 60 个候选, 再计算精确的双方场次重合度(Jaccard), 避免全量做市机器人霸榜
     matched.sort_by(|a, b| {
@@ -303,6 +305,7 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
         "targetRounds": total_directional,
         "scannedRounds": scanned,
         "minOverlap": COHORT_MIN_OVERLAP,
+        "found": found,
         "rows": out_rows,
     }))
 }

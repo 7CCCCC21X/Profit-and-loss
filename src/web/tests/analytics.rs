@@ -179,6 +179,7 @@ fn cohorts_api_finds_synchronized_same_side_peers_and_timing_gap() {
     assert_eq!(data["scannedRounds"], json!(5));
     let rows = data["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "只有 follower 和 leader 应满足同向且 15 秒内同步, 晚 45 秒的 slow_same 应被排除: {rows:?}");
+    assert_eq!(data["found"], json!(2), "没截断时, 一共找到的就是列出来的");
     let by_addr: std::collections::HashMap<String, &Value> = rows
         .iter()
         .map(|r| (r["address"].as_str().unwrap().to_lowercase(), r))
@@ -193,6 +194,35 @@ fn cohorts_api_finds_synchronized_same_side_peers_and_timing_gap() {
     assert!((l_row["avgGap"].as_f64().unwrap() + 3.0).abs() < 1e-6);
 
     board.ask("GET", &format!("/api/cohorts?address=not-an-address&end={}&days=1", day())).expect(400);
+    // 一轮都没玩过的: 没有可扫的, 找到 0 个
+    let nobody = "0x7777777777777777777777777777777777777777";
+    let none = board.get_json(&format!("/api/cohorts?address={nobody}&end={}&days=1", day()));
+    assert_eq!((&none["found"], &none["rows"]), (&json!(0), &json!([])));
+}
+
+/// 只列同步最强的 20 个, 但一共有多少个符合条件的也写明(以前页面写"发现 20 个", 看着像就这么多)。
+#[test]
+fn cohorts_say_how_many_matched_beyond_the_twenty_listed() {
+    let board = Kit::new("analytics-cohorts-found").open();
+    let peer = |n: usize| format!("0x{:040x}", 0xaaaa_0000_0000u64 + n as u64);
+    for round in 0..4usize {
+        let st = MIDNIGHT + (round as i64) * 300;
+        let mut events = vec![fill_event(round * 100 + 1, st, 20, ALICE, BOB, "Up", "Up", 200, 50)];
+        for n in 0..25usize {
+            // 第 n 个晚 n / 2 秒进场(都在 15 秒内); 前 5 个只玩 3 轮, 同步最弱
+            if n >= 5 || round < 3 {
+                events.push(fill_event(round * 100 + 2 + n, st, 20 + (n as i64) / 2, &peer(n), BOB, "Up", "Up", 100 + n as u64, 50));
+            }
+        }
+        settle_custom(&board.bench.cache, SERIES, 300, st, events);
+    }
+    let data = board.get_json(&format!("/api/cohorts?address={ALICE}&end={}&days=1", day()));
+    let rows = data["rows"].as_array().unwrap();
+    assert_eq!((rows.len(), &data["found"]), (20, &json!(25)));
+    let listed: Vec<String> = rows.iter().map(|row| row["address"].as_str().unwrap().to_lowercase()).collect();
+    for n in 0..25usize {
+        assert_eq!(listed.contains(&peer(n)), n >= 5, "留下的应当是同步最强的 20 个: 第 {n} 个");
+    }
 }
 
 #[test]

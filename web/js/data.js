@@ -3231,6 +3231,26 @@
     return sort && sort.key === key ? { key: key, dir: sort.dir === 'desc' ? 'asc' : 'desc' } : { key: key, dir: 'desc' };
   };
 
+  // 对手方页"同步下单地址"那张表按哪一列排: close15s 同步强弱(默认, 就是服务端排好的先后: 首尾双同步多、场次重合度高的在前)、
+  // overlap 重合场次、sameRate 同向率、avgGap 首笔平均差几秒(不分谁早谁晚)、peerPnl 对方在重合轮次里的盈亏。
+  // sort 是 { key, dir }, dir 是 'asc'(从小到大)或 'desc'。一样大的照默认的先后, 没有值的都在最后。不改原来的数组
+  var COHORT_SORT = {
+    overlap: function (row) { return row.overlap; },
+    sameRate: function (row) { return row.sameRate; },
+    avgGap: function (row) { return row.avgGap == null ? null : Math.abs(row.avgGap); },
+    peerPnl: function (row) { return row.peerPnl; }
+  };
+  calc.sortCohorts = function (rows, sort) {
+    var value = sort && COHORT_SORT[sort.key];
+    if (value) return calc.sortBy(rows, value, sort.dir);
+    return sort && sort.dir === 'asc' ? rows.slice().reverse() : rows.slice();
+  };
+  // 点表头: 点的是正在排的那一列就倒过来; 换了一列先从大到小, 时差先从小到大(最接近的在前, 和双钱包对比里的一样)
+  calc.nextCohortSort = function (sort, key) {
+    if (sort && sort.key === key) return { key: key, dir: sort.dir === 'desc' ? 'asc' : 'desc' };
+    return { key: key, dir: key === 'avgGap' ? 'asc' : 'desc' };
+  };
+
   // 排行榜"谁在赚钱"那张表按哪一列排: order 本来的先后(交易类型、成交方式本来的顺序)、count 地址数、win 盈利占比、
   // pnl 合计盈亏、each 平均每个。groups 里每一组是 { count, winners, pnl }, 传进来的先后就是本来的顺序; sort 是 { key, dir }
   // (dir: 'asc' 从小到大 / 'desc' 从大到小), 没有或认不得的照本来的顺序。一样大的照本来的顺序; 按数排时, 一个地址都没有的组
