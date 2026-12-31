@@ -1,16 +1,20 @@
 //! 一个看板同时管几个市场(比如 BTC 5 分钟、BTC 15 分钟、ETH 5 分钟): 每个市场的数据各是各的, 接口按 series 参数分;
 //! 不给 series 的是第一个市场(以前的页面、链接照旧); 看板没管的市场说清楚。全是造的数据。
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::api::ApiError;
 use crate::cli::{parse_web, Common};
+use crate::client::{Api, Query};
 use crate::error::Error;
 use crate::web::app::{market_asset, market_label, market_symbol, market_tag, MarketParts, OVERALL_FIELDS, OVERALL_MARKET_FIELDS};
 use crate::web::engine::Engine;
 use crate::web::lab::Lab;
-use crate::web::run::{make_app, market_list, Options, DEFAULT_MARKETS};
+use crate::web::run::{discover_updown_series, make_app, market_list, markets_at_start, Options, DEFAULT_MARKETS};
+use crate::web::SharedApi;
 
 use super::site::*;
 
@@ -201,6 +205,142 @@ fn markets_without_settings_are_skipped_at_start() {
     assert!(app.markets.iter().all(|market| !market.lab.record)); // 离线时谁都不录
     assert_eq!(app.market("eth-updown-5m").unwrap().engine.interval, 300);
     assert_eq!(app.market("").unwrap().series(), SERIES);
+}
+
+/// 出毛病的接口: 问什么都报 `status` 这个错(0 是连不上); 没给状态码的一直不回, 等测试放行以后才照常回答。
+struct Broken {
+    api: FakeApi,
+    status: Option<u16>,
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Broken {
+    fn new(status: Option<u16>) -> Arc<Broken> {
+        Arc::new(Broken { api: FakeApi { rebate_bps: 2000, ..FakeApi::new() }, status, open: Mutex::new(false), opened: Condvar::new() })
+    }
+
+    /// 接口恢复了。
+    fn recover(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl Api for Broken {
+    fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
+        if let Some(status) = self.status {
+            // 和真的接口客户端一样的写法
+            let message = if status == 0 { "网络请求失败: boom".to_string() } else { format!("HTTP {status}: boom") };
+            return Err(ApiError { status, message, reset: None });
+        }
+        drop(self.opened.wait_while(self.open.lock().unwrap(), |open| !*open).unwrap());
+        if path == "/series" {
+            return Ok(json!({"data": [{"slug": SERIES}, {"slug": "doge-updown-5m"}, {"slug": "world-cup"}]}));
+        }
+        self.api.get(path, query)
+    }
+}
+
+const DAY: f64 = 86400.0;
+
+/// 两天前存过 BTC 5 分钟(返佣 25%)和 BTC 15 分钟(返佣 10%)的设置, ETH 5 分钟从来没存过。
+fn saved_two_days_ago(name: &str) -> (Bench, Options) {
+    let bench = Bench::new(name);
+    let then = bench.clock.get() - 2.0 * DAY;
+    bench.cache.save_series_info(SERIES, 300, 0, 2500, then).unwrap();
+    bench.cache.save_series_info(QUARTER, 900, 0, 1000, then).unwrap();
+    let options = Options {
+        series: format!("{SERIES},{QUARTER},eth-updown-5m"),
+        cache_dir: bench.dir.0.clone(),
+        watchlist: bench.dir.0.join("w.json"),
+        ..Options::default()
+    };
+    (bench, options)
+}
+
+/// 重启时正好赶上接口出错(服务器报错、Key 被拒绝、连不上), 存着的设置又过期了: 看板照样起来, 几个市场都用上次存的,
+/// 运行窗口里说一声。第一个市场以前不会用旧的, 整个看板就起不来。旧设置不会被当成刚问到的: 下次启动还会去问, 问到了用新的。
+#[test]
+fn the_board_starts_on_saved_settings_when_the_api_is_down() {
+    for (status, reason) in [(500, "HTTP 500"), (401, "HTTP 401"), (0, "网络请求失败")] {
+        let (bench, options) = saved_two_days_ago(&format!("markets-down-{status}"));
+        let lines = Lines::default();
+        let app = make_app(&options, bench.cache.clone(), Some(Broken::new(Some(status))), bench.clock.clock(), lines.log()).unwrap();
+        let started: Vec<(&str, i64, String)> =
+            app.markets.iter().map(|market| (market.series(), market.engine.interval, market.rebate_rate.to_string())).collect();
+        assert_eq!(started, [(SERIES, 300, "0.25".to_string()), (QUARTER, 900, "0.1".to_string())], "{status}");
+        let said = lines.joined();
+        assert!(said.contains("[注意] 2 个市场的设置") && said.contains("先用上次存的") && said.contains(reason), "{said}");
+        assert!(said.contains("[注意] 市场 eth-updown-5m 的设置读不出来"), "{said}");
+        let kept = bench.cache.get_series_info(SERIES).unwrap().unwrap();
+        assert_eq!(kept, (300, 0, 2500, (bench.clock.get() - 2.0 * DAY) as i64), "{status}: 旧设置没有被当成刚问到的");
+
+        // 只有一个市场时写它的名字
+        let alone = Lines::default();
+        let one = Options { series: SERIES.into(), ..options.clone() };
+        make_app(&one, bench.cache.clone(), Some(Broken::new(Some(status))), bench.clock.clock(), alone.log()).unwrap();
+        assert!(alone.joined().contains(&format!("[注意] 市场 {SERIES} 的设置")), "{}", alone.joined());
+
+        // 接口好了再重启: 用新问到的, 不再说"上次存的"
+        let fine = Lines::default();
+        let api: SharedApi = Arc::new(FakeApi { rebate_bps: 2000, ..FakeApi::new() });
+        let app = make_app(&one, bench.cache.clone(), Some(api), bench.clock.clock(), fine.log()).unwrap();
+        assert_eq!(app.primary().rebate_rate.to_string(), "0.2");
+        assert!(!fine.joined().contains("上次存的"), "{}", fine.joined());
+        // 一天之内存过的不用再问: 接口坏着也不耽误, 也没什么可说的
+        let again = Lines::default();
+        make_app(&one, bench.cache.clone(), Some(Broken::new(Some(status))), bench.clock.clock(), again.log()).unwrap();
+        assert!(!again.joined().contains("上次存的"), "{}", again.joined());
+    }
+}
+
+/// 接口接了请求却一直不回: 到时间就用上次存的先起来, 不会一直等着; 后台照样问着, 接口缓过来以后存下新的, 下次启动用。
+#[test]
+fn a_silent_api_only_delays_the_start_a_little() {
+    let (bench, options) = saved_two_days_ago("markets-silent");
+    let listed = market_list(&options.series).unwrap();
+    let (api, lines) = (Broken::new(None), Lines::default());
+    let shared: SharedApi = api.clone();
+    let asked = Instant::now();
+    let found = markets_at_start(&listed, &bench.cache, Some(&shared), &bench.clock.clock(), &lines.log(), 0.3).unwrap();
+    assert!((0.3..5.0).contains(&asked.elapsed().as_secs_f64()), "{:?}", asked.elapsed());
+    assert_eq!(found, [(SERIES.to_string(), (300, 0, 2500)), (QUARTER.to_string(), (900, 0, 1000))]);
+    let said = lines.joined();
+    assert!(said.contains("[注意] 2 个市场的设置") && said.contains("没等到, 接口可能连不上") && said.contains("先用上次存的"), "{said}");
+    assert!(said.contains("[注意] 市场 eth-updown-5m 的设置 0 秒内没问到(接口可能连不上)"), "{said}");
+    // 自动发现市场也一样: 到时间就只用写着的那些
+    let mut markets = listed.clone();
+    discover_updown_series(&shared, &mut markets, &lines.log(), 0.2);
+    assert_eq!(markets, listed);
+    assert!(lines.joined().contains("这次只显示 --series 里写的"), "{}", lines.joined());
+
+    api.recover();
+    wait_until("后台问到以后存下新的设置", || bench.cache.get_series_info(SERIES).unwrap().unwrap().2 == 2000);
+    discover_updown_series(&shared, &mut markets, &lines.log(), 5.0);
+    assert_eq!(markets[listed.len()..], ["doge-updown-5m".to_string()]);
+}
+
+/// 从来没存过第一个市场的设置(头一回启动): 没有东西可看, 照旧等接口的回答, 慢一点也等; 接口报错就把原因报出去。
+#[test]
+fn a_first_start_still_waits_for_the_first_market() {
+    let bench = Bench::new("markets-first-start");
+    let listed = [SERIES.to_string(), "eth-updown-5m".to_string()];
+    let start = |api: SharedApi| markets_at_start(&listed, &bench.cache, Some(&api), &bench.clock.clock(), &Lines::default().log(), 0.1);
+    assert!(matches!(start(Broken::new(Some(500))), Err(Error::Api(err)) if err.status == 500));
+    let missing = start(Broken::new(Some(404)));
+    assert!(matches!(&missing, Err(Error::Usage(message)) if message.contains("找不到市场系列")), "{missing:?}");
+
+    let slow = Broken::new(None);
+    let opener = {
+        let slow = slow.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400)); // 比 0.1 秒的等待久得多
+            slow.recover();
+        })
+    };
+    assert_eq!(start(slow).unwrap(), [(SERIES.to_string(), (300, 0, 2000))]);
+    opener.join().unwrap();
 }
 
 /// 汇总页(全部市场合起来): 每个地址一行, 等于各个市场当天的排行榜按地址加起来 —— 总盈亏、成交额、轮数、胜负、手续费、返佣、

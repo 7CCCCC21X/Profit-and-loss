@@ -269,27 +269,54 @@ fn internal(fail: Fail) -> Error {
     }
 }
 
-/// 启动时最多等别的市场的设置(一轮多长)几秒: 接口连不上时客户端要重试好一阵, 不能让看板跟着一直起不来。
+/// 启动时最多等接口几秒(市场的设置、自动发现市场): 接口连不上时客户端要重试好一阵, 不能让看板跟着一直起不来。
 pub const MARKET_WAIT: f64 = 8.0;
 
-/// 一个市场的设置: 缓存里有而且没过期就直接用, 不然去接口问(问到了存进缓存); 接口没问到时, 缓存里有旧的也先用。
-fn market_settings(cache: &Cache, series: &str, api: Option<&SharedApi>, now: f64) -> Res<(i64, i64, i64)> {
+/// 一个市场的设置: (一轮多少秒, 对齐偏移, 返佣万分比)。
+pub type MarketInfo = (i64, i64, i64);
+
+/// 一个市场的设置: 缓存里有而且没过期就直接用, 不然去接口问(问到了存进缓存); 接口没问到时, 缓存里有旧的也先用,
+/// 这时把没问到的原因一起给出来。
+fn market_settings(cache: &Cache, series: &str, api: Option<&SharedApi>, now: f64) -> Res<(MarketInfo, Option<Error>)> {
     let mut connect = || -> Res<()> { Ok(()) };
-    let mut load = || -> Res<(i64, i64, i64)> {
+    let mut load = || -> Res<MarketInfo> {
         match api {
             Some(api) => rank::load_series_info(api.as_ref(), series),
             None => Err(Error::Api(ApiError::network("接口客户端没有建好"))),
         }
     };
     let online: Option<&mut dyn FnMut() -> Res<()>> = if api.is_some() { Some(&mut connect) } else { None };
-    rank::series_settings(cache, series, now, online, &mut load, false)
-        .or_else(|err| rank::series_settings(cache, series, now, None, &mut load, false).map_err(|_| err))
+    match rank::series_settings(cache, series, now, online, &mut load, false) {
+        Ok(found) => Ok((found, None)),
+        Err(err) => match saved_settings(cache, series) {
+            Some(saved) => Ok((saved, Some(err))),
+            None => Err(err),
+        },
+    }
 }
 
-/// 第一个以外的市场: 一起去问各自的设置, 最多等 `MARKET_WAIT` 秒。等不到的用缓存里存过的(旧的也行), 缓存里也没有的
-/// 这次先不显示(后台照样问着, 问到了存下来, 下次启动就有); 读不出来的(比如没有这个系列)在运行窗口里说一声。先后照 --series 写的。
-fn other_markets(listed: &[String], cache: &Arc<Cache>, api: Option<&SharedApi>, now: &Clock, log: &Log) -> Vec<(String, (i64, i64, i64))> {
-    let (sender, answers) = mpsc::channel::<(String, Res<(i64, i64, i64)>)>();
+/// 缓存里上次存的设置, 旧的也行; 从来没存过是 `None`。
+fn saved_settings(cache: &Cache, series: &str) -> Option<MarketInfo> {
+    cache.get_series_info(series).ok().flatten().map(|info| (info.0, info.1, info.2))
+}
+
+/// 启动时各个市场的设置, 先后照 --series 写的, 第一个是看板默认的市场。一起去问, 最多等 `wait` 秒。
+///
+/// 接口报错、连不上、到时间还没回的, 用缓存里上次存的(旧的也行), 在运行窗口里说一声: 接口出问题时重启, 看板照样起得来,
+/// 存下来的数据照常能看。到时间没回的后台照样问着, 问到了存下来, 下次启动用。
+///
+/// 从来没存过的: 第一个市场非有不可, 一直等到有结果, 还是没有就把原因报出去; 别的市场这次先不显示。
+pub fn markets_at_start(
+    listed: &[String],
+    cache: &Arc<Cache>,
+    api: Option<&SharedApi>,
+    now: &Clock,
+    log: &Log,
+    wait: f64,
+) -> Res<Vec<(String, MarketInfo)>> {
+    // 第一个市场从来没存过设置: 没有它就没东西可看, 到了时间也接着等
+    let must = listed.first().filter(|first| saved_settings(cache, first).is_none());
+    let (sender, answers) = mpsc::channel::<(String, Res<(MarketInfo, Option<Error>)>)>();
     for series in listed {
         let (sender, cache, api, now, series) = (sender.clone(), cache.clone(), api.cloned(), now.clone(), series.clone());
         let ask = move || {
@@ -301,37 +328,68 @@ fn other_markets(listed: &[String], cache: &Arc<Cache>, api: Option<&SharedApi>,
         }
     }
     drop(sender);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(MARKET_WAIT);
-    let mut found: std::collections::HashMap<String, Res<(i64, i64, i64)>> = std::collections::HashMap::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(wait);
+    let mut found = std::collections::HashMap::new();
     while found.len() < listed.len() {
-        match answers.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok((series, answer)) => {
-                found.insert(series, answer);
-            }
-            Err(_) => break, // 到时间了, 或者问的线程都结束了
-        }
+        let answer = if must.is_some_and(|first| !found.contains_key(first)) {
+            answers.recv().ok()
+        } else {
+            answers.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).ok()
+        };
+        let Some((series, settings)) = answer else {
+            break; // 到时间了, 或者问的线程都结束了
+        };
+        found.insert(series, settings);
     }
     let mut kept = Vec::new();
-    for series in listed {
-        match found.remove(series) {
-            Some(Ok(settings)) => kept.push((series.clone(), settings)),
-            Some(Err(err)) => log(&format!("[注意] 市场 {series} 的设置读不出来({}), 这次先不显示它; 接口能连上以后重启看板就有了", err.line())),
-            None => match cache.get_series_info(series) {
-                Ok(Some(info)) => kept.push((series.clone(), (info.0, info.1, info.2))),
-                _ => log(&format!(
-                    "[注意] 市场 {series} 的设置 {MARKET_WAIT:.0} 秒内没问到(接口可能连不上), 这次先不显示它; 问到以后会存下来, 重启看板就有了"
-                )),
+    let mut old: Vec<(&String, String)> = Vec::new(); // 用了上次存的设置的市场, 和没问到的原因
+    for (index, series) in listed.iter().enumerate() {
+        let (settings, problem) = match found.remove(series) {
+            Some(Ok((settings, problem))) => (settings, problem.map(|err| err.line())),
+            Some(Err(err)) if index == 0 => return Err(err),
+            Some(Err(err)) => {
+                log(&format!("[注意] 市场 {series} 的设置读不出来({}), 这次先不显示它; 接口能连上以后重启看板就有了", err.line()));
+                continue;
+            }
+            None => match saved_settings(cache, series) {
+                Some(saved) => (saved, Some(format!("等了 {wait:.0} 秒没等到, 接口可能连不上"))),
+                None if index == 0 => return Err(Error::Api(ApiError::network(format!("市场 {series} 的设置没问到")))),
+                None => {
+                    log(&format!(
+                        "[注意] 市场 {series} 的设置 {wait:.0} 秒内没问到(接口可能连不上), 这次先不显示它; 问到以后会存下来, 重启看板就有了"
+                    ));
+                    continue;
+                }
             },
+        };
+        if let Some(problem) = problem {
+            old.push((series, problem));
         }
+        kept.push((series.clone(), settings));
     }
-    kept
+    if let Some((series, problem)) = old.first() {
+        let which = if old.len() == 1 { format!("市场 {series} ") } else { format!("{} 个市场", old.len()) };
+        log(&format!(
+            "[注意] {which}的设置(一轮多长、返佣比例)这次没问到({problem}), 先用上次存的; 存下来的数据照常能看, 接口恢复以后自己接着更新"
+        ));
+    }
+    Ok(kept)
 }
 
 /// 可选自动发现: 问接口 `/series` 把尚未列入的短周期涨跌系列(`*-updown-5m/15m/1h`)补进来, 上限 `MAX_DISCOVERED_MARKETS`。
-fn discover_updown_series(api: &dyn crate::client::Api, markets: &mut Vec<String>, log: &Log) {
-    let query = crate::client::Query::new().with("first", 100);
-    let Ok(payload) = api.get("/series", &query) else {
-        return;
+/// 最多等 `wait` 秒, 没问到就只用 --series 里写的。
+pub fn discover_updown_series(api: &SharedApi, markets: &mut Vec<String>, log: &Log, wait: f64) {
+    let (sender, answer) = mpsc::channel();
+    let api = api.clone();
+    let asking = super::spawn("predict-discover", move || {
+        let _ = sender.send(api.get("/series", &crate::client::Query::new().with("first", 100)));
+    });
+    let payload = match asking.map(|_| answer.recv_timeout(std::time::Duration::from_secs_f64(wait))) {
+        Ok(Ok(Ok(payload))) => payload,
+        _ => {
+            log("[注意] 没问到平台上还有哪些涨跌市场(接口可能连不上), 这次只显示 --series 里写的; 接口能连上以后重启看板再找");
+            return;
+        }
     };
     let Some(items) = payload["data"].as_array() else {
         return;
@@ -362,7 +420,6 @@ fn discover_updown_series(api: &dyn crate::client::Api, markets: &mut Vec<String
 pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, now: Clock, log: Log) -> Res<App> {
     let zone = clock::resolve_zone(&options.tz).map_err(Error::usage)?;
     let mut markets = market_list(&options.series)?;
-    let series = markets[0].clone();
     if options.workers < 1 {
         return Err(Error::usage("--workers 至少为 1"));
     }
@@ -377,35 +434,24 @@ pub fn make_app(options: &Options, cache: Arc<Cache>, api: Option<SharedApi>, no
         }
     }
     if options.discover_series {
-        if let Some(client) = api.as_deref() {
-            discover_updown_series(client, &mut markets, &log);
+        if let Some(client) = &api {
+            discover_updown_series(client, &mut markets, &log, MARKET_WAIT);
         }
     }
-    let series = series.as_str();
-    let settings = {
-        let client = api.as_deref();
-        let mut connect = || -> Res<()> { Ok(()) };
-        let mut load = || -> Res<(i64, i64, i64)> {
-            match client {
-                Some(client) => rank::load_series_info(client, series),
-                None => Err(Error::Api(ApiError::network("接口客户端没有建好"))),
-            }
-        };
-        let online: Option<&mut dyn FnMut() -> Res<()>> = if client.is_some() { Some(&mut connect) } else { None };
-        rank::series_settings(&cache, series, now(), online, &mut load, false)
-    };
-    let (interval, offset, mut rebate_bps) = match (settings, no_key) {
-        (Ok(settings), _) => settings,
+    let mut others = match (markets_at_start(&markets, &cache, api.as_ref(), &now, &log, MARKET_WAIT), no_key) {
+        (Ok(found), _) => found,
         // 缓存还是空的, 又没有 Key: 该提示的是去配 Key
         (Err(Error::Usage(_)), Some(no_key)) => return Err(no_key),
         (Err(err), _) => return Err(err),
     };
+    // 头一个就是第一个市场(没有它的话上面已经报错了), 剩下的是别的市场
+    let (series, (interval, offset, mut rebate_bps)) = others.remove(0);
+    let series = series.as_str();
     if let Some(bps) = options.maker_rebate_bps {
         rebate_bps = bps;
     }
     let rate = |bps: i64| Dec::from(bps.max(0)) / Dec::from(10000);
     let rebate_rate = rate(rebate_bps);
-    let others = other_markets(&markets[1..], &cache, api.as_ref(), &now, &log);
     let engine = Arc::new(Engine::new(cache.clone(), series, zone.clone(), interval, offset, now.clone()));
     let watchlist = Watchlist::open(Some(&options.watchlist)).map_err(Error::usage)?;
     let remarks_path = options.remarks_path();
