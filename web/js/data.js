@@ -3584,8 +3584,9 @@
   // 停更、换新协议的横幅写什么(health: /api/status 里的 health, 见看板的 health.rs; series: 正在看的市场; now: 现在, 秒):
   // stopped 哪几个市场停在几点、为什么、什么时候自动再试; waiting 正在看的这个市场在等平台结算;
   // moved 换到(要换到)看板读不了的新协议上的市场, key 是"知道了"记的是哪几个, here 是正在看的市场已经换过去了(一直写着, 不能收起)。
-  // 没有的是 null; 磁盘快满了另有横幅(diskNote)。正在看的市场排在前面
-  var STOPPED = { key: 1, store: 1, api: 1, data: 1, empty: 1, stuck: 1 }, HEALTH_SHOWN = 4;
+  // 没有的是 null; 磁盘快满了另有横幅(diskNote)。正在看的市场排在前面。
+  // 看板启动以后接口一次都没连上过的(unreached): 看到的全是以前存下来的, 标题写明白; 刚重启、正在看的市场下一轮还没出来的, 数据还不算旧
+  var STOPPED = { key: 1, store: 1, api: 1, data: 1, empty: 1, stuck: 1, unreached: 1 }, HEALTH_SHOWN = 4;
   calc.stamp = function (seconds, offset, now) {
     var fmt = PB.fmt;
     return fmt.monthDay(seconds, offset) === fmt.monthDay(now, offset) ? fmt.clock(seconds, offset) : fmt.dateTime(seconds, offset);
@@ -3597,7 +3598,7 @@
     function some(list, write) {
       return list.slice(0, HEALTH_SHOWN).map(write).join('、') + (list.length > HEALTH_SHOWN ? ' 等 ' + list.length + ' 个市场' : '');
     }
-    var groups = [], again = Infinity;
+    var groups = [], again = Infinity, mine = markets[0] && markets[0].series === series ? markets[0] : null;
     markets.forEach(function (market) {
       var trouble = market.trouble;
       if (!trouble || !STOPPED[trouble.cause]) return;
@@ -3608,11 +3609,12 @@
       else groups.push({ cause: trouble.cause, reason: trouble.reason, markets: [market] });
     });
     if (groups.length) {
-      notes.stopped = { title: '数据停更了', text: groups.map(function (group) {
+      var cold = groups.every(function (group) { return group.cause === 'unreached'; });
+      var fresh = cold && !!(mine && mine.latest) && now - mine.latest < (mine.interval || 0) + 60;
+      notes.stopped = { title: fresh ? '还没连上 Predict 接口' : cold ? '现在是旧数据' : '数据停更了', text: groups.map(function (group) {
         return some(group.markets, function (market) { return market.label + (market.latest ? '停在 ' + stamp(market.latest) : '还没有数据'); }) + ': ' + group.reason;
       }).join('; ') + '。看板会自动再试' + (again < Infinity ? '(下一次 ' + stamp(again) + ')' : '') + ', 好了这条自己消失。这段时间榜单和各种提醒都停在上面的时间, 先别照着它下单。' };
     }
-    var mine = markets[0] && markets[0].series === series ? markets[0] : null;
     if (mine && mine.trouble && mine.trouble.cause === 'unsettled') {
       notes.waiting = { title: '在等平台结算', text: mine.trouble.reason + ', 收盘已经 ' + Math.max(1, Math.round((now - mine.trouble.since) / 60)) + ' 分钟了。结算出来会自动补上。' };
     }

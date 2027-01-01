@@ -10,12 +10,12 @@ use serde_json::{json, Value};
 
 use super::site::*;
 use crate::api::ApiError;
-use crate::client::{Api, HttpReply, Query};
+use crate::client::{Api, HttpReply, Query, Silence};
 use crate::fixtures::{make_market, FakeApi};
 use crate::rounds::State;
 use crate::web::flags::Poster;
 use crate::web::health::{span_text, Cause, Health, Source, ALERT_AFTER, ALERT_GAP, FINE_AFTER};
-use crate::web::sync::{Settings, Syncer, AHEAD_EVERY, BROKEN_WAITS, KEY_WAITS, STORE_WAITS};
+use crate::web::sync::{Settings, Syncer, AHEAD_EVERY, BROKEN_WAITS, KEY_WAITS, STORE_WAITS, UNREACHED_AFTER};
 use crate::web::telegram::{TelegramConfig, TelegramNotifier};
 use crate::web::{RETRY_LATER, WEB_MARGIN};
 
@@ -28,11 +28,18 @@ struct Line {
     switch: Mutex<Option<i64>>,
     /// 最多建好了到哪一轮(再往后是 404)
     built: Mutex<i64>,
+    /// 客户端说的"启动以后一次都没通过"(见 Api::silent)
+    silence: Mutex<Option<Silence>>,
 }
 
 impl Line {
     fn new(api: FakeApi) -> Arc<Line> {
-        Arc::new(Line { api: RwLock::new(api), down: AtomicU16::new(0), switch: Mutex::new(None), built: Mutex::new(i64::MAX) })
+        Arc::new(Line { api: RwLock::new(api), down: AtomicU16::new(0), switch: Mutex::new(None), built: Mutex::new(i64::MAX), silence: Mutex::default() })
+    }
+
+    /// 从发出第一个请求起 `lasted` 秒了, 一次都没通过; `None` 是通了。
+    fn silent_for(&self, lasted: Option<f64>, reason: Option<&str>) {
+        *self.silence.lock().unwrap() = lasted.map(|lasted| Silence { lasted, reason: reason.map(str::to_string), trades_only: false });
     }
 
     fn down(&self, status: u16) {
@@ -53,6 +60,10 @@ impl Line {
 }
 
 impl Api for Line {
+    fn silent(&self) -> Option<Silence> {
+        self.silence.lock().unwrap().clone()
+    }
+
     fn get(&self, path: &str, query: &Query) -> Result<Value, ApiError> {
         let status = self.down.load(Ordering::SeqCst);
         if status != 0 {
@@ -363,7 +374,7 @@ fn a_stop_of_ten_minutes_is_pushed_once_and_so_is_the_recovery() {
     drain(&second);
     assert_eq!(health.look(), 0);
     let fine = health.json();
-    assert_eq!(fine["markets"][0], json!({"series": SERIES, "label": "BTC 5 分钟", "latest": at(1), "trouble": null, "switch": null}));
+    assert_eq!(fine["markets"][0], json!({"series": SERIES, "label": "BTC 5 分钟", "interval": 300, "latest": at(1), "trouble": null, "switch": null}));
 
     // 00:10:08 起接口全挂
     api.down(500);
@@ -416,6 +427,71 @@ fn a_stop_of_ten_minutes_is_pushed_once_and_so_is_the_recovery() {
     assert_eq!(phone.said().len(), 2);
     assert!(!lines.joined().contains("HealthSecretToken"));
     drop(other);
+}
+
+/// 重启正好赶上接口出问题, 一次都没连上过: 满几秒就写出来, 不用等哪一轮拉失败、再满三分钟; 满 10 分钟照样推 Telegram。
+/// 刚启动那几秒不说(正常的话一两秒就通了); 一通就不算了, 之后再出错照平时的规矩。
+#[test]
+fn a_restart_without_the_api_is_told_right_away() {
+    let bench = Bench::new("health-restart");
+    let (phone, lines) = (Phone::default(), Lines::default());
+    let api = Line::new(FakeApi::new().round(at(0), usual(at(0))).round(at(1), usual(at(1))));
+    after_close(&bench, 0);
+    drain(&syncer(&bench, api.clone(), &lines));
+    // 停了一个小时, 再启动
+    bench.clock.advance(3600.0);
+    let now = bench.clock.get();
+    let syncer = syncer(&bench, api.clone(), &lines);
+    let health = health(&bench, notifier(&bench, &phone, &lines), &[("BTC 5 分钟", syncer.clone())], &lines);
+    let trouble = || health.json()["markets"][0]["trouble"].clone();
+
+    // 第一个请求刚发出去: 先不说, 也不算卡住
+    api.silent_for(Some(UNREACHED_AFTER - 0.5), None);
+    assert_eq!((trouble(), syncer.report().trouble), (Value::Null, None));
+    // 满几秒了, 还没有一轮拉失败过: 说出来, 从第一个请求算起; 每天的小结先等几分钟, 不当它卡死了
+    api.silent_for(Some(UNREACHED_AFTER), None);
+    let told = json!({"cause": "unreached", "since": (now - UNREACHED_AFTER) as i64, "reason": "看板启动以后还没连上 Predict 接口(一直没有回应)", "retryAt": null});
+    assert_eq!(trouble(), told);
+    assert!(!health.stuck(SERIES));
+    // 知道原因以后写原因; 有一轮拉失败了也还是这一条, 不换来换去
+    api.silent_for(Some(40.0), Some("HTTP 502: 网关出错"));
+    api.down(502);
+    drain(&syncer);
+    assert_eq!(trouble()["cause"], "unreached");
+    assert_eq!(trouble()["reason"], "看板启动以后还没连上 Predict 接口(HTTP 502: 网关出错)");
+    assert_eq!(syncer.report().latest, Some(at(0)), "以前存下来的还在");
+    api.silent_for(Some(200.0), Some("HTTP 502: 网关出错"));
+    assert!(health.stuck(SERIES));
+    let (fine, text) = health.summary().unwrap();
+    assert!(!fine && text.contains("停在 00:05") && text.contains("还没连上 Predict 接口"), "{text}");
+
+    // 满 10 分钟推一条, 不重复推
+    assert_eq!((health.look(), phone.said().len()), (0, 0));
+    api.silent_for(Some(ALERT_AFTER), Some("HTTP 502: 网关出错"));
+    assert_eq!((health.look(), health.look()), (1, 0));
+    assert!(phone.said()[0].contains("看板停更了") && phone.said()[0].contains("看板启动以后还没连上 Predict 接口"), "{:?}", phone.said());
+
+    // 接口通了: 马上不写了, 缺的那些轮接着补上, 满一分钟推恢复
+    api.silent_for(None, None);
+    api.down(0);
+    bench.clock.advance(RETRY_LATER);
+    drain(&syncer);
+    assert_eq!((trouble(), syncer.report().latest), (Value::Null, Some(at(13))));
+    health.look();
+    bench.clock.advance(FINE_AFTER);
+    health.look();
+    assert!(phone.said().last().unwrap().contains("恢复更新了"), "{:?}", phone.said());
+}
+
+/// 不自动拉的看板(--backfill -1)没有"停更"这回事: 没连上过也不说。
+#[test]
+fn a_board_that_never_fetches_by_itself_does_not_complain() {
+    let bench = Bench::new("health-manual");
+    let api = Line::new(FakeApi::new());
+    let settings = Settings { workers: 1, auto_days: -1, ..Settings::new(rate()) };
+    let syncer = Syncer::new(bench.engine(), api.clone(), settings, Lines::default().log());
+    api.silent_for(Some(60.0), Some("HTTP 502"));
+    assert_eq!(syncer.report().trouble, None);
 }
 
 /// 停更的时候 Telegram 也发不出去(多半是整个网络断了): 好了以后补一条, 说停过多久、当时为什么。

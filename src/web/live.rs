@@ -17,6 +17,7 @@ use crate::py::{self, float_sum, round_int, round_places};
 use crate::rounds::{event_seconds, micro, price, RoundBook};
 
 use super::engine::Engine;
+use super::sync::unreached;
 use super::{
     guarded, locked, Out, SharedApi, Signal, BIG_FILL, LIVE_AHEAD, LIVE_BIG, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_LINGER, LIVE_PATIENCE, LIVE_POLL,
     LIVE_RETRY, LIVE_REWIND, LIVE_SMART, LIVE_TAIL, LIVE_WATCH,
@@ -663,10 +664,12 @@ impl LiveTracker {
                 previous.remove("fills");
             }
         }
+        // 一个请求要重试半分钟(不回应的三分多钟)才算失败: 看板启动以后一次都没通过的, 不等到那时候才说
+        let error = locked(&self.error).clone().or_else(|| unreached(self.api.as_ref()).map(|(_, what)| what));
         Ok(json!({
             "enabled": true,
             "now": now,
-            "error": *locked(&self.error),
+            "error": error,
             "interval": self.engine.interval,
             "round": current,
             "prev": previous,

@@ -19,6 +19,7 @@ use jiff::civil::Date;
 use serde_json::{json, Value};
 
 use crate::cache::Pruned;
+use crate::client::Api;
 use crate::clock::shift_date;
 use crate::dec::Dec;
 use crate::error::{Error, Res};
@@ -78,6 +79,8 @@ const HOLLOW_BUSY: i64 = 20;
 const HOLLOW_HOLD: i64 = 86_400;
 /// 后台线程这么久(秒)没动静算卡住了
 const SILENT_AFTER: f64 = 900.0;
+/// 看板启动以后, 接口一次都没连上满这么久(秒)就说出来: 正常的话第一个请求一两秒就有回答
+pub const UNREACHED_AFTER: f64 = 5.0;
 /// 没存下来的轮次最多记多少个
 const MAX_STUCK: usize = 2000;
 /// 读不懂的轮次在 /api/status 里最多列几个
@@ -198,6 +201,13 @@ impl Queue {
             change(job);
         }
     }
+}
+
+/// 看板启动以后接口(或者只是成交接口)一次都没通过、已经满 [`UNREACHED_AFTER`] 秒的: (多久了, 怎么说)。
+pub fn unreached(api: &dyn Api) -> Option<(f64, String)> {
+    let silence = api.silent().filter(|silence| silence.lasted >= UNREACHED_AFTER)?;
+    let what = if silence.trades_only { "还没从 Predict 接口拉到过成交" } else { "还没连上 Predict 接口" };
+    Some((silence.lasted, format!("{what}({})", silence.reason.as_deref().unwrap_or("一直没有回应"))))
 }
 
 #[derive(Clone)]
@@ -612,6 +622,10 @@ impl Syncer {
         }
         if self.settings.auto_days < 0 {
             return None; // 不自动拉: 没有"停更"这回事
+        }
+        // 看板启动以后接口一次都没通过: 存下来的全是以前的, 不用等缺的轮次一批批都拉失败了再说
+        if let Some((lasted, what)) = unreached(self.api.as_ref()) {
+            return Some(Trouble { cause: Cause::Unreached, since: now - lasted, reason: format!("看板启动以后{what}"), retry_at: None });
         }
         // 比存下来的最新一轮还新、却没存下来的: 老的某一轮读不出来不算停更
         let stuck = locked(&self.stuck);

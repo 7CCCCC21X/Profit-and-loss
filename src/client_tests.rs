@@ -591,6 +591,81 @@ fn any_api_can_be_listed_page_by_page() {
     assert_eq!(pages, vec![(1, 2), (2, 1)]);
 }
 
+/// 启动以后接口通没通过: 没通的时候说得出多久了、为什么, 第一次重试之前就知道; 通过一次以后就不再说了。
+#[test]
+fn the_first_answer_ends_the_silence() {
+    let why = |client: &PredictClient| client.silent().map(|silence| silence.reason.unwrap_or_else(|| "没有回应".into()));
+    // 连不上、服务器报错、限流、超时、回的不是 JSON、明说失败: 都不算通
+    let answers = vec![
+        Err("连接被拒绝".into()),
+        reply(502, &[], json!({"message": "boom"})),
+        reply(429, &[], json!({})),
+        reply(408, &[], json!({})),
+        raw("<html>"),
+        raw("{\"success\":false,\"message\":\"维护中\"}"),
+    ];
+    let times = answers.len();
+    let h = harness_with(answers, None, 0);
+    assert_eq!(h.client.silent(), None, "还没问过");
+    let ask = |_| {
+        h.client.get("/x", &Query::new()).unwrap_err();
+        why(&h.client).unwrap()
+    };
+    let said: Vec<String> = (0..times).map(ask).collect();
+    assert!(said[0] == "网络请求失败: 连接被拒绝" && said[1].contains("502") && said[2].contains("429") && said[3].contains("408"), "{said:?}");
+    assert!(said[4] == "接口返回的不是合法 JSON" && said[5].contains("维护中"), "{said:?}");
+
+    // 报 4xx 的是通了(没有这一轮、Key 被拒绝, 另外有人管); 正常回答也是。以后再出错不算"启动以后没连上"
+    for answer in [reply(404, &[], json!({})), reply(401, &[], json!({})), ok(json!([]), None)] {
+        let h = harness_with(vec![Err("连接被拒绝".into()), answer], None, 1);
+        let _ = h.client.get("/x", &Query::new());
+        assert_eq!(why(&h.client), None);
+    }
+    let h = harness_with(vec![ok(json!([]), None), Err("断了".into())], None, 0);
+    h.client.get("/x", &Query::new()).unwrap();
+    h.client.get("/x", &Query::new()).unwrap_err();
+    assert_eq!(why(&h.client), None);
+}
+
+/// 只坏了成交接口: 别的接口通了也照样说得出来, 成交接口通了才算完; 还没问过成交的不算。
+#[test]
+fn trades_can_be_silent_alone() {
+    let down = || reply(500, &[], json!({"message": "boom"}));
+    let h = harness_with(vec![down(), ok(json!([]), None), down(), ok(json!([]), None)], None, 0);
+    let ask = |path: &str| {
+        let _ = h.client.get(path, &Query::new());
+        h.client.silent().map(|silence| (silence.trades_only, silence.reason.is_some()))
+    };
+    assert_eq!(ask("/orders/matches"), Some((false, true)), "别的接口还没问过: 不知道是不是只坏了成交接口");
+    assert_eq!(ask("/categories/x"), Some((true, true)));
+    assert_eq!(ask("/orders/matches"), Some((true, true)));
+    assert_eq!(ask("/orders/matches"), None);
+}
+
+/// 请求发出去一直没有回应: 也说得出来(还没有原因), 不用等它超时。
+#[test]
+fn silence_is_known_while_the_first_request_hangs() {
+    struct Hanging(Mutex<std::sync::mpsc::Receiver<()>>, std::sync::mpsc::Sender<()>);
+    impl Http for Hanging {
+        fn get(&self, _url: &str, _headers: &[(&str, String)], _timeout: f64) -> Result<HttpReply, String> {
+            self.1.send(()).unwrap();
+            self.0.lock().unwrap().recv().unwrap();
+            ok(json!([]), None)
+        }
+    }
+    let ((release, held), (arrived, arrival)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let client = PredictClient::new("https://api.example.invalid", None, Box::new(Hanging(Mutex::new(held), arrived)));
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| client.get("/x", &Query::new()).unwrap());
+        arrival.recv().unwrap();
+        let silence = client.silent().unwrap();
+        assert!(silence.reason.is_none() && silence.lasted < 60.0);
+        release.send(()).unwrap();
+        asking.join().unwrap();
+    });
+    assert_eq!(client.silent(), None);
+}
+
 #[test]
 fn throttled_get_aborts_without_http_call_when_stopped() {
     let sent: Sent = Arc::default();

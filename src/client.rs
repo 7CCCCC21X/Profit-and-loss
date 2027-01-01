@@ -5,7 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -384,6 +384,15 @@ pub trait Api: Sync {
     /// 通知客户端立刻中断限流等待与重试睡眠(退出看板时用)。
     fn stop(&self) {}
 
+    /// 从发出第一个请求起, 接口一次都没好好答应过: 多久了、为什么。答应过一次、还没问过的是 `None`(不记这个的也是)。
+    /// 成交接口和别的接口分开算: 只有成交接口一直没通的也算。
+    ///
+    /// 网页看板靠它认出"重启正好赶上接口出问题": 一个请求要重试半分钟(不回应的三分多钟)才算失败, 缺的轮次又要一批一批地试,
+    /// 不用等到那时候才说。
+    fn silent(&self) -> Option<Silence> {
+        None
+    }
+
     /// 取列表接口的一页, 里面的每一条先只留着原文(见 [`Page`])。
     ///
     /// 默认的做法是把 [`Api::get`] 取回来的整页再写成文本去拆(测试里假的接口都走这里);
@@ -403,6 +412,59 @@ pub trait Api: Sync {
     }
 }
 
+/// 接口一直没答应(见 [`Api::silent`])。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Silence {
+    /// 从发出第一个请求到现在多少秒了
+    pub lasted: f64,
+    /// 最近一次没通是为什么; 一直没有回应的没有
+    pub reason: Option<String>,
+    /// 别的接口通了, 只有成交接口没通
+    pub trades_only: bool,
+}
+
+/// (第一个请求是什么时候发的, 最近一次没通是为什么); 还没发过请求的是 `None`
+type Waiting = Option<(Instant, Option<String>)>;
+
+/// 一路接口(成交的, 或者别的, 见 [`Throttle::bucket`])通没通过: 只管第一次通以前的事, 通过一次就不再记了。
+#[derive(Default)]
+struct Contact {
+    reached: AtomicBool,
+    waiting: Mutex<Waiting>,
+}
+
+impl Contact {
+    /// 已经通过的是 `None`。
+    fn waiting(&self) -> Option<std::sync::MutexGuard<'_, Waiting>> {
+        (!self.reached.load(Ordering::Relaxed)).then(|| self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// 要发请求了。
+    fn asking(&self) {
+        if let Some(mut waiting) = self.waiting() {
+            waiting.get_or_insert_with(|| (Instant::now(), None));
+        }
+    }
+
+    /// 这一次没通。
+    fn failed(&self, reason: impl FnOnce() -> String) {
+        if let Some((_, last)) = self.waiting().as_deref_mut().and_then(Option::as_mut) {
+            *last = Some(reason());
+        }
+    }
+
+    /// 通了。
+    fn answered(&self) {
+        self.reached.store(true, Ordering::Relaxed);
+    }
+
+    fn silent(&self, trades_only: bool) -> Option<Silence> {
+        let waiting = self.waiting()?;
+        let (since, reason) = waiting.as_ref()?;
+        Some(Silence { lasted: since.elapsed().as_secs_f64(), reason: reason.clone(), trades_only })
+    }
+}
+
 type Sleep = Box<dyn Fn(f64) + Send + Sync>;
 
 pub struct PredictClient {
@@ -417,6 +479,8 @@ pub struct PredictClient {
     custom_sleep: bool,
     stop: Arc<StopGate>,
     requests: AtomicU64,
+    /// 通没通过: [成交接口, 别的接口]。坏的时候可能只坏一边
+    contact: [Contact; 2],
 }
 
 impl PredictClient {
@@ -433,6 +497,7 @@ impl PredictClient {
             custom_sleep: false,
             stop: Arc::new(StopGate::new()),
             requests: AtomicU64::new(0),
+            contact: Default::default(),
         }
     }
 
@@ -531,6 +596,7 @@ impl PredictClient {
         }
 
         let fail = |status: u16, message: String| ApiError { status, message, reset: None };
+        let contact = &self.contact[Throttle::bucket(&url)];
         let mut delay = 1.0f64;
         for attempt in 0..=self.max_retries {
             if self.stop.is_stopped() {
@@ -543,9 +609,11 @@ impl PredictClient {
                 stopped
             };
             self.requests.fetch_add(1, Ordering::Relaxed);
+            contact.asking();
             let mut reply = match self.http.get(&url, &headers, self.timeout) {
                 Ok(reply) => reply,
                 Err(reason) => {
+                    contact.failed(|| format!("网络请求失败: {reason}"));
                     if last_attempt || self.stop.is_stopped() {
                         return Err(fail(0, format!("网络请求失败: {reason}")));
                     }
@@ -559,6 +627,7 @@ impl PredictClient {
                 match gunzip(&reply.body) {
                     Ok(plain) => reply.body = plain,
                     Err(reason) => {
+                        contact.failed(|| format!("响应解压失败: {reason}"));
                         if last_attempt {
                             return Err(fail(reply.status, format!("响应解压失败: {reason}")));
                         }
@@ -571,6 +640,7 @@ impl PredictClient {
             }
             if reply.status == 200 {
                 let Some((payload, refused)) = parse(&reply.body) else {
+                    contact.failed(|| BAD_JSON.into());
                     if last_attempt {
                         return Err(bad_json(reply.status));
                     }
@@ -580,10 +650,18 @@ impl PredictClient {
                     continue;
                 };
                 if refused {
+                    contact.failed(|| error_message(reply.status, &reply.body));
                     return Err(fail(reply.status, error_message(reply.status, &reply.body)));
                 }
+                contact.answered();
                 self.pace(&reply);
                 return Ok(payload);
+            }
+            // 报 4xx 的(没有这一轮、Key 被拒绝)也是通了: 接口好好地在答; 超时和限流的不算
+            if (400..500).contains(&reply.status) && !matches!(reply.status, 408 | 429) {
+                contact.answered();
+            } else {
+                contact.failed(|| error_message(reply.status, &reply.body));
             }
             if RETRY_STATUS.contains(&reply.status) && !last_attempt {
                 if retry(PredictClient::retry_wait(&reply, delay), &mut delay) {
@@ -609,6 +687,11 @@ impl Api for PredictClient {
     fn stop(&self) {
         self.stop.trigger();
         self.http.stop();
+    }
+
+    fn silent(&self) -> Option<Silence> {
+        let [trades, others] = &self.contact;
+        others.silent(false).or_else(|| trades.silent(others.reached.load(Ordering::Relaxed)))
     }
 
     fn get_page(&self, path: &str, query: &Query) -> Result<Page, ApiError> {

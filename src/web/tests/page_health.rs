@@ -54,6 +54,34 @@ fn stopped_markets_are_grouped_by_reason_with_the_current_one_first() {
     assert_eq!(found["disk"], json!([null, true, false, false]));
 }
 
+/// 看板重启以后接口一次都没连上过: 看到的全是以前存下来的, 标题写明白。正在看的市场下一轮还没出来的, 数据还不算旧, 只说没连上。
+#[test]
+fn a_restart_without_the_api_says_the_data_is_old() {
+    let Some(found) = run(
+        r#"
+        const cold = { cause: 'unreached', since: now - 20, reason: '看板启动以后还没连上 Predict 接口(HTTP 502)', retryAt: null };
+        const btc = (latest, trouble) => ({ ...market('btc-updown-5m', 'BTC 5 分钟', latest, trouble || cold), interval: 300 });
+        const gold = { ...market('xau-updown-5m', 'XAU 5 分钟', base - 3600, cold), interval: 300 };
+        output({
+          old: notes([gold, btc(now - 7200)]).stopped,
+          // 别的市场停得再久, 标题也照正在看的这个说
+          fresh: [359, 360].map((age) => notes([gold, btc(now - age)]).stopped.title),
+          empty: notes([btc(null)]).stopped,
+          // 有的是别的毛病(缓存写不进去): 照"停更"写
+          mixed: notes([btc(now - 7200, { cause: 'store', since: now - 20, reason: '缓存写不进去', retryAt: now + 30 }), gold]).stopped.title,
+          table: PB.calc.stopped(btc(now - 7200)),
+        });
+    "#,
+    ) else {
+        return;
+    };
+    let tail = "看板启动以后还没连上 Predict 接口(HTTP 502)。看板会自动再试, 好了这条自己消失。这段时间榜单和各种提醒都停在上面的时间, 先别照着它下单。";
+    assert_eq!(found["old"], json!({"title": "现在是旧数据", "text": format!("BTC 5 分钟停在 08:30、XAU 5 分钟停在 12-02 23:00: {tail}")}));
+    assert_eq!(found["fresh"], json!(["还没连上 Predict 接口", "现在是旧数据"]));
+    assert_eq!(found["empty"], json!({"title": "现在是旧数据", "text": format!("BTC 5 分钟还没有数据: {tail}")}));
+    assert_eq!((&found["mixed"], &found["table"]), (&json!("数据停更了"), &json!(true)));
+}
+
 #[test]
 fn waiting_and_protocol_notes() {
     let Some(found) = run(

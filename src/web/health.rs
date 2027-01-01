@@ -40,6 +40,8 @@ pub enum Cause {
     Disk,
     /// 接口一直报错、连不上
     Api,
+    /// 看板启动以后接口(或者只是成交接口)一次都没通过: 看到的全是以前存下来的
+    Unreached,
     /// 成交读不懂(接口改了格式、数据有错)
     Data,
     /// 平时每轮都有成交, 现在一笔都没问到
@@ -60,6 +62,7 @@ impl Cause {
             Cause::Store => "store",
             Cause::Disk => "disk",
             Cause::Api => "api",
+            Cause::Unreached => "unreached",
             Cause::Data => "data",
             Cause::Empty => "empty",
             Cause::Stuck => "stuck",
@@ -76,7 +79,8 @@ impl Cause {
     /// 持续多久(秒)才给页面看: 接口抖一下、刚收盘还没结算这些很快就好的不用说。
     fn settle(self) -> f64 {
         match self {
-            Cause::Key | Cause::Store | Cause::Disk | Cause::Protocol | Cause::Stuck => 0.0,
+            // 没连上过的满几秒才算, 见 sync.rs 的 UNREACHED_AFTER
+            Cause::Key | Cause::Store | Cause::Disk | Cause::Protocol | Cause::Stuck | Cause::Unreached => 0.0,
             Cause::Api | Cause::Data | Cause::Empty => 180.0,
             Cause::Unsettled => 600.0,
         }
@@ -203,6 +207,7 @@ impl Health {
                 json!({
                     "series": source.series,
                     "label": source.label,
+                    "interval": source.interval,
                     // 最新一轮收盘的时间(Unix 秒)
                     "latest": report.latest.map(|start| start + source.interval),
                     "trouble": trouble.map(|trouble| json!({
@@ -218,9 +223,10 @@ impl Health {
         json!({"markets": markets})
     }
 
-    /// 这个市场的后台同步现在是不是卡着(停更了、换到了看板读不了的协议): 等也等不来新的。
+    /// 这个市场的后台同步现在是不是卡着(停更了、换到了看板读不了的协议): 等也等不来新的。刚启动还没连上的先等几分钟。
     pub fn stuck(&self, series: &str) -> bool {
-        self.sources().iter().any(|source| source.series == series && source.syncer.report().trouble.is_some())
+        let given_up = |trouble: Trouble| trouble.cause != Cause::Unreached || (self.clock)() - trouble.since >= Cause::Api.settle();
+        self.sources().iter().any(|source| source.series == series && source.syncer.report().trouble.is_some_and(given_up))
     }
 
     /// 自检里的一行: (没毛病吗, 说明)。

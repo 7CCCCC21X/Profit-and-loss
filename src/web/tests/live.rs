@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 
 use super::site::pick;
 use super::support::*;
+use crate::api::ApiError;
+use crate::client::{Api, Query, Silence};
 use crate::web::live::LiveTracker;
+use crate::web::sync::UNREACHED_AFTER;
 use crate::error::Error;
 use crate::web::engine::Engine;
 use crate::web::{spawn, Clock, LIVE_AHEAD, LIVE_BIG, LIVE_CATCH_FROM, LIVE_CATCH_UNTIL, LIVE_PATIENCE, LIVE_POLL, LIVE_RETRY, LIVE_REWIND, LIVE_SMART, LIVE_TAIL, LIVE_WATCH};
@@ -435,6 +438,33 @@ fn api_errors_are_shown_not_raised() {
     let error = || running.tracker.view(&[], &[]).unwrap()["error"].clone();
     eventually(|| !error().is_null());
     assert!(error().as_str().is_some_and(|reason| reason.contains("boom")), "{}", error());
+}
+
+/// 看板启动以后接口一次都没连上过: 一个请求还在重试, 实时监控就写出来了, 不用等它算失败; 连上了就不写了。
+#[test]
+fn a_restart_without_the_api_is_told_while_still_trying() {
+    struct Cold(Mutex<Option<Silence>>);
+    impl Api for Cold {
+        fn get(&self, _path: &str, _query: &Query) -> Result<Value, ApiError> {
+            unreachable!("这里不拉")
+        }
+
+        fn silent(&self) -> Option<Silence> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    let bench = Bench::new("live-cold");
+    let api = Arc::new(Cold(Mutex::new(None)));
+    let tracker = LiveTracker::new(bench.engine(), api.clone(), rate());
+    let error = |silence: Option<Silence>| {
+        *api.0.lock().unwrap() = silence;
+        tracker.view(&[], &[]).unwrap()["error"].clone()
+    };
+    let silent = |lasted: f64, reason: Option<&str>, trades_only: bool| Some(Silence { lasted, reason: reason.map(str::to_string), trades_only });
+    assert_eq!(error(silent(UNREACHED_AFTER - 1.0, None, false)), Value::Null, "刚启动先不说");
+    assert_eq!(error(silent(UNREACHED_AFTER, None, false)), "还没连上 Predict 接口(一直没有回应)");
+    assert_eq!(error(silent(UNREACHED_AFTER, Some("HTTP 500"), true)), "还没从 Predict 接口拉到过成交(HTTP 500)");
+    assert_eq!(error(None), Value::Null);
 }
 
 #[test]
