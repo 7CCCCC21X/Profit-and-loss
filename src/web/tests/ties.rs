@@ -113,6 +113,30 @@ fn ties_reply_is_reused_briefly_then_refreshed() {
     assert_eq!(board.get_json("/api/ties?days=1")["dates"], json!(["2026-12-03"]));
 }
 
+/// "全部市场"(/api/overall)每个市场涨 / 跌 / 平局各几轮: 只数结算了的(没有成交的那一轮不算), 几天的加在一起,
+/// 没有成交的日子是 0; 平局的轮数和平局记录里的一样。
+#[test]
+fn every_market_counts_ups_downs_and_ties() {
+    let board = two_markets("ties-overall");
+    let counts = |end: &str, days: usize| {
+        let data = board.get_json(&format!("/api/overall?end={end}&days={days}"));
+        each(&data["markets"], |market| pick(market, &["series", "up", "down", "tie", "settled"]))
+    };
+    assert_eq!(counts("2026-12-03", 1), json!([[SERIES, 1, 1, 2, 4], [ETH, 1, 0, 1, 2]]));
+    assert_eq!(counts("2026-12-02", 1), json!([[SERIES, 0, 0, 1, 1], [ETH, 0, 0, 0, 0]]));
+    assert_eq!(counts("2026-12-03", 7), json!([[SERIES, 1, 1, 3, 5], [ETH, 1, 0, 1, 2]]));
+    let log = board.get_json("/api/ties?days=7");
+    let logged = each(&log["markets"], |market| {
+        let days = market["days"].as_array().unwrap();
+        let sum = |at: usize| days.iter().map(|day| day[at].as_i64().unwrap()).sum::<i64>();
+        json!([market["series"], sum(1), sum(0)])
+    });
+    assert_eq!(logged, json!([[SERIES, 3, 5], [ETH, 1, 2]]), "和平局记录里的平局、结算了几轮对得上");
+    // 又结算了一轮: 当天的数跟着变
+    settle_in(&board.bench.cache, ETH, MIDNIGHT + 1500, "Down");
+    assert_eq!(counts("2026-12-03", 1)[1], json!([ETH, 1, 1, 1, 3]));
+}
+
 /// 一个市场一轮都没结算过: latest 是 null, 每天都是 0。
 #[test]
 fn ties_of_an_empty_market() {

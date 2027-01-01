@@ -214,7 +214,7 @@ fn page_glue_for_volume_ranking_is_in_place() {
         "          hasPre ? { key: 'pre', title: '其中盘前', sort: true,",
         "      var narrow = ui.narrowScreen(), compact = narrow && hasPre;",
         "            if (compact) return h('div', null, h('span', { class: 'nowrap' }, fmt.usd(marketVolume(item), 0)), h('div', { class: 'note' }, '占全部 ' + shareText(item)));",
-        "          compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText },",
+        "          compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText }",
         "      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {",
         "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },",
         "        sortCache.ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir);",
@@ -225,6 +225,46 @@ fn page_glue_for_volume_ranking_is_in_place() {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");
     }
     assert!(embedded("js/address.js").contains("(reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '')"));
+}
+
+/// 各个市场涨 / 跌 / 平局各几轮: 电脑上三列, 手机上写在市场名下面一小行, 都能点着升降序; 上面一格是合计(跟着周期 / 大类),
+/// 点"平"那个数打开平局记录, 从正在看的第一天看起、看全部市场, 不改那里记着的。看板没给(旧版)时都不写。
+#[test]
+fn page_glue_for_round_results_is_in_place() {
+    let all = embedded("js/all.js");
+    for line in [
+        "    { key: 'up', title: '涨', tip: '涨了几轮: 收盘价比开盘价高, Up 赢' },",
+        "    { key: 'down', title: '跌', tip: '跌了几轮: 收盘价比开盘价低, Down 赢' },",
+        "    { key: 'tie', title: '平', tip: '平局几轮: 收盘价和开盘价一样, 两边每份各兑 0.5' }",
+        "  function hasResults(item) { return item.up != null; }",
+        "    up: function (item) { return item.up || 0; }, down: function (item) { return item.down || 0; }, tie: function (item) { return item.tie || 0; },",
+        "        ].concat(narrow || !withResults ? [] : RESULTS.map(function (one) {",
+        "            return narrow ? h('div', null, link, hasResults(item) ? resultLine(item) : null, bad ? h('div', { class: 'note' }, bad) : null) : link;",
+        "          { key: 'label', title: narrow && withResults ? labelHead() : '市场', align: 'left', cls: 'left', cell: function (item) {",
+        "        button.addEventListener('click', function () { ui.keepFocus(tableBox, function () { sortBy(one.key); }); });",
+        "      withResults ? resultsKpi(markets, reply.dates || []) : null);",
+        "    var back = dates.length ? calc.daysBetween(dates[0], PB.today()) + 1 : 0;",
+        "        jump.addEventListener('click', function () { PB.openTieLog(back, 'all'); });",
+    ] {
+        assert!(all.contains(line), "all.js 里没有这一句: {line}");
+    }
+    let app = embedded("js/app.js");
+    for line in [
+        "  PB.openTieLog = function (days, startScope) {",
+        "    var picked = startScope || PB.store.get('tie-log-scope', ''), scope = picked === 'all' || picked === 'crypto' ? picked : tieScope();",
+        "      : [{ value: count, label: count === 1 ? '今天' : '近 ' + count + ' 天' }].concat(TIE_LOG_DAYS);",
+    ] {
+        assert!(app.contains(line), "app.js 里没有这一句: {line}");
+    }
+    // 手机上四列不用横着滑: 格子窄一点; 上面的合计在手机上占一整行
+    let style = embedded("app.css");
+    for line in [
+        ".all-board .tbl th, .all-board .tbl td, .markets-table .tbl th, .markets-table .tbl td { padding-left: 5px; padding-right: 5px; }",
+        ".kpis.kpis-all { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }",
+        "  .kpis-all .kpi-results { grid-column: span 2; }",
+    ] {
+        assert!(style.contains(line), "app.css 里没有这一句: {line}");
+    }
 }
 
 /// 回归验证:

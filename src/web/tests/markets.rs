@@ -417,12 +417,17 @@ fn the_overall_board_adds_every_market_up_by_address() {
     for (index, series) in [SERIES, QUARTER].iter().enumerate() {
         let day = board.get_json(&format!("/api/day?date=2026-12-03&series={series}"));
         let fields: Vec<&str> = day["roundFields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
-        let (volume_at, flow_at) = (fields.iter().position(|name| *name == "volume").unwrap(), fields.iter().position(|name| *name == "flow").unwrap());
+        let column = |wanted: &str| fields.iter().position(|name| *name == wanted).unwrap();
+        let (volume_at, flow_at, win_at) = (column("volume"), column("flow"), column("win"));
         let rounds = day["rounds"].as_array().unwrap();
         let market: i64 = rounds.iter().map(|round| round[volume_at].as_i64().unwrap()).sum();
         let pre: i64 = rounds.iter().map(|round| round[flow_at][0].as_i64().unwrap()).sum();
         assert_eq!(pick(&overall["markets"][index], &["market", "pre", "preRounds", "preBase"]), json!([market, pre, rounds.len(), market]), "{series}");
         assert_eq!(overall["markets"][index]["volume"], json!(2 * market), "{series}: 测试里每笔成交两边一样多");
+        // 涨 / 跌 / 平局各几轮 = 各轮的结果数出来的, 三个加起来就是已结算的轮数
+        let count = |side: i64| rounds.iter().filter(|round| round[win_at] == side).count();
+        assert_eq!(pick(&overall["markets"][index], &["up", "down", "tie"]), json!([count(0), count(1), count(2)]), "{series}");
+        assert_eq!(count(0) + count(1) + count(2), rounds.len(), "{series}");
     }
     // 第一个市场的两轮都在开盘以后成交; 15 分钟的那一轮唯一的一笔在开盘前(50 USDT)
     assert_eq!(each(&overall["markets"], |item| pick(item, &["market", "pre"])), json!([[usd("100"), 0], [usd("50"), usd("50")]]));

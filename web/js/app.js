@@ -1854,10 +1854,14 @@
 
   // 平局记录: 各个市场最近几天每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
   var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
-  PB.openTieLog = function (days) {
+  // days / startScope: 从别处点进来时指定先看最近几天、哪些市场('all' / 'crypto'); 只管这一次, 不改记着的
+  PB.openTieLog = function (days, startScope) {
     var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null, tgRefreshed = false;
     // 看哪些市场: 只管这个窗口(记着上次的), 不动平局提醒的范围(那个在"设置"里); 没选过的先跟提醒的一样
-    var picked = PB.store.get('tie-log-scope', ''), scope = picked === 'all' || picked === 'crypto' ? picked : tieScope();
+    var picked = startScope || PB.store.get('tie-log-scope', ''), scope = picked === 'all' || picked === 'crypto' ? picked : tieScope();
+    // 指定的天数不在这几档里的, 多放一档: 看得出正在看的是最近几天, 换了还能换回来
+    var ranges = TIE_LOG_DAYS.some(function (item) { return item.value === count; }) ? TIE_LOG_DAYS
+      : [{ value: count, label: count === 1 ? '今天' : '近 ' + count + ' 天' }].concat(TIE_LOG_DAYS);
     var body = h('div', { class: 'tie-log' });
     var close = h('button', { class: 'btn', type: 'button' }, '关闭');
     close.addEventListener('click', function () { ui.closeModal(); });
@@ -1873,7 +1877,7 @@
     function draw(reply) {
       var view = calc.tieView(reply, scope, PB.now()), daysList = calc.tieDays(view), rows = calc.tieRows(view);
       PB.clear(body);
-      var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(TIE_LOG_DAYS, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
+      var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(ranges, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
       if (severalMarkets() && cryptoNames()) {
         var which = ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], scope,
           function (value) { scope = value; PB.store.set('tie-log-scope', value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场');
@@ -1906,7 +1910,7 @@
       var worst = daysList.reduce(function (best, day) { return !best || day.ties > best.ties ? day : best; }, null);
       var where = severalMarkets() ? (scope === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场') : PB.marketLabel();
       body.appendChild(h('p', { class: 'tie-log-sum' }, total
-        ? (TIE_LOG_DAYS.filter(function (item) { return item.value === count; })[0] || { label: count + ' 天' }).label + ' ' + where + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
+        ? ranges.filter(function (item) { return item.value === count; })[0].label + ' ' + where + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
           PB.fmt.int(settled) + ' 轮, 占 ' + PB.fmt.part(total / Math.max(1, settled), 2) + ')' + (worst && worst.ties ? '; 最多的一天是 ' + worst.date + ', ' + PB.fmt.int(worst.ties) + ' 轮' : '') + '。'
         : '这几天 ' + where + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
       body.appendChild(h('p', { class: 'note' }, '平局: 收盘价和开盘价一样, 两边每份各兑 0.5。正常行情里很少; 连着几轮平局、几个市场同一时刻收盘的都平, 多半是价格源停了。只算看板缓存里有的轮次。'));

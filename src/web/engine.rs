@@ -434,8 +434,8 @@ pub struct PersonDay {
 pub struct DayPeople {
     pub info: DayInfo,
     pub rows: Arc<Vec<PersonDay>>,
-    /// 这一天的市场成交额(每笔成交只算吃单一侧)和其中开盘前成交的
-    pub market: MarketVolume,
+    /// 这一天的市场成交额(每笔成交只算吃单一侧)、其中开盘前成交的, 和涨、跌、平局各几轮
+    pub market: MarketSums,
 }
 
 /// 几天里出现过的一个地址(见 [`Engine::seen_addresses`])。
@@ -674,9 +674,9 @@ fn hour_sums(rounds: &[SumRound], zone: &Zone) -> Vec<HourSums> {
     hours
 }
 
-/// 一天里各轮加起来的市场成交额(每笔成交只算吃单一侧)和其中开盘前成交的。
+/// 一天里各轮加起来的: 市场成交额(每笔成交只算吃单一侧)、其中开盘前成交的, 和涨、跌、平局各几轮。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MarketVolume {
+pub struct MarketSums {
     /// 市场成交额: 各轮的成交额加起来
     pub market: i64,
     /// 其中开盘前成交的: 各轮开盘前那一段的成交额加起来(这一轮的市场开盘以前就能下单, 早早挂着的单在开盘前被吃了)
@@ -685,12 +685,22 @@ pub struct MarketVolume {
     pub pre_rounds: i64,
     /// 这几轮的市场成交额(算开盘前的占多少用; 都有分段成交额的时候和 market 一样)
     pub pre_base: i64,
+    /// 涨了几轮(Up 赢)、跌了几轮(Down 赢)、平局几轮(收盘价和开盘价一样): 三个加起来就是已结算的轮数
+    pub up: i64,
+    pub down: i64,
+    pub tie: i64,
 }
 
-impl MarketVolume {
-    fn of(rounds: &[SumRound]) -> MarketVolume {
-        let mut out = MarketVolume::default();
+impl MarketSums {
+    fn of(rounds: &[SumRound]) -> MarketSums {
+        let mut out = MarketSums::default();
         for round in rounds {
+            match round.win {
+                Some(0) => out.up += 1,
+                Some(1) => out.down += 1,
+                Some(2) => out.tie += 1,
+                _ => {}
+            }
             out.market = out.market.saturating_add(round.volume);
             if let Some(pre) = round.pre {
                 out.pre = out.pre.saturating_add(pre);
@@ -702,11 +712,14 @@ impl MarketVolume {
     }
 
     /// 几天(或几个市场)的加在一起。
-    pub fn add(&mut self, other: MarketVolume) {
+    pub fn add(&mut self, other: MarketSums) {
         self.market = self.market.saturating_add(other.market);
         self.pre = self.pre.saturating_add(other.pre);
         self.pre_rounds += other.pre_rounds;
         self.pre_base = self.pre_base.saturating_add(other.pre_base);
+        self.up += other.up;
+        self.down += other.down;
+        self.tie += other.tie;
     }
 }
 
@@ -730,7 +743,7 @@ pub struct DayTotals {
     pub volume: i64,
     /// 其中以挂单方式成交的部分: 市场成交额(每笔成交只算吃单一侧) = volume - maker
     pub maker: i64,
-    /// 市场成交额里开盘前成交的(各轮开盘前那一段加起来), 和是几轮的(见 [`MarketVolume`])
+    /// 市场成交额里开盘前成交的(各轮开盘前那一段加起来), 和是几轮的(见 [`MarketSums`])
     pub pre: i64,
     pub pre_rounds: i64,
     /// 每个钟点(0 ~ 23 点)的合计; 一轮都还没结算的日子是空的
@@ -743,7 +756,7 @@ impl DayTotals {
         let raw = gunzip(payload).map_err(Fail::internal)?;
         let day: SumDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let [pnl, maker, fees, rebates, buy_a, sell_a, buy_b, sell_b] = day.rows.sums;
-        let market = MarketVolume::of(&day.rounds);
+        let market = MarketSums::of(&day.rounds);
         Ok(DayTotals {
             signature: signature.to_string(),
             slots: day.slots,
@@ -1434,7 +1447,7 @@ impl Engine {
     pub fn day_people(&self, day: Date, may_compute: bool) -> Out<Option<DayPeople>> {
         let info = self.day_info(day)?;
         if info.settled == 0 {
-            return Ok(Some(DayPeople { info, rows: Arc::default(), market: MarketVolume::default() }));
+            return Ok(Some(DayPeople { info, rows: Arc::default(), market: MarketSums::default() }));
         }
         if let Some(known) = lru_get(&mut locked(&self.people_cache), &day).filter(|known| known.info.signature == info.signature) {
             return Ok(Some(DayPeople { info, rows: known.rows, market: known.market }));
@@ -1479,7 +1492,7 @@ impl Engine {
                 })
             })
             .collect();
-        let found = DayPeople { info, rows: Arc::new(rows), market: MarketVolume::of(&parsed_rounds) };
+        let found = DayPeople { info, rows: Arc::new(rows), market: MarketSums::of(&parsed_rounds) };
         lru_put(&mut locked(&self.people_cache), day, found.clone(), 40);
         Ok(Some(found))
     }
