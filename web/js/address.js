@@ -1080,19 +1080,19 @@
   }
 
   // ---------- 各市场盈亏 ----------
-  // 看板管着几个市场时: 这个地址所选日期在各个市场各赚亏多少(看板合起来算, 一个请求); 点市场名换到那个市场看它。
+  // 看板管着几个市场时: 这个地址所选日期(或者近 24 小时)在各个市场各赚亏多少(看板合起来算, 一个请求); 点市场名换到那个市场看它。
   // 在正在看的市场里没有成交时也放: 一眼看出它在别的市场有没有成交
   var MARKET_TRIES = 60;
   var marketReqCache = new Map();
   function severalMarkets() { return !PB.meta.snapshot && (PB.meta.markets || []).length > 1; }
-  function fetchAddressOverall(address, end, days) {
+  function fetchAddressOverall(address, end, days, hours) {
     var sig = (PB.currentRange && PB.currentRange.key) || '';
-    var key = address.toLowerCase() + '|' + end + '|' + days + '|' + sig;
+    var key = address.toLowerCase() + '|' + end + '|' + (hours ? hours + 'h' : days) + '|' + sig;
     var cached = marketReqCache.get(key), now = Date.now();
     if (cached && cached.promise) return cached.promise;
     if (cached && cached.reply && !cached.reply.pending && now - cached.at < 5000) return Promise.resolve(cached.reply);
     var entry = { at: now, reply: null, promise: null };
-    entry.promise = PB.source.overall(end, days, address).then(function (reply) {
+    entry.promise = PB.source.overall(end, days, address, hours).then(function (reply) {
       entry.promise = null;
       entry.at = Date.now();
       entry.reply = reply;
@@ -1108,21 +1108,22 @@
   function drawMarkets(address, range) {
     var markets = PB.meta.markets || [];
     var end = range.dates[range.dates.length - 1];
-    var subText = range.rolling
-      ? '按今日自然日(' + end + ')跨市场汇总 · 看板管的 ' + markets.length + ' 个市场'
-      : range.label() + ' · 看板管的 ' + markets.length + ' 个市场';
+    // 近 24 小时: 每个市场算哪几轮, 和那个市场自己的近 24H 榜一样。写"收盘"不写"开始": 一天一轮的市场, 过去 24 小时里收盘的那一轮是更早开始的
+    var hours = range.rolling || 0;
+    var subText = (hours ? '只算过去 ' + hours + ' 小时里收盘的轮次' : range.label()) + ' · 看板管的 ' + markets.length + ' 个市场';
     var body = h('div', { class: 'markets-body' }, h('p', { class: 'note', role: 'status' }, '正在看它在别的市场…'));
     var card = ui.card('各市场盈亏', subText, body);
     card.classList.add('markets-card');
     var tries = 0;
     function query() {
+      if (hours) return '?span=' + hours + 'h';
       var parts = [];
       if (end !== PB.today()) parts.push('end=' + end);
       if (range.dates.length !== 1) parts.push('days=' + range.dates.length);
       return parts.length ? '?' + parts.join('&') : '';
     }
     function ask() {
-      fetchAddressOverall(address, end, range.dates.length).then(function (reply) {
+      fetchAddressOverall(address, end, range.dates.length, hours).then(function (reply) {
         if (!card.isConnected) return;
         paint(reply);
         if (reply.pending && tries++ < MARKET_TRIES) {
@@ -1139,9 +1140,11 @@
     function paint(reply) {
       var person = calc.overallRows(reply)[0], waiting = (reply.markets || []).filter(function (item) { return item.pending > 0; }).length;
       PB.clear(body);
-      var more = PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看');
+      // 汇总页按自然日算, 没有近 24 小时: 从近 24H 点过去看到的是今天, 写明白
+      var more = hours ? PB.link('/all/' + address, { class: 'btn small', title: '汇总页按自然日算, 没有近 ' + hours + ' 小时的' }, '在汇总页看今天')
+        : PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看');
       if (!person) {
-        body.appendChild(h('p', { class: 'note' }, '所选日期它在这 ' + markets.length + ' 个市场都没有已结算的成交' + (waiting ? '(还有 ' + waiting + ' 个市场在整理…)' : '') + '。'));
+        body.appendChild(h('p', { class: 'note' }, (hours ? '过去 ' + hours + ' 小时' : '所选日期') + '它在这 ' + markets.length + ' 个市场都没有已结算的成交' + (waiting ? '(还有 ' + waiting + ' 个市场在整理…)' : '') + '。'));
         return;
       }
       var roiAll = calc.roiOf(person.pnl, person.invested);

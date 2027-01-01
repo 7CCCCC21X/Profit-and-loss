@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::clock::shift_date;
 use crate::py::{self, dumps, Json};
 
+use super::app::OverallSpan;
 use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
 use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
@@ -250,6 +251,14 @@ fn too_late(site: &Site, day: Date) -> bool {
     shift_date(site.app.engine.today(), 1).is_none_or(|limit| day > limit)
 }
 
+/// 滚动近几个小时: 没给的是 None。
+fn parse_hours(query: &Params) -> Out<Option<i64>> {
+    match given(query, "hours") {
+        "" => Ok(None),
+        text => py::parse_int(text).filter(|hours| (1..=48).contains(hours)).map(Some).ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时")),
+    }
+}
+
 /// 允许查询的 Unix 秒上限(2100-01-01): 防止超大时间戳在 jiff::Timestamp::MAX 处静默回落到 1970 或触发 9999-12-31 越界 500。
 const MAX_UNIX_TS: i64 = 4_102_444_800;
 
@@ -324,12 +333,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         }
         // 滚动近 N 小时(默认 24H)排行榜与轮次汇总, 与 /api/day 同结构
         "recent" => {
-            let hours = match given(query, "hours") {
-                "" => 24,
-                text => py::parse_int(text)
-                    .filter(|h| (1..=48).contains(h))
-                    .ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时"))?,
-            };
+            let hours = parse_hours(query)?.unwrap_or(24);
             let engine = &market()?.engine;
             let (_, payload) = match brief_ask(query)? {
                 Some((top, asked)) => engine.recent_brief(hours, top, asked)?,
@@ -495,15 +499,21 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
             market()?.totals(end, count as usize, TOTALS_WAIT)?
         }
-        // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址
+        // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址。
+        // 给 hours 的是滚动近几个小时(地址页的近 24H), 不用给 end 和 days
         "overall" => {
-            let end = parse_iso_day(given(query, "end"))?;
-            if too_late(site, end) {
-                return Err(Fail::bad("这一天还没到"));
-            }
-            let count = py::parse_int(given(query, "days"))
-                .filter(|count| (1..=MAX_OVERALL_DAYS as i64).contains(count))
-                .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?;
+            let span = if let Some(hours) = parse_hours(query)? {
+                OverallSpan::Recent(hours)
+            } else {
+                let end = parse_iso_day(given(query, "end"))?;
+                if too_late(site, end) {
+                    return Err(Fail::bad("这一天还没到"));
+                }
+                let count = py::parse_int(given(query, "days"))
+                    .filter(|count| (1..=MAX_OVERALL_DAYS as i64).contains(count))
+                    .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?;
+                OverallSpan::days(end, count as usize)
+            };
             let address = match given(query, "address") {
                 "" => None,
                 text => Some(clean_addresses(&json!([text]), 1)?.into_iter().next().ok_or_else(|| Fail::bad(WRONG_ADDRESS))?),
@@ -511,12 +521,12 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             match address.as_deref() {
                 None => {
                     return Ok(Reply {
-                        body: Body::Shared(app.overall_gzip(end, count as usize, TOTALS_WAIT)?),
+                        body: Body::Shared(app.overall_gzip(&span, TOTALS_WAIT)?),
                         gzipped: true,
                         ..Reply::new(200, Vec::new(), JSON_TYPE)
                     });
                 }
-                Some(addr) => app.overall(end, count as usize, Some(addr), TOTALS_WAIT)?,
+                Some(addr) => app.overall(&span, Some(addr), TOTALS_WAIT)?,
             }
         }
         // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址

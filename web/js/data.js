@@ -140,9 +140,9 @@
       // 每天全体地址的合计(平台每天净收的手续费): 到 end 为止 days 天, 从早到晚; 看板还没算完的日子带着 pending
       totals: function (end, days) { return request('/api/totals?end=' + end + '&days=' + days); },
       // 全部市场合起来(汇总页): 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址(和它排第几)。
-      // 看板还没算完的市场带着 pending(过一会儿再要)
-      overall: function (end, days, address) {
-        return request('/api/overall?end=' + end + '&days=' + days + (address ? '&address=' + encodeURIComponent(address) : ''));
+      // 看板还没算完的市场带着 pending(过一会儿再要)。给了 hours 就不看 end 和 days, 算滚动近几个小时(每个市场和它自己的近 24H 榜是同一批轮次)
+      overall: function (end, days, address, hours) {
+        return request('/api/overall?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days) + (address ? '&address=' + encodeURIComponent(address) : ''));
       },
       // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
       rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },

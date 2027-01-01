@@ -7,6 +7,7 @@ use super::site::Board;
 use super::support::*;
 use crate::clock::{resolve_zone, shift_date};
 use crate::rounds::{RoundResult, State};
+use crate::web::app::OverallSpan;
 use crate::web::engine::{DayTotals, Engine, HourSums};
 use crate::web::HOUR_FIELDS;
 
@@ -273,8 +274,8 @@ fn totals_endpoint_checks_its_parameters() {
 #[test]
 fn overall_gzip_caches_validates_day_infos_and_matches_single_address() {
     let board = Board::offline("overall-gzip-cache");
-    let first = board.app.overall_gzip(day(), 3, 60.0).unwrap();
-    let second = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    let first = board.app.overall_gzip(&OverallSpan::days(day(), 3), 60.0).unwrap();
+    let second = board.app.overall_gzip(&OverallSpan::days(day(), 3), 60.0).unwrap();
     assert!(std::sync::Arc::ptr_eq(&first, &second), "同一份汇总应当直接命中 gzip 缓存");
 
     let decoded: Value = serde_json::from_slice(&crate::web::gunzip(&first).unwrap()).unwrap();
@@ -283,7 +284,7 @@ fn overall_gzip_caches_validates_day_infos_and_matches_single_address() {
 
     // 单地址 O(N) 名次和未过滤总榜排出来的名次完全一致
     for target in [ME, OTHER] {
-        let single = board.app.overall(day(), 3, Some(target), 60.0).unwrap();
+        let single = board.app.overall(&OverallSpan::days(day(), 3), Some(target), 60.0).unwrap();
         let expected_pnl_rank = rows
             .iter()
             .position(|row| row[0].as_str().unwrap().eq_ignore_ascii_case(target))
@@ -310,18 +311,18 @@ fn overall_gzip_caches_validates_day_infos_and_matches_single_address() {
     // 新结算一轮后, batched day_infos 签名变化使缓存失效并重新计算
     settle(&board.bench.cache, MIDNIGHT + 600, &Trade::default());
     // 先走单地址 overall(预热共享 OverallIndex), 再查未知地址和 overall_gzip, 均应拿到新轮次数据且一致
-    let single_after = board.app.overall(day(), 3, Some(ME), 60.0).unwrap();
+    let single_after = board.app.overall(&OverallSpan::days(day(), 3), Some(ME), 60.0).unwrap();
     assert_eq!(single_after["markets"][0]["settled"], json!(3));
     assert_eq!(single_after["rows"].as_array().unwrap().len(), 1);
     assert_eq!(single_after["daily"].as_array().unwrap().len(), 3);
-    let absent = board.app.overall(day(), 3, Some("0x000000000000000000000000000000000000dead"), 60.0).unwrap();
+    let absent = board.app.overall(&OverallSpan::days(day(), 3), Some("0x000000000000000000000000000000000000dead"), 60.0).unwrap();
     assert_eq!(absent["rows"], json!([]));
     assert_eq!(absent["rank"], Value::Null);
     assert_eq!(absent["daily"].as_array().unwrap().len(), 3);
 
-    let third = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    let third = board.app.overall_gzip(&OverallSpan::days(day(), 3), 60.0).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&second, &third), "新结算轮次后签名改变, 不得返回旧缓存");
-    let fourth = board.app.overall_gzip(day(), 3, 60.0).unwrap();
+    let fourth = board.app.overall_gzip(&OverallSpan::days(day(), 3), 60.0).unwrap();
     assert!(std::sync::Arc::ptr_eq(&third, &fourth), "再次请求应命中刚写入的 gzip 缓存");
     let updated: Value = serde_json::from_slice(&crate::web::gunzip(&third).unwrap()).unwrap();
     assert_eq!(updated["markets"][0]["settled"], json!(3));

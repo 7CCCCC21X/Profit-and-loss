@@ -451,8 +451,63 @@ struct OverallPerson {
     volume_rank: usize,
 }
 
+/// 汇总页算哪一段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverallSpan {
+    /// 到 `end` 为止的几个自然日
+    Days { end: Date, dates: Vec<Date> },
+    /// 滚动近几个小时: 每个市场算哪几轮, 和它自己的近 N 小时榜(/api/recent)一样
+    Recent(i64),
+}
+
+impl OverallSpan {
+    /// 到 `end` 为止 `count` 天。
+    pub fn days(end: Date, count: usize) -> OverallSpan {
+        OverallSpan::Days { end, dates: (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect() }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            OverallSpan::Days { end, dates } => format!("{end}:{}", dates.len()),
+            OverallSpan::Recent(hours) => format!("{hours}h"),
+        }
+    }
+
+    /// 一个市场要算几份: 几天就是几份, 滚动的是一份。
+    fn parts(&self) -> usize {
+        match self {
+            OverallSpan::Days { dates, .. } => dates.len(),
+            OverallSpan::Recent(_) => 1,
+        }
+    }
+
+    /// 第几份叫什么(读不出来时写在运行窗口里)。
+    fn part_name(&self, part: usize) -> String {
+        match self {
+            OverallSpan::Days { dates, .. } => dates[part].to_string(),
+            OverallSpan::Recent(hours) => format!("近 {hours} 小时"),
+        }
+    }
+
+    /// 一个市场的第几份: 每个地址一行。
+    fn people(&self, engine: &Engine, part: usize, may_compute: bool) -> Out<Option<DayPeople>> {
+        match self {
+            OverallSpan::Days { dates, .. } => engine.day_people(dates[part], may_compute),
+            OverallSpan::Recent(hours) => engine.recent_people(*hours, may_compute),
+        }
+    }
+
+    /// 一个市场各份现在的数据签名: 算过的那些还能不能用。
+    fn signatures(&self, engine: &Engine) -> Out<Vec<String>> {
+        match self {
+            OverallSpan::Days { dates, .. } => Ok(engine.day_infos(dates)?.into_iter().map(|info| info.signature).collect()),
+            OverallSpan::Recent(hours) => Ok(vec![engine.recent_info(*hours)?.signature]),
+        }
+    }
+}
+
 struct OverallIndex {
-    dates: Vec<Date>,
+    span: OverallSpan,
     summaries: Vec<Value>,
     count_all: usize,
     /// 按总盈亏降序、成交额降序、地址升序排好的小写键列表
@@ -654,12 +709,12 @@ impl App {
         &self.markets[0]
     }
 
-    /// 汇总页: 到 `end` 为止 `count` 天, 全部市场合起来每个地址一行 —— 总盈亏、成交额、轮数、胜负、手续费、返佣、笔数,
-    /// 和它在每个市场里各是多少(玩过哪几个市场)。`address` 给了就只要这一个地址(连同它按总盈亏排第几)。
+    /// 汇总页: `span` 这一段(到某天为止的几天, 或者滚动近几个小时)里, 全部市场合起来每个地址一行 —— 总盈亏、成交额、轮数、胜负、
+    /// 手续费、返佣、笔数, 和它在每个市场里各是多少(玩过哪几个市场)。`address` 给了就只要这一个地址(连同它按总盈亏排第几)。
     ///
     /// 回答: `{"end", "days", "dates", "pending", "markets": [...], "fields", "marketFields", "rows", "count"}`; 只要一个地址时
     /// 还有 `"rank"`(按总盈亏排第几)、`"volumeRank"`(按成交额排第几) 和 `"daily"`(它每一天的合计和各市场的, 各列见 dailyFields,
-    /// 看每天的成交额用)。
+    /// 看每天的成交额用)。滚动近几个小时的没有 end、days、dates、daily, 换成一个 `"hours"`。
     /// markets 按看板管的先后, 每个是 `{"series", "label", "name", "group", "interval", "settled", "total", "ended", "missing",
     /// "addresses", "volume", "pnl", "fees", "rebates", "pending", "failed", "market", "pre", "preRounds", "preBase", "up", "down", "tie"}`
     /// (几天加起来; 还没算出来的天数、读不出来的天数)。volume 是各地址的成交额加起来(一笔成交买卖两边各算一次);
@@ -668,29 +723,28 @@ impl App {
     /// rows 每行的 markets 一格是 `[[第几个市场, 盈亏, 成交额, 轮数, 胜, 负, 手续费, 返佣, 笔数, 投入, 最后交易], ...]`(各列见 marketFields),
     /// 后面的 invested 是投入(算 ROI 用, 见 [`PersonDay::invested`](super::engine::PersonDay)), last 是最后交易秒。
     /// 总盈亏多的在前。和每天的合计一样: 要现算的(还没算过那一天的汇总)这次时间不够就先记成 pending, 页面过一会儿再来要。
-    pub fn overall(&self, end: Date, count: usize, address: Option<&str>, wait: f64) -> Out<Value> {
-        let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
-        let key = format!("{end}:{count}");
-        if let Some((index, _)) = self.cached_overall(&key, &dates) {
+    pub fn overall(&self, span: &OverallSpan, address: Option<&str>, wait: f64) -> Out<Value> {
+        let key = span.key();
+        if let Some((index, _)) = self.cached_overall(&key, span) {
             return match address {
-                Some(addr) => self.overall_single_from_index(&index, end, count, addr, 0),
-                None => Ok(Self::overall_all_from_index(&index, end, count, 0)),
+                Some(addr) => self.overall_single_from_index(&index, addr, 0),
+                None => Ok(Self::overall_all_from_index(&index, 0)),
             };
         }
         let lock = self.overall_lock(&key);
         let _flight = locked(&lock);
-        if let Some((index, _)) = self.cached_overall(&key, &dates) {
+        if let Some((index, _)) = self.cached_overall(&key, span) {
             return match address {
-                Some(addr) => self.overall_single_from_index(&index, end, count, addr, 0),
-                None => Ok(Self::overall_all_from_index(&index, end, count, 0)),
+                Some(addr) => self.overall_single_from_index(&index, addr, 0),
+                None => Ok(Self::overall_all_from_index(&index, 0)),
             };
         }
-        let sigs_before = self.overall_sigs(&dates);
+        let sigs_before = self.overall_sigs(span);
         let wanted = address.map(str::to_ascii_lowercase);
-        let (index, pending, complete, daily_opt) = self.compute_overall(&dates, wanted.as_deref(), wait)?;
+        let (index, pending, complete, daily_opt) = self.compute_overall(span, wanted.as_deref(), wait)?;
         let index = Arc::new(index);
         if complete {
-            let sigs_after = self.overall_sigs(&dates);
+            let sigs_after = self.overall_sigs(span);
             if let (Some(before), Some(after)) = (sigs_before, sigs_after) {
                 if before == after && after.len() == self.markets.len() {
                     self.put_overall_cache(key, CachedOverall { sigs: Arc::new(after), index: index.clone(), packed: None });
@@ -698,16 +752,16 @@ impl App {
             }
         }
         match (wanted.as_deref(), daily_opt) {
-            (Some(addr), Some(daily)) => Ok(Self::overall_single_with_daily(&index, end, count, addr, pending, &daily)),
-            (Some(addr), None) => self.overall_single_from_index(&index, end, count, addr, pending),
-            (None, _) => Ok(Self::overall_all_from_index(&index, end, count, pending)),
+            (Some(addr), Some(daily)) => Ok(Self::overall_single_with_daily(&index, addr, pending, &daily)),
+            (Some(addr), None) => self.overall_single_from_index(&index, addr, pending),
+            (None, _) => Ok(Self::overall_all_from_index(&index, pending)),
         }
     }
 
     #[allow(clippy::type_complexity)]
     fn compute_overall(
         &self,
-        dates: &[Date],
+        span: &OverallSpan,
         wanted: Option<&str>,
         wait: f64,
     ) -> Out<(OverallIndex, usize, bool, Option<Vec<(OverallSums, Vec<(usize, OverallSums, i64)>)>>)> {
@@ -720,14 +774,15 @@ impl App {
         }
         type DaySlot = Option<Out<Option<DayPeople>>>;
         let began = Instant::now();
-        let mut grid: Vec<Vec<DaySlot>> = (0..self.markets.len()).map(|_| (0..dates.len()).map(|_| None).collect()).collect();
-        let mut cold: Vec<(usize, usize, Date)> = Vec::new();
-        for (m_idx, market) in self.markets.iter().enumerate() {
-            for (day_at, &day) in dates.iter().enumerate() {
-                match market.engine.day_people(day, false) {
-                    Ok(Some(found)) => grid[m_idx][day_at] = Some(Ok(Some(found))),
-                    Ok(None) => cold.push((m_idx, day_at, day)),
-                    Err(fail) => grid[m_idx][day_at] = Some(Err(fail)),
+        let parts_each = span.parts();
+        let mut grid: Vec<Vec<DaySlot>> = (0..self.markets.len()).map(|_| (0..parts_each).map(|_| None).collect()).collect();
+        let mut cold: Vec<(usize, usize)> = Vec::new();
+        for (m_idx, (market, slots)) in self.markets.iter().zip(&mut grid).enumerate() {
+            for (day_at, slot) in slots.iter_mut().enumerate() {
+                match span.people(&market.engine, day_at, false) {
+                    Ok(Some(found)) => *slot = Some(Ok(Some(found))),
+                    Ok(None) => cold.push((m_idx, day_at)),
+                    Err(fail) => *slot = Some(Err(fail)),
                 }
             }
         }
@@ -735,11 +790,11 @@ impl App {
             let cores = std::thread::available_parallelism().map(usize::from).unwrap_or(2);
             let workers = if wait <= 0.0 { 1 } else { self.workers.min(cores).clamp(1, 4).min(cold.len()) };
             if workers <= 1 {
-                for (pos, &(m_idx, day_at, day)) in cold.iter().enumerate() {
+                for (pos, &(m_idx, day_at)) in cold.iter().enumerate() {
                     if pos > 0 && began.elapsed().as_secs_f64() >= wait {
                         break;
                     }
-                    grid[m_idx][day_at] = Some(self.markets[m_idx].engine.day_people(day, true));
+                    grid[m_idx][day_at] = Some(span.people(&self.markets[m_idx].engine, day_at, true));
                 }
             } else {
                 let cursor = AtomicUsize::new(0);
@@ -758,8 +813,8 @@ impl App {
                                 if pos > 0 && began.elapsed().as_secs_f64() >= wait {
                                     break;
                                 }
-                                let (m_idx, day_at, day) = cold_ref[pos];
-                                out.push((m_idx, day_at, markets[m_idx].engine.day_people(day, true)));
+                                let (m_idx, day_at) = cold_ref[pos];
+                                out.push((m_idx, day_at, span.people(&markets[m_idx].engine, day_at, true)));
                             }
                             out
                         }));
@@ -775,7 +830,7 @@ impl App {
         }
         let mut people: IndexMap<String, RawPerson> = IndexMap::new();
         type DaySums = (OverallSums, Vec<(usize, OverallSums, i64)>);
-        let mut daily: Option<Vec<DaySums>> = wanted.map(|_| vec![([0; 9], Vec::new()); dates.len()]);
+        let mut daily: Option<Vec<DaySums>> = wanted.map(|_| vec![([0; 9], Vec::new()); parts_each]);
         let (mut pending, mut any_failed, mut broken) = (0usize, false, Vec::<String>::new());
         let mut summaries = Vec::with_capacity(self.markets.len());
         let mut buf = [0u8; 64];
@@ -785,7 +840,7 @@ impl App {
             let mut flows = MarketSums::default();
             let (mut settled, mut total, mut ended, mut missing, mut waiting, mut failed) = (0i64, 0usize, 0usize, 0i64, 0usize, 0usize);
             let mut addresses = 0usize;
-            for (day_at, (&day, slot)) in dates.iter().zip(row_slots).enumerate() {
+            for (day_at, slot) in row_slots.into_iter().enumerate() {
                 let found = match slot.unwrap_or(Ok(None)) {
                     Ok(Some(found)) => found,
                     Ok(None) => {
@@ -795,7 +850,7 @@ impl App {
                     Err(fail) => {
                         failed += 1;
                         any_failed = true;
-                        broken.push(format!("{} {day}: {fail}", market.label));
+                        broken.push(format!("{} {}: {fail}", market.label, span.part_name(day_at)));
                         continue;
                     }
                 };
@@ -910,39 +965,48 @@ impl App {
         }
         let complete = pending == 0 && !any_failed;
         Ok((
-            OverallIndex { dates: dates.to_vec(), summaries, count_all, order, by_key },
+            OverallIndex { span: span.clone(), summaries, count_all, order, by_key },
             pending,
             complete,
             daily,
         ))
     }
 
-    fn overall_all_from_index(index: &OverallIndex, end: Date, count: usize, pending: usize) -> Value {
+    /// 回答里不分地址的那几项: 是哪一段、还有几份没算出来、各市场的概况、各列叫什么、一共几个地址。
+    fn overall_head(index: &OverallIndex, pending: usize) -> Value {
+        let mut head = match &index.span {
+            OverallSpan::Days { end, dates } => {
+                json!({"end": end.to_string(), "days": dates.len(), "dates": dates.iter().map(Date::to_string).collect::<Vec<_>>()})
+            }
+            OverallSpan::Recent(hours) => json!({"hours": hours}),
+        };
+        head["pending"] = json!(pending);
+        head["markets"] = json!(index.summaries);
+        head["fields"] = json!(OVERALL_FIELDS);
+        head["marketFields"] = json!(OVERALL_MARKET_FIELDS);
+        head["count"] = json!(index.count_all);
+        head
+    }
+
+    fn overall_all_from_index(index: &OverallIndex, pending: usize) -> Value {
         let rows: Vec<Value> = index
             .order
             .iter()
             .filter_map(|key| index.by_key.get(key))
             .map(|person| overall_line_cells(person.address.clone(), &person.total, &person.markets, Some(person.last)))
             .collect();
-        json!({
-            "end": end.to_string(), "days": count, "dates": index.dates.iter().map(Date::to_string).collect::<Vec<_>>(), "pending": pending,
-            "markets": index.summaries, "fields": OVERALL_FIELDS, "marketFields": OVERALL_MARKET_FIELDS, "count": index.count_all,
-            "rows": rows,
-        })
+        let mut reply = Self::overall_head(index, pending);
+        reply["rows"] = Value::from(rows);
+        reply
     }
 
     fn overall_single_with_daily(
         index: &OverallIndex,
-        end: Date,
-        count: usize,
         wanted: &str,
         pending: usize,
         daily: &[OverallDaySums],
     ) -> Value {
-        let mut reply = json!({
-            "end": end.to_string(), "days": count, "dates": index.dates.iter().map(Date::to_string).collect::<Vec<_>>(), "pending": pending,
-            "markets": index.summaries, "fields": OVERALL_FIELDS, "marketFields": OVERALL_MARKET_FIELDS, "count": index.count_all,
-        });
+        let mut reply = Self::overall_head(index, pending);
         if let Some(me) = index.by_key.get(wanted) {
             reply["rows"] = Value::from(vec![overall_line_cells(me.address.clone(), &me.total, &me.markets, Some(me.last))]);
             reply["rank"] = Value::from(me.rank);
@@ -952,9 +1016,11 @@ impl App {
             reply["rank"] = Value::Null;
             reply["volumeRank"] = Value::Null;
         }
+        let OverallSpan::Days { dates, .. } = &index.span else {
+            return reply; // 滚动近几个小时的只有一份, 不分天
+        };
         reply["daily"] = Value::from(
-            index
-                .dates
+            dates
                 .iter()
                 .zip(daily)
                 .map(|(day, (total, markets))| {
@@ -968,25 +1034,25 @@ impl App {
         reply
     }
 
-    fn overall_single_from_index(&self, index: &OverallIndex, end: Date, count: usize, addr: &str, pending: usize) -> Out<Value> {
+    fn overall_single_from_index(&self, index: &OverallIndex, addr: &str, pending: usize) -> Out<Value> {
         let wanted = addr.to_ascii_lowercase();
-        let mut daily: Vec<OverallDaySums> = vec![([0; 9], Vec::new()); index.dates.len()];
+        let parts = index.span.parts();
+        let mut daily: Vec<OverallDaySums> = vec![([0; 9], Vec::new()); parts];
         if let Some(me) = index.by_key.get(&wanted) {
-            if index.dates.len() == 1 {
+            if parts == 1 {
                 daily[0] = (me.total, me.markets.clone());
             } else {
                 for &(mkt_idx, _, _) in &me.markets {
                     let Some(market) = self.markets.get(mkt_idx) else {
                         continue;
                     };
-                    for (day_at, &day) in index.dates.iter().enumerate() {
-                        let Ok(Some(found)) = market.engine.day_people(day, true) else {
+                    for (day_at, (day_total, markets)) in daily.iter_mut().enumerate() {
+                        let Ok(Some(found)) = index.span.people(&market.engine, day_at, true) else {
                             continue;
                         };
                         if let Some(row) = found.rows.iter().find(|row| row.address.eq_ignore_ascii_case(&wanted)) {
                             let cells: OverallSums =
                                 [row.pnl, row.volume, row.rounds, row.wins, row.losses, row.fees, row.rebates, row.fills, row.invested];
-                            let (day_total, markets) = &mut daily[day_at];
                             day_total.iter_mut().zip(cells).for_each(|(sum, cell)| *sum += cell);
                             markets.push((mkt_idx, cells, row.last));
                         }
@@ -994,7 +1060,7 @@ impl App {
                 }
             }
         }
-        Ok(Self::overall_single_with_daily(index, end, count, &wanted, pending, &daily))
+        Ok(Self::overall_single_with_daily(index, &wanted, pending, &daily))
     }
 
     fn put_overall_cache(&self, key: String, entry: CachedOverall) {
@@ -1006,7 +1072,7 @@ impl App {
         cache.insert(key, entry);
     }
 
-    fn cached_overall(&self, key: &str, dates: &[Date]) -> Option<CachedOverallHit> {
+    fn cached_overall(&self, key: &str, span: &OverallSpan) -> Option<CachedOverallHit> {
         let entry = {
             let mut cache = locked(&self.overall_cache);
             let found = cache.shift_remove(key)?;
@@ -1019,25 +1085,12 @@ impl App {
         if entry.0.len() != self.markets.len() {
             return None;
         }
-        let still_valid = self.markets.iter().zip(entry.0.iter()).all(|(market, expected)| {
-            expected.len() == dates.len()
-                && market.engine.day_infos(dates).ok().is_some_and(|infos| {
-                    infos.len() == expected.len() && infos.iter().zip(expected).all(|(info, sig)| info.signature == *sig)
-                })
-        });
+        let still_valid = self.markets.iter().zip(entry.0.iter()).all(|(market, expected)| span.signatures(&market.engine).is_ok_and(|now| now == *expected));
         still_valid.then_some((entry.1, entry.2))
     }
 
-    fn overall_sigs(&self, dates: &[Date]) -> Option<Vec<Vec<String>>> {
-        let mut sigs = Vec::with_capacity(self.markets.len());
-        for market in &self.markets {
-            let infos = market.engine.day_infos(dates).ok()?;
-            if infos.len() != dates.len() {
-                return None;
-            }
-            sigs.push(infos.into_iter().map(|info| info.signature).collect());
-        }
-        Some(sigs)
+    fn overall_sigs(&self, span: &OverallSpan) -> Option<Vec<Vec<String>>> {
+        self.markets.iter().map(|market| span.signatures(&market.engine).ok()).collect()
     }
 
     fn overall_lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -1054,19 +1107,18 @@ impl App {
     }
 
     /// 汇总页整份响应(无单一地址过滤): 用各市场日期签名校验缓存, 并单飞压缩成 gzip 字节流。
-    pub fn overall_gzip(&self, end: Date, count: usize, wait: f64) -> Out<Arc<Vec<u8>>> {
-        let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| clock::shift_date(end, -back)).collect();
-        let key = format!("{end}:{count}");
-        if let Some((_, Some(packed))) = self.cached_overall(&key, &dates) {
+    pub fn overall_gzip(&self, span: &OverallSpan, wait: f64) -> Out<Arc<Vec<u8>>> {
+        let key = span.key();
+        if let Some((_, Some(packed))) = self.cached_overall(&key, span) {
             return Ok(packed);
         }
         let lock = self.overall_lock(&key);
         let _flight = locked(&lock);
-        if let Some((index, packed)) = self.cached_overall(&key, &dates) {
+        if let Some((index, packed)) = self.cached_overall(&key, span) {
             if let Some(packed) = packed {
                 return Ok(packed);
             }
-            let data = Self::overall_all_from_index(&index, end, count, 0);
+            let data = Self::overall_all_from_index(&index, 0);
             let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
             let mut cache = locked(&self.overall_cache);
             if let Some(entry) = cache.get_mut(&key) {
@@ -1074,13 +1126,13 @@ impl App {
             }
             return Ok(packed);
         }
-        let sigs_before = self.overall_sigs(&dates);
-        let (index, pending, complete, _) = self.compute_overall(&dates, None, wait)?;
+        let sigs_before = self.overall_sigs(span);
+        let (index, pending, complete, _) = self.compute_overall(span, None, wait)?;
         let index = Arc::new(index);
-        let data = Self::overall_all_from_index(&index, end, count, pending);
+        let data = Self::overall_all_from_index(&index, pending);
         let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
         if complete {
-            let sigs_after = self.overall_sigs(&dates);
+            let sigs_after = self.overall_sigs(span);
             if let (Some(before), Some(after)) = (sigs_before, sigs_after) {
                 if before == after && after.len() == self.markets.len() {
                     self.put_overall_cache(key, CachedOverall { sigs: Arc::new(after), index, packed: Some(packed.clone()) });

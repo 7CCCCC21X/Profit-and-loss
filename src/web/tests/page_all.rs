@@ -121,17 +121,61 @@ fn page_glue_for_all_markets_is_in_place() {
     assert!(!all.contains("innerHTML"));
     let address = embedded("js/address.js");
     for line in [
-        "      fetchAddressOverall(address, end, range.dates.length).then(function (reply) {",
-        "    entry.promise = PB.source.overall(end, days, address).then(function (reply) {",
+        "      fetchAddressOverall(address, end, range.dates.length, hours).then(function (reply) {",
+        "    entry.promise = PB.source.overall(end, days, address, hours).then(function (reply) {",
         "      if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
         "        if (severalMarkets()) box.appendChild(drawMarkets(address, range));",
     ] {
         assert!(address.contains(line), "address.js 里没有这一句: {line}");
     }
-    let data = embedded("js/data.js");
-    assert!(data.contains("        return request('/api/overall?end=' + end + '&days=' + days + (address ? '&address=' + encodeURIComponent(address) : ''));"));
     assert!(embedded("index.html").contains("<script src=\"js/all.js\"></script>\n<script src=\"js/guide.js\"></script>"));
     assert!(embedded("app.css").contains(".market-chip { display: inline-flex;"));
+}
+
+/// 汇总的请求: 看整几天的带到哪天、几天; 近 24 小时的只带小时数。地址页的"各市场盈亏"选近 24H 时要的就是后一种, 说明和空的时候写明
+/// 是过去 24 小时, 点市场名换过去也还是看近 24 小时; 汇总页只有按自然日的, 那个按钮写"看今天"。
+#[test]
+fn the_markets_of_an_address_follow_the_rolling_window() {
+    let body = r#"
+        const asked = [];
+        global.location = { reload: () => {} };
+        global.document = { getElementById: () => null };
+        global.fetch = (path) => { asked.push(path); return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) }); };
+        (async () => {
+          require('vm').runInThisContext(input.data);
+          PB.source = null;
+          await PB.data.init().catch(() => {});
+          asked.length = 0;
+          await PB.source.overall('2026-12-03', 1);
+          await PB.source.overall('2026-12-03', 7, '0xa');
+          await PB.source.overall('2026-12-03', 2, '0xa', 24);
+          await PB.source.overall('2026-12-03', 1, '0xa', 0);
+          await PB.source.overall('2026-12-03', 1, '', 24);
+          output(asked);
+        })();
+    "#;
+    if let Some(asked) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) {
+        let wanted = json!([
+            "/api/overall?end=2026-12-03&days=1",
+            "/api/overall?end=2026-12-03&days=7&address=0xa",
+            "/api/overall?hours=24&address=0xa",
+            "/api/overall?end=2026-12-03&days=1&address=0xa",
+            "/api/overall?hours=24",
+        ]);
+        assert_eq!(asked, wanted);
+    }
+    let address = embedded("js/address.js");
+    let start = address.find("  function drawMarkets(address, range) {").unwrap();
+    let card = &address[start..start + address[start..].find("\n  }\n").unwrap()];
+    for line in [
+        "    var hours = range.rolling || 0;",
+        "(hours ? '只算过去 ' + hours + ' 小时里收盘的轮次' : range.label())",
+        "      if (hours) return '?span=' + hours + 'h';",
+        "'在汇总页看今天')",
+        "(hours ? '过去 ' + hours + ' 小时' : '所选日期') + '它在这 '",
+    ] {
+        assert!(card.contains(line), "各市场盈亏的卡片里没有这一句: {line}");
+    }
 }
 
 /// 一个地址每一天的(汇总只要一个地址时的 daily): 换成对象, 各市场带着名字; 每一天的成交额概况: 合计、有成交的天数、
@@ -743,6 +787,6 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
     }
     let address = embedded("js/address.js");
     assert!(address.contains("var sig = (PB.currentRange && PB.currentRange.key) || '';"), "address.js 跨市场缓存键应带当前 range.key 签名");
-    assert!(address.contains("var key = address.toLowerCase() + '|' + end + '|' + days + '|' + sig;"), "address.js 跨市场缓存键应拼入签名");
+    assert!(address.contains("var key = address.toLowerCase() + '|' + end + '|' + (hours ? hours + 'h' : days) + '|' + sig;"), "address.js 跨市场缓存键应拼入签名, 近 24 小时和整天的分开记");
 }
 

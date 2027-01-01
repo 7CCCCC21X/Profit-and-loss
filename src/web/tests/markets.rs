@@ -10,7 +10,8 @@ use crate::api::ApiError;
 use crate::cli::{parse_web, Common};
 use crate::client::{Api, Query};
 use crate::error::Error;
-use crate::web::app::{market_asset, market_label, market_symbol, market_tag, MarketParts, OVERALL_FIELDS, OVERALL_MARKET_FIELDS};
+use crate::rounds::fetch_round;
+use crate::web::app::{market_asset, market_label, market_symbol, market_tag, MarketParts, OverallSpan, OVERALL_FIELDS, OVERALL_MARKET_FIELDS};
 use crate::web::engine::Engine;
 use crate::web::lab::Lab;
 use crate::web::run::{discover_updown_series, make_app, market_list, markets_at_start, Options, DEFAULT_MARKETS};
@@ -472,4 +473,104 @@ fn the_overall_board_adds_every_market_up_by_address() {
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=31").expect(400)["error"].as_str().unwrap().contains("days"));
     assert!(board.ask("GET", "/api/overall?end=2026-12-03&days=1&address=0x12").expect(400)["error"].as_str().unwrap().contains("不是合法的地址"));
     assert!(board.ask("GET", "/api/overall?days=1").expect(400)["error"].is_string());
+}
+
+/// 给某个市场结算一轮只有一笔成交的。
+fn settle_in(board: &Board, series: &str, interval: i64, start: i64, trade: &Trade) {
+    let api = FakeApi::new().round(start, round_events(start, trade));
+    let mut result = fetch_round(&api, SERIES, start, &rate(), None, interval).unwrap();
+    result.series = series.into();
+    board.bench.cache.save_round(&result, (start + interval + 60) as f64).unwrap();
+}
+
+/// 滚动近 24 小时的汇总(地址页选"近 24H"时的"各市场盈亏"): 每个市场那一份就是它自己的近 24 小时榜, 所以点市场名换过去看到的是同一批数 ——
+/// 碰到的两个自然日都算, 更早的不算; 几个市场合起来排名。窗口往前挪了、又结算了一轮, 都马上跟上。
+#[test]
+fn the_overall_board_can_cover_the_last_24_hours() {
+    let board = markets_board("markets-overall-recent");
+    let (noon, day) = (MIDNIGHT + 12 * 3600, 24 * 3600);
+    let lost = || Trade { buyer: OTHER, winner: Some("Down"), ..Trade::default() };
+    // 5 分钟: 今天的两轮以外, 昨天 18 点那一轮在窗口里, 昨天 11 点那一轮太早
+    settle_in(&board, SERIES, 300, noon - 18 * 3600, &lost());
+    settle_in(&board, SERIES, 300, noon - 25 * 3600, &Trade::default());
+    // 15 分钟: 正好 24 小时前开始的那一轮是窗口里的第一轮, 再早一轮就不算
+    settle_in(&board, QUARTER, 900, noon - day, &Trade { winner: Some("tie"), ..Trade::default() });
+    settle_in(&board, QUARTER, 900, noon - day - 900, &Trade::default());
+
+    // 一行成交合起来的九格(和 OVERALL_MARKET_FIELDS 里除了市场和最后交易的一样), 照这个市场自己的近 24 小时榜算
+    let own_rows = |series: &str| -> Value {
+        let recent = board.get_json(&format!("/api/recent?hours=24&series={series}"));
+        let fields: Vec<&str> = recent["fields"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+        let rows = recent["rows"].as_array().unwrap().iter().map(|row| {
+            let cell = |name: &str| row[fields.iter().position(|field| *field == name).unwrap()].as_i64().unwrap();
+            let volume = cell("buy_a") + cell("sell_a") + cell("buy_b") + cell("sell_b");
+            let minted = (cell("sell_shares_a") - cell("buy_shares_a")).max(cell("sell_shares_b") - cell("buy_shares_b")).max(0);
+            let cells = json!([
+                cell("pnl"), volume, cell("rounds"), cell("wins"), cell("losses"), cell("fees"), cell("rebates"), cell("fills"),
+                cell("buy_a") + cell("buy_b") + minted, cell("last"),
+            ]);
+            (row[0].as_str().unwrap().to_lowercase(), cells)
+        });
+        json!({"settled": recent["settled"], "slots": recent["slots"], "first": recent["first"], "rows": rows.collect::<serde_json::Map<_, _>>()})
+    };
+    let check = |first: [i64; 2], settled: [i64; 2]| -> Value {
+        let all = board.get_json("/api/overall?hours=24");
+        assert_eq!((all["hours"].clone(), all["pending"].clone()), (json!(24), json!(0)));
+        assert_eq!([all.get("end"), all.get("days"), all.get("dates"), all.get("daily")], [None; 4], "不分天");
+        assert_eq!((&all["fields"], &all["marketFields"]), (&json!(OVERALL_FIELDS), &json!(OVERALL_MARKET_FIELDS)));
+        let rows = all["rows"].as_array().unwrap();
+        for (index, series) in [SERIES, QUARTER].iter().enumerate() {
+            let own = own_rows(series);
+            assert_eq!((own["first"].clone(), own["settled"].clone()), (json!(first[index]), json!(settled[index])), "{series}");
+            assert_eq!(pick(&all["markets"][index], &["series", "settled", "total", "ended", "pending"]), json!([series, own["settled"], own["slots"], own["slots"], 0]));
+            let mine: serde_json::Map<String, Value> = rows
+                .iter()
+                .flat_map(|row| row[9].as_array().unwrap().iter().map(move |item| (row[0].as_str().unwrap().to_lowercase(), item)))
+                .filter(|(_, item)| item[0] == json!(index))
+                .map(|(address, item)| (address, Value::from(item.as_array().unwrap()[1..].to_vec())))
+                .collect();
+            assert_eq!(Value::from(mine), own["rows"], "{series}: 和它自己的近 24 小时榜一样");
+        }
+        for (place, row) in rows.iter().enumerate() {
+            let parts = row[9].as_array().unwrap();
+            for (at, cell) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (10, 9)] {
+                assert_eq!(row[at].as_i64().unwrap(), parts.iter().map(|item| item[cell].as_i64().unwrap()).sum::<i64>(), "{row}");
+            }
+            let one = board.get_json(&format!("/api/overall?hours=24&address={}", row[0].as_str().unwrap()));
+            assert_eq!(one["rows"], json!([row]));
+            assert_eq!((one["rank"].clone(), one["count"].clone(), one.get("daily")), (json!(place + 1), json!(rows.len()), None));
+        }
+        all
+    };
+    let all = check([noon - day, noon - day], [3, 2]);
+    assert_eq!(each(&all["markets"], |item| pick(item, &["up", "down", "tie"])), json!([[1, 2, 0], [1, 0, 1]]));
+    let nobody = board.get_json(&format!("/api/overall?hours=24&address=0x{}", "9".repeat(40)));
+    assert_eq!((nobody["rows"].clone(), nobody["rank"].clone(), nobody["volumeRank"].clone()), (json!([]), Value::Null, Value::Null));
+    // 看整天的还是看整天的: 今天的两轮和一轮
+    let today = board.get_json("/api/overall?end=2026-12-03&days=1");
+    assert_eq!((today.get("hours"), each(&today["markets"], |item| item["settled"].clone())), (None, json!([2, 1])));
+
+    // 又结算了一轮: 中午开始的, 收盘以后才进窗口; 窗口里最早的那一轮(15 分钟市场的)同时出去
+    settle_in(&board, SERIES, 300, noon, &Trade::default());
+    check([noon - day, noon - day], [3, 2]);
+    board.bench.clock.advance(300.0);
+    check([noon + 300 - day, noon - day], [4, 2]);
+    board.bench.clock.advance(600.0);
+    check([noon + 900 - day, noon + 900 - day], [4, 1]);
+    // 昨天 18 点那一轮满 24 小时了: 出去
+    board.bench.clock.advance(6.0 * 3600.0);
+    check([noon + 900 + 6 * 3600 - day, noon + 900 + 6 * 3600 - day], [3, 1]);
+
+    // 全体地址的那一份算过的直接拿; 窗口挪了一格, 就算没有新结算的也重新算
+    let packed = || board.app.overall_gzip(&OverallSpan::Recent(24), 60.0).unwrap();
+    let first = packed();
+    assert!(Arc::ptr_eq(&first, &packed()));
+    board.bench.clock.advance(300.0);
+    assert!(!Arc::ptr_eq(&first, &packed()));
+
+    for hours in ["0", "49", "-1", "x"] {
+        let refused = board.ask("GET", &format!("/api/overall?hours={hours}&end=2026-12-03&days=1")).expect(400);
+        assert_eq!(refused["error"], "hours 应当是 1 ~ 48 小时");
+    }
+    assert!(board.ask("GET", "/api/overall?hours=24&address=0x12").expect(400)["error"].as_str().unwrap().contains("不是合法的地址"));
 }

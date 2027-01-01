@@ -393,6 +393,29 @@ struct PeopleDay {
     /// 各轮的概况: 只为了加出这一天的市场成交额和开盘前的
     #[serde(default)]
     rounds: Vec<SumRound>,
+    /// 滚动窗口的概况(见 [`Engine::recent_people`]): 数据签名、从哪一轮开始、一共几轮、没有成交的是哪几轮
+    #[serde(default)]
+    signature: String,
+    #[serde(default)]
+    first: i64,
+    #[serde(default)]
+    slots: i64,
+    #[serde(default)]
+    missing: Vec<i64>,
+}
+
+impl PeopleDay {
+    /// 从一份汇总(day_payload、recent_payload 给的压缩数据)里读。
+    fn from_payload(payload: &[u8]) -> Out<PeopleDay> {
+        let raw = gunzip(payload).map_err(Fail::internal)?;
+        serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))
+    }
+
+    /// 每个地址一行, 和各轮加起来的市场成交额、涨跌平。
+    fn people(self, info: DayInfo) -> DayPeople {
+        let market = MarketSums::of(&self.rounds);
+        DayPeople { info, rows: Arc::new(self.rows.into_iter().filter_map(PersonDay::from_row).collect()), market }
+    }
 }
 
 /// 一个地址在一个市场一天里的合计(汇总页与按日 Top N 提取用; 金额都是百万分之一 USDT)。
@@ -429,7 +452,38 @@ pub struct PersonDay {
     pub last: i64,
 }
 
-/// 一个市场一天里每个地址一行(见 [`Engine::day_people`]), 连同这一天的概况和算的时候的数据签名。
+impl PersonDay {
+    fn from_row(row: PeopleRow) -> Option<PersonDay> {
+        let address = row.address?;
+        let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds, dir_wins, maker_volume, last, oversold, edge_sq, edge_var] =
+            row.cells;
+        let minted = (sold_a - bought_a).max(sold_b - bought_b).max(0);
+        Some(PersonDay {
+            address,
+            pnl,
+            rounds,
+            wins,
+            losses,
+            fees,
+            rebates,
+            fills,
+            volume: buy_a + sell_a + buy_b + sell_b,
+            invested: buy_a + buy_b + minted,
+            dir_rounds,
+            dir_wins,
+            oversold,
+            edge_sq,
+            edge_var,
+            maker_volume,
+            buy_usd: buy_a + buy_b,
+            buy_shares: bought_a + bought_b,
+            last,
+        })
+    }
+}
+
+/// 一个市场一天里(见 [`Engine::day_people`]), 或者滚动近几个小时里(见 [`Engine::recent_people`])每个地址一行, 连同这一段的概况和
+/// 算的时候的数据签名。
 #[derive(Clone, Debug)]
 pub struct DayPeople {
     pub info: DayInfo,
@@ -998,6 +1052,8 @@ pub struct Engine {
     rounds_cache: Mutex<IndexMap<Date, DayRounds>>,
     /// 每天每个地址一行(汇总页用, 连同这一天的概况)
     people_cache: Mutex<IndexMap<Date, DayPeople>>,
+    /// 滚动近几个小时里每个地址一行(同上): 小时数 -> 算的时候的那一份
+    recent_people_cache: Mutex<IndexMap<i64, DayPeople>>,
     /// 每天有成交的地址集合(小写, 连同数据签名): 算一个地址在本地缓存里的活跃天数用
     active_cache: ActiveCache,
     /// 滚动窗口单飞锁与按小时桶分槽缓存
@@ -1033,6 +1089,7 @@ impl Engine {
             totals_cache: Mutex::default(),
             rounds_cache: Mutex::default(),
             people_cache: Mutex::default(),
+            recent_people_cache: Mutex::default(),
             active_cache: Mutex::default(),
             recent_lock: Mutex::default(),
             recent_cache: Mutex::default(),
@@ -1312,16 +1369,18 @@ impl Engine {
         Ok(payload)
     }
 
+    /// 滚动近 `hours` 小时是哪几轮: (第一轮, 最后一轮, 一共几轮)。最近刚好完整的这么多个已收盘轮次, 不含还没收盘的这一轮。
+    fn recent_span(&self, hours: i64) -> (i64, i64, i64) {
+        let cur = self.round_start(self.now());
+        let slots = (hours.saturating_mul(3600) / self.interval.max(1)).max(1);
+        (cur - slots * self.interval, cur - self.interval, slots)
+    }
+
     /// 滚动近 `hours` 小时(默认 24H)的排行榜与轮次汇总, 输出结构与 `/api/day` 对齐。
     pub fn recent_payload(&self, hours: i64) -> Out<Payload> {
         let _one_at_a_time = locked(&self.recent_lock);
-        let cur = self.round_start(self.now());
-        let span_secs = hours.saturating_mul(3600);
-        let slots_count = (span_secs / self.interval.max(1)).max(1);
+        let (first, last, slots_count) = self.recent_span(hours);
         let effective_hours = ((slots_count.saturating_mul(self.interval)) / 3600).max(1);
-        // 覆盖最近刚好完整的 slots_count 个已收盘轮次槽位(不含尚未收盘的当前轮次 cur)
-        let last = cur - self.interval;
-        let first = cur - slots_count * self.interval;
         let today = self.today();
         let utc_offset = self.utc_offset(today);
         let (settled, missing, newest, serial) = self.cache.span_stats(&self.series, first, last)?;
@@ -1458,42 +1517,49 @@ impl Engine {
         let (signature, payload) = self.day_payload(day)?;
         let mut info = if signature == info.signature { info } else { self.day_info(day).unwrap_or(info) };
         info.signature = signature;
-        let raw = gunzip(&payload).map_err(Fail::internal)?;
-        let parsed: PeopleDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
-        let parsed_rounds = parsed.rounds;
-        let rows: Vec<PersonDay> = parsed
-            .rows
-            .into_iter()
-            .filter_map(|row| {
-                let address = row.address?;
-                let [pnl, rounds, wins, losses, fees, rebates, fills, buy_a, sell_a, buy_b, sell_b, bought_a, sold_a, bought_b, sold_b, dir_rounds, dir_wins, maker_volume, last, oversold, edge_sq, edge_var] =
-                    row.cells;
-                let minted = (sold_a - bought_a).max(sold_b - bought_b).max(0);
-                Some(PersonDay {
-                    address,
-                    pnl,
-                    rounds,
-                    wins,
-                    losses,
-                    fees,
-                    rebates,
-                    fills,
-                    volume: buy_a + sell_a + buy_b + sell_b,
-                    invested: buy_a + buy_b + minted,
-                    dir_rounds,
-                    dir_wins,
-                    oversold,
-                    edge_sq,
-                    edge_var,
-                    maker_volume,
-                    buy_usd: buy_a + buy_b,
-                    buy_shares: bought_a + bought_b,
-                    last,
-                })
-            })
-            .collect();
-        let found = DayPeople { info, rows: Arc::new(rows), market: MarketSums::of(&parsed_rounds) };
+        let found = PeopleDay::from_payload(&payload)?.people(info);
         lru_put(&mut locked(&self.people_cache), day, found.clone(), 40);
+        Ok(Some(found))
+    }
+
+    /// 滚动近 `hours` 小时这一段的概况, 和 day_info 同样的几项。签名前面带着起点: 窗口往前挪了一格就不是同一份了。
+    pub fn recent_info(&self, hours: i64) -> Out<DayInfo> {
+        let (first, last, slots) = self.recent_span(hours);
+        let (settled, missing, newest, serial) = self.cache.span_stats(&self.series, first, last)?;
+        Ok(self.recent_info_of(first, slots, settled, missing, &signature(settled, missing, newest, serial)))
+    }
+
+    fn recent_info_of(&self, first: i64, slots: i64, settled: i64, missing: i64, signature: &str) -> DayInfo {
+        DayInfo {
+            date: self.day_of(first + (slots - 1) * self.interval),
+            total: slots as usize,
+            settled,
+            missing,
+            ended: slots as usize, // 窗口里的都收盘了
+            complete: settled + missing == slots,
+            signature: format!("{first}/{signature}"),
+        }
+    }
+
+    /// 滚动近 `hours` 小时里每个地址一行(和 /api/recent 是同一份汇总), 其余和 day_people 一样: 一轮都没结算的直接是空的;
+    /// 算过、窗口没动、数据没变的直接拿; 要现算的, `may_compute` 为 false 时返回 None。
+    pub fn recent_people(&self, hours: i64, may_compute: bool) -> Out<Option<DayPeople>> {
+        let info = self.recent_info(hours)?;
+        if info.settled == 0 {
+            return Ok(Some(DayPeople { info, rows: Arc::default(), market: MarketSums::default() }));
+        }
+        if let Some(known) = lru_get(&mut locked(&self.recent_people_cache), &hours).filter(|known| known.info.signature == info.signature) {
+            return Ok(Some(known));
+        }
+        if !may_compute {
+            return Ok(None);
+        }
+        let parsed = PeopleDay::from_payload(&self.recent_payload(hours)?.1)?;
+        // 算的这一会儿可能又结算了一轮、窗口往前挪了一格: 概况照这一份里写的来
+        let (settled, missing) = (parsed.rounds.len() as i64, parsed.missing.len() as i64);
+        let info = self.recent_info_of(parsed.first, parsed.slots, settled, missing, &parsed.signature);
+        let found = parsed.people(info);
+        lru_put(&mut locked(&self.recent_people_cache), hours, found.clone(), 4);
         Ok(Some(found))
     }
 
