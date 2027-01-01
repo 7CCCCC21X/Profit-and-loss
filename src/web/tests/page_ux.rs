@@ -73,8 +73,8 @@ fn page_glue_for_the_first_ux_batch_is_in_place() {
             "      var info = PB.rangeNotes({ dates: PB.dates.list(reply.end, reply.days), failed: reply.failed || [], days: [], counted: reply.counted }, [",
         ],
     );
-    // 策略页: 统计范围记在标签页里; 回放连看几轮以后"回到策略"一起退回去
-    expect("js/strategy.js", &["  var state = Object.assign(savedRange(), { mode: 'ret' });", "      rolling() ? rolling() + 'h' : state.days, function (value) { use(value === '24h' ? { hours: 24 } : { days: +value }); }, '统计几天'),"]);
+    // 策略页: 统计范围记在标签页里(选着的那一档再点一次也重新取: 这一页不会自己更新); 回放连看几轮以后"回到策略"一起退回去
+    expect("js/strategy.js", &["  var state = Object.assign(savedRange(), { mode: 'ret' });", "      rolling() ? rolling() + 'h' : state.days, function (value) { use(value === '24h' ? { hours: 24 } : { days: +value }); }, '统计几天', true),"]);
     expect("js/app.js", &["  PB.go = function (path, patch) {\n    var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view, arg: route.arg };"]);
 }
 

@@ -144,9 +144,10 @@
       h('span', { class: 'note' }, '统计范围: 截止到'), earlier, picker, later,
       ui.seg((PB.meta.snapshot ? [] : [{ value: '24h', label: '近 24H', title: '滚动近 24 小时(跨零点不截断, 刚过零点也能看完整 24 小时数据)' }])
         .concat(SPANS.map(function (count) { return { value: count, label: count === 1 ? '当天' : '近 ' + count + ' 天' }; })),
-      rolling() ? rolling() + 'h' : state.days, function (value) { use(value === '24h' ? { hours: 24 } : { days: +value }); }, '统计几天'),
+      // 这一页不会自己更新: 选着的那一档再点一次也重新取(近 24 小时的跟着时间往前走)
+      rolling() ? rolling() + 'h' : state.days, function (value) { use(value === '24h' ? { hours: 24 } : { days: +value }); }, '统计几天', true),
       h('span', { class: 'spacer' }),
-      h('span', { class: 'note' }, '下面的规律、定价、盘口和回测都按这个范围算'));
+      h('span', { class: 'note' }, '下面的规律、定价、盘口和回测都按这个范围算' + (rolling() ? '; 再点一次"近 24H"换成最新的' : '')));
   }
 
   // ---------- 定价校准 ----------
