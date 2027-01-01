@@ -15,7 +15,7 @@ use crate::web::app::{market_asset, market_label, market_symbol, market_tag, Mar
 use crate::web::engine::Engine;
 use crate::web::lab::Lab;
 use crate::web::run::{discover_updown_series, make_app, market_list, markets_at_start, Options, DEFAULT_MARKETS};
-use crate::web::SharedApi;
+use crate::web::{SharedApi, MAX_ADDRESSES};
 
 use super::site::*;
 
@@ -481,6 +481,40 @@ fn settle_in(board: &Board, series: &str, interval: i64, start: i64, trade: &Tra
     let mut result = fetch_round(&api, SERIES, start, &rate(), None, interval).unwrap();
     result.series = series.into();
     board.bench.cache.save_round(&result, (start + interval + 60) as f64).unwrap();
+}
+
+/// 一次问几个地址(观察列表的"全站盈亏"那一列): 每一行和整份里的一模一样, 总盈亏多的在前; 没有成交的、重复的不多出行来,
+/// 也不带排第几和每一天的。整天的、近 24 小时的都行, 算没算过那一份都一样。
+#[test]
+fn a_few_addresses_can_ask_for_their_overall_rows() {
+    let board = markets_board("markets-overall-some");
+    let noon = MIDNIGHT + 12 * 3600;
+    settle_in(&board, SERIES, 300, noon - 20 * 3600, &Trade { buyer: OTHER, ..Trade::default() });
+    let nobody = format!("0x{}", "9".repeat(40));
+    for span in ["end=2026-12-03&days=1", "end=2026-12-04&days=3", "hours=24"] {
+        // 先问几个(这一段还没算过), 再要整份
+        let listed = [&nobody, OTHER, &format!("0x{}", ME[2..].to_uppercase()), ME].join(",");
+        let some = board.get_json(&format!("/api/overall?{span}&address={listed}"));
+        let all = board.get_json(&format!("/api/overall?{span}"));
+        let wanted: Vec<&Value> = all["rows"].as_array().unwrap().iter()
+            .filter(|row| [ME, OTHER].iter().any(|address| row[0].as_str().unwrap().eq_ignore_ascii_case(address))).collect();
+        assert_eq!((wanted.len(), some["rows"].clone()), (2, json!(wanted)), "{span}");
+        for name in ["markets", "fields", "marketFields", "count", "pending", "hours", "end", "days", "dates"] {
+            assert_eq!(some.get(name), all.get(name), "{span}: {name}");
+        }
+        assert_eq!(["rank", "volumeRank", "daily", "dailyFields"].map(|name| some.get(name)), [None; 4], "{span}");
+        assert_eq!(board.get_json(&format!("/api/overall?{span}&address={listed}")), some, "{span}: 算过以后再问");
+        assert_eq!(board.get_json(&format!("/api/overall?{span}&address={nobody},0x{}", "8".repeat(40)))["rows"], json!([]), "{span}");
+        // 只剩一个(重复的算一个)就是原来只要一个地址的回答
+        let one = board.get_json(&format!("/api/overall?{span}&address={ME}"));
+        assert_eq!((one.get("rank").is_some(), board.get_json(&format!("/api/overall?{span}&address={ME},{ME}"))), (true, one), "{span}");
+    }
+    let many = |count: usize| (0..count).map(|index| format!("0x{index:040x}")).collect::<Vec<_>>().join(",");
+    assert_eq!(board.get_json(&format!("/api/overall?hours=24&address={}", many(MAX_ADDRESSES)))["rows"], json!([]));
+    for (listed, why) in [(many(MAX_ADDRESSES + 1), "一次最多 60 个地址"), (format!("{ME},0x12"), "不是合法的地址"), (",".to_string(), "地址应当是 0x 开头")] {
+        let refused = board.ask("GET", &format!("/api/overall?hours=24&address={listed}")).expect(400);
+        assert!(refused["error"].as_str().unwrap().contains(why), "{refused}");
+    }
 }
 
 /// 滚动近 24 小时的汇总(地址页选"近 24H"时的"各市场盈亏"): 每个市场那一份就是它自己的近 24 小时榜, 所以点市场名换过去看到的是同一批数 ——

@@ -451,6 +451,13 @@ struct OverallPerson {
     volume_rank: usize,
 }
 
+impl OverallPerson {
+    /// 回答里的一行(各列见 OVERALL_FIELDS)。
+    fn line(&self) -> Value {
+        overall_line_cells(self.address.clone(), &self.total, &self.markets, Some(self.last))
+    }
+}
+
 /// 汇总页算哪一段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverallSpan {
@@ -724,24 +731,40 @@ impl App {
     /// 后面的 invested 是投入(算 ROI 用, 见 [`PersonDay::invested`](super::engine::PersonDay)), last 是最后交易秒。
     /// 总盈亏多的在前。和每天的合计一样: 要现算的(还没算过那一天的汇总)这次时间不够就先记成 pending, 页面过一会儿再来要。
     pub fn overall(&self, span: &OverallSpan, address: Option<&str>, wait: f64) -> Out<Value> {
+        let wanted = address.map(str::to_ascii_lowercase);
+        let (index, pending, daily) = self.overall_index(span, wanted.as_deref(), wait)?;
+        match (wanted.as_deref(), daily) {
+            (Some(addr), Some(daily)) => Ok(Self::overall_single_with_daily(&index, addr, pending, &daily)),
+            (Some(addr), None) => self.overall_single_from_index(&index, addr, pending),
+            (None, _) => Ok(Self::overall_all_from_index(&index, pending)),
+        }
+    }
+
+    /// 只要这几个地址的(观察列表用: 整份有一万多个地址, 压缩以后还有 2 MB 左右): rows 里是有成交的那几个, 每一行和整份里的一样、
+    /// 也是总盈亏多的在前; 不带 rank、volumeRank 和 daily。别的同 [`App::overall`]。
+    pub fn overall_some(&self, span: &OverallSpan, addresses: &[String], wait: f64) -> Out<Value> {
+        let (index, pending, _) = self.overall_index(span, None, wait)?;
+        let mut found: Vec<&OverallPerson> = addresses.iter().filter_map(|address| index.by_key.get(&address.to_ascii_lowercase())).collect();
+        found.sort_by_key(|person| person.rank);
+        let mut reply = Self::overall_head(&index, pending);
+        reply["rows"] = found.into_iter().map(OverallPerson::line).collect();
+        Ok(reply)
+    }
+
+    /// 算好的那一份和还有几个市场没算完: 各市场的签名没变就用记着的, 不然现算(同一段日期一次只算一遍, 算全了才记着)。
+    /// 现算的时候给了 `wanted`, 顺便要这个地址每一天的。
+    fn overall_index(&self, span: &OverallSpan, wanted: Option<&str>, wait: f64) -> Out<(Arc<OverallIndex>, usize, Option<Vec<OverallDaySums>>)> {
         let key = span.key();
         if let Some((index, _)) = self.cached_overall(&key, span) {
-            return match address {
-                Some(addr) => self.overall_single_from_index(&index, addr, 0),
-                None => Ok(Self::overall_all_from_index(&index, 0)),
-            };
+            return Ok((index, 0, None));
         }
         let lock = self.overall_lock(&key);
         let _flight = locked(&lock);
         if let Some((index, _)) = self.cached_overall(&key, span) {
-            return match address {
-                Some(addr) => self.overall_single_from_index(&index, addr, 0),
-                None => Ok(Self::overall_all_from_index(&index, 0)),
-            };
+            return Ok((index, 0, None));
         }
         let sigs_before = self.overall_sigs(span);
-        let wanted = address.map(str::to_ascii_lowercase);
-        let (index, pending, complete, daily_opt) = self.compute_overall(span, wanted.as_deref(), wait)?;
+        let (index, pending, complete, daily) = self.compute_overall(span, wanted, wait)?;
         let index = Arc::new(index);
         if complete {
             let sigs_after = self.overall_sigs(span);
@@ -751,11 +774,7 @@ impl App {
                 }
             }
         }
-        match (wanted.as_deref(), daily_opt) {
-            (Some(addr), Some(daily)) => Ok(Self::overall_single_with_daily(&index, addr, pending, &daily)),
-            (Some(addr), None) => self.overall_single_from_index(&index, addr, pending),
-            (None, _) => Ok(Self::overall_all_from_index(&index, pending)),
-        }
+        Ok((index, pending, daily))
     }
 
     #[allow(clippy::type_complexity)]
@@ -993,7 +1012,7 @@ impl App {
             .order
             .iter()
             .filter_map(|key| index.by_key.get(key))
-            .map(|person| overall_line_cells(person.address.clone(), &person.total, &person.markets, Some(person.last)))
+            .map(OverallPerson::line)
             .collect();
         let mut reply = Self::overall_head(index, pending);
         reply["rows"] = Value::from(rows);
@@ -1008,7 +1027,7 @@ impl App {
     ) -> Value {
         let mut reply = Self::overall_head(index, pending);
         if let Some(me) = index.by_key.get(wanted) {
-            reply["rows"] = Value::from(vec![overall_line_cells(me.address.clone(), &me.total, &me.markets, Some(me.last))]);
+            reply["rows"] = Value::from(vec![me.line()]);
             reply["rank"] = Value::from(me.rank);
             reply["volumeRank"] = Value::from(me.volume_rank);
         } else {

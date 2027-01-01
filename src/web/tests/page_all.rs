@@ -178,6 +178,51 @@ fn the_markets_of_an_address_follow_the_rolling_window() {
     }
 }
 
+/// 观察列表的"全站盈亏"一列: 只问列表里的地址(一次最多 60 个, 多的分几次, 回答按先后排着); 近 24H 要的是近 24 小时的,
+/// 和左边"净盈亏"同一段时间, 别的范围还是那几天。近 24H 点数字去地址页(汇总页没有近 24 小时的), 不再有"今日全站"这种写法。
+#[test]
+fn the_watchlist_asks_overall_for_its_own_addresses_and_range() {
+    let watch = embedded("js/watch.js");
+    let cut = |from: &str| -> &str {
+        let start = watch.find(from).unwrap_or_else(|| panic!("watch.js 里没有 {from}"));
+        &watch[start..start + watch[start..].find("\n  }\n").unwrap() + 4]
+    };
+    let body = r#"
+        const asked = [];
+        PB.source = { overall: (end, days, list, hours) => { asked.push([end, days, list.length, list[0], hours || 0]); return Promise.resolve(list[0]); } };
+        const askOverall = new Function('PB', input.code + '; return askOverall;')(PB);
+        const keys = Array.from({ length: 130 }, (_, index) => 'a' + index);
+        (async () => {
+          const day = await askOverall({ end: '2026-12-03', dates: ['2026-12-03'] }, keys.slice(0, 3));
+          const three = await askOverall({ end: '2026-12-03', dates: ['2026-12-01', '2026-12-02', '2026-12-03'] }, keys);
+          const rolling = await askOverall({ end: '2026-12-03', dates: ['2026-12-03'], rolling: 24 }, keys.slice(0, 61));
+          output({ asked: asked, replies: [day, three, rolling] });
+        })();
+    "#;
+    let code = format!("var OVERALL_BATCH = {};\n{}", super::super::MAX_ADDRESSES, cut("  function askOverall(range, keys) {"));
+    if let Some(got) = run_node(&page(body), &json!({"code": code})) {
+        let wanted = json!({
+            "asked": [
+                ["2026-12-03", 1, 3, "a0", 0],
+                ["2026-12-03", 3, 60, "a0", 0], ["2026-12-03", 3, 60, "a60", 0], ["2026-12-03", 3, 10, "a120", 0],
+                ["2026-12-03", 1, 60, "a0", 24], ["2026-12-03", 1, 1, "a60", 24],
+            ],
+            "replies": [["a0"], ["a0", "a60", "a120"], ["a0", "a60"]],
+        });
+        assert_eq!(got, wanted);
+    }
+    assert!(watch.contains(&format!("var OVERALL_BATCH = {};", super::super::MAX_ADDRESSES)), "一次问的个数要和看板的上限一样");
+    let cell = cut("  function overallCell(entry, range) {");
+    for line in [
+        "var spanHint = range.rolling ? '只算过去 ' + range.rolling + ' 小时里收盘的轮次 · ' : '';",
+        "var href = range.rolling ? '/address/' + entry.address + '?span=' + range.rolling + 'h'",
+        "range.rolling ? '过去 ' + range.rolling + ' 小时全站没有已结算的成交' : '所选自然日区间内全站暂无成交'",
+    ] {
+        assert!(cell.contains(line), "全站盈亏那一格里没有这一句: {line}");
+    }
+    assert!(!watch.contains("今日全站"));
+}
+
 /// 一个地址每一天的(汇总只要一个地址时的 daily): 换成对象, 各市场带着名字; 每一天的成交额概况: 合计、有成交的天数、
 /// 平均每天(只算有成交的)、最多的那一天; 认不出的回答是空的。
 #[test]
@@ -772,16 +817,16 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
     // 观察列表「净盈亏」与「全站盈亏」一致性回归:
     // 1) overallCacheFor 必须含 range.key 数据签名, 防止新轮结算后永远展示几小时前旧数
     // 2) fetchOverall 必须识别 reply.pending 与当前市场 settled 滞后并自动轮询补齐
-    // 3) 当前市场 pending 时不得误把别的市场局部数当全站数显示; 近 24H 须显式标为「今日全站」
+    // 3) 当前市场 pending 时不得误把别的市场局部数当全站数显示
     let watch = embedded("js/watch.js");
     for needle in [
         "var key = (range.key || '') + '|' + range.end + '|' + days;",
         "var curBehind = !range.rolling && curMarket && !curMarket.failed && curSettled > 0 && (curMarket.settled || 0) < curSettled;",
         "var curPending = !!(curMarket && curMarket.pending > 0) || !!curBehind;",
         "if (entry.overall === undefined || (cache.curPending && entry.row)) {",
-        "title: range.rolling ? '今日全站' : '全站盈亏',",
+        "title: '全站盈亏',",
         "if (got.pending > 0 && got.tries < OVERALL_MAX_TRIES && !got.timer) {",
-        "header.push(range.rolling ? '今日全站净盈亏' : '全站净盈亏', '活跃市场数');",
+        "header.push('全站净盈亏', '活跃市场数');",
     ] {
         assert!(watch.contains(needle), "watch.js 缺少全站盈亏一致性与 pending 自动补齐逻辑: {needle}");
     }

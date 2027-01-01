@@ -499,8 +499,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TOTAL_DAYS} 天")))?;
             market()?.totals(end, count as usize, TOTALS_WAIT)?
         }
-        // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址。
-        // 给 hours 的是滚动近几个小时(地址页的近 24H), 不用给 end 和 days
+        // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址,
+        // 给了几个(逗号隔开, 观察列表用)只要这几个。给 hours 的是滚动近几个小时(近 24H), 不用给 end 和 days
         "overall" => {
             let span = if let Some(hours) = parse_hours(query)? {
                 OverallSpan::Recent(hours)
@@ -514,19 +514,19 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?;
                 OverallSpan::days(end, count as usize)
             };
-            let address = match given(query, "address") {
-                "" => None,
-                text => Some(clean_addresses(&json!([text]), 1)?.into_iter().next().ok_or_else(|| Fail::bad(WRONG_ADDRESS))?),
-            };
-            match address.as_deref() {
-                None => {
-                    return Ok(Reply {
-                        body: Body::Shared(app.overall_gzip(&span, TOTALS_WAIT)?),
-                        gzipped: true,
-                        ..Reply::new(200, Vec::new(), JSON_TYPE)
-                    });
-                }
-                Some(addr) => app.overall(&span, Some(addr), TOTALS_WAIT)?,
+            let asked = given(query, "address");
+            if asked.is_empty() {
+                return Ok(Reply {
+                    body: Body::Shared(app.overall_gzip(&span, TOTALS_WAIT)?),
+                    gzipped: true,
+                    ..Reply::new(200, Vec::new(), JSON_TYPE)
+                });
+            }
+            let listed = Value::Array(asked.split(',').map(Value::from).collect());
+            match clean_addresses(&listed, MAX_ADDRESSES)?.as_slice() {
+                [] => return Err(Fail::bad(WRONG_ADDRESS)),
+                [only] => app.overall(&span, Some(only), TOTALS_WAIT)?,
+                several => app.overall_some(&span, several, TOTALS_WAIT)?,
             }
         }
         // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
