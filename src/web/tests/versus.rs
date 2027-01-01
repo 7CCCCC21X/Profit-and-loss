@@ -556,6 +556,38 @@ fn price_levels_of_a_round_and_a_day() {
     assert_eq!(desk.count("/orders/matches"), 2);
 }
 
+/// 地址页的"按成交价位的盈亏"看近 24 小时: 只数、也只拉这一段时间里开始的轮次, 每个价位的份数和盈亏、对账用的净盈亏、
+/// 预期对实际都跟着; 只看缓存(peek)的也一样。之后看整天的补上别的轮次, 再看这一段还是原来的数。
+#[test]
+fn price_levels_follow_the_time_window() {
+    let mut desk = Desk::new("versus-levels-window");
+    for start in [MIDNIGHT + 600, MIDNIGHT + 3600] {
+        desk.add_round(start, round_events(start, &Trade::default())); // ME 在 0.50 买了 100 份 Up, Up 赢
+    }
+    let board = desk.versus();
+    let window = (MIDNIGHT + 300, MIDNIGHT + 3600); // 第一轮在起点前; 1 点那一轮正好在终点上, 不算
+    let ask = |peek: bool| board.versus.day(day(), ME, None, true, Want { window: Some(window), levels: true, levels_only: true, peek }).unwrap();
+    let before = ask(true);
+    assert_eq!(json!([before["rounds"], before["levelsDone"], before["pending"], before["levels"]]), json!([2, 0, 0, []]));
+    assert_eq!(desk.count("/orders/matches"), 0, "只看缓存的不去拉");
+
+    let part = ask(false);
+    assert_eq!(json!([part["rounds"], part["levelsDone"], part["pending"], part["failed"], part["rows"]]), json!([2, 2, 0, 0, null]));
+    // 0:05 那轮押错了、0:10 那轮押对了, 都是 0.50 买 100 份 Up; 第一轮在 0.72、0.69、0.60、0.25 的都不在这里
+    assert_eq!(part["levels"], json!([[500, 0, 1, 2, 2, usd("200"), usd("100"), usd("100"), usd("200")]]));
+    assert_eq!(part["levelRounds"], json!([[500, 1, 2]]));
+    let at = |name: &str| LEVEL_EV_FIELDS.iter().position(|field| *field == name).unwrap();
+    let total = &part["levelEv"]["all"]["total"];
+    assert_eq!(json!([total[at("rounds")], total[at("shares")], total[at("usd")], total[at("worth")]]), json!([2, usd("200"), usd("100"), usd("100")]));
+    assert_eq!(part["levelsCovered"], board.within(ME, None, window)["covered"], "对账的是同一批轮次");
+    assert_eq!(desk.count("/orders/matches"), 2, "这一段以外的轮次不去拉");
+
+    let whole = board.levels(ME, false);
+    assert_eq!(json!([whole["rounds"], whole["levelsDone"], whole["levels"].as_array().unwrap().len()]), json!([4, 4, 5]));
+    assert_eq!(desk.count("/orders/matches"), 4, "看整天时只补没拉过的那两轮");
+    assert_eq!(ask(true), part);
+}
+
 /// ME 挂着买单(挂单方), 被别人买另一个方向的单吃到(一个买 Up、一个买 Down 撮合): 吃单的不收手续费, 好算。
 fn maker_buy(start: i64, winner: &'static str, outcome: i64, shares: &str, price: &str, taker: &str, seconds_before: i64) -> Value {
     let other = if outcome == UP { DOWN } else { UP };

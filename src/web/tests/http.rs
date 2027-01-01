@@ -1301,6 +1301,9 @@ fn order_book_and_counterparties_without_a_connection() {
     // 按价位的账(地址页): levels=only 不带对手明细; peek=1 只看缓存
     let levels = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&levels=only&peek=1&brief=1"));
     assert_eq!(pick(&levels, &["rounds", "levelsDone", "pending", "levels", "rows"]), json!([2, 0, 0, [], null]));
+    // 近 24 小时的: 也只数这一段时间里开始的
+    let levels = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&levels=only&peek=1&brief=1&from={}&to={}", MIDNIGHT + 300, MIDNIGHT + 600));
+    assert_eq!(pick(&levels, &["rounds", "levelsDone", "pending", "levels", "rows"]), json!([1, 0, 0, [], null]));
     assert_eq!(board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}"))["levels"], Value::Null, "不要价位的照旧不带");
     for (path, message) in [
         (format!("/api/versus?address={ME}&start={MIDNIGHT}&peer={OTHER}"), "只看某一轮时不能再给 peer"),

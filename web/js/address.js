@@ -981,17 +981,14 @@
   }
   function drawLevels(address, range) {
     var body = h('div', { class: 'levels-body' }, h('p', { class: 'note', role: 'status' }, '正在看看拉过多少…'));
-    var card = ui.card('按成交价位的盈亏', '它在每个价位买到(卖出)多少、拿到结算是赚是亏 · 不含手续费和返佣', body);
+    var card = ui.card('按成交价位的盈亏', (range.rolling ? '只算过去 ' + range.rolling + ' 小时里开始的轮次 · ' : '') + '它挂单、吃单分别接了哪些价格, 哪些价位赚、哪些亏', body);
     card.classList.add('levels-card');
     var addrKey = address.toLowerCase();
+    // 近 24 小时跨着零点: 还是一天一天地问, 每一天只算、只拉落在这 24 小时里的轮次(和对手方页一样)
+    var win = (range.rolling && range.rollingWindow) || null;
     var levelDates = range.rolling && range.rollingDates && range.rollingDates.length
       ? range.rollingDates
       : range.days.filter(function (day) { return !day.index || day.index.has(addrKey); }).map(function (day) { return day.date; });
-    var levelSub = range.rolling
-      ? '按自然日(' + levelDates.join('、') + ')已缓存的逐笔成交统计(含跨零点两日全天)'
-      : '它挂单、吃单分别接了哪些价格, 哪些价位赚、哪些亏';
-    var cardHeadSub = card.querySelector('.card-head .sub');
-    if (cardHeadSub) cardHeadSub.textContent = levelSub;
     var replies = {}, pulling = false, tries = 0;
     function missing(reply) { return reply && !reply.failedRequest ? Math.max(0, (reply.rounds || 0) - (reply.levelsDone || 0)) : 0; }
     // peek: 只看缓存里有的(打开页面时); 不然去拉还没有的(点了"拉取"以后, 拉全了的日子不再问)
@@ -1001,7 +998,7 @@
         if (!card.isConnected) return Promise.resolve();
         var known = replies[date];
         if (!peek && known && !known.failedRequest && !missing(known)) return Promise.resolve(known);
-        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {
+        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek, window: win }).then(function (reply) { replies[date] = reply; }, function (error) {
           replies[date] = { failedRequest: true, error: (error && error.message) || String(error) };
         });
       });

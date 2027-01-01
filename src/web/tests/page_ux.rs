@@ -504,7 +504,7 @@ fn page_glue_for_unstarring_is_in_place() {
 fn page_glue_for_price_levels_is_in_place() {
     let address = embedded("js/address.js");
     for line in [
-        "        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek }).then(function (reply) { replies[date] = reply; }, function (error) {",
+        "        return PB.source.versus(date, address, { levels: 'only', brief: true, peek: peek, window: win }).then(function (reply) { replies[date] = reply; }, function (error) {",
         "      if (!PB.meta.snapshot) box.appendChild(targets.levels = drawLevels(address, range));",
         "      var levels = calc.mergeLevels([calc.levelRows(reply)], false), levelBox = h('div', { class: 'round-levels' });",
         "      holder.appendChild(h('div', { class: 'toolbar round-part' }, ui.seg([{ value: 'peers', label: '按对手' }, { value: 'levels', label: '按价位' },",
@@ -532,8 +532,8 @@ fn page_glue_for_price_levels_is_in_place() {
     assert!(mode_at < ev_at && ev_at < table_at, "预期对实际在分不分方向那一排下面、明细表上面");
 }
 
-/// 近 24 小时: 问对手方、同步下单、双钱包对比、跟单实测的请求都带着起止时间(看整几天的不带); 对手方页上每一处
-/// 问对手方的都带上它(汇总、流向图展开、和某个对手逐轮的往来), 换成看整天时不接着用近 24 小时的数。
+/// 近 24 小时: 问对手方、按价位的账、同步下单、双钱包对比、跟单实测的请求都带着起止时间(看整几天的不带); 对手方页上每一处
+/// 问对手方的都带上它(汇总、流向图展开、和某个对手逐轮的往来), 换成看整天时不接着用近 24 小时的数; 地址页"按成交价位的盈亏"也带上。
 #[test]
 fn counterparty_requests_carry_the_rolling_window() {
     let body = r#"
@@ -551,6 +551,7 @@ fn counterparty_requests_carry_the_rolling_window() {
           await PB.source.versus(day, '0xa', { peer: '0xb', window: win });
           await PB.source.versus(day, '0xa', { brief: true, window: null });
           await PB.source.versus(day, '0xa', { window: { first: 2000, end: 2000 } });
+          await PB.source.versus(day, '0xa', { levels: 'only', brief: true, peek: true, window: win });
           await PB.source.cohorts('0xa', day, 1, win);
           await PB.source.cohorts('0xa', day, 3);
           await PB.source.pair('0xa', '0xb', day, 1, win);
@@ -566,6 +567,7 @@ fn counterparty_requests_carry_the_rolling_window() {
             "/api/versus?date=2026-12-03&address=0xa&peer=0xb&from=1000&to=2000",
             "/api/versus?date=2026-12-03&address=0xa&brief=1",
             "/api/versus?date=2026-12-03&address=0xa",
+            "/api/versus?date=2026-12-03&address=0xa&brief=1&levels=only&peek=1&from=1000&to=2000",
             "/api/cohorts?address=0xa&end=2026-12-03&days=1&from=1000&to=2000",
             "/api/cohorts?address=0xa&end=2026-12-03&days=3",
             "/api/pair?a=0xa&b=0xb&end=2026-12-03&days=1&from=1000&to=2000",
@@ -588,6 +590,18 @@ fn counterparty_requests_carry_the_rolling_window() {
     for call in calls {
         assert!(call.contains("window: current.window") || call.contains("window: win"), "这一处问对手方没带上时间段: {call}");
     }
+    // 地址页的"按成交价位的盈亏": 打开时(只看缓存)和点"拉取"都是同一处问的; 说明里写明只算这 24 小时
+    let address = embedded("js/address.js");
+    let start = address.find("  function drawLevels(address, range) {").unwrap();
+    let card = &address[start..start + address[start..].find("\n  }\n").unwrap()];
+    for line in [
+        "    var win = (range.rolling && range.rollingWindow) || null;",
+        "(range.rolling ? '只算过去 ' + range.rolling + ' 小时里开始的轮次 · ' : '')",
+    ] {
+        assert!(card.contains(line), "按成交价位的卡片里没有这一句: {line}");
+    }
+    let calls: Vec<&str> = card.split("PB.source.versus(").skip(1).map(|rest| rest.split(").then").next().unwrap()).collect();
+    assert!(calls.len() == 1 && calls[0].contains("window: win"), "按成交价位的没带上时间段: {calls:?}");
 }
 
 /// 按价位的卡片上面先给结论(接了赚钱的价位 / 接了亏钱的价位, 卖出的另算), 再是按价位的盈亏分布图(只算买入的, 价从低到高);
