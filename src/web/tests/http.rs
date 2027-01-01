@@ -1291,6 +1291,9 @@ fn order_book_and_counterparties_without_a_connection() {
     assert_eq!(versus["fields"], json!(versus_fields()));
     let meetings = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&peer={OTHER}&brief=1"));
     assert_eq!(pick(&meetings, &["peer", "fields", "rows"]), json!([OTHER, meeting_fields(), []]));
+    // 近 24 小时(from、to): 只算这一天里、这一段时间开始的轮次
+    let part = board.get_json(&format!("/api/versus?date=2026-12-03&address={ME}&brief=1&from={}&to={}", MIDNIGHT + 300, MIDNIGHT + 600));
+    assert_eq!(pick(&part, &["rounds", "done", "failed"]), json!([1, 0, 1]));
     // 只看某一轮: 给 start 就行, 不用给日期; 另外带着这一轮按价位的账
     let round = board.get_json(&format!("/api/versus?address={ME}&start={MIDNIGHT}"));
     assert_eq!(pick(&round, &["date", "start", "rounds", "failed", "fields", "rows"]), json!(["2026-12-03", MIDNIGHT, 1, 1, round_peer_fields(), []]));
@@ -1306,6 +1309,10 @@ fn order_book_and_counterparties_without_a_connection() {
         (format!("/api/versus?address={ME}&start=-300"), "start 应当是这一轮开始的 Unix 秒"),
         (format!("/api/versus?address={ME}&start={}", MIDNIGHT + 3 * 86400), "这一天还没到"),
         (format!("/api/versus?address=0x123&start={MIDNIGHT}"), "地址应当是 0x 开头"),
+        (format!("/api/versus?date=2026-12-03&address={ME}&from={MIDNIGHT}"), "from 和 to 需要同时提供"),
+        (format!("/api/versus?date=2026-12-03&address={ME}&from=abc&to={MIDNIGHT}"), "from 参数无效"),
+        (format!("/api/versus?date=2026-12-03&address={ME}&from={MIDNIGHT}&to={MIDNIGHT}"), "to 参数无效"),
+        (format!("/api/cohorts?end=2026-12-03&days=1&address={ME}&to={MIDNIGHT}"), "from 和 to 需要同时提供"),
         ("/api/livepeers?address=0x123".to_string(), "地址应当是 0x 开头"),
         (format!("/api/livepeers?address={ME}&round=next"), "round 应当是 now(这一轮)或 prev(上一轮)"),
     ] {

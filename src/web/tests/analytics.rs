@@ -225,6 +225,44 @@ fn cohorts_say_how_many_matched_beyond_the_twenty_listed() {
     }
 }
 
+/// 近 24 小时(from、to): 只扫这一段时间里开始的轮次, 跨着零点也不多算; 双方各玩了几轮、重合度也在这一段里数。
+#[test]
+fn cohorts_api_counts_only_the_rounds_inside_a_window() {
+    let board = Kit::new("analytics-cohorts-window").open();
+    let near = "0x3333333333333333333333333333333333333333";
+    let stale = "0x4444444444444444444444444444444444444444";
+    // 昨天 23:30 到今天 0:25 的 12 轮 ALICE 都买 Up; near 跟了 23:50 – 0:10 的 4 轮和后面 2 轮, stale 跟的多半在 23:50 以前
+    for round in -6..6i64 {
+        let st = MIDNIGHT + round * 300;
+        let tx = (round + 6) as usize * 10;
+        let mut events = vec![fill_event(tx + 1, st, 20, ALICE, BOB, "Up", "Up", 200, 50)];
+        if (-2..2).contains(&round) || round >= 4 {
+            events.push(fill_event(tx + 2, st, 24, near, BOB, "Up", "Up", 180, 50));
+        }
+        if round <= -2 {
+            events.push(fill_event(tx + 3, st, 26, stale, BOB, "Up", "Up", 170, 50));
+        }
+        settle_custom(&board.bench.cache, SERIES, 300, st, events);
+    }
+    let ask = |query: &str| board.get_json(&format!("/api/cohorts?address={ALICE}&end={}&{query}", day()));
+    let list = |data: &Value| -> Vec<Value> {
+        let line = |row: &Value| json!([row["address"], row["overlap"], row["peerRounds"], row["jaccard"]]);
+        data["rows"].as_array().unwrap().iter().map(line).collect()
+    };
+    // 整两天: 12 轮都算, 两个都在
+    let whole = ask("days=2");
+    assert_eq!((&whole["scannedRounds"], &whole["found"]), (&json!(12), &json!(2)));
+    assert_eq!(list(&whole), [json!([near, 6, 6, 0.5]), json!([stale, 5, 5, 5.0 / 12.0])]);
+    // 23:50 – 0:10: 只有 4 轮; stale 只重合 1 轮, 不够; near 在这一段里也就玩了这 4 轮
+    let part = ask(&format!("days=1&from={}&to={}", MIDNIGHT - 600, MIDNIGHT + 600));
+    assert_eq!((&part["scannedRounds"], &part["found"]), (&json!(4), &json!(1)));
+    assert_eq!(list(&part), [json!([near, 4, 4, 1.0])]);
+    // 刚过零点: 这一段都在昨天, end 已经是今天了, 照样扫得到
+    let before = ask(&format!("days=1&from={}&to={MIDNIGHT}", MIDNIGHT - 1800));
+    assert_eq!((&before["scannedRounds"], list(&before)), (&json!(6), vec![json!([stale, 5, 5, 5.0 / 6.0])]));
+    board.ask("GET", &format!("/api/cohorts?address={ALICE}&end={}&days=1&from=99999999999999&to=99999999999999", day())).expect(400);
+}
+
 #[test]
 fn correlate_api_measures_same_interval_sync_and_skips_other_intervals() {
     let board = multi_board("analytics-correlate");

@@ -85,6 +85,8 @@
       if (options.since) return '&since=' + encodeURIComponent(options.since);
       return (options.top ? '&top=' + options.top : '') + (options.top && options.address ? '&address=' + options.address : '');
     }
+    // 近 24 小时(range.rollingWindow): 只算这一段时间里开始的轮次, [first, end)。看整几天的没有这一段
+    function windowOf(win) { return win && win.first > 0 && win.end > win.first ? '&from=' + win.first + '&to=' + win.end : ''; }
     function request(path, options) {
       var name = path.split('?')[0], quick = QUICK[name], stopper = window.AbortController ? new AbortController() : null;
       var ticket = net.begin(Date.now(), quick || LIMIT[name] || PATIENT, !!quick, stopper && function () { stopper.abort(); });
@@ -221,7 +223,7 @@
       versus: function (date, address, options) {
         options = options || {};
         return request('/api/versus?date=' + date + '&address=' + address + (options.peer ? '&peer=' + options.peer : '') + (options.brief ? '&brief=1' : '') +
-          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));
+          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : '') + windowOf(options.window));
       },
       // 某个地址在某一轮里的对手方(每个对手一行, 赢得多的在前); 第一次查要把这一轮它自己的成交拉下来, 没拉完时带着 pending
       versusRound: function (start, address) { return request('/api/versus?address=' + address + '&start=' + start); },
@@ -233,14 +235,12 @@
       // 滚动近 N 小时(不按自然日截断): 刚过零点也能看过去 24 小时的完整排行和轮次
       recent: function (hours, options) { return request('/api/recent?hours=' + (hours || 24) + partOf(options)); },
       // 同向同步下单地址(疑似关联/同路地址): 和目标地址在同一轮、同方向、15 秒内同步进场
-      cohorts: function (address, end, days) {
-        return request('/api/cohorts?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days);
+      cohorts: function (address, end, days, win) {
+        return request('/api/cohorts?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + windowOf(win));
       },
       // 双钱包集群与成交时间比对(A vs B, 纯本地缓存)
       pair: function (a, b, end, days, win) {
-        var qs = '?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b) + '&end=' + end + '&days=' + days;
-        if (win && win.first > 0 && win.end > win.first) qs += '&from=' + win.first + '&to=' + win.end;
-        return request('/api/pair' + qs);
+        return request('/api/pair?a=' + encodeURIComponent(a) + '&b=' + encodeURIComponent(b) + '&end=' + end + '&days=' + days + windowOf(win));
       },
       // 单轮疑似同集群钱包自动识别(本轮首尾时间贴近 + 近期参与场次重合度交叉验证)
       roundClusters: function (start, days, scope, gap) {
@@ -252,9 +252,8 @@
       // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
       // fetch: 它卖过、两边都买过的轮次, 缺的逐笔成交去拉(一轮一次请求); 不然只看拉过的
       copycheck: function (address, end, days, budget, win, fetch) {
-        var qs = '?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : '') + (fetch ? '&fetch=1' : '');
-        if (win && win.first > 0 && win.end > win.first) qs += '&from=' + win.first + '&to=' + win.end;
-        return request('/api/copycheck' + qs);
+        return request('/api/copycheck?address=' + encodeURIComponent(address) + '&end=' + end + '&days=' + days + (budget ? '&budget=' + budget : '') +
+          (fetch ? '&fetch=1' : '') + windowOf(win));
       },
       // 订单簿录制与策略分析: name 是 recorder / recorded / replay / calibration / backtest
       lab: function (name, params) {

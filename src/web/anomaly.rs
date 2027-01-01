@@ -3477,7 +3477,7 @@ impl AnomalyEngine {
             }
             if let Some(market) = markets.iter().find(|m| m.series() == series) {
                 let end = market.engine.day_of(now);
-                if let Ok(reply) = super::analytics::cohorts(&market.engine, addr_lower, end, 3) {
+                if let Ok(reply) = super::analytics::cohorts(&market.engine, addr_lower, end, 3, None) {
                     if let Some(rows) = reply.get("rows") {
                         cohort_rows = rows.clone();
                     }

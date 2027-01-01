@@ -357,10 +357,11 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .filter(|c| (1..=MAX_OVERALL_DAYS as i64).contains(c))
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?,
             };
+            let window = parse_window(site, &market.engine, query)?;
             let Some(_slot) = site.analytics.enter() else {
                 return Err(Fail::bad("分析请求较多, 请稍后再试"));
             };
-            super::analytics::cohorts(&market.engine, address, end, count as usize)?
+            super::analytics::cohorts(&market.engine, address, end, count as usize, window)?
         }
         // 指定双钱包(A vs B)集群与成交时间比对(纯本地 SQLite)
         "pair" => {
@@ -694,8 +695,10 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             if too_late(site, day) {
                 return Err(Fail::bad("这一天还没到"));
             }
-            // levels=1: 另外带上按价位的账; levels=only: 只要按价位的账; peek=1: 只看缓存里有的, 不去拉
+            // levels=1: 另外带上按价位的账; levels=only: 只要按价位的账; peek=1: 只看缓存里有的, 不去拉;
+            // from、to: 只算这一天里、这一段时间开始的轮次(近 24 小时跨着两天, 一天一天地问)
             let want = super::versus::Want {
+                window: parse_window(site, &market.engine, query)?,
                 levels: matches!(given(query, "levels"), "1" | "only"),
                 levels_only: given(query, "levels") == "only",
                 peek: given(query, "peek") == "1",

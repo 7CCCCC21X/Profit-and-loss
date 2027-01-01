@@ -24,9 +24,11 @@ use super::{
     VERSUS_RETRY, VERSUS_WAIT,
 };
 
-/// 问对手方时另外要什么: 按价位的账(地址页"按价位的盈亏"、一轮的价位明细)。
+/// 问对手方时另外要什么: 按价位的账(地址页"按价位的盈亏"、一轮的价位明细), 只算哪一段时间。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Want {
+    /// 只算这一天里、这一段时间开始的轮次(近 24 小时用): `[从, 到)`。别的轮次不算也不拉
+    pub window: Option<(i64, i64)>,
     /// 要按价位的账: 只拉过对手方、还没有这份账的轮次(以前的版本拉的)也重新拉一次
     pub levels: bool,
     /// 只要按价位的账, 不要每个对手的明细
@@ -555,7 +557,7 @@ impl Versus {
                 .swap_remove(&key)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|record| !record.is_empty())
+                .filter(|record| record.first().is_some_and(|start| want.window.is_none_or(|(from, to)| (from..to).contains(start))))
                 .map(|record| (record[0], record[1..].to_vec()))
                 .collect(),
         };
@@ -626,7 +628,7 @@ impl Versus {
             "date": day.to_string(),
             "address": address,
             "online": online,
-            "rounds": starts.len(),            // 这一天它参与过的已结算轮数
+            "rounds": starts.len(),            // 这一天(只看一段时间的是这一段里)它参与过的已结算轮数
             "done": have.len(),                // 其中对手方数据已经有了的
             "pending": pending,                // 还在拉 / 马上会拉的
             "failed": missing.len() - pending, // 暂时拉不了的(出错了在等重试, 或者没有 API Key)

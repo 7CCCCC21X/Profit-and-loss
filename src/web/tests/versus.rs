@@ -132,6 +132,11 @@ impl Board {
         self.versus.day(day(), address, Some(peer), false, Default::default()).unwrap()
     }
 
+    /// 这个地址在 12 月 3 日、只算 `[从, 到)` 里开始的轮次(近 24 小时用)的对手方; 给了 peer 就是和它逐轮的往来。
+    fn within(&self, address: &str, peer: Option<&str>, window: (i64, i64)) -> Value {
+        self.versus.day(day(), address, peer, false, Want { window: Some(window), ..Want::default() }).unwrap()
+    }
+
     /// 这个地址在某一轮里的对手方。
     fn round(&self, start: i64, address: &str) -> Value {
         self.versus.round(start, address).unwrap()
@@ -139,7 +144,7 @@ impl Board {
 
     /// 这个地址在 12 月 3 日按价位的账(地址页的"按价位的盈亏"); peek: 只看缓存里有的。
     fn levels(&self, address: &str, peek: bool) -> Value {
-        self.versus.day(day(), address, None, true, Want { levels: true, levels_only: true, peek }).unwrap()
+        self.versus.day(day(), address, None, true, Want { levels: true, levels_only: true, peek, ..Want::default() }).unwrap()
     }
 }
 
@@ -274,6 +279,43 @@ fn counterparties_of_one_round() {
     let info = offline.round(MIDNIGHT, ME);
     assert_eq!(json!([info["online"], info["rounds"], info["done"], info["failed"], info["rows"]]), json!([false, 1, 0, 1, []]));
     assert_eq!(desk.offline().round(MIDNIGHT, ME)["rows"].as_array().unwrap().len(), 3);
+}
+
+/// 近 24 小时从一天的中间开始: 只算、也只拉这一段时间里开始的轮次(起点算、终点不算), 对手、钟点、逐轮往来、
+/// 它自己的合计都跟着; 之后看整天的补上别的轮次, 再看这一段还是原来的数。
+#[test]
+fn a_time_window_counts_and_fetches_only_the_rounds_inside_it() {
+    let mut desk = Desk::new("versus-window");
+    for start in [MIDNIGHT + 600, MIDNIGHT + 3600] {
+        desk.add_round(start, round_events(start, &Trade::default())); // ME 买了 OTHER 的 100 份 Up, Up 赢
+    }
+    let board = desk.versus();
+    let window = (MIDNIGHT + 300, MIDNIGHT + 3600); // 第一轮在起点前; 1 点那一轮正好在终点上, 不算
+    let part = board.within(ME, None, window);
+    assert_eq!(json!([part["rounds"], part["done"], part["pending"], part["failed"]]), json!([2, 2, 0, 0]));
+    // OTHER2、ME2 只在第一轮碰到过: 这里没有它们
+    assert_eq!(part["rows"], json!([[OTHER, 2, 2, usd("100"), 0, usd("100"), usd("200"), 0, MIDNIGHT + 660, MIDNIGHT + 360, 1, 1]]));
+    assert_eq!(part["hourly"], json!([[OTHER, [[0, usd("100"), 0, 2]]]]));
+    let records = desk.bench.engine().address_days(day(), &[ME.to_string()]).unwrap();
+    let inside = records[&ME.to_lowercase()].iter().filter(|record| (window.0..window.1).contains(&record[0]));
+    let pnl: i64 = inside.map(|record| record[1 + crate::rounds::f::PNL]).sum();
+    assert_eq!(json!([part["covered"]["volume"], part["covered"]["pnl"]]), json!([usd("100"), pnl]));
+    assert_eq!(desk.count("/orders/matches"), 2, "这一段以外的轮次不去拉");
+
+    let starts = |info: &Value| -> Vec<Value> { rows(info).iter().map(|line| line[0].clone()).collect() };
+    assert_eq!(starts(&board.within(ME, Some(OTHER), window)), [json!(MIDNIGHT + 300), json!(MIDNIGHT + 600)]);
+    assert_eq!(board.within(ME, Some(ME2), window)["rows"], json!([]));
+    assert_eq!(desk.count("/orders/matches"), 2);
+
+    let whole = board.day(ME);
+    assert_eq!(json!([whole["rounds"], whole["done"]]), json!([4, 4]));
+    assert_eq!(heads(&whole, 2), [json!([OTHER, 4]), json!([OTHER2, 1]), json!([ME2, 1])]);
+    assert_eq!(desk.count("/orders/matches"), 4, "看整天时只补没拉过的那两轮");
+    assert_eq!(board.within(ME, None, window)["rows"], part["rows"]);
+    // 这一段不在这一天里: 空的, 不去问接口
+    let none = board.within(ME, None, (MIDNIGHT - 7200, MIDNIGHT));
+    assert_eq!(json!([none["rounds"], none["done"], none["rows"], none["covered"]["volume"]]), json!([0, 0, [], 0]));
+    assert_eq!(desk.count("/orders/matches"), 4);
 }
 
 #[test]

@@ -43,10 +43,20 @@ fn net_exposure_side(values: &[i64]) -> Option<usize> {
     }
 }
 
+/// 要看哪几天: 只看一段时间(`[从, 到)`, 近 24 小时用)的是它碰到的那几天, 不然是到 end 为止的 count 天。
+fn days_in(engine: &Engine, end: Date, count: usize, window: Option<(i64, i64)>) -> Vec<Date> {
+    let Some((from, to)) = window else {
+        return (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
+    };
+    let last = engine.day_of(to.saturating_sub(1).max(from));
+    std::iter::successors(Some(engine.day_of(from)), |day| shift_date(*day, 1)).take_while(|day| *day <= last).collect()
+}
+
 /// 同步下单关联地址识别: 找出在选定日期范围内与 `address` 高度同轮、同方向、首笔或末笔时刻相近且场次高度重合的地址。
-pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<Value> {
+/// window: 只算这一段时间里开始的轮次(近 24 小时用), 给了就不看 end 和 count。
+pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize, window: Option<(i64, i64)>) -> Out<Value> {
     let target = address.to_ascii_lowercase();
-    let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
+    let dates = days_in(engine, end, count, window);
     let mut target_rounds: Vec<(i64, usize, i64, i64)> = Vec::new();
     for &day in &dates {
         if engine.day_info(day)?.settled == 0 {
@@ -59,6 +69,9 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
                     continue;
                 }
                 let start = row[0];
+                if window.is_some_and(|(from, to)| !(from..to).contains(&start)) {
+                    continue;
+                }
                 let values = &row[1..];
                 if let Some(side) = net_exposure_side(values) {
                     target_rounds.push((start, side, values[f::T_FIRST], values[f::T_LAST]));
@@ -187,66 +200,52 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize) -> Out<V
     matched.truncate(COHORT_LIMIT * 3);
 
     if !matched.is_empty() {
-        let cand_keys: HashSet<String> = matched.iter().map(|a| a.key.clone()).collect();
-        if !truncated {
-            // 未截断时, 直接读内存缓存的 day_people 累加各候选地址在选定日期内的定向轮数(dir_rounds, 与 overlap 同口径, 零额外 BLOB 解压)
-            let mut totals: HashMap<String, usize> = HashMap::new();
+        // 双方的轮数要在同一段里数: 截断至最近 120 轮的是这 120 轮的首尾, 只看一段时间的就是这一段; 看整几天的是 None
+        let span = if truncated {
+            target_rounds.first().zip(target_rounds.last()).map(|(first, last)| (first.0, last.0 + 1))
+        } else {
+            window
+        };
+        // 各在这一段里打了几轮定向的(与 overlap 同口径)
+        let mut totals: HashMap<String, usize> = HashMap::new();
+        let mut counted = true;
+        if let Some((from, to)) = span {
+            // 不是整几天的, 逐轮数; 仅当跨度不超过 3 天才数
+            let days = days_in(engine, end, count, Some((from, to)));
+            counted = days.len() <= 3;
+            if counted {
+                let candidates: Vec<String> = matched.iter().map(|acc| acc.key.clone()).collect();
+                for day in days {
+                    for (key, rows) in engine.address_days(day, &candidates)? {
+                        let rounds = rows
+                            .iter()
+                            .filter(|row| row.len() > 1 + f::T_LAST && (from..to).contains(&row[0]) && net_exposure_side(&row[1..]).is_some())
+                            .count();
+                        *totals.entry(key).or_insert(0) += rounds;
+                    }
+                }
+            }
+        } else {
+            // 看整几天的, 直接读内存缓存的 day_people 累加(零额外 BLOB 解压)
+            let wanted: HashSet<String> = matched.iter().map(|acc| acc.key.clone()).collect();
             for &day in &dates {
                 if let Some(people) = engine.day_people(day, true)? {
                     for person in people.rows.iter() {
-                        let k = person.address.to_ascii_lowercase();
-                        if k == target || cand_keys.contains(&k) {
-                            *totals.entry(k).or_insert(0) += person.dir_rounds.max(0) as usize;
+                        let key = person.address.to_ascii_lowercase();
+                        if key == target || wanted.contains(&key) {
+                            *totals.entry(key).or_insert(0) += person.dir_rounds.max(0) as usize;
                         }
                     }
                 }
             }
+        }
+        if counted {
             let target_total = totals.get(&target).copied().unwrap_or(scanned).max(scanned);
             for acc in &mut matched {
-                let p_rounds = totals.get(&acc.key).copied().unwrap_or(acc.overlap).max(acc.overlap);
-                let t_eff = target_total.max(acc.overlap);
-                let union = (t_eff + p_rounds).saturating_sub(acc.overlap).max(1);
-                acc.peer_rounds = Some(p_rounds);
+                let peer_rounds = totals.get(&acc.key).copied().unwrap_or(acc.overlap).max(acc.overlap);
+                let union = (target_total.max(acc.overlap) + peer_rounds).saturating_sub(acc.overlap).max(1);
+                acc.peer_rounds = Some(peer_rounds);
                 acc.jaccard = Some((acc.overlap as f64 / union as f64).min(1.0));
-            }
-        } else if let (Some(&(first_s, _, _, _)), Some(&(last_s, _, _, _))) = (target_rounds.first(), target_rounds.last()) {
-            // 截断至最近 120 轮时, 按完整日历跨度 [day_of(first_s)..=day_of(last_s)] 统计, 仅当跨度不超过 3 天才扫描
-            let d0 = engine.day_of(first_s);
-            let d1 = engine.day_of(last_s);
-            let mut span_days: Vec<Date> = Vec::new();
-            let mut cursor = d0;
-            while cursor <= d1 && span_days.len() <= 4 {
-                span_days.push(cursor);
-                let Some(next) = shift_date(cursor, 1) else {
-                    break;
-                };
-                cursor = next;
-            }
-            if span_days.len() <= 3 {
-                let cand_addrs: Vec<String> = matched.iter().map(|a| a.key.clone()).collect();
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                for day in span_days {
-                    let found = engine.address_days(day, &cand_addrs)?;
-                    for (k, rows) in found {
-                        let cnt = rows
-                            .iter()
-                            .filter(|r| {
-                                r.len() > 1 + f::T_LAST
-                                    && r[0] >= first_s
-                                    && r[0] <= last_s
-                                    && net_exposure_side(&r[1..]).is_some()
-                            })
-                            .count();
-                        *counts.entry(k).or_insert(0) += cnt;
-                    }
-                }
-                for acc in &mut matched {
-                    let p_rounds = counts.get(&acc.key).copied().unwrap_or(acc.overlap).max(acc.overlap);
-                    let t_eff = scanned.max(acc.overlap);
-                    let union = (t_eff + p_rounds).saturating_sub(acc.overlap).max(1);
-                    acc.peer_rounds = Some(p_rounds);
-                    acc.jaccard = Some((acc.overlap as f64 / union as f64).min(1.0));
-                }
             }
         }
     }
@@ -540,22 +539,7 @@ pub fn pair_compare(engine: &Engine, addr_a: &str, addr_b: &str, end: Date, coun
         return Err(Fail::bad("请选择两个不同的地址进行对比"));
     }
 
-    let dates: Vec<Date> = if let Some((from_ts, to_ts)) = window {
-        let mut list = Vec::new();
-        let d0 = engine.day_of(from_ts);
-        let d1 = engine.day_of(to_ts.saturating_sub(1).max(from_ts));
-        let mut cursor = d0;
-        while cursor <= d1 {
-            list.push(cursor);
-            let Some(next) = shift_date(cursor, 1) else {
-                break;
-            };
-            cursor = next;
-        }
-        list
-    } else {
-        (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect()
-    };
+    let dates = days_in(engine, end, count, window);
     let query_addrs = [key_a.clone(), key_b.clone()];
     let mut map_a: BTreeMap<i64, WalletRound> = BTreeMap::new();
     let mut map_b: BTreeMap<i64, WalletRound> = BTreeMap::new();

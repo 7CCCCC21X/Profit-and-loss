@@ -31,7 +31,7 @@
   function announce(current, part) { if (current === job && painter) painter(part); }
   function fetchDay(current, date, run) {
     if (stopped(current) || current.runId !== run) return Promise.resolve();
-    return PB.source.versus(date, current.address, { brief: true }).then(function (reply) {
+    return PB.source.versus(date, current.address, { brief: true, window: current.window }).then(function (reply) {
       if (stopped(current) || current.runId !== run) return null;
       current.progress[date] = reply;
       if (reply.pending > 0) {            // 服务端还在拉这一天的成交: 过一会儿接着问(页面藏到后台时放慢频率)
@@ -168,10 +168,12 @@
   }
   function startJob(address, range) {
     var dates = (range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates : range.dates).slice(), previous = job;
-    var same = previous && previous.address.toLowerCase() === address.toLowerCase() && previous.dates.join() === dates.join();
+    // 近 24 小时跨着零点: 还是一天一天地问, 每一天只算、只拉落在这 24 小时里的轮次
+    var win = (range.rolling && range.rollingWindow) || null;
+    var same = previous && previous.address.toLowerCase() === address.toLowerCase() && previous.dates.join() === dates.join() && !previous.window === !win;
     if (previous) previous.dead = true;
     var current = job = {
-      key: address.toLowerCase() + '|' + range.key, address: address, dates: dates, range: range,
+      key: address.toLowerCase() + '|' + range.key, address: address, dates: dates, window: win, range: range,
       progress: {}, replies: {}, failed: {}, running: true, dead: false, paused: false, runId: 0,
       // 同一个地址、同样的日期重新查时(比如今天又结算了几轮), 还没重新拉到的那几天先接着用上一次查到的
       earlier: same ? Object.assign({}, previous.earlier, previous.replies) : {},
@@ -712,7 +714,7 @@
       ['和净盈亏的关系', '对所有对手的输赢加起来, 再扣掉它付的手续费、加上它拿的返佣, 就是它在这些轮次里的净盈亏。以份额收付的手续费和返佣在这里要按结算价折算, 所以用排行榜里的"手续费""返佣"两列(按成交价折算)去加减, 会差一点。'],
       ['类型', '对手像哪类交易者(做市商、散户……), 和排行榜的"类型"列是同一个判断: 按这个对手自己在所选日期里的成交行为推断, 不是平台标的身份。所选日期的排行榜里没有它的, 算"没判断出来"。'],
       ['API 用户', '在 Predict 开通了程序化下单的账户, 多半是机器人或做市程序。这个标记来自 predict.fun 网站, 查不到的时候显示为未知; 右上角"设置"里有一步一步自己查的引导。'],
-      ['范围', '只包含已经结算的轮次。正在进行的这一轮, 可以在"实时监控"的成交动态里看每一笔的对手。多天的一天一天地拉, 拉完一天先按拉完的这几天算。']
+      ['范围', '只包含已经结算的轮次。正在进行的这一轮, 可以在"实时监控"的成交动态里看每一笔的对手。多天的一天一天地拉, 拉完一天先按拉完的这几天算。选"近 24H"的只算过去 24 小时里开始的轮次, 跨着零点也不会多算。']
     ]));
     // 资金流向图: 宽屏上默认展开、手机上默认收起(两种屏幕各记各的); 收着的时候不画
     var flowCard = null, flowView = null;
@@ -876,7 +878,7 @@
     var grid = calc.peerHours(peers, PB.narrow() ? 10 : HOUR_PEERS);
     if (!grid.rows.length) return null;
     var items = new Map(peers.map(function (peer) { return [peer.address.toLowerCase(), peer.item]; }));
-    var box = h('div', { class: 'peer-hours' }), multi = range.multi;
+    var box = h('div', { class: 'peer-hours' });
     function paint() {
       PB.clear(box);
       box.appendChild(ui.hourGrid({
@@ -910,7 +912,9 @@
     }
     var seg = ui.seg([{ value: 'usd', label: '成交额' }, { value: 'edge', label: '它的输赢' }], hourMetric, function (value) { hourMetric = value; paint(); }, '格子的颜色看什么');
     paint();
-    var note = multi ? '看几天时按钟点合起来(每天各取成交额最大的 30 个对手; 某个对手哪天不在前 30, 那天的不在这里)。' : '';
+    // 近 24 小时跨着零点时也是两天合起来的
+    var note = range.multi || merged.hourlyDays > 1
+      ? (range.rolling ? '近 24 小时跨着两天, ' : '看几天时') + '按钟点合起来(每天各取成交额最大的 30 个对手; 某个对手哪天不在前 30, 那天的不在这里)。' : '';
     return ui.card('什么时候和谁成交', '成交额最大的 ' + grid.rows.length + ' 个对手, 一天里每个钟点和它的成交 · 钟点按看板的时区 · 点一格看它俩逐轮的往来',
       h('div', { class: 'toolbar' }, seg), box, note ? h('p', { class: 'note' }, note) : null);
   }
@@ -951,7 +955,7 @@
         return one(first) + ' – ' + (multi && sameDay ? fmt.clock(last, range.offsetFor(last)) : one(last));
       },
       kindOf: function (address) { var kind = kindOf(range, address); return kind === UNKNOWN ? null : calc.STYLE_NAMES[kind]; },
-      expand: function (address, progress) { return loadPeers(address, current.dates, progress, function () { return view.root.isConnected; }); },
+      expand: function (address, progress) { return loadPeers(address, current, progress, function () { return view.root.isConnected; }); },
       heavy: function (address) {
         var row = range.row(address), rounds = row ? row[PB.R.rounds] : 0;
         if (rounds <= FLOW_HEAVY) return null;
@@ -972,8 +976,8 @@
   }
   // 展开流向图上的一个对手: 所选的这几天一天一天问它的对手方(看板还在拉的过一会儿再问; 同时问 2 天), 合起来。
   // 有几天没读出来、有几轮暂时拉不了的, 照样用读出来的画, 说一声; 一天也没读出来才算失败。图不在页面上了就不再问
-  function loadPeers(address, dates, progress, wanted) {
-    var replies = {}, failed = [], tries = {};
+  function loadPeers(address, current, progress, wanted) {
+    var replies = {}, failed = [], tries = {}, dates = current.dates, win = current.window;
     function report() {
       var done = 0, rounds = 0;
       dates.forEach(function (date) { var reply = replies[date]; if (reply) { done += reply.done; rounds += reply.rounds; } });
@@ -981,13 +985,13 @@
     }
     function day(date) {
       if (!wanted()) return Promise.resolve();
-      return PB.source.versus(date, address, { brief: true }).then(function (reply) {
+      return PB.source.versus(date, address, { brief: true, window: win }).then(function (reply) {
         replies[date] = reply;
         report();
         tries[date] = (tries[date] || 0) + 1;
         if (reply.pending > 0 && tries[date] < 400) return pause(400).then(function () { return day(date); });
         // 等不到拉完(或者 brief 时没带行): 要一次带着行的, 拉完了多少用多少
-        if (!reply.rows) return PB.source.versus(date, address, {}).then(function (full) { replies[date] = full; });
+        if (!reply.rows) return PB.source.versus(date, address, { window: win }).then(function (full) { replies[date] = full; });
         return null;
       });
     }
@@ -1063,7 +1067,7 @@
     function ask(list) {
       return PB.mapLimit(list, 3, function (date) {
         if (!holder.isConnected) return null;
-        return PB.source.versus(date, current.address, { peer: item.address }).then(function (reply) {
+        return PB.source.versus(date, current.address, { peer: item.address, window: current.window }).then(function (reply) {
           var at = fieldIndex(reply.fields), rows = [];
           (reply.rows || []).forEach(function (row) {
             rows.push({ start: row[at.start], fills: row[at.fills], taker: row[at.taker_usd], maker: row[at.maker_usd], buy: row[at.buy_usd],
@@ -1153,8 +1157,7 @@
       redraw = null;
       PB.clear(box).appendChild(ui.card('同步下单地址（疑似关联 / 同路）', range.label() + ' · 同轮同方向且首笔时间接近',
         h('p', { class: 'note card-body', role: 'status' }, '正在扫描同向同步下单地址…')));
-      var spanDays = range.rolling && range.rollingDates && range.rollingDates.length ? range.rollingDates.length : range.dates.length;
-      PB.source.cohorts(address, range.end, spanDays).then(function (reply) {
+      PB.source.cohorts(address, range.end, range.dates.length, range.rollingWindow).then(function (reply) {
         if (!box.isConnected || my !== seq) return;
         paint(reply);
       }, function (error) {

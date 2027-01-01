@@ -911,7 +911,7 @@ pub fn predators(
         }
         if !pre_missing_days.is_empty() {
             for &day in pre_missing_days.keys().rev().take(2) {
-                if let Ok(reply) = market.versus.day(day, &addr_raw, None, true, Want { levels: true, levels_only: false, peek: false }) {
+                if let Ok(reply) = market.versus.day(day, &addr_raw, None, true, Want { levels: true, ..Want::default() }) {
                     triggered_days.push(day.to_string());
                     if reply["done"].as_bool() == Some(false) {
                         fetching = true;

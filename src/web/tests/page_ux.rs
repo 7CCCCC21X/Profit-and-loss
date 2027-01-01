@@ -513,7 +513,7 @@ fn page_glue_for_price_levels_is_in_place() {
     }
     assert!(!address.contains("innerHTML"));
     let data = embedded("js/data.js");
-    assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : ''));"));
+    assert!(data.contains("          (options.levels ? '&levels=' + options.levels : '') + (options.peek ? '&peek=1' : '') + windowOf(options.window));"));
     // 预期对实际: 在分不分方向那一排下面、明细表上面; 看板没给(旧版)就不画; 全部买入 / 只算挂单成交的; 每一列都能升降序
     for line in [
         "      var ev = evBlock(list, levelView.merge, function () { ui.keepFocus(body, paint); });",
@@ -530,6 +530,64 @@ fn page_glue_for_price_levels_is_in_place() {
     let ev_at = address.find("      var ev = evBlock(list, levelView.merge,").unwrap();
     let table_at = address.find("      body.appendChild(levelTable(rows, levelView.merge, function (key) {").unwrap();
     assert!(mode_at < ev_at && ev_at < table_at, "预期对实际在分不分方向那一排下面、明细表上面");
+}
+
+/// 近 24 小时: 问对手方、同步下单、双钱包对比、跟单实测的请求都带着起止时间(看整几天的不带); 对手方页上每一处
+/// 问对手方的都带上它(汇总、流向图展开、和某个对手逐轮的往来), 换成看整天时不接着用近 24 小时的数。
+#[test]
+fn counterparty_requests_carry_the_rolling_window() {
+    let body = r#"
+        const asked = [];
+        global.location = { reload: () => {} };
+        global.document = { getElementById: () => null };
+        global.fetch = (path) => { asked.push(path); return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) }); };
+        (async () => {
+          require('vm').runInThisContext(input.data);
+          PB.source = null;
+          await PB.data.init().catch(() => {});
+          asked.length = 0;
+          const win = { first: 1000, end: 2000 }, day = '2026-12-03';
+          await PB.source.versus(day, '0xa', { brief: true, window: win });
+          await PB.source.versus(day, '0xa', { peer: '0xb', window: win });
+          await PB.source.versus(day, '0xa', { brief: true, window: null });
+          await PB.source.versus(day, '0xa', { window: { first: 2000, end: 2000 } });
+          await PB.source.cohorts('0xa', day, 1, win);
+          await PB.source.cohorts('0xa', day, 3);
+          await PB.source.pair('0xa', '0xb', day, 1, win);
+          await PB.source.pair('0xa', '0xb', day, 3, null);
+          await PB.source.copycheck('0xa', day, 1, 100, win, true);
+          await PB.source.copycheck('0xa', day, 3, 0, null, false);
+          output(asked);
+        })();
+    "#;
+    if let Some(asked) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) {
+        let wanted = json!([
+            "/api/versus?date=2026-12-03&address=0xa&brief=1&from=1000&to=2000",
+            "/api/versus?date=2026-12-03&address=0xa&peer=0xb&from=1000&to=2000",
+            "/api/versus?date=2026-12-03&address=0xa&brief=1",
+            "/api/versus?date=2026-12-03&address=0xa",
+            "/api/cohorts?address=0xa&end=2026-12-03&days=1&from=1000&to=2000",
+            "/api/cohorts?address=0xa&end=2026-12-03&days=3",
+            "/api/pair?a=0xa&b=0xb&end=2026-12-03&days=1&from=1000&to=2000",
+            "/api/pair?a=0xa&b=0xb&end=2026-12-03&days=3",
+            "/api/copycheck?address=0xa&end=2026-12-03&days=1&budget=100&fetch=1&from=1000&to=2000",
+            "/api/copycheck?address=0xa&end=2026-12-03&days=3",
+        ]);
+        assert_eq!(asked, wanted);
+    }
+    let versus = embedded("js/versus.js");
+    for line in [
+        "    var win = (range.rolling && range.rollingWindow) || null;",
+        "previous.dates.join() === dates.join() && !previous.window === !win;",
+        "      PB.source.cohorts(address, range.end, range.dates.length, range.rollingWindow).then(function (reply) {",
+    ] {
+        assert!(versus.contains(line), "versus.js 里没有这一句: {line}");
+    }
+    let calls: Vec<&str> = versus.split("PB.source.versus(").skip(1).map(|rest| rest.split(").then").next().unwrap()).collect();
+    assert_eq!(calls.len(), 4);
+    for call in calls {
+        assert!(call.contains("window: current.window") || call.contains("window: win"), "这一处问对手方没带上时间段: {call}");
+    }
 }
 
 /// 按价位的卡片上面先给结论(接了赚钱的价位 / 接了亏钱的价位, 卖出的另算), 再是按价位的盈亏分布图(只算买入的, 价从低到高);
