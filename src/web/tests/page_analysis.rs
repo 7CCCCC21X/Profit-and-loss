@@ -166,7 +166,7 @@ fn board_options(params: &Value) -> Result<Vec<String>, String> {
         .collect();
     let target = format!("/api/backtest?{}", query.join("&"));
     let (_, parsed) = split_target(&target);
-    match book_request("backtest", &parsed, day()) {
+    match book_request("backtest", &parsed, day(), |hours| Ok((1_000_000 - hours * 3600, 1_000_000))) {
         Ok(Some(request)) => {
             assert_eq!(request.command, "backtest", "{target}");
             Ok(request.options)
@@ -259,6 +259,112 @@ fn a_grid_row_becomes_a_single_backtest() {
         let options = board_options(&one["params"]).unwrap_or_else(|fail| panic!("{one}: {fail}"));
         assert!(options.iter().all(|option| !option.contains(',')), "只回测一组: {options:?}");
         assert!(options.iter().any(|option| option == "--stake=50") && options.iter().any(|option| option == "--latency=0.75"), "{options:?}");
+    }
+}
+
+/// 策略页的统计范围选"近 24H": 各个请求只带小时数, 不带日期; 批量比较里点开一组, 看的还是同一种范围。各轮概况按"现在在哪一轮、
+/// 昨天今天的数据"记住 —— 又收盘了一轮就重新要。应有几轮: 近 24 小时的都收盘了, 不用再看每天的进度; 平台上没有的(休市)不算。
+#[test]
+fn the_strategy_range_can_be_the_last_24_hours() {
+    let strategy = embedded("js/strategy.js");
+    let cut = |from: &str| -> &str {
+        let start = strategy.find(from).unwrap_or_else(|| panic!("strategy.js 里没有 {from}"));
+        let rest = &strategy[start..];
+        let line = rest.find('\n').unwrap();
+        if rest[..line].ends_with('}') || rest[..line].ends_with(';') { &rest[..line] } else { &rest[..rest.find("\n  }\n").unwrap() + 4] }
+    };
+    let names = ["  var SPANS", "  var RANGE_KEY", "  function savedRange(", "  function saveRange(", "  function endDay(", "  function rolling(", "  function rangeKey(", "  function rangeText("];
+    let body = r#"
+        const kept = {}, browser = { sessionStorage: { getItem: (key) => kept[key] || null, setItem: (key, value) => { kept[key] = value; } } };
+        const host = { dates: PB.dates, today: () => '2026-12-03', meta: {} };
+        const open = () => new Function('PB', 'window', input.code + '; var state = savedRange(); return { state: state, save: saveRange, rolling: rolling, key: rangeKey, text: rangeText };')(host, browser);
+        const seen = {}, show = (view) => [view.rolling(), view.key(), view.text(view.key())];
+        const first = open();
+        seen.fresh = show(first);
+        Object.assign(first.state, { hours: 24, end: null, days: 1 });
+        first.save();
+        seen.again = show(open());                          // 刷新、换市场以后还是近 24H
+        host.meta.snapshot = true;
+        seen.snapshot = show(open());                       // 离线快照里没有近 24H 的数据: 看当天
+        host.meta.snapshot = false;
+        kept['predict-board.strategy-range'] = JSON.stringify({ end: '2026-12-01', days: 3 });
+        seen.older = show(open());                          // 以前的版本存下的(没有 hours)照样认
+        kept['predict-board.strategy-range'] = JSON.stringify({ end: null, days: 1, hours: 7 });
+        seen.odd = open().rolling();
+
+        const form = { side: ['favorite', 'up'], from: '60', to: '5', min: '0', max: '1', stake: '100', latency: '0.5' };
+        const asked = PB.calc.backtestRequest(form, '2026-12-03', 1, 24);
+        seen.asked = asked;
+        seen.one = PB.calc.strategyParams(asked.params, { side: 'up', from: 60, to: 5, minPrice: 0, maxPrice: 1 });
+        seen.combos = [PB.calc.backtestCombos(asked.params), PB.calc.backtestCombos(seen.one)];
+        seen.daily = PB.calc.backtestRequest(form, '2026-12-03', 7, 0).params;
+
+        seen.expected = [
+          PB.calc.expectedRounds([{ date: '2026-12-03', slots: 96, settled: 90, missing: 4, complete: false }], null),
+          PB.calc.expectedRounds([{ date: '2026-12-02', slots: 96, settled: 60, missing: 36, complete: true }, { date: '2026-12-03', slots: 96, settled: 20, missing: 10, complete: false }],
+            () => ({ ended: 40 })),
+          PB.calc.expectedRounds([{ date: '2026-12-03', slots: 96, settled: 0, missing: 96, complete: true }], null)
+        ];
+
+        const calls = [], now = 1796270400;
+        let clock = now;
+        PB.now = () => clock;
+        PB.today = () => '2026-12-03';
+        PB.meta = { interval: 300, roundOffset: 0 };
+        PB.status = { days: [{ date: '2026-12-02', signature: 'a' }, { date: '2026-12-03', signature: 'b' }] };
+        PB.source = { rounds: (end, days, hours) => { calls.push([end, days, hours || 0]); return Promise.resolve({ pending: 0, days: [{ settled: calls.length }] }); } };
+        (async () => {
+          const get = async () => (await PB.data.rounds('2026-12-03', 1, 24)).days[0].settled;
+          seen.rounds = [await get(), await get()];
+          clock = now + 299; seen.rounds.push(await get());
+          clock = now + 300; seen.rounds.push(await get());  // 又收盘了一轮: 这一段往前挪了
+          PB.status.days[1].signature = 'c'; seen.rounds.push(await get());
+          PB.status.days[0].signature = 'd'; seen.rounds.push(await get());
+          await PB.data.rounds('2026-12-03', 1);             // 看当天的是另一份
+          seen.calls = calls;
+          output(seen);
+        })().catch((error) => output({ error: String(error && error.stack || error) }));
+    "#;
+    let Some(found) = run_node(&page(body), &json!({"code": names.map(cut).join("\n")})) else {
+        return;
+    };
+    assert_eq!(found.get("error"), None, "{found}");
+    assert_eq!(found["fresh"], json!([0, "2026-12-03 7", "截止到 2026-12-03 的近 7 天"]));
+    assert_eq!(found["again"], json!([24, "24h", "过去 24 小时"]));
+    assert_eq!(found["snapshot"], json!([0, "2026-12-03 1", "2026-12-03 当天"]));
+    assert_eq!((found["older"].clone(), found["odd"].clone()), (json!([0, "2026-12-01 3", "截止到 2026-12-01 的近 3 天"]), json!(0)));
+
+    let rules = json!({"side": "favorite,up", "from": "60", "to": "5", "min": "0", "max": "1", "stake": "100", "latency": "0.5"});
+    let with = |range: Value| {
+        let mut params = rules.clone();
+        range.as_object().unwrap().iter().for_each(|(key, value)| params[key] = value.clone());
+        params
+    };
+    assert_eq!(found["asked"], json!({"params": with(json!({"hours": 24})), "problem": null}));
+    assert_eq!(found["daily"], with(json!({"date": "2026-12-03", "days": 7})));
+    assert_eq!(found["one"], json!({"hours": 24, "side": "up", "from": "60", "to": "5", "min": "0", "max": "1", "stake": "100", "latency": "0.5"}));
+    assert_eq!(found["combos"], json!([2, 1]), "小时数不算一组参数");
+    for params in [&found["asked"]["params"], &found["one"]] {
+        let options = board_options(params).unwrap_or_else(|fail| panic!("{params}: {fail}"));
+        assert_eq!(options[..2], ["--since=913600", "--until=1000000"], "{options:?}");
+        assert!(!options.iter().any(|option| option.starts_with("--date") || option.starts_with("--days")), "{options:?}");
+    }
+    assert_eq!(found["expected"], json!([92, 90, 0]));
+    assert_eq!(found["rounds"], json!([1, 1, 1, 2, 3, 4]));
+    assert_eq!(found["calls"].as_array().unwrap().last(), Some(&json!(["2026-12-03", 1, 0])));
+    assert_eq!(found["calls"].as_array().unwrap().len(), 5);
+    // 哪几处带上了范围: 各轮概况、联动、定价和盘口、已录的轮次; 没有"赚钱的天"(不分天)
+    for line in [
+        "      PB.data.rounds(endDay(), state.days, rolling()).then(function (reply) {",
+        "      PB.source.correlate(endDay(), state.days, rolling()).then(function (reply) {",
+        "          return lab('calibration', rolling() ? { hours: rolling() } : { date: data.end, days: state.days });",
+        "          return lab('recorded', rolling() ? { hours: rolling() } : { date: data.end, days: 1 });",
+        "        hours ? null : { title: '赚钱的天',",
+        "      if (range.hours) { state.end = null; state.days = 1; }",
+        // 回测表单第一次画的时候还没放进页面: 直接画(paint 会跳过), 不然换了范围、从别的页面回来, 上一次的结果就没了
+        "    paintBox();                  // 这时还没放进页面, paint 会跳过: 直接画(图等放进页面以后再量宽度)",
+    ] {
+        assert!(strategy.contains(line), "strategy.js 里没有这一句: {line}");
     }
 }
 

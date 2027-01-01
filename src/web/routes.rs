@@ -12,10 +12,10 @@ use super::app::OverallSpan;
 use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
 use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
-use super::ties::{MAX_TIE_DAYS, TIE_DAYS};
+use super::ties::{TieSpan, MAX_TIE_DAYS, TIE_DAYS};
 use super::watch::Saved;
 use super::{
-    clean_addresses, guarded, is_address, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, ACCOUNT_ACTIVE_DAYS,
+    clean_addresses, guarded, is_address, parse_hours, parse_iso_day, parse_iso_day_value, record_fields, Fail, Out, Params, ACCOUNT_ACTIVE_DAYS,
     ACCOUNT_ACTIVE_MAX_DAYS, ACTIVITY_LOCAL_WAIT, MAX_ADDRESSES, MAX_ADDRESS_DAYS, MAX_FLAGS, MAX_OVERALL_DAYS, MAX_TOTAL_DAYS, TOTALS_WAIT,
 };
 
@@ -251,14 +251,6 @@ fn too_late(site: &Site, day: Date) -> bool {
     shift_date(site.app.engine.today(), 1).is_none_or(|limit| day > limit)
 }
 
-/// 滚动近几个小时: 没给的是 None。
-fn parse_hours(query: &Params) -> Out<Option<i64>> {
-    match given(query, "hours") {
-        "" => Ok(None),
-        text => py::parse_int(text).filter(|hours| (1..=48).contains(hours)).map(Some).ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时")),
-    }
-}
-
 /// 允许查询的 Unix 秒上限(2100-01-01): 防止超大时间戳在 jiff::Timestamp::MAX 处静默回落到 1970 或触发 9999-12-31 越界 500。
 const MAX_UNIX_TS: i64 = 4_102_444_800;
 
@@ -304,13 +296,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
         "status" => return Ok(json_reply(&*market()?.status()?)),
         // 平局提醒: 看板管的各个市场到今天为止 days 天(不给是今天和昨天)判了平局的轮次, 和每天结算了几轮、平了几轮
         "ties" => {
+            if let Some(hours) = parse_hours(query)? {
+                return Ok(json_reply(&*app.recent_ties(TieSpan::Hours(hours))?));
+            }
             let count = match given(query, "days") {
                 "" => TIE_DAYS as i64,
                 text => py::parse_int(text)
                     .filter(|count| (1..=MAX_TIE_DAYS as i64).contains(count))
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_TIE_DAYS} 天")))?,
             };
-            return Ok(json_reply(&*app.recent_ties(count as usize)?));
+            return Ok(json_reply(&*app.recent_ties(TieSpan::Days(count as usize))?));
         }
         // Telegram 平局提醒状态(不暴露 Bot Token 或完整 chat_id)
         "telegram" => app.telegram.status(),
@@ -425,9 +420,12 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             };
             super::analytics::round_clusters(&market.engine, start, days as usize, scope, max_gap)?
         }
-        // 同周期跨市场同向联动统计
+        // 同周期跨市场同向联动统计(到 end 为止 days 天; 给 hours 的是滚动近几个小时)
         "correlate" => {
             let market = market()?;
+            if let Some(hours) = parse_hours(query)? {
+                return Ok(json_reply(&super::analytics::correlate_recent(app, market, hours)?));
+            }
             let end = match given(query, "end") {
                 "" => market.engine.today(),
                 text => parse_iso_day(text)?,
@@ -529,8 +527,11 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                 several => app.overall_some(&span, several, TOTALS_WAIT)?,
             }
         }
-        // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址
+        // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 不带地址; 给 hours 的是滚动近几个小时的
         "rounds" => {
+            if let Some(hours) = parse_hours(query)? {
+                return Ok(Reply::new(200, market()?.round_recent(hours)?, JSON_TYPE));
+            }
             let end = parse_iso_day(given(query, "end"))?;
             if too_late(site, end) {
                 return Err(Fail::bad("这一天还没到"));
@@ -940,7 +941,7 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             return Ok(Reply { extra: vec![("Content-Disposition", disposition)], ..Reply::new(200, page.into_bytes(), HTML_TYPE) });
         }
         // 订单簿录制与策略分析: 页面的请求先变成检查过的选项, 再交给 `predict book` 的命令
-        name => match book_request(name, query, app.engine.today())? {
+        name => match book_request(name, query, app.engine.today(), |hours| Ok(market()?.engine.recent_window(hours)))? {
             Some(request) => market()?.lab.call(request.command, &request.options, BOOK_TIMEOUT, request.heavy)?,
             None => return Err(Fail::not_found("没有这个接口")),
         },

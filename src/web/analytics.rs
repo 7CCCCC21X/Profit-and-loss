@@ -309,31 +309,44 @@ pub fn cohorts(engine: &Engine, address: &str, end: Date, count: usize, window: 
     }))
 }
 
-/// 同周期跨市场同向联动统计: 以 `base` 为基准, 计算所有相同轮次时长市场在同期已结算轮次的同向率。
+/// 同周期跨市场同向联动统计: 以 `base` 为基准, 计算所有相同轮次时长市场在同期已结算轮次的同向率。到 `end` 为止 `count` 天。
 pub fn correlate(app: &App, base: &Market, end: Date, count: usize) -> Out<Value> {
     let dates: Vec<Date> = (0..count as i64).rev().filter_map(|back| shift_date(end, -back)).collect();
     let date_strings: Vec<String> = dates.iter().map(Date::to_string).collect();
-    let mut first: Option<i64> = None;
-    let mut last: Option<i64> = None;
+    let mut span: Option<(i64, i64)> = None;
     for &day in &dates {
         let slots = base.engine.slots(day)?;
         if let (Some(&s0), Some(&s1)) = (slots.first(), slots.last()) {
-            first = Some(first.map_or(s0, |cur| cur.min(s0)));
-            last = Some(last.map_or(s1, |cur| cur.max(s1)));
+            span = Some(span.map_or((s0, s1), |(first, last)| (first.min(s0), last.max(s1))));
         }
     }
-    let (Some(first), Some(last)) = (first, last) else {
-        return Ok(json!({
-            "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
-            "days": count,
-            "dates": date_strings,
-            "baseSettled": 0,
-            "markets": [],
-        }));
-    };
+    let (settled, rows) = span.map_or_else(|| Ok((0, Vec::new())), |(first, last)| correlate_between(app, base, first, last))?;
+    Ok(json!({
+        "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
+        "days": count,
+        "dates": date_strings,
+        "baseSettled": settled,
+        "markets": rows,
+    }))
+}
 
+/// 同 [`correlate`], 但算的是滚动近 `hours` 小时: 哪几轮和 `base` 自己的近 N 小时榜一样。回答里没有 days / dates, 换成 hours 和起止 first / until。
+pub fn correlate_recent(app: &App, base: &Market, hours: i64) -> Out<Value> {
+    let (first, until) = base.engine.recent_window(hours);
+    let (settled, rows) = correlate_between(app, base, first, until - base.engine.interval)?;
+    Ok(json!({
+        "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
+        "hours": hours,
+        "first": first,
+        "until": until,
+        "baseSettled": settled,
+        "markets": rows,
+    }))
+}
+
+/// 开始时间在 `first` 到 `last`(都算)之间的轮次: (基准市场结算了几轮, 每个同周期市场一行)。
+fn correlate_between(app: &App, base: &Market, first: i64, last: i64) -> Out<(usize, Vec<Value>)> {
     let base_wins = base.engine.cache.settled_wins_in(&base.engine.series, first, last)?;
-    let base_settled = base_wins.len();
     let mut rows: Vec<Value> = Vec::new();
     for peer in &app.markets {
         if peer.engine.series == base.engine.series || peer.engine.interval != base.engine.interval {
@@ -391,14 +404,7 @@ pub fn correlate(app: &App, base: &Market, end: Date, count: usize) -> Out<Value
         let rb = b["sameRate"].as_f64().unwrap_or(-1.0);
         ob.cmp(&oa).then_with(|| rb.total_cmp(&ra))
     });
-
-    Ok(json!({
-        "base": { "series": base.engine.series, "label": base.label, "interval": base.engine.interval },
-        "days": count,
-        "dates": date_strings,
-        "baseSettled": base_settled,
-        "markets": rows,
-    }))
+    Ok((base_wins.len(), rows))
 }
 
 /// 双钱包时间对照明细最多返回多少轮(全部统计指标仍覆盖所选区间内的 100% 轮次)

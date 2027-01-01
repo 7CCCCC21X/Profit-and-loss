@@ -18,7 +18,7 @@ use crate::bookcli::{self, BookCommand, JsonError, RecordEnd};
 use crate::cli::{self, Common};
 use crate::{py, record, util};
 
-use super::{locked, parse_iso_day, Fail, Log, Out, Params, Signal};
+use super::{locked, parse_hours, parse_iso_day, Fail, Log, Out, Params, Signal};
 
 /// 一次分析 / 回测最多算多久
 pub const BOOK_TIMEOUT: f64 = 60.0;
@@ -310,8 +310,12 @@ fn given<'a>(query: &'a Params, key: &str) -> &'a str {
     query.get(key).map(String::as_str).unwrap_or_default()
 }
 
-/// 页面选的日期范围 -> `--date` / `--days`。
-fn book_window(query: &Params, today: Date) -> Out<Vec<String>> {
+/// 页面选的日期范围 -> `--date` / `--days`; 选的是滚动近几个小时(`hours`)的话, 由 `recent` 换成起止时间 -> `--since` / `--until`。
+fn book_window(query: &Params, today: Date, recent: impl Fn(i64) -> Out<(i64, i64)>) -> Out<Vec<String>> {
+    if let Some(hours) = parse_hours(query)? {
+        let (since, until) = recent(hours)?;
+        return Ok(vec![format!("--since={since}"), format!("--until={until}")]);
+    }
     let last = match given(query, "date") {
         "" => today,
         text => parse_iso_day(text)?,
@@ -462,10 +466,10 @@ pub struct BookRequest {
 const WRONG_REPLAY: &str = "start 应当是这一轮开始的 Unix 秒, at 是开盘后的第几秒";
 
 /// 页面的请求(接口名和查询参数) -> 命令和选项。写法不对的在这里就拒绝, 走不到命令那一步;
-/// 不是策略页面的接口返回 `None`。
-pub fn book_request(name: &str, query: &Params, today: Date) -> Out<Option<BookRequest>> {
+/// 不是策略页面的接口返回 `None`。`recent`: 这个市场滚动近几个小时的起止时间(见 `Engine::recent_window`)。
+pub fn book_request(name: &str, query: &Params, today: Date, recent: impl Fn(i64) -> Out<(i64, i64)>) -> Out<Option<BookRequest>> {
     let (command, options, heavy) = match name {
-        "recorded" => ("rounds", book_window(query, today)?, false),
+        "recorded" => ("rounds", book_window(query, today, recent)?, false),
         "replay" => {
             let wrong = || Fail::bad(WRONG_REPLAY);
             let start = py::parse_int(given(query, "start")).ok_or_else(wrong)?;
@@ -482,7 +486,7 @@ pub fn book_request(name: &str, query: &Params, today: Date) -> Out<Option<BookR
             ("show", options, false)
         }
         "calibration" => {
-            let mut options = book_window(query, today)?;
+            let mut options = book_window(query, today, recent)?;
             options.extend(book_option(query, "at", "--at", Shape::Numbers)?);
             // 和 predict book analyze 一样是 2 到 100(以前这里最多只认两位数, 100 反而不让用)
             let buckets = py::strip(given(query, "buckets"));
@@ -495,7 +499,7 @@ pub fn book_request(name: &str, query: &Params, today: Date) -> Out<Option<BookR
             ("analyze", options, true)
         }
         "backtest" => {
-            let mut options = book_window(query, today)?;
+            let mut options = book_window(query, today, recent)?;
             options.extend(backtest_options(query)?);
             ("backtest", options, true)
         }

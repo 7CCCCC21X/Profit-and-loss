@@ -1140,9 +1140,7 @@
     function paint(reply) {
       var person = calc.overallRows(reply)[0], waiting = (reply.markets || []).filter(function (item) { return item.pending > 0; }).length;
       PB.clear(body);
-      // 汇总页按自然日算, 没有近 24 小时: 从近 24H 点过去看到的是今天, 写明白
-      var more = hours ? PB.link('/all/' + address, { class: 'btn small', title: '汇总页按自然日算, 没有近 ' + hours + ' 小时的' }, '在汇总页看今天')
-        : PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看');
+      var more = PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看');
       if (!person) {
         body.appendChild(h('p', { class: 'note' }, (hours ? '过去 ' + hours + ' 小时' : '所选日期') + '它在这 ' + markets.length + ' 个市场都没有已结算的成交' + (waiting ? '(还有 ' + waiting + ' 个市场在整理…)' : '') + '。'));
         return;

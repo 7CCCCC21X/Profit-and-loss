@@ -78,9 +78,13 @@ fn common(dir: &Path) -> Common {
 #[test]
 fn day_counts_and_a_blank_base_url() {
     let tz = util::parse_tz("UTC+08:00").unwrap();
-    assert_eq!(date_window("2026-12-03", 0, &tz).unwrap_err().0, "--days 至少是 1");
-    assert_eq!(date_window("2026-12-03", 3661, &tz).unwrap_err().0, "--days 最多是 3660(十年)"); // 以前也说"至少是 1"
-    assert!(date_window("2026-12-03", 3660, &tz).is_ok());
+    let days = Between { since: None, until: None };
+    assert_eq!(date_window(days, "2026-12-03", 0, &tz).unwrap_err().0, "--days 至少是 1");
+    assert_eq!(date_window(days, "2026-12-03", 3661, &tz).unwrap_err().0, "--days 最多是 3660(十年)"); // 以前也说"至少是 1"
+    assert!(date_window(days, "2026-12-03", 3660, &tz).is_ok());
+    // 直接给起止时间的不看日期和天数
+    assert_eq!(date_window(Between { since: Some(100), until: Some(160) }, "不是日期", 0, &tz).ok(), Some((100, 160)));
+    assert_eq!(date_window(Between { since: Some(160), until: Some(160) }, "2026-12-03", 1, &tz).unwrap_err().0, "--until 要比 --since 晚");
     // --base-url 给了个空的: 和没给一样; 没有 API Key 时照样说要 Key, 不会拿空地址去连
     let dir = TempDir::new("book-blank-url");
     let mut common = common(&dir.0);

@@ -111,7 +111,9 @@ fn page_glue_for_all_markets_is_in_place() {
     }
     let all = embedded("js/all.js");
     for line in [
-        "      return PB.source.overall(ctx.end, ctx.days).then(function (reply) { return { reply: reply, tries: 0 }; });",
+        "  function ask(ctx, address) { return PB.source.overall(ctx.end, ctx.days, address || null, ctx.rolling); }",
+        "      return ask(ctx).then(function (reply) { return { reply: reply, tries: 0 }; });",
+        "    usesRange: true,\n    usesRolling: true,\n    allMarkets: true, ",
         "    allMarkets: true,          // 日期条右边不放\"已结算几轮\"(那是正在看的一个市场的), 各市场的进度在页面里",
         "        onRow: function (row) { PB.go('/all/' + row.address + spanQuery(ctx)); }",
         "  function addressHref(series, address, ctx) { return PB.marketHref(series, '/address/' + address + spanQuery(ctx)); }",
@@ -132,8 +134,52 @@ fn page_glue_for_all_markets_is_in_place() {
     assert!(embedded("app.css").contains(".market-chip { display: inline-flex;"));
 }
 
+/// 汇总页看近 24 小时: 换页面带着走的参数、写出来的范围、"最后交易"带不带日期, 都认回答里的 hours(这时没有 dates); 看几天的和以前一样。
+#[test]
+fn the_overview_page_says_which_range_it_shows() {
+    let all = embedded("js/all.js");
+    let cut = |name: &str| -> &str {
+        let start = all.find(&format!("  function {name}(")).unwrap_or_else(|| panic!("all.js 里没有 {name}"));
+        let rest = &all[start..];
+        let line = rest.find('\n').unwrap();
+        if rest[..line].ends_with('}') { &rest[..line] } else { &rest[..rest.find("\n  }\n").unwrap() + 4] }
+    };
+    let code = ["ask", "spanQuery", "rangeText", "when", "datesOf"].map(cut).join("\n");
+    let body = r#"
+        const today = '2026-12-03', asked = [];
+        const host = { today: () => today, source: { overall: (...given) => asked.push(given) } };
+        const all = new Function('PB', input.code + '; return { ask: ask, spanQuery: spanQuery, rangeText: rangeText, when: when, datesOf: datesOf };')(host);
+        const rolling = { hours: 24, markets: [] }, one = { dates: [today] }, past = { dates: ['2026-12-01'] }, three = { dates: ['2026-12-01', '2026-12-02', today] };
+        all.ask({ end: today, days: 1, rolling: 24 });
+        all.ask({ end: today, days: 3 }, '0xa');
+        output({
+          asked: asked,
+          query: [{ end: today, days: 1, rolling: 24 }, { end: today, days: 1 }, { end: '2026-12-01', days: 1 }, { end: today, days: 7 }, { end: '2026-12-01', days: 3 }].map(all.spanQuery),
+          range: [rolling, one, past, three, {}].map(all.rangeText),
+          when: [rolling, one].map(all.when),
+          last: [rolling, one, three, {}].map(all.datesOf)
+        });
+    "#;
+    let Some(found) = run_node(&page(body), &json!({"code": code})) else {
+        return;
+    };
+    assert_eq!(found["asked"], json!([["2026-12-03", 1, null, 24], ["2026-12-03", 3, "0xa", null]]));
+    assert_eq!(found["query"], json!(["?span=24h", "", "?end=2026-12-01", "?days=7", "?end=2026-12-01&days=3"]));
+    assert_eq!(found["range"], json!(["过去 24 小时", "2026-12-03(今天)", "2026-12-01", "2026-12-01 ~ 2026-12-03(3 天)", ""]));
+    assert_eq!(found["when"], json!(["过去 24 小时", "所选日期"]));
+    assert_eq!(
+        found["last"],
+        json!([
+            {"withDate": true, "expectedDay": null},
+            {"withDate": false, "expectedDay": "2026-12-03"},
+            {"withDate": true, "expectedDay": null},
+            {"withDate": false, "expectedDay": null}
+        ])
+    );
+}
+
 /// 汇总的请求: 看整几天的带到哪天、几天; 近 24 小时的只带小时数。地址页的"各市场盈亏"选近 24H 时要的就是后一种, 说明和空的时候写明
-/// 是过去 24 小时, 点市场名换过去也还是看近 24 小时; 汇总页只有按自然日的, 那个按钮写"看今天"。
+/// 是过去 24 小时, 点市场名换过去、点"在汇总页看"过去, 都还是看近 24 小时。
 #[test]
 fn the_markets_of_an_address_follow_the_rolling_window() {
     let body = r#"
@@ -171,7 +217,7 @@ fn the_markets_of_an_address_follow_the_rolling_window() {
         "    var hours = range.rolling || 0;",
         "(hours ? '只算过去 ' + hours + ' 小时里收盘的轮次' : range.label())",
         "      if (hours) return '?span=' + hours + 'h';",
-        "'在汇总页看今天')",
+        "PB.link('/all/' + address + query(), { class: 'btn small' }, '在汇总页看')",
         "(hours ? '过去 ' + hours + ' 小时' : '所选日期') + '它在这 '",
     ] {
         assert!(card.contains(line), "各市场盈亏的卡片里没有这一句: {line}");
@@ -179,7 +225,7 @@ fn the_markets_of_an_address_follow_the_rolling_window() {
 }
 
 /// 观察列表的"全站盈亏"一列: 只问列表里的地址(一次最多 60 个, 多的分几次, 回答按先后排着); 近 24H 要的是近 24 小时的,
-/// 和左边"净盈亏"同一段时间, 别的范围还是那几天。近 24H 点数字去地址页(汇总页没有近 24 小时的), 不再有"今日全站"这种写法。
+/// 和左边"净盈亏"同一段时间, 别的范围还是那几天。点数字去汇总页, 看的还是同一段; 不再有"今日全站"这种写法。
 #[test]
 fn the_watchlist_asks_overall_for_its_own_addresses_and_range() {
     let watch = embedded("js/watch.js");
@@ -215,7 +261,9 @@ fn the_watchlist_asks_overall_for_its_own_addresses_and_range() {
     let cell = cut("  function overallCell(entry, range) {");
     for line in [
         "var spanHint = range.rolling ? '只算过去 ' + range.rolling + ' 小时里收盘的轮次 · ' : '';",
-        "var href = range.rolling ? '/address/' + entry.address + '?span=' + range.rolling + 'h'",
+        "if (range.rolling) qParts.push('span=' + range.rolling + 'h');",
+        "if (!range.rolling && spanDays !== 1) qParts.push('days=' + spanDays);",
+        "var href = '/all/' + entry.address + (qParts.length ? '?' + qParts.join('&') : '');",
         "range.rolling ? '过去 ' + range.rolling + ' 小时全站没有已结算的成交' : '所选自然日区间内全站暂无成交'",
     ] {
         assert!(cell.contains(line), "全站盈亏那一格里没有这一句: {line}");
@@ -280,7 +328,7 @@ fn page_glue_for_daily_volume_is_in_place() {
     let all = embedded("js/all.js");
     for line in [
         "      h('p', { class: 'note' }, '点市场名或\"看明细\"打开它在那个市场的地址页。金额不含还没结算的轮次。'), dailySection(person.address, ctx));",
-        "      PB.source.overall(ctx.end, ctx.days, address).then(function (one) {",
+        "      ask(ctx, address).then(function (one) {",
         "        button.addEventListener('click', function () { PB.setSpan({ days: count }); });",
     ] {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");
@@ -331,9 +379,10 @@ fn page_glue_for_round_results_is_in_place() {
         "            return narrow ? h('div', null, link, hasResults(item) ? resultLine(item) : null, bad ? h('div', { class: 'note' }, bad) : null) : link;",
         "          { key: 'label', title: narrow && withResults ? labelHead() : '市场', align: 'left', cls: 'left', cell: function (item) {",
         "        button.addEventListener('click', function () { ui.keepFocus(tableBox, function () { sortBy(one.key); }); });",
-        "      withResults ? resultsKpi(markets, reply.dates || []) : null);",
-        "    var back = dates.length ? calc.daysBetween(dates[0], PB.today()) + 1 : 0;",
-        "        jump.addEventListener('click', function () { PB.openTieLog(back, 'all'); });",
+        "      withResults ? resultsKpi(markets, reply) : null);",
+        "    var dates = reply.dates || [], back = dates.length ? calc.daysBetween(dates[0], PB.today()) + 1 : 0;",
+        "    var span = reply.hours ? reply.hours + 'h' : back >= 1 && back <= 30 ? back : null;",
+        "        jump.addEventListener('click', function () { PB.openTieLog(span, 'all'); });",
     ] {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");
     }

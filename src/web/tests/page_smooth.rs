@@ -68,7 +68,7 @@ fn the_page_counts_backtest_combos_like_the_board() {
             .collect();
         let target = format!("/api/backtest?{}", query.join("&"));
         let (_, params) = split_target(&target);
-        let asked = book_request("backtest", &params, day());
+        let asked = book_request("backtest", &params, day(), |_| unreachable!("这里的请求都按天"));
         if combos > BOOK_MAX_GRID {
             let fail = asked.expect_err(&target).to_string();
             assert!(fail.contains(&format!("({combos} 组)")), "{target}: {fail}");
@@ -238,7 +238,8 @@ fn page_glue_for_smooth_use_is_in_place() {
                 "        marks: marks, cursor: function () { return view.at; }, onPick: function (x) { seek(Math.round(x)); },",
                 "      var over = !asked.problem && count > max;",
                 "      button.disabled = busy || over;",
-                "      if (shown.params) box.appendChild(h('p', { class: 'note card-body run-params' }, h('b', null, '这次回测: '), paramsText(shown.params)));",
+                "      if (shown.params) box.appendChild(h('p', { class: 'note card-body run-params' }, h('b', null, '这次回测: '), paramsText(shown.params) +",
+                "        (shown.params.hours && shown.data ? ' · 开盘在 ' + windowText(shown.data) + ' 之间的轮次' : '')));",
             ],
         ),
         (

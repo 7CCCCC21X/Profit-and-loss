@@ -47,6 +47,24 @@ fn what_was_recorded_is_listed() {
     assert!(printed(book(&["rounds", "--date", "2026-12-02"])).contains("这段时间没有录到轮次"));
 }
 
+/// 直接给起止时间(Unix 秒, 含头不含尾): 不看 --date; 两个要一起给, 止要比起晚。
+#[test]
+fn a_time_window_can_be_given_instead_of_days() {
+    let (_folder, book) = desk("book-cli-between");
+    let (first, second) = (1796268600, 1796268900); // 12 月 3 日 11:30、11:35
+    let listed = |since: i64, until: i64| printed(book(&["rounds", "--date", "2026-12-01", "--since", &since.to_string(), "--until", &until.to_string()]));
+    let all = listed(first, second + 600);
+    assert!(all.contains("共 3 轮, 其中 2 轮从头到尾都录到了"), "{all}");
+    let one = listed(first + 1, second + 1);
+    let rows: Vec<&str> = one.lines().filter(|line| line.starts_with("12-03")).collect();
+    assert!(rows.len() == 1 && rows[0].contains("11:35"), "{one}");
+    assert!(listed(second + 600, second + 900).contains("这段时间没有录到轮次"));
+    let wrong = book(&["rounds", "--since", "1796268900", "--until", "1796268900"]);
+    assert!(wrong.code == Some(1) && wrong.err.contains("--until 要比 --since 晚"), "{wrong:?}");
+    let half = book(&["backtest", "--since", "1796268900"]);
+    assert!(half.code == Some(2) && half.err.contains("--until"), "{half:?}");
+}
+
 #[test]
 fn frames_with_an_old_source_time_are_mentioned() {
     let (_folder, book) = desk("book-cli-stale");

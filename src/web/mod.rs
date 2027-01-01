@@ -373,6 +373,14 @@ pub fn is_address(text: &str) -> bool {
     body.len() == 42 && body.starts_with(b"0x") && body[2..].iter().all(u8::is_ascii_hexdigit)
 }
 
+/// 滚动近几个小时(`hours`): 没给的是 None。
+pub fn parse_hours(query: &Params) -> Out<Option<i64>> {
+    match query.get("hours").map(String::as_str).unwrap_or_default() {
+        "" => Ok(None),
+        text => crate::py::parse_int(text).filter(|hours| (1..=48).contains(hours)).map(Some).ok_or_else(|| Fail::bad("hours 应当是 1 ~ 48 小时")),
+    }
+}
+
 /// 页面传来的日期(`YYYY-MM-DD`), 同样前后不能多出任何东西。
 pub fn parse_iso_day(text: &str) -> Out<Date> {
     let body = text.as_bytes();

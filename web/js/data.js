@@ -146,7 +146,8 @@
         return request('/api/overall?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days) + (address ? '&address=' + encodeURIComponent(address) : ''));
       },
       // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
-      rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },
+      // hours: 滚动近几个小时的(不分天, 算哪几轮和近 24H 排行榜一样), 给了就不看 end / days; 下面的 ties、correlate 也是
+      rounds: function (end, days, hours) { return request('/api/rounds?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days)); },
       // 到 end(不给就是今天)为止 days 天里出现过的全部地址, 同一个地址只算一次, 带着 API 用户标记(导出、拿去查用)
       // series: 要哪个市场的(不给就是现在看的这个)
       allAddresses: function (end, days, series) {
@@ -171,7 +172,7 @@
       },
       live: function () { return request('/api/live'); },
       // 平局提醒: 看板管的各个市场到今天为止 days 天判了平局的轮次, 每天结算了几轮、平了几轮(和看的是哪个市场无关)
-      ties: function (days) { return request('/api/ties?days=' + days); },
+      ties: function (days, hours) { return request('/api/ties?' + (hours ? 'hours=' + hours : 'days=' + days)); },
       // Telegram: 查状态, 改平局提醒的开关/范围和每天小结的设置(digest), 发测试消息, 现在就发一条昨天的小结(凭据只留在看板服务端)
       telegram: function () { return request('/api/telegram'); },
       setTelegram: function (patch) { return post('/api/telegram', patch); },
@@ -249,7 +250,7 @@
         return request('/api/roundclusters' + qs);
       },
       // 同周期跨市场同向联动统计(如 BTC 5m vs ETH 5m)
-      correlate: function (end, days) { return request('/api/correlate?end=' + end + '&days=' + days); },
+      correlate: function (end, days, hours) { return request('/api/correlate?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days)); },
       // 基于已录制真实订单簿的 +0s / +2s / +5s / +10s 延迟跟单实测
       // fetch: 它卖过、两边都买过的轮次, 缺的逐笔成交去拉(一轮一次请求); 不然只看拉过的
       copycheck: function (address, end, days, budget, win, fetch) {
@@ -1152,10 +1153,15 @@
     totalsAsking = asking;
     return asking.promise;
   };
-  // 策略页的各轮概况: 和每天的合计一样按"到哪天、几天、这几天各自的数据签名"记住, 还有日子没算完的回答不记
+  // 近 hours 小时的用什么记: 昨天、今天的数据变了, 或者又收盘了一轮(这一段往前挪了一格), 都算换了一份
+  function recentKey(hours) {
+    var slot = Math.floor((PB.now() - (PB.meta.roundOffset || 0)) / (PB.meta.interval || 300));
+    return hours + 'h|' + slot + '|' + totalsKey(PB.today(), 2);
+  }
+  // 策略页的各轮概况: 和每天的合计一样按"到哪天、几天、这几天各自的数据签名"记住, 还有日子没算完的回答不记。hours: 要滚动近几个小时的
   var ROUNDS_KEEP = 4, roundsDone = new Map(), roundsAsking = null;
-  data.rounds = function (end, count) {
-    var key = totalsKey(end, count);
+  data.rounds = function (end, count, hours) {
+    var key = hours ? recentKey(hours) : totalsKey(end, count);
     if (roundsDone.has(key)) {
       var kept = roundsDone.get(key);
       roundsDone.delete(key);
@@ -1165,7 +1171,7 @@
     if (roundsAsking && roundsAsking.key === key) return roundsAsking.promise;
     var asking = { key: key };
     function finish() { if (roundsAsking === asking) roundsAsking = null; }
-    asking.promise = PB.source.rounds(end, count).then(function (reply) {
+    asking.promise = PB.source.rounds(end, count, hours).then(function (reply) {
       finish();
       if (data.settledReply(reply)) {
         roundsDone.delete(key);
@@ -3361,13 +3367,14 @@
     return list;
   };
   // 这几天应有几轮(策略页的覆盖比例用): 一天按 slots 算; 还没过完、还没拉全的那天(complete 不是 true)只算已经结束的轮次
-  // (info(date) 是看板给的这一天的状态, 有 ended); 还在算(pending)、读不出来的日子没有 slots, 不算
+  // (info(date) 是看板给的这一天的状态, 有 ended; 近 24 小时的那一份里都结束了, 不用给 info); 平台上没有的(休市的时段, missing)不算;
+  // 还在算(pending)、读不出来的日子没有 slots, 不算
   calc.expectedRounds = function (days, info) {
     return (days || []).reduce(function (sum, day) {
       if (!day || !day.slots) return sum;
-      if (day.complete) return sum + day.slots;
-      var known = info ? info(day.date) : null;
-      return sum + (known && known.ended != null ? Math.min(known.ended, day.slots) : day.slots);
+      var known = !day.complete && info ? info(day.date) : null;
+      var ended = known && known.ended != null ? Math.min(known.ended, day.slots) : day.slots;
+      return sum + Math.max(0, ended - (day.missing || 0));
     }, 0);
   };
   // 一个打法的成绩: n 次、胜率(平局算半次)、平均买入价、每 1 USDT 的平均盈亏和它的标准误、每次投 stake 的合计和最大回撤、赚钱的天数
@@ -4074,13 +4081,13 @@
   };
   var LIST = /^\d+(\.\d+)?(,\d+(\.\d+)?){0,19}$/, MAYBE = /^(none|\d+(\.\d+)?)(,(none|\d+(\.\d+)?)){0,19}$/, ONE = /^\d+(\.\d+)?$/;
   var COUNT = /^\d{1,6}$/, TOP = /^[1-9]\d{0,2}$/;
-  // 策略页的回测表单 -> 请求参数。form: 表单里填的原文({ side: [...], from, to, ... }); end / days: 统计范围。
+  // 策略页的回测表单 -> 请求参数。form: 表单里填的原文({ side: [...], from, to, ... }); end / days: 统计范围; hours: 看的是滚动近几个小时(不看 end / days)。
   // 返回 { params, problem }: problem 是第一处没填或写法不对的地方, 都对就是 null。
   // "和多少秒前比""至少变动"只有追涨 / 抄底用得上: 没选这两个方向时不看也不发(服务那边按默认值算)。
   // 批量比较的设置(entries 至少成交几次、top 显示前几组、sort 按盈亏 pnl 还是收益率 roi 排)只有真的要比较好几组时才发
-  calc.backtestRequest = function (form, end, days) {
+  calc.backtestRequest = function (form, end, days, hours) {
     var sides = Array.isArray(form.side) ? form.side : [];
-    var params = { date: end, days: days, side: sides.join(',') }, problem = sides.length ? null : '至少选一个方向';
+    var params = Object.assign(hours ? { hours: hours } : { date: end, days: days }, { side: sides.join(',') }), problem = sides.length ? null : '至少选一个方向';
     function take(key, name, pattern, optional) {
       var text = calc.tidyList(form[key]);
       if (optional && text === 'none' && pattern !== MAYBE) text = '';
@@ -4106,8 +4113,8 @@
   };
   // 批量比较结果里的一组 -> 只回测这一组的请求(看它的明细): 范围和投入、延迟、价差照批量比较的那次(base), 规则用这一组的
   calc.strategyParams = function (base, strategy) {
-    var params = { date: base.date, days: base.days, side: strategy.side, from: String(strategy.from), to: String(strategy.to),
-      min: String(strategy.minPrice), max: String(strategy.maxPrice), stake: base.stake, latency: base.latency };
+    var params = Object.assign(base.hours ? { hours: base.hours } : { date: base.date, days: base.days }, { side: strategy.side, from: String(strategy.from), to: String(strategy.to),
+      min: String(strategy.minPrice), max: String(strategy.maxPrice), stake: base.stake, latency: base.latency });
     if (base.spread) params.spread = base.spread;
     if (strategy.side === 'momentum' || strategy.side === 'reversal') { params.lookback = String(strategy.lookback); params.move = String(strategy.minMove); }
     if (strategy.takeProfit != null) params.tp = String(strategy.takeProfit);

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::site::each;
 use super::support::*;
 use crate::api::{RoundInfo, RoundResult};
 use crate::book::encode_frame;
@@ -83,10 +84,15 @@ fn refused(site: &Site, target: &str) -> String {
     data["error"].as_str().unwrap_or_else(|| panic!("{target}: 没有说明原因")).to_string()
 }
 
+/// 滚动近几个小时的起止时间: 现在是 12 月 3 日中午。
+fn last_hours(hours: i64) -> Result<(i64, i64), Fail> {
+    Ok((MIDNIGHT + 12 * 3600 - hours * 3600, MIDNIGHT + 12 * 3600))
+}
+
 /// 页面的请求 -> 命令和选项(今天是 12 月 3 日)。
 fn request(target: &str) -> Result<BookRequest, Fail> {
     let (path, query) = split_target(target);
-    book_request(path.strip_prefix("/api/").unwrap(), &query, day()).map(|found| found.expect("应当是策略页面的接口"))
+    book_request(path.strip_prefix("/api/").unwrap(), &query, day(), last_hours).map(|found| found.expect("应当是策略页面的接口"))
 }
 
 fn options(target: &str) -> Vec<String> {
@@ -188,12 +194,58 @@ fn page_requests_become_checked_arguments() {
     let replay = request("/api/replay?start=1796270400&at=-5").unwrap();
     assert_eq!(replay, BookRequest { command: "show", options: vec!["--round=1796270400".into(), "--at=-5".into()], heavy: false });
     assert_eq!(options("/api/replay?start=1796270400"), ["--round=1796270400"]);
-    assert_eq!(book_request("meta", &split_target("/api/meta").1, day()).unwrap(), None); // 别的接口不归这里管
+    assert_eq!(book_request("meta", &split_target("/api/meta").1, day(), last_hours).unwrap(), None); // 别的接口不归这里管
 
     // 放行的选项, 命令行那一套解析都认
     for found in [listed, analysis, test, replay] {
         assert!(cli::parse_book(found.command, &found.options).is_ok(), "{found:?}");
     }
+}
+
+/// 近 24 小时(策略页选"近 24H"): 换成起止时间交给命令, 不看日期和天数; 已录的轮次、定价校准、回测都只用开始时间在这一段里的。
+#[test]
+fn the_last_24_hours_become_a_time_window() {
+    let (noon, day_long) = (MIDNIGHT + 12 * 3600, 24 * 3600);
+    let window = [format!("--since={}", noon - day_long), format!("--until={noon}")];
+    let listed = request("/api/recorded?hours=24").unwrap();
+    assert_eq!(listed, BookRequest { command: "rounds", options: window.to_vec(), heavy: false });
+    assert_eq!(options("/api/recorded?hours=24&date=2026-12-01&days=7"), window, "给了小时数就不看日期");
+    assert_eq!(options("/api/recorded?hours=1"), [format!("--since={}", noon - 3600), window[1].clone()]);
+    let analysis = request("/api/calibration?hours=24&buckets=5").unwrap();
+    assert_eq!(analysis.options, [window[0].as_str(), &window[1], "--buckets=5"]);
+    // 回测自己的 from / to 是进场窗口(距收盘多少秒), 和这一段的起止是两回事
+    let test = request("/api/backtest?hours=24&side=up&from=240,120&to=5").unwrap();
+    assert_eq!(test.options, [window[0].as_str(), &window[1], "--side=up", "--from=240,120", "--to=5"]);
+    for found in [listed, analysis, test] {
+        assert!(cli::parse_book(found.command, &found.options).is_ok(), "{found:?}");
+    }
+    for wrong in ["0", "49", "-1", "x"] {
+        let refused = request(&format!("/api/recorded?hours={wrong}"));
+        assert!(matches!(&refused, Err(Fail::Bad(message)) if message == "hours 应当是 1 ~ 48 小时"), "{wrong}: {refused:?}");
+    }
+    // 起止要一起给, 而且止要比起晚
+    for half in [&window[..1], &window[1..]] {
+        assert!(cli::parse_book("rounds", half).is_err(), "{half:?}");
+    }
+
+    // 真的算一遍: 昨天中午前一轮、昨天中午那一轮、零点前后各一轮、今天中午(还没收盘)那一轮
+    let bench = Bench::new("lab-hours");
+    let common = common(&bench);
+    let starts = [noon - day_long - 300, noon - day_long, MIDNIGHT - 300, MIDNIGHT, noon];
+    write_book(&common, &starts.map(|start| (start, RoundResult::Up, 70, 72)));
+    let site = site(&bench, Arc::new(Lab::new(common, false, Lines::default().log())));
+    let recorded = |target: &str| each(&ok(&site, target)["rounds"], |round| round["start"].clone());
+    assert_eq!(recorded("/api/recorded?hours=24"), json!(starts[1..4]));
+    assert_eq!(recorded("/api/recorded"), json!(starts[3..]), "看今天的只有今天的");
+    assert_eq!(ok(&site, "/api/calibration?hours=24")["resolved"], json!(3));
+    assert_eq!(ok(&site, "/api/calibration?days=1")["resolved"], json!(2));
+    let tested = ok(&site, "/api/backtest?hours=24&side=up");
+    assert_eq!((&tested["from"], &tested["to"], &tested["rounds"]), (&json!(noon - day_long), &json!(noon), &json!(3)));
+    let grid = ok(&site, "/api/backtest?hours=24&side=up,down");
+    assert_eq!((&grid["from"], &grid["to"], &grid["rounds"]), (&json!(noon - day_long), &json!(noon), &json!(3)));
+    // 时间往前走, 算的那一段跟着走
+    bench.clock.advance(300.0);
+    assert_eq!(recorded("/api/recorded?hours=24"), json!(starts[2..]));
 }
 
 #[test]

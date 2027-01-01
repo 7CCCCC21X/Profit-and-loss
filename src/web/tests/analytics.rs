@@ -292,6 +292,42 @@ fn correlate_api_measures_same_interval_sync_and_skips_other_intervals() {
     assert!((eth["sameRate"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-6);
 }
 
+/// 近 24 小时的联动: 只数开始时间在这一段里的轮次(和近 24 小时排行榜一样), 跨着零点也连着; 更早的、还没收盘的不算。
+#[test]
+fn correlate_api_can_cover_the_last_24_hours() {
+    let board = multi_board("analytics-correlate-hours");
+    let (noon, day) = (MIDNIGHT + 12 * 3600, 24 * 3600);
+    let cases = [
+        (noon - day - 300, "Up", "Down"), // 太早
+        (noon - day, "Up", "Up"),         // 这一段的第一轮
+        (MIDNIGHT - 300, "Down", "Up"),
+        (MIDNIGHT + 600, "Down", "Down"),
+        (noon - 300, "Tie", "Tie"),
+        (noon, "Up", "Down"), // 还没收盘
+    ];
+    for (i, (st, bw, ew)) in cases.into_iter().enumerate() {
+        settle_custom(&board.bench.cache, SERIES, 300, st, vec![fill_event(100 + i, st, 20, ALICE, BOB, "Up", bw, 100, 50)]);
+        settle_custom(&board.bench.cache, ETH, 300, st, vec![fill_event(200 + i, st, 20, ALICE, BOB, "Up", ew, 100, 50)]);
+    }
+    let ask = || board.get_json("/api/correlate?hours=24");
+    let data = ask();
+    assert_eq!(pick(&data, &["hours", "first", "until"]), json!([24, noon - day, noon]));
+    assert_eq!((data.get("days"), data.get("dates"), data["base"]["series"].clone()), (None, None, json!(SERIES)));
+    // 基准市场: 这四轮以外还有自带的今天 00:00、00:05 两轮
+    assert_eq!(data["baseSettled"], json!(6));
+    assert_eq!(data["baseSettled"], board.get_json("/api/recent?hours=24")["settled"]);
+    assert_eq!(each(&data["markets"], |item| pick(item, &["series", "overlap", "same", "bothTie"])), json!([[ETH, 3, 2, 1]]));
+    // 又过了一轮: 第一轮出去, 中午那一轮进来
+    board.bench.clock.advance(300.0);
+    let data = ask();
+    assert_eq!((data["first"].clone(), data["baseSettled"].clone()), (json!(noon + 300 - day), json!(6)));
+    assert_eq!(each(&data["markets"], |item| pick(item, &["series", "overlap", "same", "bothTie"])), json!([[ETH, 3, 1, 1]]));
+    for wrong in ["0", "49", "x"] {
+        let fail = board.ask("GET", &format!("/api/correlate?hours={wrong}")).expect(400);
+        assert_eq!(fail["error"], "hours 应当是 1 ~ 48 小时");
+    }
+}
+
 #[test]
 fn copycheck_api_replays_recorded_book_delays_and_handles_missing_store() {
     let board = Kit::new("analytics-copycheck").open();

@@ -179,6 +179,49 @@ fn tie_log_tables_and_poll_timing() {
     assert_eq!(found["bad"], json!(20000));
 }
 
+/// 平局记录能看近 24 小时: 放在第一档, 记在单独的一格里(天数那一格以前的版本只认数字); 各个请求带小时数还是天数。
+#[test]
+fn the_tie_log_can_show_the_last_24_hours() {
+    let app = embedded("js/app.js");
+    for line in [
+        "  var TIE_LOG_DAYS = [{ value: '24h', label: '近 24H',",
+        "    PB.store.set('tie-log-24h', value === '24h');\n    if (value !== '24h') PB.store.set('tie-log-days', value);",
+        "count = days || (PB.store.get('tie-log-24h', false) ? '24h' : PB.store.get('tie-log-days', 7))",
+        "      var hours = count === '24h' ? 24 : 0;\n      PB.source.ties(hours ? 0 : count, hours).then(",
+        "(!hours && worst && worst.ties ? '; 最多的一天是 '",
+        "'每天几轮' + (hours ? '(只数这 ' + hours + ' 小时里的)' : '')",
+    ] {
+        assert!(app.contains(line), "app.js 里没有这一句: {line}");
+    }
+    let body = r#"
+        const asked = [];
+        global.location = { reload: () => {} };
+        global.document = { getElementById: () => null };
+        global.fetch = (path) => { asked.push(path); return Promise.resolve({ status: 200, ok: true, json: () => Promise.resolve({}) }); };
+        (async () => {
+          require('vm').runInThisContext(input.data);
+          PB.source = null;
+          await PB.data.init().catch(() => {});
+          asked.length = 0;
+          await PB.source.ties(0, 24);
+          await PB.source.ties(7);
+          await PB.source.rounds('2026-12-03', 1, 24);
+          await PB.source.rounds('2026-12-03', 7);
+          await PB.source.correlate('2026-12-03', 1, 24);
+          await PB.source.correlate('2026-12-03', 7, 0);
+          output(asked);
+        })();
+    "#;
+    if let Some(asked) = run_node(&page(body), &json!({"data": embedded("js/data.js")})) {
+        let wanted = json!([
+            "/api/ties?hours=24", "/api/ties?days=7",
+            "/api/rounds?hours=24", "/api/rounds?end=2026-12-03&days=7",
+            "/api/correlate?hours=24", "/api/correlate?end=2026-12-03&days=7",
+        ]);
+        assert_eq!(asked, wanted);
+    }
+}
+
 /// 平局提醒接到页面上的几处写法(界面另用无头浏览器实际走过)。
 #[test]
 fn page_glue_for_tie_alerts_is_in_place() {
@@ -200,7 +243,7 @@ fn page_glue_for_tie_alerts_is_in_place() {
         assert!(app.contains(line), "app.js 里没有这一句: {line}");
     }
     let data = embedded("js/data.js");
-    assert!(data.contains("      ties: function (days) { return request('/api/ties?days=' + days); },"));
+    assert!(data.contains("      ties: function (days, hours) { return request('/api/ties?' + (hours ? 'hours=' + hours : 'days=' + days)); },"));
     let css = embedded("app.css");
     assert!(css.contains(".banner.tie-note.bad strong, .banner.health-note.bad strong { color: var(--red-text); }"));
 }

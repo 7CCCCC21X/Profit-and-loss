@@ -595,15 +595,13 @@
     var more = (ov.markets || []).length > 8 ? ' 等共 ' + ov.markets.length + ' 个市场' : '';
     var spanHint = range.rolling ? '只算过去 ' + range.rolling + ' 小时里收盘的轮次 · ' : '';
     var pendHint = cache.pending > 0 ? ' · 另有 ' + fmt.int(cache.pending) + ' 个市场整理中，稍后自动补齐' : '';
-    var tip = spanHint + '全站净盈亏 ' + fmt.signed(ov.pnl) + ' USDT · ' + parts.join(' · ') + more + pendHint +
-      (range.rolling ? '（点此查看它在各市场的盈亏）' : '（点此查看全部市场明细）');
+    var tip = spanHint + '全站净盈亏 ' + fmt.signed(ov.pnl) + ' USDT · ' + parts.join(' · ') + more + pendHint + '（点此查看全部市场明细）';
     var qParts = [];
     var spanDays = Math.max(1, (range.dates && range.dates.length) || 1);
-    if (range.end && range.end !== PB.today()) qParts.push('end=' + range.end);
-    if (spanDays !== 1) qParts.push('days=' + spanDays);
-    // 汇总页按自然日算, 没有近 24 小时的: 近 24H 去地址页, 那里的"各市场盈亏"是同样的 24 小时, 合计就是这个数
-    var href = range.rolling ? '/address/' + entry.address + '?span=' + range.rolling + 'h'
-      : '/all/' + entry.address + (qParts.length ? '?' + qParts.join('&') : '');
+    if (range.rolling) qParts.push('span=' + range.rolling + 'h');
+    else if (range.end && range.end !== PB.today()) qParts.push('end=' + range.end);
+    if (!range.rolling && spanDays !== 1) qParts.push('days=' + spanDays);
+    var href = '/all/' + entry.address + (qParts.length ? '?' + qParts.join('&') : '');
     var cntText = fmt.int((ov.markets || []).length) + '市' + (cache.pending > 0 ? '·整理中' : '');
     var link = PB.link(href, { class: 'watch-ov-link', title: tip },
       ui.pnl(ov.pnl),

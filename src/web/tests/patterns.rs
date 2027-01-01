@@ -2,9 +2,10 @@
 
 use serde_json::{json, Value};
 
-use super::site::Board;
+use super::site::{each, Board, Kit};
 use super::support::*;
 use crate::clock::shift_date;
+use crate::rounds::{RoundResult, State};
 use crate::web::engine::{Engine, PATTERN_FIELDS};
 use jiff::civil::Date;
 
@@ -24,7 +25,7 @@ fn picked(engine: &Engine, day: Date) -> Value {
         .collect();
     json!({
         "date": day.to_string(), "utcOffset": data["utcOffset"], "interval": data["interval"], "slots": data["slots"],
-        "settled": data["settled"], "complete": data["complete"], "rounds": rounds,
+        "settled": data["settled"], "missing": data["missing"].as_array().unwrap().len(), "complete": data["complete"], "rounds": rounds,
     })
 }
 
@@ -59,7 +60,7 @@ fn day_rounds_pick_the_columns_the_strategy_page_needs() {
     let empty = engine.day_rounds(days_ago(4), false).unwrap().expect("没有数据的日子不用算");
     assert_eq!(
         serde_json::from_str::<Value>(&empty.json_text(days_ago(4))).unwrap(),
-        json!({"date": "2026-11-29", "utcOffset": 28800, "interval": 300, "slots": 288, "settled": 0, "complete": false, "rounds": []})
+        json!({"date": "2026-11-29", "utcOffset": 28800, "interval": 300, "slots": 288, "settled": 0, "missing": 0, "complete": false, "rounds": []})
     );
 }
 
@@ -112,6 +113,51 @@ fn a_day_that_cannot_be_read_does_not_spoil_the_other_days() {
     assert_eq!(board.lines.all().len(), 1, "{said}");
 }
 
+/// 近 24 小时的各轮概况(策略页选"近 24H"): 和近 24 小时排行榜是同样几轮, 跨着零点也连着; 不分天, 只有一份; 写着起止时间。
+/// 休市没开出来的轮次另外数(missing), 算"应有几轮"时去掉。
+#[test]
+fn rounds_of_the_last_24_hours_are_the_ones_on_the_board() {
+    let board = Board::offline("patterns-hours");
+    let (noon, day) = (MIDNIGHT + 12 * 3600, 24 * 3600);
+    let cache = &board.bench.cache;
+    settle(cache, noon - day - 300, &Trade::default()); // 太早
+    settle(cache, noon - day, &Trade { winner: Some("Down"), ..Trade::default() });
+    settle(cache, MIDNIGHT - 300, &Trade { winner: Some("tie"), ..Trade::default() });
+    settle(cache, noon - 300, &Trade { shares: "7", ..Trade::default() });
+    settle(cache, noon, &Trade::default()); // 还没收盘
+    cache.save_round(&RoundResult::new(SERIES, MIDNIGHT + 600, State::Missing), (MIDNIGHT + 1000) as f64).unwrap();
+    let check = |first: i64, starts: Value, missing: i64| {
+        let reply = board.get_json("/api/rounds?hours=24");
+        let recent = board.get_json("/api/recent?hours=24");
+        let rounds: Vec<Value> = recent["rounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| Value::Array(PATTERN_FIELDS.iter().map(|name| line[round(name)].clone()).collect()))
+            .collect();
+        let today = board.app.engine.today().to_string();
+        let one = json!({
+            "date": today, "utcOffset": 28800, "interval": 300, "slots": 288, "settled": rounds.len(), "missing": missing, "complete": recent["complete"],
+            "rounds": rounds,
+        });
+        assert_eq!(reply, json!({"hours": 24, "first": first, "until": first + day, "fields": PATTERN_FIELDS, "pending": 0, "days": [one]}));
+        assert_eq!(each(&reply["days"][0]["rounds"], |line| line[0].clone()), starts);
+        assert!(!reply.to_string().contains("0x"), "不带任何地址");
+    };
+    check(noon - day, json!([noon - day, MIDNIGHT - 300, MIDNIGHT, MIDNIGHT + 300, noon - 300]), 1);
+    // 又过了一轮: 往前挪一格
+    board.bench.clock.advance(300.0);
+    check(noon + 300 - day, json!([MIDNIGHT - 300, MIDNIGHT, MIDNIGHT + 300, noon - 300, noon]), 1);
+    // 看整天的不变
+    assert_eq!(board.get_json("/api/rounds?end=2026-12-03&days=1")["days"][0]["settled"], 4);
+
+    // 这一段里一轮都没结算: 空的一份, 不是出错
+    let quiet = Kit::new("patterns-hours-empty");
+    quiet.bench.cache.delete_rounds(SERIES, &[MIDNIGHT, MIDNIGHT + 300]).unwrap();
+    let reply = quiet.open().get_json("/api/rounds?hours=24");
+    assert_eq!(json!([reply["first"], reply["days"][0]["settled"], reply["days"][0]["rounds"], reply["days"][0]["slots"]]), json!([noon - day, 0, [], 288]));
+}
+
 #[test]
 fn rounds_endpoint_checks_its_parameters() {
     let board = Board::offline("patterns-http");
@@ -133,6 +179,9 @@ fn rounds_endpoint_checks_its_parameters() {
         ("/api/rounds?end=9999-12-31&days=3", "日期超出范围: 9999-12-31"),
         ("/api/rounds?days=3", "日期要写成 YYYY-MM-DD"),
         ("/api/rounds?end=12/03/2026&days=3", "日期要写成 YYYY-MM-DD"),
+        ("/api/rounds?hours=0", "hours 应当是 1 ~ 48 小时"),
+        ("/api/rounds?hours=49&end=2026-12-03&days=3", "hours 应当是 1 ~ 48 小时"),
+        ("/api/rounds?hours=x", "hours 应当是 1 ~ 48 小时"),
     ];
     for (path, message) in cases {
         let answer = board.ask("GET", path).expect(400);

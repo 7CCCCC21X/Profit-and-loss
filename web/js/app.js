@@ -1852,11 +1852,17 @@
       h('strong', null, bad ? '可能是价格源断了: 连着平局' : '最近 1 小时有平局'), h('span', null, text), log, notify, done);
   }
 
-  // 平局记录: 各个市场最近几天每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
-  var TIE_LOG_DAYS = [{ value: 2, label: '今天和昨天' }, { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
-  // days / startScope: 从别处点进来时指定先看最近几天、哪些市场('all' / 'crypto'); 只管这一次, 不改记着的
+  // 平局记录: 各个市场最近几天(或者过去 24 小时)每天几轮平局, 和平局的是哪几轮(点开看那一轮)。离线的看板也能看(读的是缓存里有的)
+  var TIE_LOG_DAYS = [{ value: '24h', label: '近 24H', title: '过去 24 小时里收盘的轮次, 跨着零点也不截断' }, { value: 2, label: '今天和昨天' },
+    { value: 7, label: '近 7 天' }, { value: 30, label: '近 30 天' }];
+  // 上次选的: 近 24H 另外记(tie-log-24h), 天数还是记在原来的地方 —— 换回以前的版本时, 那里只认得天数
+  function keepTieLog(value) {
+    PB.store.set('tie-log-24h', value === '24h');
+    if (value !== '24h') PB.store.set('tie-log-days', value);
+  }
+  // days / startScope: 从别处点进来时指定先看最近几天('24h' 是过去 24 小时)、哪些市场('all' / 'crypto'); 只管这一次, 不改记着的
   PB.openTieLog = function (days, startScope) {
-    var calc = PB.calc, count = days || PB.store.get('tie-log-days', 7), token = 0, lastReply = null, tgRefreshed = false;
+    var calc = PB.calc, count = days || (PB.store.get('tie-log-24h', false) ? '24h' : PB.store.get('tie-log-days', 7)), token = 0, lastReply = null, tgRefreshed = false;
     // 看哪些市场: 只管这个窗口(记着上次的), 不动平局提醒的范围(那个在"设置"里); 没选过的先跟提醒的一样
     var picked = startScope || PB.store.get('tie-log-scope', ''), scope = picked === 'all' || picked === 'crypto' ? picked : tieScope();
     // 指定的天数不在这几档里的, 多放一档: 看得出正在看的是最近几天, 换了还能换回来
@@ -1869,15 +1875,17 @@
     function load() {
       var mine = ++token;
       PB.clear(body).appendChild(h('p', { class: 'note' }, '正在读…'));
-      PB.source.ties(count).then(function (reply) { if (mine === token && body.isConnected) { lastReply = reply; draw(reply); } }, function (error) {
+      var hours = count === '24h' ? 24 : 0;
+      PB.source.ties(hours ? 0 : count, hours).then(function (reply) { if (mine === token && body.isConnected) { lastReply = reply; draw(reply); } }, function (error) {
         if (mine !== token || !body.isConnected) return;
         PB.clear(body).appendChild(ui.empty('平局记录没读出来', (error && error.message) || String(error)));
       });
     }
     function draw(reply) {
       var view = calc.tieView(reply, scope, PB.now()), daysList = calc.tieDays(view), rows = calc.tieRows(view);
+      var hours = reply.hours || 0;        // 过去几小时的: 头一天和最后一天都只有一部分, 不说"最多的一天", 也不提哪天没有
       PB.clear(body);
-      var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(ranges, count, function (value) { count = value; PB.store.set('tie-log-days', value); load(); }, '看几天'));
+      var bar = h('div', { class: 'row tie-log-bar' }, ui.seg(ranges, count, function (value) { count = value; keepTieLog(value); load(); }, '看几天'));
       if (severalMarkets() && cryptoNames()) {
         var which = ui.seg([{ value: 'crypto', label: cryptoNames() + ' 的市场' }, { value: 'all', label: '全部市场' }], scope,
           function (value) { scope = value; PB.store.set('tie-log-scope', value); if (lastReply) draw(lastReply); else load(); }, '看哪些市场');
@@ -1910,12 +1918,12 @@
       var worst = daysList.reduce(function (best, day) { return !best || day.ties > best.ties ? day : best; }, null);
       var where = severalMarkets() ? (scope === 'all' || !cryptoNames() ? '看板管的全部市场' : cryptoNames() + ' 的市场') : PB.marketLabel();
       body.appendChild(h('p', { class: 'tie-log-sum' }, total
-        ? ranges.filter(function (item) { return item.value === count; })[0].label + ' ' + where + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
-          PB.fmt.int(settled) + ' 轮, 占 ' + PB.fmt.part(total / Math.max(1, settled), 2) + ')' + (worst && worst.ties ? '; 最多的一天是 ' + worst.date + ', ' + PB.fmt.int(worst.ties) + ' 轮' : '') + '。'
-        : '这几天 ' + where + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
+        ? (hours ? '过去 ' + hours + ' 小时' : ranges.filter(function (item) { return item.value === count; })[0].label) + ' ' + where + '一共 ' + PB.fmt.int(total) + ' 轮平局(结算了 ' +
+          PB.fmt.int(settled) + ' 轮, 占 ' + PB.fmt.part(total / Math.max(1, settled), 2) + ')' + (!hours && worst && worst.ties ? '; 最多的一天是 ' + worst.date + ', ' + PB.fmt.int(worst.ties) + ' 轮' : '') + '。'
+        : (hours ? '过去 ' + hours + ' 小时 ' : '这几天 ') + where + '没有平局' + (settled ? '(结算了 ' + PB.fmt.int(settled) + ' 轮)' : '(缓存里还没有结算了的轮次)') + '。'));
       body.appendChild(h('p', { class: 'note' }, '平局: 收盘价和开盘价一样, 两边每份各兑 0.5。正常行情里很少; 连着几轮平局、几个市场同一时刻收盘的都平, 多半是价格源停了。只算看板缓存里有的轮次。'));
       if (!total) return;
-      body.appendChild(h('h3', null, '每天几轮'));
+      body.appendChild(h('h3', null, '每天几轮' + (hours ? '(只数这 ' + hours + ' 小时里的)' : '')));
       body.appendChild(ui.table({
         columns: [
           { key: 'date', title: '日期', align: 'left', cls: 'nowrap', cell: function (day) { return day.date; } },
@@ -1937,7 +1945,7 @@
         rowClass: function (day) { return day.ties ? '' : 'dim'; }
       }));
       // 缓存里一轮都没有的日子(没拉过, 或者已经清掉了)不一行行列出来
-      var blank = daysList.filter(function (day) { return !day.settled; }).length;
+      var blank = hours ? 0 : daysList.filter(function (day) { return !day.settled; }).length;
       if (blank) body.appendChild(h('p', { class: 'note' }, '另外 ' + blank + ' 天看板缓存里没有结算了的轮次(没拉过, 或者已经清掉了), 没列出来。'));
       body.appendChild(h('h3', null, '平局的是哪几轮' + (rows.length > 300 ? '(最近 300 轮)' : '')));
       body.appendChild(ui.table({

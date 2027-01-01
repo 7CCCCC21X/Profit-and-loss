@@ -223,7 +223,7 @@ fn page_glue_for_round_patterns_is_in_place() {
     expect(
         "js/data.js",
         &[
-            "      rounds: function (end, days) { return request('/api/rounds?end=' + end + '&days=' + days); },",
+            "      rounds: function (end, days, hours) { return request('/api/rounds?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days)); },",
             "  calc.PATTERN_FIELDS = ['start', 'win', 'startPrice', 'endPrice', 'volume', 'path', 'flow'];",
         ],
     );

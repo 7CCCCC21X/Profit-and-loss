@@ -1351,6 +1351,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   input[type="date"].input { max-width: 142px; padding: 0 6px; font-size: 16px; min-width: 0; box-sizing: border-box; }
   .rangebar .group { gap: 4px; }
   .rangebar .seg button { padding: 0 7px; font-size: 12px; }
+  .toolbar.range-tools .seg button { padding: 0 5px; font-size: 12px; }      /* 策略页的六档范围排成一行 */
   /* 手机上轮次地图的格子窄: 小时和涨跌数那两栏也收窄 */
   .daymap { grid-template-columns: 20px repeat(var(--per-hour), minmax(0, 1fr)) 44px; }
   .daymap.has-tie { grid-template-columns: 20px repeat(var(--per-hour), minmax(0, 1fr)) 62px; }

@@ -873,6 +873,8 @@ pub struct DayRounds {
     pub interval: i64,
     pub slots: i64,
     pub settled: i64,
+    /// 平台上没有的轮次有几个(休市的时段): slots 里数着它们, 算"应有几轮"时要去掉
+    pub missing: i64,
     pub complete: bool,
     /// 各轮(每一轮是 PATTERN_FIELDS 那几项)的 JSON 数组
     pub rounds: Arc<String>,
@@ -881,19 +883,23 @@ pub struct DayRounds {
 /// 一天的汇总里, 策略页要用的: 时区偏移、每轮多长、轮数, 和每一轮的概况(排行榜的行不展开)。
 #[derive(Deserialize)]
 struct RoundsDay {
+    #[serde(default)]
+    first: i64,
     #[serde(rename = "utcOffset", default)]
     utc_offset: i64,
     interval: i64,
     slots: i64,
     settled: i64,
+    #[serde(default)]
+    missing: Vec<i64>,
     complete: bool,
     #[serde(default)]
     rounds: Vec<Vec<Value>>,
 }
 
 impl DayRounds {
-    /// 从一天的汇总(day_payload 给的那份压缩数据)里挑出来。
-    fn from_payload(signature: &str, payload: &[u8]) -> Out<DayRounds> {
+    /// 从一天(或者近几小时)的汇总里挑出来, 前面是这一段第一轮的开始时间。
+    fn from_payload(signature: &str, payload: &[u8]) -> Out<(i64, DayRounds)> {
         let raw = gunzip(payload).map_err(Fail::internal)?;
         let day: RoundsDay = serde_json::from_slice(&raw).map_err(|err| Fail::internal(format!("这一天的汇总读不出来: {err}")))?;
         let columns: Vec<Option<usize>> = PATTERN_FIELDS.iter().map(|name| ROUND_FIELDS.iter().position(|field| field == name)).collect();
@@ -902,15 +908,17 @@ impl DayRounds {
             .into_iter()
             .map(|round| Value::Array(columns.iter().map(|at| at.and_then(|at| round.get(at).cloned()).unwrap_or(Value::Null)).collect()))
             .collect();
-        Ok(DayRounds {
+        let rounds = DayRounds {
             signature: signature.to_string(),
             utc_offset: day.utc_offset,
             interval: day.interval,
             slots: day.slots,
             settled: day.settled,
+            missing: day.missing.len() as i64,
             complete: day.complete,
             rounds: Arc::new(dumps(&Value::Array(rounds), Json::COMPACT)),
-        })
+        };
+        Ok((day.first, rounds))
     }
 
     /// 一轮都还没结算的日子: 没有轮次。
@@ -921,12 +929,13 @@ impl DayRounds {
             interval,
             slots: info.total as i64,
             settled: 0,
+            missing: info.missing,
             complete: info.complete,
             rounds: Arc::new("[]".to_string()),
         }
     }
 
-    /// 这一天写成 JSON 文本: {"date", "utcOffset", "interval", "slots", "settled", "complete", "rounds"}。
+    /// 这一天写成 JSON 文本: {"date", "utcOffset", "interval", "slots", "settled", "missing", "complete", "rounds"}。
     pub fn json_text(&self, day: Date) -> String {
         let head = json!({
             "date": day.to_string(),
@@ -934,6 +943,7 @@ impl DayRounds {
             "interval": self.interval,
             "slots": self.slots,
             "settled": self.settled,
+            "missing": self.missing,
             "complete": self.complete,
         });
         let mut text = dumps(&head, Json::COMPACT);
@@ -1376,6 +1386,12 @@ impl Engine {
         (cur - slots * self.interval, cur - self.interval, slots)
     }
 
+    /// 滚动近 `hours` 小时的起止时间: 开始时间在 [起, 止) 里的轮次, 就是 `/api/recent` 算的那几轮。
+    pub fn recent_window(&self, hours: i64) -> (i64, i64) {
+        let (first, last, _) = self.recent_span(hours);
+        (first, last + self.interval)
+    }
+
     /// 滚动近 `hours` 小时(默认 24H)的排行榜与轮次汇总, 输出结构与 `/api/day` 对齐。
     pub fn recent_payload(&self, hours: i64) -> Out<Payload> {
         let _one_at_a_time = locked(&self.recent_lock);
@@ -1496,9 +1512,16 @@ impl Engine {
             return Ok(None);
         }
         let (signature, payload) = self.day_payload(day)?;
-        let rounds = DayRounds::from_payload(&signature, &payload)?;
+        let (_, rounds) = DayRounds::from_payload(&signature, &payload)?;
         lru_put(&mut locked(&self.rounds_cache), day, rounds.clone(), 120);
         Ok(Some(rounds))
+    }
+
+    /// 滚动近 `hours` 小时各轮的概况(策略页用), 和 day_rounds 一样的几项, 前面是这一段第一轮的开始时间。
+    /// 和 /api/recent 是同一份汇总, 所以算的是同样几轮。
+    pub fn recent_rounds(&self, hours: i64) -> Out<(i64, DayRounds)> {
+        let (signature, payload) = self.recent_payload(hours)?;
+        DayRounds::from_payload(&signature, &payload)
     }
 
     /// 某一天每个地址一行(汇总页把各个市场的合起来), 和 day_totals 一样: 一轮都还没结算的日子直接是空的; 算过而且数据没变的

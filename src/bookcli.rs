@@ -91,9 +91,22 @@ pub struct RoundsArgs {
     /// 连续几天(以 --date 为最后一天)
     #[arg(long, default_value_t = 1, value_name = "N")]
     days: u32,
+    #[command(flatten)]
+    between: Between,
     /// 以 JSON 输出
     #[arg(long)]
     json: bool,
+}
+
+/// 不按天, 直接给起止时间(看板的"近 24H"用的就是这个)。
+#[derive(Args, Clone, Copy)]
+pub struct Between {
+    /// 只看从这一刻起开始的轮次(Unix 秒); 和 --until 一起给, 给了就不看 --date / --days
+    #[arg(long, value_name = "时刻", requires = "until")]
+    since: Option<i64>,
+    /// 只看在这一刻之前开始的轮次(Unix 秒); 和 --since 一起给
+    #[arg(long, value_name = "时刻", requires = "since")]
+    until: Option<i64>,
 }
 
 #[derive(Args, Clone)]
@@ -104,6 +117,8 @@ pub struct Window {
     /// 连续几天(以 --date 为最后一天)
     #[arg(long, default_value_t = 1, value_name = "N")]
     days: u32,
+    #[command(flatten)]
+    between: Between,
     /// 订单簿超过几秒没更新就当作那一刻没录到
     #[arg(long, default_value_t = 3.0, value_name = "秒")]
     max_stale: f64,
@@ -568,8 +583,14 @@ fn run_status(common: &Common, args: &OutputArgs) -> Outcome<()> {
     Ok(())
 }
 
-/// `--date` 和 `--days` 圈出的时间范围(Unix 秒, 左闭右开)。
-fn date_window(date: &str, days: u32, tz: &TimeZone) -> Outcome<(i64, i64)> {
+/// `--since` / `--until` 给的时间范围, 没给就是 `--date` 和 `--days` 圈出的(Unix 秒, 左闭右开)。
+fn date_window(between: Between, date: &str, days: u32, tz: &TimeZone) -> Outcome<(i64, i64)> {
+    if let (Some(since), Some(until)) = (between.since, between.until) {
+        if until <= since {
+            return Err(Failure("--until 要比 --since 晚".into()));
+        }
+        return Ok((since, until));
+    }
     if days == 0 {
         return Err(Failure("--days 至少是 1".into()));
     }
@@ -585,7 +606,7 @@ fn date_window(date: &str, days: u32, tz: &TimeZone) -> Outcome<(i64, i64)> {
 fn recorded_rounds(common: &Common, args: &RoundsArgs) -> Outcome<(TimeZone, i64, i64, Vec<StoredRound>)> {
     let tz = common.tz()?;
     let store = common.open_existing_store()?;
-    let (from, to) = date_window(&args.date, args.days, &tz)?;
+    let (from, to) = date_window(args.between, &args.date, args.days, &tz)?;
     // 只是来看的, 不改库: 录制器被杀掉时留下的、还没统计过帧数的轮次, 现算一份
     let rounds = store.with_stats(store.rounds(common.series(), from, to)?, util::now_ms() / 1000 - 60)?;
     Ok((tz, from, to, rounds))
@@ -678,7 +699,7 @@ fn stale_note(frames: u64) -> Option<String> {
 
 impl Window {
     fn range(&self, tz: &TimeZone) -> Outcome<(i64, i64)> {
-        date_window(&self.date, self.days, tz)
+        date_window(self.between, &self.date, self.days, tz)
     }
 }
 

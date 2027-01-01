@@ -415,7 +415,7 @@ fn page_glue_for_state_and_keyboard_is_in_place() {
     expect(
         "js/strategy.js",
         &[
-            "function request() { return PB.calc.backtestRequest(form, endDay(), state.days); }",
+            "function request() { return PB.calc.backtestRequest(form, endDay(), state.days, rolling()); }",
             "var shown = run && run.range === rangeKey() ? run : null;",
             "var mine = run = { loading: true, range: range, params: asked.params };",
             "if (run === mine) { run = { data: reply, range: range, params: asked.params }; if (painter) painter(); }",

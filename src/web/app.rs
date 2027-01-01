@@ -25,7 +25,7 @@ use super::live::LiveTracker;
 use super::orderbook::BookTracker;
 use super::sync::{Settings, Syncer};
 use super::telegram::{TelegramConfig, TelegramNotifier};
-use super::ties::{TieSource, Ties};
+use super::ties::{TieSource, TieSpan, Ties};
 use super::remarks::Remarks;
 use super::versus::Versus;
 use super::watch::Watchlist;
@@ -374,12 +374,28 @@ impl Market {
             (self.log)(&format!("[注意] 有 {} 天的轮次概况读不出来, 比如 {day}: {detail}", broken.len()));
         }
         pieces.reverse();
-        let mut text = dumps(&json!({"end": end.to_string(), "fields": PATTERN_FIELDS, "pending": pending}), Json::COMPACT);
+        Ok(Self::rounds_text(json!({"end": end.to_string(), "fields": PATTERN_FIELDS, "pending": pending}), &pieces))
+    }
+
+    /// 策略页选"近 24H"时用的: 滚动近 `hours` 小时各轮的概况, 算哪几轮和排行榜的近 24H 一样。
+    ///
+    /// 回答: `{"hours", "first", "until", "fields", "pending": 0, "days": [一份]}`。first / until 是这一段的起止(开始时间在 [first, until) 里的轮次);
+    /// 这一段不分天, days 里只有一份, 各项和 [`Market::round_days`] 的一天一样(slots 是这一段里的, 日期写今天)。
+    pub fn round_recent(&self, hours: i64) -> Out<Vec<u8>> {
+        let (first, rounds) = self.engine.recent_rounds(hours)?;
+        let until = first + rounds.slots * rounds.interval;
+        let head = json!({"hours": hours, "first": first, "until": until, "fields": PATTERN_FIELDS, "pending": 0});
+        Ok(Self::rounds_text(head, &[rounds.json_text(self.engine.today())]))
+    }
+
+    /// 各天的概况已经是写好的文本: 接在 `head` 后面, 写成一份回答。
+    fn rounds_text(head: Value, pieces: &[String]) -> Vec<u8> {
+        let mut text = dumps(&head, Json::COMPACT);
         text.pop(); // 去掉结尾的 "}", 接着写 days
         text.push_str(",\"days\":[");
         text.push_str(&pieces.join(","));
         text.push_str("]}");
-        Ok(text.into_bytes())
+        text.into_bytes()
     }
 
     /// "聪明钱": 昨天和今天合计盈利最多的地址。
@@ -690,9 +706,9 @@ impl App {
         }
     }
 
-    /// 平局提醒: 到今天为止 `days` 天, 各个市场判了平局的轮次和每天结算了几轮、平了几轮(见 [`Ties::recent`])。
-    pub fn recent_ties(&self, days: usize) -> Out<Arc<Value>> {
-        self.ties.recent(&self.markets, days)
+    /// 平局提醒和平局记录: `span` 这一段里, 各个市场判了平局的轮次和每天结算了几轮、平了几轮(见 [`Ties::recent`])。
+    pub fn recent_ties(&self, span: TieSpan) -> Out<Arc<Value>> {
+        self.ties.recent(&self.markets, span)
     }
 
     /// 钱包研究结果缓存用的数据版本(见 memo.rs)。

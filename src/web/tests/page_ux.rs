@@ -74,7 +74,7 @@ fn page_glue_for_the_first_ux_batch_is_in_place() {
         ],
     );
     // 策略页: 统计范围记在标签页里; 回放连看几轮以后"回到策略"一起退回去
-    expect("js/strategy.js", &["  var state = Object.assign(savedRange(), { mode: 'ret' });", "        state.days, function (count) { state.days = +count; saveRange(); ctx.reload(); }, '统计几天'),"]);
+    expect("js/strategy.js", &["  var state = Object.assign(savedRange(), { mode: 'ret' });", "      rolling() ? rolling() + 'h' : state.days, function (value) { use(value === '24h' ? { hours: 24 } : { days: +value }); }, '统计几天'),"]);
     expect("js/app.js", &["  PB.go = function (path, patch) {\n    var parsed = parseHash('#' + path), from = { key: entryKey, view: route.view, arg: route.arg };"]);
 }
 
@@ -259,7 +259,7 @@ fn page_glue_for_the_third_ux_batch_is_in_place() {
         "js/strategy.js",
         &[
             "    var thinCover = info.expected > 0 && total < info.expected * 0.9;",
-            "        errors: days.filter(function (day) { return day.error; }).length, expected: calc.expectedRounds(days, PB.dayInfo) };",
+            "        errors: days.filter(function (day) { return day.error; }).length, expected: calc.expectedRounds(days, reply.hours ? null : PB.dayInfo) };",
             "    var streakNote = calc.streakNote(stats.streaks);",
             "    ], state.mode, function (mode) { state.mode = mode; PB.clear(tableBox).appendChild(heatTable(analysis)); }, '显示什么');",
             "      onRow: function (row) { if (row !== picked) hooks.detail(data.results.indexOf(row)); }",
