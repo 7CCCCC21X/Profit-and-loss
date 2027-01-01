@@ -580,7 +580,7 @@ fn eight_ux_upgrades_glue_and_safety() {
     }
 }
 
-/// 轮次复盘「微差重点轮」(|涨跌| <= 阈值，BTC 默认 5，支持按市场独立开关、不含平局选项与自定义阈值) 回归检查:
+/// 轮次复盘「微差重点轮」(|涨跌| <= 阈值，BTC 默认 5，支持按市场独立开关、不含平局选项与自定义阈值；按百分比算的在 page_tight.rs) 回归检查:
 /// 覆盖 KPI 卡片、走势图菱形标记与悬停联动、地图角标、快捷轮次条、一键交集赢家、轮次表筛选与行高亮、单轮详情警示条及设置开关。
 #[test]
 fn rounds_tight_margin_highlight_glue_and_safety() {
@@ -599,9 +599,8 @@ fn rounds_tight_margin_highlight_glue_and_safety() {
         "function tightStoreKey()",
         "function savedTightCfg(day)",
         "function saveTightCfg(day, patch)",
-        "function savedTight(day)",
-        "function isTightRound(round, limit)",
-        "function tightSummary(day, limit)",
+        "function isTightRound(round, cfg)",
+        "function tightSummary(day, cfg)",
         "PB.tightRounds = {",
         "function drawTightNote(",
         "function tightControl(",

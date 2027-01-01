@@ -12,9 +12,16 @@
     var D = PB.D;
     return round[D.startPrice] != null && round[D.endPrice] != null ? round[D.endPrice] - round[D.startPrice] : null;
   }
+  // 涨跌占开盘价的多少
+  function moveRatio(round) { return calc.moveRatio(round[PB.D.startPrice], round[PB.D.endPrice]); }
   function changeNode(delta) {
     if (delta == null) return h('span', { class: 'muted' }, '–');
     return h('span', { class: 'num ' + ui.tone(delta) }, (delta > 0 ? '+' : '') + fmt.num(delta, 2));
+  }
+  // 涨跌, 微差按百分比算的时候后面跟着写占开盘价的百分之几(对得上阈值)
+  function moveNode(round, tightCfg) {
+    var node = changeNode(change(round)), ratio = tightCfg && tightCfg.unit === 'pct' ? moveRatio(round) : null;
+    return ratio == null ? node : h('span', { class: 'nowrap' }, node, ' ', h('small', { class: 'muted num' }, fmt.tinyPct(ratio, true)));
   }
   // 价格走势的每一格: 第 0 格是开盘前, 后面把一轮均分成 10 格
   function bucketLabel(index, interval) {
@@ -83,7 +90,8 @@
   var WAIT_TEXT = { gone: '这一轮没有开出来', late: '已经结束, 还没结算或还没拉到', now: '正在进行', later: '还没开始' };
   var INTER_MAX_ROUNDS = 24;
 
-  // 微差/窄幅轮次重点标注(|收盘价 - 开盘价| <= 阈值): 支持按市场独立开关与自定义阈值(关闭时不丢失阈值)
+  // 微差/窄幅轮次重点标注(|收盘价 - 开盘价| <= 阈值)。阈值按价差算, 或者按百分比算(占开盘价的百分之几), 两种各记各的:
+  // 用哪一种是看盘的习惯, 各个市场一起换; 开关、阈值、算不算平局按市场分开记(关闭时不丢失阈值)
   function tightScale(day) {
     var D = PB.D, sample = null;
     if (day && Array.isArray(day.rounds)) {
@@ -100,44 +108,52 @@
     return { def: 5, presets: [2, 5, 10, 20, 50], step: 1 };
   }
   function tightStoreKey() { return 'round-tight:' + String((PB.meta && PB.meta.series) || 'default'); }
+  // 阈值按价差('abs')还是按百分比('pct')
+  function tightUnit() { return PB.store.get('round-tight-unit', 'abs') === 'pct' ? 'pct' : 'abs'; }
+  function positive(value) { value = Number(value); return isFinite(value) && value > 0 ? value : null; }
+  // 这一天最近一轮的开盘价(价差和百分比互相换算用); 一轮都没有价格的是 null
+  function lastOpen(day) {
+    var rounds = (day && day.rounds) || [], at = PB.D.startPrice;
+    for (var i = rounds.length - 1; i >= 0; i--) if (rounds[i][at] > 0) return rounds[i][at];
+    return null;
+  }
+  // limit 是价差的阈值, pct 是百分比的(0.01 就是 0.01%); 现在用哪一个看 unit
+  function tightKey(unit) { return unit === 'pct' ? 'pct' : 'limit'; }
   function savedTightCfg(day) {
-    var scale = tightScale(day);
     var raw = PB.store.get(tightStoreKey(), null);
+    var out = { on: true, unit: tightUnit(), limit: tightScale(day).def, pct: calc.GAP_PCT, ties: true };
     if (raw && typeof raw === 'object') {
-      var lim = Number(raw.limit);
-      return {
-        on: raw.on !== false,
-        limit: isFinite(lim) && lim > 0 ? lim : scale.def,
-        ties: raw.ties !== false
-      };
+      out.on = raw.on !== false;
+      out.limit = positive(raw.limit) || out.limit;
+      out.pct = positive(raw.pct) || out.pct;
+      out.ties = raw.ties !== false;
+    } else if (raw !== null && raw !== undefined && raw !== '' && isFinite(Number(raw))) {
+      // 兼容旧版只存单一数字(0 代表关闭)的本地配置
+      out.on = Number(raw) > 0;
+      out.limit = positive(raw) || out.limit;
     }
-    if (raw === null || raw === undefined || raw === '') {
-      return { on: true, limit: scale.def, ties: true };
-    }
-    // 兼容旧版只存单一数字(0 代表关闭)的本地配置
-    var num = Number(raw);
-    if (!isFinite(num)) return { on: true, limit: scale.def, ties: true };
-    if (num <= 0) return { on: false, limit: scale.def, ties: true };
-    return { on: true, limit: num, ties: true };
+    return out;
   }
   function saveTightCfg(day, patch) {
-    var cur = savedTightCfg(day), raw = PB.store.get(tightStoreKey(), null);
+    patch = patch || {};
+    var cur = savedTightCfg(day), raw = PB.store.get(tightStoreKey(), null), own = raw && typeof raw === 'object' ? raw : { limit: raw };
     // 自己设过的门槛(旧版只存一个数); 没设过是 null —— 只开关一下时不把默认门槛写死: 设置里打开时手上没有当天的价格,
     // 默认值是按 BTC 算的 5, 写进去以后黄金、个股这些市场几乎每一轮都成了"微差"
-    var stored = raw && typeof raw === 'object' ? Number(raw.limit) : Number(raw);
-    if (!(isFinite(stored) && stored > 0)) stored = null;
-    var nextLim = patch && patch.limit != null ? Number(patch.limit) : stored;
     var next = {
-      on: patch && typeof patch.on === 'boolean' ? patch.on : cur.on,
-      limit: isFinite(nextLim) && nextLim > 0 ? nextLim : null,
-      ties: patch && typeof patch.ties === 'boolean' ? patch.ties : cur.ties
+      on: typeof patch.on === 'boolean' ? patch.on : cur.on,
+      limit: positive(patch.limit != null ? patch.limit : own.limit),
+      pct: positive(patch.pct != null ? patch.pct : own.pct),
+      ties: typeof patch.ties === 'boolean' ? patch.ties : cur.ties
     };
+    // 第一次换成百分比, 而价差的阈值是自己设过的: 换算过去接着用(留两位有效数字), 不然标出来的轮次一下子差很多。
+    // 反过来不换算: 换回价差要还是原来看到的那个数, 没设过的就是默认的
+    if (patch.unit === 'pct' && next.pct == null) {
+      var same = calc.gapSwap(next.limit, 'abs', lastOpen(day));
+      if (same) next.pct = Number(same.toPrecision(2));
+    }
+    if (patch.unit) PB.store.set('round-tight-unit', patch.unit);
     PB.store.set(tightStoreKey(), next);
-    return { on: next.on, limit: next.limit || cur.limit, ties: next.ties };
-  }
-  function savedTight(day) {
-    var cfg = savedTightCfg(day);
-    return cfg.on ? cfg.limit : 0;
+    return savedTightCfg(day);
   }
   function tightLabel(limit) {
     if (!(limit > 0)) return '关闭';
@@ -145,47 +161,56 @@
     var digits = limit < 0.1 ? 3 : limit < 1 ? 2 : 1;
     return fmt.num(limit, digits).replace(/\.?0+$/, '');
   }
-  function tightActiveLimit(cfg) {
-    if (cfg && typeof cfg === 'object') return cfg.on && cfg.limit > 0 ? cfg.limit : 0;
-    return cfg > 0 ? cfg : 0;
+  function pctLabel(limit) { return (limit >= 1e-6 ? limit.toFixed(6).replace(/\.?0+$/, '') : String(limit)) + '%'; }
+  // 现在用的那个阈值, 和它怎么写: 价差 "5", 百分比 "0.01%"
+  function tightLimit(cfg) { return cfg[tightKey(cfg.unit)]; }
+  function tightText(cfg) { return cfg.unit === 'pct' ? pctLabel(cfg.pct) : tightLabel(cfg.limit); }
+  // 阈值是什么意思, 换成另一种大约是多少(按最近一轮的开盘价): 写在小框的输入框下面
+  function tightRule(limit, unit, price) {
+    var other = calc.gapSwap(limit, unit, price), about = other == null ? null : Number(other.toPrecision(3));
+    return unit === 'pct' ? '收盘和开盘相差不超过开盘价的 ' + pctLabel(limit) + (about == null ? '' : '，约 ' + about)
+      : '收盘和开盘相差不超过 ' + limit + (about == null ? '' : '，约为开盘价的 ' + pctLabel(about));
   }
-  function tightIncludeTies(cfg) {
-    return !(cfg && typeof cfg === 'object' && cfg.ties === false);
+  // 一轮的涨跌照阈值的算法写(好对着阈值看): 带正负的, 和不带正负的(按百分比时把差多少钱也写上)
+  function moveText(round, unit) {
+    var delta = change(round);
+    return unit === 'pct' ? fmt.tinyPct(moveRatio(round), true) : (delta > 0 ? '+' : '') + fmt.num(delta, 2);
   }
-  function isTightRound(round, limit) {
-    var lim = tightActiveLimit(limit);
+  function gapText(round, unit) {
+    var usd = fmt.num(Math.abs(change(round)), 2);
+    return unit === 'pct' ? fmt.tinyPct(Math.abs(moveRatio(round))) + '（' + usd + '）' : usd;
+  }
+  function tightActiveLimit(cfg) { return cfg && cfg.on ? positive(tightLimit(cfg)) || 0 : 0; }
+  function tightIncludeTies(cfg) { return cfg.ties !== false; }
+  function isTightRound(round, cfg) {
+    var D = PB.D, lim = tightActiveLimit(cfg);
     if (!(lim > 0) || !round) return false;
-    if (!tightIncludeTies(limit) && round[PB.D.win] === 2) return false;
-    var d = change(round);
-    return d != null && Math.abs(d) <= lim + 1e-9;
+    if (!tightIncludeTies(cfg) && round[D.win] === 2) return false;
+    return calc.gapWithin(calc.gapOf(round[D.startPrice], round[D.endPrice], cfg.unit), lim);
   }
-  function tightSummary(day, limit) {
-    var D = PB.D, lim = tightActiveLimit(limit), incTies = tightIncludeTies(limit);
-    var list = [], starts = [], minAbs = null, nonTie = 0;
-    if (lim > 0 && day && Array.isArray(day.rounds)) {
+  function tightSummary(day, cfg) {
+    var D = PB.D, list = [], starts = [], nonTie = 0;
+    if (tightActiveLimit(cfg) > 0 && day && Array.isArray(day.rounds)) {
       day.rounds.forEach(function (r) {
-        if (!isTightRound(r, limit)) return;
-        var d = change(r), abs = Math.abs(d);
-        list.push({ round: r, start: r[D.start], delta: d, abs: abs, win: r[D.win] });
+        if (!isTightRound(r, cfg)) return;
+        list.push({ round: r, start: r[D.start], delta: change(r), gap: calc.gapOf(r[D.startPrice], r[D.endPrice], cfg.unit), win: r[D.win] });
         starts.push(r[D.start]);
         if (r[D.win] !== 2) nonTie++;
-        if (minAbs == null || abs < minAbs) minAbs = abs;
       });
     }
-    var tightestStarts = list.slice()
-      .sort(function (a, b) { return a.abs - b.abs || b.start - a.start; })
-      .slice(0, INTER_MAX_ROUNDS)
-      .map(function (item) { return item.start; });
+    // 差得最少的在前, 一样的先列最近的
+    var tightest = list.slice().sort(function (a, b) { return a.gap - b.gap || b.start - a.start; });
     return {
-      limit: lim, on: lim > 0, ties: incTies, list: list, starts: starts,
-      tightestStarts: tightestStarts, count: list.length, nonTie: nonTie, minAbs: minAbs
+      on: tightActiveLimit(cfg) > 0, unit: cfg.unit, label: tightText(cfg), ties: tightIncludeTies(cfg), list: list, starts: starts, tightest: tightest,
+      tightestStarts: tightest.slice(0, INTER_MAX_ROUNDS).map(function (item) { return item.start; }), count: list.length, nonTie: nonTie,
+      minText: tightest.length ? '±' + (cfg.unit === 'pct' ? fmt.tinyPct(tightest[0].gap / 100) : fmt.num(tightest[0].gap, 2)) : null
     };
   }
   // 供全站「设置」面板同步读取和一键开关当前市场的微差重点轮标注
   PB.tightRounds = {
     get: function (day) { return savedTightCfg(day); },
     save: function (patch, day) { return saveTightCfg(day, patch); },
-    label: tightLabel
+    label: tightText
   };
 
   function dayStats(day) {
@@ -303,8 +328,8 @@
       (stats.tie ? (stats.maxTieRun >= 2 ? '平 ' + fmt.pct(count ? stats.tie / count : null, 1) + ' · 连平 ' + stats.maxTieRun
         : '平局占 ' + fmt.pct(count ? stats.tie / count : null, 1)) : '平局 0 轮');
     var tightKpi = null;
-    if (tightInfo && tightInfo.limit > 0) {
-      var tLbl = tightLabel(tightInfo.limit);
+    if (tightInfo && tightInfo.on) {
+      var tLbl = tightInfo.label;
       var noTieTag = tightInfo.ties === false ? '（不含平局）' : '';
       var tightVal = tightInfo.count > 0 && onTight
         ? h('button', {
@@ -314,11 +339,11 @@
         : h('span', { class: tightInfo.count > 0 ? 'tight-num' : 'muted' }, fmt.int(tightInfo.count) + ' 轮');
       if (tightInfo.count > 0 && onTight) tightVal.addEventListener('click', onTight);
       var tightNote = tightInfo.count > 0
-        ? '最小 ±' + fmt.num(tightInfo.minAbs, 2) + ' · 占 ' + fmt.pct(count ? tightInfo.count / count : null, 1) + (tightInfo.ties === false ? ' · 不含平局' : '')
+        ? '最小 ' + tightInfo.minText + ' · 占 ' + fmt.pct(count ? tightInfo.count / count : null, 1) + (tightInfo.ties === false ? ' · 不含平局' : '')
         : '暂无 |涨跌| ≤ ' + tLbl + ' 轮次' + noTieTag;
       tightKpi = ui.kpi('微差轮 (≤' + tLbl + ')', tightVal, tightNote, {
         cls: tightInfo.count > 0 ? 'kpi-tight' : null,
-        title: '开盘价与收盘价之差绝对值 ≤ ' + tLbl + noTieTag + ' 的高敏感微差轮次，适合重点排查尾盘拉砸与疑似操控钱包'
+        title: '开盘价与收盘价之差绝对值 ≤ ' + (tightInfo.unit === 'pct' ? '开盘价的 ' : '') + tLbl + noTieTag + ' 的高敏感微差轮次，适合重点排查尾盘拉砸与疑似操控钱包'
       });
     }
     return h('div', { class: 'kpis' + (tightKpi ? ' kpis-7' : '') },
@@ -340,16 +365,16 @@
   function roundHint(day, round, mine, run, tightCfg) {
     var D = PB.D, delta = change(round), rows = [
       { label: '结果', value: sideName(round[D.win]) },
-      { label: PB.marketSymbol(), value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + (delta > 0 ? '+' : '') + fmt.num(delta, 2) + ')') },
+      { label: PB.marketSymbol(), value: btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]) + (delta == null ? '' : ' (' + moveText(round) +
+        (tightCfg && tightCfg.unit === 'pct' ? ', ' + moveText(round, 'pct') : '') + ')') },
       { label: '成交额', value: fmt.usd(round[D.volume]) },
       preText(round) ? { label: '其中盘前', value: preText(round) } : null,
       { label: '地址数', value: fmt.int(round[D.accounts]) }
     ].filter(Boolean);
-    var tightLim = tightActiveLimit(tightCfg);
     if (isTightRound(round, tightCfg)) {
       rows.splice(2, 0, {
         label: '微差提示',
-        value: '|涨跌| ' + fmt.num(Math.abs(delta), 2) + ' ≤ ' + tightLabel(tightLim) + '（重点排查操控）',
+        value: '|涨跌| ' + gapText(round, tightCfg.unit) + ' ≤ ' + tightText(tightCfg) + '（重点排查操控）',
         tone: 'loss'
       });
     }
@@ -361,7 +386,7 @@
 
   // 一天的轮次地图: 一行一个小时, 右边是这个小时涨、跌(有平局时连平局一起)各几轮。
   // 返回 { node, cells(开始时间 -> 格子), states(有哪几种没结果的格子), mark(mode)(标出连续, 返回标出的那几段), tick()(更新没结果的格子) }
-  function drawMap(day, mine, runs, onSelect, stats, tightLimit) {
+  function drawMap(day, mine, runs, onSelect, stats, tightCfg) {
     var D = PB.D, interval = day.interval, hasTie = !!(stats && stats.tie > 0);
     var perHour = 3600 % interval === 0 ? 3600 / interval : 12, map = h('div', { class: 'daymap' + (hasTie ? ' has-tie' : ''), role: 'grid', 'aria-label': '轮次地图' });
     map.style.setProperty('--per-hour', String(perHour));
@@ -413,17 +438,16 @@
         cell = h('span', { class: 'cell wait gone', title: '不在滚动近 24 小时窗口内' });
       } else if (round) {
         var win = round[D.win], own = mine ? mine.get(start) : null, run = runs.of.get(start) || null;
-        var tight = isTightRound(round, tightLimit);
+        var tight = isTightRound(round, tightCfg);
         if (win === 0) row.up++; else if (win === 1) row.down++; else row.tie++;
         var said = runText(run, start, interval);
-        var dVal = change(round);
-        var tightSaid = tight && dVal != null ? ', 微差 ' + (dVal > 0 ? '+' : '') + fmt.num(dVal, 2) : '';
+        var tightSaid = tight ? ', 微差 ' + moveText(round, tightCfg.unit) : '';
         cell = h('button', { type: 'button', tabindex: '-1', class: 'cell ' + (win === 0 ? 'up' : win === 1 ? 'down' : 'tie') + (tight ? ' is-tight' : ''),
           'aria-label': span(start, day.utcOffset, interval) + ' ' + sideName(win) + (said ? ', ' + said : '') + tightSaid },
           own ? h('span', { class: 'mark' + (own.pnl < 0 ? ' neg' : '') }) : null,
           tight ? h('span', { class: 'tight-dot', 'aria-hidden': 'true' }) : null);
         (function (roundRow, ownRecord, runOf, node) {
-          PB.hint(node, function () { return roundHint(day, roundRow, ownRecord, runOf, tightLimit); });
+          PB.hint(node, function () { return roundHint(day, roundRow, ownRecord, runOf, tightCfg); });
           node.addEventListener('click', function () { roam(node); onSelect(roundRow[D.start]); });
           node.addEventListener('dblclick', function () { PB.go('/round/' + roundRow[D.start]); });
         })(round, own, run, cell);
@@ -550,7 +574,7 @@
   // 只看某个钟点时那一个小时垫浅底色; 标记了地址的话, 下面一条是它每一轮的盈亏。没有价格的轮次(或还没结果的)空着。
   // 整张图只占一个 Tab 位: 左右键前后一轮, 上下键前后一小时, Home / End 第一轮、最后一轮, 回车打开那一轮。
   // 和地图一样返回 { node, kind, states, pick(start), reveal(start), mark(mode), pickHour(hour), tick() }; 一轮价格都没有时 empty 为 true
-  function drawTrend(day, mine, runs, onSelect, tightLimit) {
+  function drawTrend(day, mine, runs, onSelect, tightCfg) {
     var D = PB.D, interval = day.interval, perHour = 3600 % interval === 0 ? 3600 / interval : 12;
     var items = [], starts = [], priced = 0;
     for (var index = 0; index < day.slots; index++) {
@@ -560,7 +584,7 @@
         items.push({
           open: round[D.startPrice], close: round[D.endPrice],
           cls: round[D.win] === 0 ? 'up' : round[D.win] === 1 ? 'down' : 'tie',
-          tight: isTightRound(round, tightLimit) && round[D.win] !== 2
+          tight: isTightRound(round, tightCfg) && round[D.win] !== 2
         });
         priced++;
       } else items.push(null);
@@ -574,7 +598,7 @@
       lane: mine ? { label: '它的盈亏', values: starts.map(function (start) { var own = start != null ? mine.get(start) : null; return own ? own.pnl : null; }) } : null,
       hint: function (at) {
         var start = day.first + at * interval, round = day.roundIndex.get(start);
-        if (round) return roundHint(day, round, mine ? mine.get(start) : null, runs.of.get(start) || null, tightLimit);
+        if (round) return roundHint(day, round, mine ? mine.get(start) : null, runs.of.get(start) || null, tightCfg);
         var now = PB.now(), state = missing.has(start) ? 'gone' : start + interval <= now ? 'late' : start <= now ? 'now' : 'later';
         return { head: span(start, day.utcOffset, interval), rows: [{ label: WAIT_TEXT[state], value: '' }] };
       },
@@ -764,17 +788,17 @@
   function drawTightNote(node, day, tightInfo, onPick, onAnalyze, selectedStart, onHover) {
     PB.clear(node);
     node._syncActive = null;
-    if (!tightInfo || !(tightInfo.limit > 0) || !tightInfo.count) return;
-    var tLbl = tightLabel(tightInfo.limit), chipPairs = [];
+    if (!tightInfo || !tightInfo.on || !tightInfo.count) return;
+    var chipPairs = [];
     function makeChip(item) {
       var dir = item.win === 0 ? 'up' : item.win === 1 ? 'down' : 'tie';
       var arrow = item.win === 0 ? '▲' : item.win === 1 ? '▼' : '＝';
-      var dTxt = (item.delta > 0 ? '+' : '') + fmt.num(item.delta, 2);
+      var dTxt = moveText(item.round, tightInfo.unit), both = moveText(item.round) + (tightInfo.unit === 'pct' ? '（' + dTxt + '）' : '');
       var clk = day.rolling ? fmt.dateTime(item.start, day.utcOffset) : fmt.clock(item.start, day.utcOffset);
       var btn = h('button', {
         type: 'button',
         class: 'tight-chip ' + dir + (item.start === selectedStart ? ' is-active' : ''),
-        title: span(item.start, day.utcOffset, day.interval) + ' · ' + sideResult(item.win) + ' · 涨跌 ' + dTxt + '（单击在图上定位，双击打开这一轮查钱包）'
+        title: span(item.start, day.utcOffset, day.interval) + ' · ' + sideResult(item.win) + ' · 涨跌 ' + both + '（单击在图上定位，双击打开这一轮查钱包）'
       },
         h('span', { class: 'tc-clock num' }, clk),
         h('span', { class: 'tc-delta num' }, arrow + ' ' + dTxt));
@@ -795,9 +819,9 @@
     node._syncActive = syncActive;
     var noTieNote = tightInfo.ties === false ? ' · 不含平局' : '';
     var headLeft = h('div', { class: 'tight-head-left' },
-      h('span', { class: 'tight-head-title' }, '微差重点轮（|涨跌| ≤ ' + tLbl + '）'),
+      h('span', { class: 'tight-head-title' }, '微差重点轮（|涨跌| ≤ ' + tightInfo.label + '）'),
       h('span', { class: 'tight-count-pill num' }, fmt.int(tightInfo.count) + ' 轮'),
-      h('span', { class: 'muted small' }, '最小 ±' + fmt.num(tightInfo.minAbs, 2) + noTieNote + ' · 单击定位 / 双击查单轮'));
+      h('span', { class: 'muted small' }, '最小 ' + tightInfo.minText + noTieNote + ' · 单击定位 / 双击查单轮'));
     var headRight = h('div', { class: 'tight-head-right' });
     if (tightInfo.count >= 2 && onAnalyze) {
       var capped = tightInfo.count > INTER_MAX_ROUNDS;
@@ -811,8 +835,7 @@
       interBtn.addEventListener('click', onAnalyze);
       headRight.appendChild(interBtn);
     }
-    var ordered = tightInfo.list.slice().sort(function (a, b) { return a.abs - b.abs || b.start - a.start; });
-    var bodyEl;
+    var ordered = tightInfo.tightest, bodyEl;
     if (ordered.length <= 12) {
       bodyEl = h('div', { class: 'tight-chips' }, ordered.map(makeChip));
     } else {
@@ -831,7 +854,8 @@
     syncActive(selectedStart);
   }
 
-  // 微差标注拆分控件(工具栏一键开关 + 阈值与选项浮层, 关闭不丢自定义阈值, 按市场记忆)
+  // 微差标注拆分控件(工具栏一键开关 + 阈值与选项浮层, 关闭不丢自定义阈值)。
+  // 浮层里选阈值按价差还是按百分比算: 点了马上换, 图上、表里的数字跟着换; 两种阈值各记各的, 换回来还是原来那个
   function tightControl(day, getCfg, onChange) {
     var scale = tightScale(day);
     var track = h('span', { class: 'tight-sw-track', 'aria-hidden': 'true' }, h('i'));
@@ -840,19 +864,17 @@
       title: '一键开启或关闭微差轮重点标注（关闭不会清除已设阈值）'
     }, track, h('span', { class: 'tight-sw-lbl' }, '微差'));
     var cfgTxt = h('span', { class: 'tight-btn-txt num' });
-    var cfgBtn = h('button', {
-      type: 'button', class: 'tight-cfg-btn',
-      'aria-label': '设置微差重点轮阈值与选项',
-      title: '自定义微差轮 |涨跌| 阈值与平局选项（默认 ' + PB.marketSymbol() + ' ≤ ' + tightLabel(scale.def) + '）'
-    }, cfgTxt, ' ▾');
+    var cfgBtn = h('button', { type: 'button', class: 'tight-cfg-btn', 'aria-label': '设置微差重点轮阈值与选项' }, cfgTxt, ' ▾');
     var split = h('span', { class: 'tight-split' });
     function syncBtn() {
-      var cfg = getCfg(), on = !!(cfg && cfg.on);
-      split.classList.toggle('is-on', on);
-      swBtn.classList.toggle('is-on', on);
-      swBtn.setAttribute('aria-checked', on ? 'true' : 'false');
-      cfgBtn.classList.toggle('is-on', on);
-      cfgTxt.textContent = '≤' + tightLabel(cfg && cfg.limit ? cfg.limit : scale.def);
+      var cfg = getCfg();
+      split.classList.toggle('is-on', cfg.on);
+      swBtn.classList.toggle('is-on', cfg.on);
+      swBtn.setAttribute('aria-checked', cfg.on ? 'true' : 'false');
+      cfgBtn.classList.toggle('is-on', cfg.on);
+      cfgBtn.title = '自定义微差轮 |涨跌| 阈值（按价差或按百分比）与平局选项（默认 ' +
+        (cfg.unit === 'pct' ? '≤ ' + pctLabel(calc.GAP_PCT) : PB.marketSymbol() + ' ≤ ' + tightLabel(scale.def)) + '）';
+      cfgTxt.textContent = '≤' + tightText(cfg);
     }
     swBtn.addEventListener('click', function () {
       var cur = getCfg();
@@ -863,50 +885,73 @@
     });
     var popWrap = ui.popover(cfgBtn, function (panel, close) {
       panel.classList.add('rounds-pop', 'tight-pop');
-      var cur = getCfg();
-      var swBox = h('input', { type: 'checkbox' });
-      swBox.checked = !!cur.on;
-      var tiesBox = h('input', { type: 'checkbox' });
-      tiesBox.checked = cur.ties !== false;
-      var input = h('input', {
-        class: 'input num rounds-in', type: 'number', min: 0, step: scale.step,
-        value: String(cur.limit || scale.def), placeholder: '例如 ' + scale.def, 'aria-label': '自定义微差阈值'
-      });
+      var cur = getCfg(), price = lastOpen(day), total = day.rounds.length, pillBtns = [];
+      var swBox = h('input', { type: 'checkbox' }), tiesBox = h('input', { type: 'checkbox' });
+      var unitSeg = ui.seg([
+        { value: 'abs', label: '价差', title: '收盘价和开盘价差多少钱，比如 ≤5' },
+        { value: 'pct', label: '百分比', title: '差的钱占开盘价的百分之几，比如 ≤0.01%。价格涨了很多、换了别的市场，都能用同一个阈值' }
+      ], cur.unit, function (unit) { commitPatch({ unit: unit }, false); }, '阈值按价差还是按百分比算');
+      var input = h('input', { class: 'input num rounds-in', type: 'number', inputmode: 'decimal', min: 0 });
+      var sign = h('span', { class: 'rounds-sep', 'aria-hidden': 'true' }, '%');
+      var rule = h('p', { class: 'rounds-hint tight-rule muted' });
       var errEl = h('p', { class: 'tight-pop-err hidden', role: 'alert' }, '');
       var countSpan = h('span', { class: 'rounds-count muted' });
-      var pillBtns = [];
+      var pillHead = h('h3'), pills = h('div', { class: 'rounds-pills' });
       function showErr(msg) {
         errEl.textContent = msg || '';
         errEl.classList.toggle('hidden', !msg);
       }
-      function preview(val, onFlag, tiesFlag) {
-        var lim = Number(val);
-        if (!(lim > 0)) {
-          countSpan.textContent = '请输入大于 0 的数字';
-          return;
-        }
-        var hit = tightSummary(day, { on: true, limit: lim, ties: tiesFlag }).count;
-        countSpan.textContent = onFlag
-          ? ('当前命中 ' + fmt.int(hit) + ' / ' + fmt.int(day.rounds.length) + ' 轮')
+      function patchOf(limit) {
+        var patch = { on: true };
+        patch[tightKey(cur.unit)] = limit;
+        return patch;
+      }
+      // 输入框里的数(还没点应用)是什么意思、会命中几轮
+      function preview() {
+        var lim = positive(input.value);
+        rule.textContent = lim ? tightRule(lim, cur.unit, price) : '';
+        if (!lim) { countSpan.textContent = '请输入大于 0 的数字'; return; }
+        var hit = tightSummary(day, Object.assign({ unit: cur.unit, ties: tiesBox.checked }, patchOf(lim))).count;
+        countSpan.textContent = swBox.checked
+          ? ('当前命中 ' + fmt.int(hit) + ' / ' + fmt.int(total) + ' 轮 · ' + fmt.part(total ? hit / total : null, 1))
           : ('当前已关闭（开启后命中 ' + fmt.int(hit) + ' 轮）');
       }
-      function syncPills(cfg) {
+      function syncPills() {
         pillBtns.forEach(function (pair) {
-          var active = cfg.on && Math.abs(cfg.limit - pair.val) < 1e-9;
-          pair.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          pair.btn.setAttribute('aria-pressed', cur.on && Math.abs(tightLimit(cur) - pair.val) < 1e-9 ? 'true' : 'false');
         });
+      }
+      // 照现在的设置写整个小框: 开关、平局、按什么算、阈值; 快捷档位只在换了算法时重画
+      function show(next, redo) {
+        cur = next;
+        var pct = cur.unit === 'pct';
+        swBox.checked = cur.on;
+        tiesBox.checked = cur.ties;
+        input.value = String(tightLimit(cur));
+        if (redo) {
+          input.step = String(pct ? 0.001 : scale.step);
+          input.placeholder = '例如 ' + (pct ? calc.GAP_PCT : scale.def);
+          input.setAttribute('aria-label', pct ? '自定义微差阈值，占开盘价的百分之几' : '自定义微差阈值，收盘价和开盘价差多少');
+          sign.classList.toggle('hidden', !pct);
+          pillHead.textContent = pct ? '快捷阈值（占开盘价）' : PB.marketSymbol() + ' 快捷阈值';
+          PB.clear(pills);
+          pillBtns = (pct ? calc.GAP_PCTS : scale.presets).map(function (val) {
+            var btn = h('button', { type: 'button', class: 'rounds-pill' }, '≤' + (pct ? pctLabel(val) : tightLabel(val)));
+            btn.addEventListener('click', function () { commitPatch(patchOf(val), true); });
+            pills.appendChild(btn);
+            return { val: val, btn: btn };
+          });
+        }
+        syncPills();
+        preview();
       }
       function commitPatch(patch, shouldClose) {
         showErr('');
         var next = saveTightCfg(day, patch);
         onChange(next);
         syncBtn();
-        swBox.checked = !!next.on;
-        tiesBox.checked = next.ties !== false;
-        input.value = String(next.limit);
-        syncPills(next);
-        preview(next.limit, next.on, next.ties);
-        if (shouldClose) close();
+        show(next, !!patch.unit);
+        if (shouldClose) close(); else ui.repositionPopover();
       }
       swBox.addEventListener('change', function () {
         commitPatch({ on: swBox.checked }, false);
@@ -915,44 +960,34 @@
         commitPatch({ ties: tiesBox.checked }, false);
       });
       function submitInput() {
-        var raw = String(input.value || '').trim();
-        var num = Number(raw);
-        if (!raw || !isFinite(num) || !(num > 0)) {
+        var num = positive(input.value);
+        if (!num) {
           showErr('请输入大于 0 的数字（如需关闭请点上方开关）');
           input.focus();
           return;
         }
-        commitPatch({ on: true, limit: num }, true);
+        commitPatch(patchOf(num), true);
       }
       input.addEventListener('input', function () {
         showErr('');
-        preview(input.value, swBox.checked, tiesBox.checked);
+        preview();
       });
       input.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter') { ev.preventDefault(); submitInput(); }
       });
       var applyBtn = h('button', { type: 'button', class: 'btn primary small' }, '应用');
       applyBtn.addEventListener('click', submitInput);
-      var pills = h('div', { class: 'rounds-pills' });
-      scale.presets.forEach(function (val) {
-        var b = h('button', {
-          type: 'button', class: 'rounds-pill',
-          'aria-pressed': (cur.on && Math.abs(cur.limit - val) < 1e-9) ? 'true' : 'false'
-        }, '≤' + tightLabel(val));
-        b.addEventListener('click', function () { commitPatch({ on: true, limit: val }, true); });
-        pillBtns.push({ val: val, btn: b });
-        pills.appendChild(b);
-      });
       panel.appendChild(h('label', { class: 'tight-pop-sw' }, swBox, h('span', null, '启用微差重点标注（' + PB.marketSymbol() + '）')));
       panel.appendChild(h('label', { class: 'tight-pop-opt' }, tiesBox, h('span', null, '包含平局（涨跌 = 0.00）')));
-      panel.appendChild(h('h3', null, '自定义 |收盘 − 开盘| 阈值'));
-      panel.appendChild(h('div', { class: 'rounds-inputs' }, input, applyBtn));
+      panel.appendChild(h('div', { class: 'tight-unit-row' }, h('h3', null, '自定义阈值'), unitSeg));
+      panel.appendChild(h('div', { class: 'rounds-inputs' }, input, sign, applyBtn));
+      panel.appendChild(rule);
       panel.appendChild(errEl);
-      panel.appendChild(h('h3', null, PB.marketSymbol() + ' 快捷阈值'));
+      panel.appendChild(pillHead);
       panel.appendChild(pills);
       panel.appendChild(h('div', { class: 'rounds-foot' }, countSpan, h('span', { class: 'spacer' }),
         h('span', { class: 'muted small' }, '按当前市场记住')));
-      preview(cur.limit, cur.on, cur.ties);
+      show(cur, true);
     });
     split.appendChild(swBtn);
     split.appendChild(popWrap);
@@ -966,7 +1001,7 @@
     if (!round) { panel.appendChild(ui.empty('点一轮看它的详情', '蓝色是 Up, 橙色是 Down, 灰色是平局。双击直接打开那一轮的全部地址。')); return; }
     var delta = change(round), own = mine ? mine.get(start) : null, chart = h('div');
     var run = runs && runs.of ? runs.of.get(start) : null;
-    var tightLim = tightActiveLimit(tightCfg), tight = isTightRound(round, tightCfg);
+    var tight = isTightRound(round, tightCfg);
     pathChart(chart, round[D.path], day.interval, 150);
     function who(label, address, pnl) {
       return address ? h('div', { class: 'rp-leader-row' },
@@ -975,12 +1010,11 @@
         h('div', { class: 'rp-leader-pnl' }, ui.pnl(pnl))) : null;
     }
     var headRight = h('div', { class: 'round-head-badges' }, ui.side(round[D.win], sideResult(round[D.win])));
-    if (tight && delta != null) {
-      var dTxt = (delta > 0 ? '+' : '') + fmt.num(delta, 2);
+    if (tight) {
       headRight.insertBefore(h('span', {
         class: 'round-tight-badge num',
-        title: '这一轮开收盘价差仅 ' + fmt.num(Math.abs(delta), 2) + '（≤ ' + tightLabel(tightLim) + '），属于高敏感微差轮，建议重点排查尾盘拉砸与同集群操控钱包'
-      }, '⚡ 微差 ' + dTxt + ' (≤' + tightLabel(tightLim) + ')'), headRight.firstChild);
+        title: '这一轮开收盘价差仅 ' + gapText(round, tightCfg.unit) + '，在阈值 ' + tightText(tightCfg) + ' 以内，属于高敏感微差轮，建议重点排查尾盘拉砸与同集群操控钱包'
+      }, '⚡ 微差 ' + moveText(round, tightCfg.unit) + ' (≤' + tightText(tightCfg) + ')'), headRight.firstChild);
     }
     if (run && run.length >= 2) {
       var pos = Math.round((start - run.from) / day.interval) + 1;
@@ -1037,7 +1071,7 @@
     var metrics = h('div', { class: 'rp-metrics' },
       h('div', { class: 'rp-stat' },
         h('span', { class: 'rp-lbl' }, PB.marketSymbol() + ' 涨跌'),
-        h('div', { class: 'rp-val num' }, changeNode(delta)),
+        h('div', { class: 'rp-val num' }, moveNode(round, tightCfg)),
         h('div', { class: 'rp-sub num' }, btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]))),
       h('div', { class: 'rp-stat' },
         h('span', { class: 'rp-lbl' }, '成交额'),
@@ -1667,7 +1701,7 @@
   });
 
   function drawRoundsTable(holder, day, mine, onReset, runs, onPickChange, tightCfg) {
-    var D = PB.D, state = mapState, tightLim = tightActiveLimit(tightCfg);
+    var D = PB.D, state = mapState, tightOn = tightActiveLimit(tightCfg) > 0;
     var columns = [
       { key: 'start', title: '时间', align: 'left', cls: 'left num', sort: true, value: function (r) { return r[D.start]; }, cell: function (r) {
         var label = day.rolling ? fmt.dateTime(r[D.start], day.utcOffset) + '–' + fmt.clock(r[D.start] + day.interval, day.utcOffset) : span(r[D.start], day.utcOffset, day.interval);
@@ -1689,16 +1723,15 @@
       { key: 'open', title: PB.marketSymbol() + ' 开盘', cell: function (r) { return btc(r[D.startPrice]); } },
       { key: 'close', title: PB.marketSymbol() + ' 收盘', cell: function (r) { return btc(r[D.endPrice]); } },
       { key: 'change', title: '涨跌', sort: true, value: change, cell: function (r) {
-        var d = change(r);
         if (isTightRound(r, tightCfg)) {
           return h('span', { class: 'round-res-cell' },
-            changeNode(d),
+            moveNode(r, tightCfg),
             h('span', {
               class: 'tbl-tight-tag',
-              title: '|涨跌| = ' + fmt.num(Math.abs(d), 2) + ' ≤ ' + tightLabel(tightLim) + '，高敏感微差轮（建议重点排查尾盘操控）'
+              title: '|涨跌| = ' + gapText(r, tightCfg.unit) + ' ≤ ' + tightText(tightCfg) + '，高敏感微差轮（建议重点排查尾盘操控）'
             }, '微差'));
         }
-        return changeNode(d);
+        return moveNode(r, tightCfg);
       } },
       { key: 'volume', title: '成交额', sort: true, tip: '每笔成交只按吃单一侧算一次', value: function (r) { return r[D.volume]; }, cell: function (r) { return fmt.usd(r[D.volume]); } },
       { key: 'pre', title: '其中盘前', sort: true, tip: '开盘前成交的(每一轮的市场开盘以前就能下单), 后面是占这一轮成交额的多少',
@@ -1760,7 +1793,7 @@
     if (state.result === 'up') rows = rows.filter(function (r) { return r[D.win] === 0; });
     else if (state.result === 'down') rows = rows.filter(function (r) { return r[D.win] === 1; });
     else if (state.result === 'tie') rows = rows.filter(function (r) { return r[D.win] === 2; });
-    if (state.tightOnly && tightLim > 0) rows = rows.filter(function (r) { return isTightRound(r, tightCfg); });
+    if (state.tightOnly && tightOn) rows = rows.filter(function (r) { return isTightRound(r, tightCfg); });
     rows.sort(function (a, b) {
       var x = column.value(a), y = column.value(b);
       if (x == null) return y == null ? 0 : 1;
@@ -1779,8 +1812,8 @@
         emptyBtn = h('button', { class: 'btn small', type: 'button' }, '看全部 ' + fmt.int(day.rounds.length) + ' 轮');
         emptyBtn.addEventListener('click', onReset);
       }
-      var emptyTitle = state.tightOnly && tightLim > 0
-        ? '这一范围内没有 |涨跌| ≤ ' + tightLabel(tightLim) + (tightIncludeTies(tightCfg) ? '' : '（不含平局）') + ' 的微差轮次'
+      var emptyTitle = state.tightOnly && tightOn
+        ? '这一范围内没有 |涨跌| ≤ ' + tightText(tightCfg) + (tightIncludeTies(tightCfg) ? '' : '（不含平局）') + ' 的微差轮次'
         : (state.result === 'tie' ? '这一范围内没有平局轮次' : '这一筛选下没有轮次');
       holder.appendChild(ui.empty(emptyTitle, '', emptyBtn));
       return;
@@ -1893,7 +1926,7 @@
         if (!tightInfo.tightestStarts.length) return;
         var scopeLabel = range.rolling ? ('近 ' + range.rolling + 'H') : day.date;
         var capNote = tightInfo.count > INTER_MAX_ROUNDS ? ' · 最紧 ' + INTER_MAX_ROUNDS + ' 轮' : '';
-        openIntersectionModal(day, tightInfo.tightestStarts, '微差轮(|涨跌| ≤ ' + tightLabel(tightInfo.limit) + ') 交集赢家 · ' + scopeLabel + capNote);
+        openIntersectionModal(day, tightInfo.tightestStarts, '微差轮(|涨跌| ≤ ' + tightInfo.label + ') 交集赢家 · ' + scopeLabel + capNote);
       }
       function syncTightNote() {
         drawTightNote(tightNote, day, view && view.empty ? null : tightInfo, function (st) {
@@ -1958,7 +1991,7 @@
           { cls: 'bg-neutral', label: '平局 ' + fmt.int(stats.tie) }
         ];
         if (tightInfo.on && tightInfo.count > 0) {
-          legend.push({ cls: 'bg-tight', label: '微差 ≤' + tightLabel(tightInfo.limit) + ' (' + fmt.int(tightInfo.count) + ')' });
+          legend.push({ cls: 'bg-tight', label: '微差 ≤' + tightInfo.label + ' (' + fmt.int(tightInfo.count) + ')' });
         }
         if (view.states.now) legend.push({ cls: 'wait-now', label: '正在进行' });
         if (view.states.late) legend.push({ cls: 'wait-late', label: '还没结算或还没拉到' });
@@ -2023,8 +2056,8 @@
         var tightQuickBtn = tightInfo.on && tightInfo.count >= 2
           ? h('button', {
             class: 'btn small tight-pick-btn', type: 'button',
-            title: '一键分析当天 |涨跌| ≤ ' + tightLabel(tightInfo.limit) + ' 的微差轮交集赢家' + (tightInfo.count > INTER_MAX_ROUNDS ? '（自动取 |涨跌| 最小的 ' + INTER_MAX_ROUNDS + ' 轮）' : '')
-          }, '微差轮 ≤' + tightLabel(tightInfo.limit) + ' (' + (tightInfo.count > INTER_MAX_ROUNDS ? '最紧 ' + INTER_MAX_ROUNDS + '/' + fmt.int(tightInfo.count) : fmt.int(tightInfo.count)) + ' 轮)')
+            title: '一键分析当天 |涨跌| ≤ ' + tightInfo.label + ' 的微差轮交集赢家' + (tightInfo.count > INTER_MAX_ROUNDS ? '（自动取 |涨跌| 最小的 ' + INTER_MAX_ROUNDS + ' 轮）' : '')
+          }, '微差轮 ≤' + tightInfo.label + ' (' + (tightInfo.count > INTER_MAX_ROUNDS ? '最紧 ' + INTER_MAX_ROUNDS + '/' + fmt.int(tightInfo.count) : fmt.int(tightInfo.count)) + ' 轮)')
           : null;
         if (tightQuickBtn) tightQuickBtn.addEventListener('click', analyzeTightRounds);
         var runPicked = h('button', {
@@ -2098,9 +2131,8 @@
           redrawRoundsTable();
           scrollToTable();
         }, tightInfo, function () {
-          if (!tightInfo.list.length) return;
-          var tightest = tightInfo.list.slice().sort(function (a, b) { return a.abs - b.abs || b.start - a.start; })[0];
-          if (tightest) { select(tightest.start); }
+          if (!tightInfo.count) return;
+          select(tightInfo.tightest[0].start);
           var hadHour = mapState.hour != null;
           mapState.hour = null;
           mapState.result = 'all';
@@ -2149,8 +2181,8 @@
             class: 'btn small tight-toggle-btn' + (mapState.tightOnly ? ' primary' : ''),
             type: 'button',
             'aria-pressed': mapState.tightOnly ? 'true' : 'false',
-            title: '只看 |涨跌| ≤ ' + tightLabel(tightInfo.limit) + (tightInfo.ties === false ? '（不含平局）' : '') + ' 的微差轮次（可与 Up/Down 及钟点筛选叠加）'
-          }, '微差 ≤' + tightLabel(tightInfo.limit) + ' (' + fmt.int(tightCnt) + ')');
+            title: '只看 |涨跌| ≤ ' + tightInfo.label + (tightInfo.ties === false ? '（不含平局）' : '') + ' 的微差轮次（可与 Up/Down 及钟点筛选叠加）'
+          }, '微差 ≤' + tightInfo.label + ' (' + fmt.int(tightCnt) + ')');
           tightToggle.addEventListener('click', function () {
             var keep = tableHead.contains(document.activeElement);
             mapState.tightOnly = !mapState.tightOnly;
@@ -2830,16 +2862,15 @@
       if (roundState.start !== start) roundState = { start: start, sort: 'pnl', dir: 'desc', page: 1, size: roundState.size, quick: 'all', query: '', picked: [] };
       if (!Array.isArray(roundState.picked)) roundState.picked = [];
 
-      var roundTightCfg = savedTightCfg(day), roundTightLim = tightActiveLimit(roundTightCfg);
+      var roundTightCfg = savedTightCfg(day), roundTightText = tightText(roundTightCfg);
       var roundTight = !!(round && isTightRound(round, roundTightCfg));
       var roundDelta = round ? change(round) : null;
       var subItems = round ? ['结果: ', ui.side(round[D.win], sideResult(round[D.win]))] : ['还没有结算'];
-      if (roundTight && roundDelta != null) {
-        var rdTxt = (roundDelta > 0 ? '+' : '') + fmt.num(roundDelta, 2);
+      if (roundTight) {
         subItems.push(' ', h('span', {
           class: 'round-tight-badge num',
-          title: '本轮开收盘价差绝对值仅 ' + fmt.num(Math.abs(roundDelta), 2) + '（≤ ' + tightLabel(roundTightLim) + '），属于高敏感微差轮，建议重点排查尾盘拉砸与同集群钱包'
-        }, '⚡ 微差 ' + rdTxt + ' (≤' + tightLabel(roundTightLim) + ')'));
+          title: '本轮开收盘价差绝对值仅 ' + gapText(round, roundTightCfg.unit) + '，在阈值 ' + roundTightText + ' 以内，属于高敏感微差轮，建议重点排查尾盘拉砸与同集群钱包'
+        }, '⚡ 微差 ' + moveText(round, roundTightCfg.unit) + ' (≤' + roundTightText + ')'));
       }
       var back = h('button', { class: 'btn', type: 'button' }, '这一天的轮次地图');
       back.addEventListener('click', function () { PB.go('/rounds', day ? { end: day.date } : null); });
@@ -2859,31 +2890,30 @@
       var chartsRow = null;
       if (round) {
         var delta = roundDelta, sharesA = round[D.sharesA], sharesB = round[D.sharesB];
-        if (roundTight && delta != null) {
-          var absTxt = fmt.num(Math.abs(delta), 2);
+        if (roundTight) {
           var muteTightBtn = h('button', {
             type: 'button', class: 'btn small ghost tight-mute-btn',
-            title: '关闭当前市场的微差重点标注（保留已设阈值 ≤' + tightLabel(roundTightLim) + '，可随时在轮次复盘或设置里重新打开）'
+            title: '关闭当前市场的微差重点标注（保留已设阈值 ≤' + roundTightText + '，可随时在轮次复盘或设置里重新打开）'
           }, '关闭标注');
           muteTightBtn.addEventListener('click', function () {
             saveTightCfg(day, { on: false });
-            PB.toast('已关闭 ' + PB.marketSymbol() + ' 微差标注（阈值 ≤' + tightLabel(roundTightLim) + ' 已保留，可随时重新开启）');
+            PB.toast('已关闭 ' + PB.marketSymbol() + ' 微差标注（阈值 ≤' + roundTightText + ' 已保留，可随时重新开启）');
             if (ctx && ctx.redraw) ctx.redraw();
           });
           box.appendChild(h('div', { class: 'banner tight-banner' },
             h('span', null,
               h('b', null, '⚡ 高敏感微差轮：'),
-              PB.marketSymbol() + ' 开收盘仅相差 ', h('b', { class: 'num' }, absTxt),
-              '（≤ 阈值 ' + tightLabel(roundTightLim) + '）。建议重点检查下方高盈利地址的尾盘成交时间、同向重仓以及「本轮疑似同集群钱包」。'),
+              PB.marketSymbol() + ' 开收盘仅相差 ', h('b', { class: 'num' }, gapText(round, roundTightCfg.unit)),
+              '，在阈值 ' + roundTightText + ' 以内。建议重点检查下方高盈利地址的尾盘成交时间、同向重仓以及「本轮疑似同集群钱包」。'),
             muteTightBtn));
         }
         box.appendChild(h('div', { class: 'kpis' },
-          ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : (delta > 0 ? '+' : '') + fmt.num(delta, 2),
+          ui.kpi(PB.marketSymbol() + ' 涨跌', delta == null ? '–' : roundTightCfg.unit === 'pct' ? moveNode(round, roundTightCfg) : moveText(round),
             btc(round[D.startPrice]) + ' → ' + btc(round[D.endPrice]),
             {
               tone: delta == null ? '' : ui.tone(delta),
               cls: roundTight ? 'kpi-tight' : null,
-              title: roundTight && delta != null ? ('微差轮: |涨跌| = ' + fmt.num(Math.abs(delta), 2) + ' ≤ ' + tightLabel(roundTightLim)) : null
+              title: roundTight ? '微差轮: |涨跌| = ' + gapText(round, roundTightCfg.unit) + ' ≤ ' + roundTightText : null
             }),
           ui.kpi('成交额', fmt.compact(round[D.volume]), calc.preOf(round) == null ? '每笔成交只算一次' : '盘前 ' + fmt.compact(calc.preOf(round)) +
             (round[D.volume] > 0 ? ' · 占 ' + fmt.pct(calc.preOf(round) / round[D.volume], 1) : ''), {

@@ -3058,6 +3058,20 @@ a.market-pill:hover {
   margin-bottom: 4px;
 }
 .popover.tight-pop .tight-pop-opt { font-size: 12.5px; color: var(--text-2); padding: 4px 6px; margin-bottom: 4px; }
+/* 自定义阈值: 标题右边选按价差还是按百分比算, 输入框下面一句话写明是什么意思、换成另一种大约是多少 */
+.tight-unit-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0 6px; }
+.popover.tight-pop .tight-unit-row h3 { margin: 0; }
+.tight-unit-row .seg { flex: none; }
+.tight-unit-row .seg button { height: 26px; padding: 0 10px; font-size: 12px; }
+.tight-rule { margin: 5px 2px 0; min-height: 1.35em; font-variant-numeric: tabular-nums; }
+.popover.tight-pop .rounds-foot .small { font-size: 11.5px; white-space: nowrap; }
+/* 大屏手机: 阈值写成"≤0.01%"以后, 它和"连续"那一排收紧一点还能摆在一行(再窄的手机本来就是两行) */
+@media (min-width: 421px) and (max-width: 480px) {
+  .map-subbar { gap: 6px; padding: 6px; }
+  .map-subbar .seg button { padding: 0 6px; }
+  .map-subbar .tight-sw-btn { padding: 0 6px 0 7px; }
+  .map-subbar .tight-cfg-btn { padding: 0 5px; }
+}
 .tight-pop-err { margin: 4px 2px 0; font-size: 11.5px; color: var(--red-text); font-weight: 600; }
 .tight-toggle-btn { font-variant-numeric: tabular-nums; }
 .tight-toggle-btn:not(.primary) {

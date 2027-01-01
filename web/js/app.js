@@ -1180,12 +1180,12 @@
       left.appendChild(h('h3', null, '轮次复盘 · 微差标注'));
       var tBox = h('input', { type: 'checkbox' });
       tBox.checked = !!tCfg.on;
-      var tDesc = h('span', null, '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(tCfg.limit) + '）');
+      var tDesc = h('span', null, '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(tCfg) + '）');
       tBox.addEventListener('change', function () {
         var next = PB.tightRounds.save({ on: tBox.checked });
-        tDesc.textContent = '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(next.limit) + '）';
+        tDesc.textContent = '重点标注 ' + PB.marketSymbol() + ' 微差轮（≤' + PB.tightRounds.label(next) + '）';
         if (route.view === 'rounds' || route.view === 'round') redraw();
-        PB.toast(next.on ? ('已开启 ' + PB.marketSymbol() + ' 微差重点标注（≤' + PB.tightRounds.label(next.limit) + '）')
+        PB.toast(next.on ? ('已开启 ' + PB.marketSymbol() + ' 微差重点标注（≤' + PB.tightRounds.label(next) + '）')
           : ('已关闭 ' + PB.marketSymbol() + ' 微差重点标注（阈值已保留）'));
       });
       left.appendChild(h('label', { title: '在轮次复盘与单轮详情里重点标注 |收盘 − 开盘| 极小的险胜轮（按当前市场独立开关，关闭不丢阈值）' }, tBox, tDesc));
@@ -1533,6 +1533,8 @@
   // 不在 #view 里, 以前没算进来: 一轮结算后页面自动刷新, 正填了一半的数就没了
   function typing() {
     var element = document.activeElement;
+    // 正在微差的小框里挑阈值(刚点了"百分比", 焦点在按钮上): 也先不动, 不然正好有一轮结算, 小框就自己关了
+    if (element && element.closest && element.closest('.tight-pop')) return true;
     if (!element || !/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return false;
     return nodes.view.contains(element) || !!(element.closest && element.closest('.popover'));
   }
@@ -1575,6 +1577,7 @@
     redraw();
   }, 400));
   PB.on('overlay', function () {
+    if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300);   // 小框开着时攒下的刷新, 收起来就补上
     if (!namesLater || typing() || document.querySelector('.modal-back')) return;
     namesLater = false;
     repaint();

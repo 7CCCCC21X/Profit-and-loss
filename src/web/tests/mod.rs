@@ -40,6 +40,7 @@ mod page_analysis;
 mod page_smooth;
 mod page_state;
 mod page_style;
+mod page_tight;
 mod page_ties;
 mod page_totals;
 mod page_trust;

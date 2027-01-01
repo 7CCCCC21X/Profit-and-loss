@@ -2780,6 +2780,28 @@
     return { list: list, longest: longest, of: of };
   };
 
+  // ---- 微差: 收盘价和开盘价只差一点点的轮次 ---- //
+  // 阈值有两种算法: 'abs' 按价差(BTC ≤5 就是差 5 美元以内), 'pct' 按百分比(0.01 就是差不到开盘价的 0.01%)。
+  // 各个市场的价格差很多(BTC 几万、个股一两百), 按百分比才能都用同一个阈值。下面是百分比的默认值和几个快捷档位
+  calc.GAP_PCT = 0.01;
+  calc.GAP_PCTS = [0.005, 0.01, 0.02, 0.05, 0.1];
+  // 一轮的涨跌占开盘价的多少(带正负, 0.0001 是 0.01%); 没有价格的是 null
+  calc.moveRatio = function (open, close) { return open > 0 && close != null ? (close - open) / open : null; };
+  // 收盘价和开盘价差多少: 按价差, 或者占开盘价的百分之几; 没有价格的是 null
+  calc.gapOf = function (open, close, unit) {
+    if (open == null || close == null) return null;
+    if (unit !== 'pct') return Math.abs(close - open);
+    var ratio = calc.moveRatio(open, close);
+    return ratio == null ? null : Math.abs(ratio) * 100;
+  };
+  // 在不在阈值以内(正好等于的算; 小数算出来的一点点误差不算超出)
+  calc.gapWithin = function (gap, limit) { return gap != null && limit > 0 && gap <= limit + 1e-9; };
+  // 这个阈值换成另一种算法大约是多少: 价差换成百分之几, 百分之几换成价差; 没有价格可以拿来换算的是 null
+  calc.gapSwap = function (limit, unit, price) {
+    if (!(limit > 0) || !(price > 0)) return null;
+    return unit === 'pct' ? limit / 100 * price : limit / price * 100;
+  };
+
   // 地图上要标出哪几段: 'longest' 是最长的连涨和最长的连跌(一样长的都标; 只有 1 轮的不算连续),
   // 一个数 N(至少 2)是连续 N 轮以上的; 别的(比如 'none')一段都不标
   calc.markedRuns = function (runs, mode) {

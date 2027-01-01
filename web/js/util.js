@@ -154,6 +154,13 @@
       if (ratio < 1 && Number(text) === 100) return '>' + (100 - unit).toFixed(d) + '%';
       return text + '%';
     },
+    // 很小的涨跌(占开盘价的多少, 0.0001 是 0.01%): 一轮常常只动万分之几, 写到小数点后 4 位; 不是 0 的不写成 0
+    tinyPct: function (ratio, signed) {
+      if (ratio == null || !isFinite(ratio)) return '–';
+      var size = Math.abs(ratio);
+      if (size > 0 && size < 5e-7) return '<0.0001%';
+      return (ratio < 0 ? '-' : signed && ratio > 0 ? '+' : '') + (size * 100).toFixed(4) + '%';
+    },
     signedPct: function (ratio, digits) {
       if (ratio == null || !isFinite(ratio)) return '–';
       var d = digits == null ? 1 : digits, val = ratio * 100, text = Math.abs(val).toFixed(d);
