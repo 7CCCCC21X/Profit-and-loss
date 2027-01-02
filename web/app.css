@@ -1261,9 +1261,9 @@ details.exec > .form-grid { margin: 10px 0 0; }
 @media (max-width: 1100px) {
   .brand .build-tag { display: none; }
   .cols-main, .cols-3 { grid-template-columns: minmax(0, 1fr); }
-  /* 实时监控合成一栏时: 两栏里的卡片排在一起, 订单簿挪到走势图后面 */
+  /* 实时监控合成一栏时: 两栏里的卡片排在一起, 先看走势、钱往哪边走、观察的地址, 最高的订单簿排在它们后面 */
   .live-cols > .stack { display: contents; }
-  .live-chart { order: 1; } .live-book { order: 2; } .live-flows { order: 3; } .live-who { order: 4; } .live-fills { order: 5; }
+  .live-chart { order: 1; } .live-flows { order: 2; } .live-who { order: 3; } .live-book { order: 4; } .live-fills { order: 5; }
   .search input { width: 170px; }
 }
 @media (max-width: 1024px) {
@@ -1306,6 +1306,7 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .toolbar.filters.folded { display: none; }
   .wide-only { display: none !important; }      /* 解释的话、多余的标签: 手机上不摆, 让数据早点出来 */
   .phone-only { display: inline; }
+  .jump-bar.phone-only { display: flex; }
   /* 排行榜"市场概况"那一行: 标题和展开按钮在一行, 说明另起一行(不然按钮掉到第二行, 多占一行) */
   .board-head .sub { order: 3; flex-basis: 100%; }
 }
@@ -1372,6 +1373,20 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .mean-cell .mini { display: none; }      /* 星期几那张表: 手机上不画比例条, 省出位置给后面几列 */
   /* 策略页的打法名字: 手机上标签放在名字上面、名字可以换行, 后面的成绩露出来 */
   .tbl td .play-name { white-space: normal; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 130px; max-width: 46vw; }
+  /* 实时监控: 标题、更新时间、提醒按钮排在一行; 跳转按钮一样宽 */
+  .live-title { flex-wrap: nowrap; align-items: center; }
+  .live-title > .addr-row { flex-wrap: nowrap !important; }
+  .live-jumps { flex-wrap: nowrap; }
+  .live-jumps .btn { flex: 1 1 auto; justify-content: center; padding: 0 6px; }
+  /* 地址下面写净持仓和标签(聪明钱、观察), 后面的数才露得出来 */
+  .live-addr { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; }
+  .live-addr > small { display: inline-flex; align-items: center; gap: 5px; padding-left: 4px; }
+  .live-addr > small > .chip { font-size: 11px; line-height: 1.3; padding: 0 6px; height: auto; }
+  /* "查对手方…"和标题一行, 三个页签另起一行占满 */
+  .who-head > .addr-row { display: contents; }
+  .who-head > .addr-row > div { order: 2; flex: 1 1 100%; }
+  .who-head .seg { display: flex; }
+  .who-head .seg button { flex: 1 1 auto; }
   /* 实时监控: 手机上顶上一行分成两列(这一轮占一整行), 防止 375px 下横向溢出 */
   .live-status { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
   .live-round { grid-column: 1 / -1; }
@@ -1548,13 +1563,21 @@ details.exec > .form-grid { margin: 10px 0 0; }
 .flow-event .pnl.loss { color: var(--loss-text); }
 .flow-event.is-on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 /* 值得注意的往来 */
-.notable { display: grid; gap: 14px; }
-.notable-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+/* 宽屏上两组一排; 一行: 地址、往来(连同输赢)、"逐轮往来"。手机上按钮跟地址一行, 往来写在下面 */
+.notable { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(540px, 100%), 1fr)); gap: 16px 34px; align-items: start; }
+.notable > .note, .notable-group[data-group="self"] { grid-column: 1 / -1; }
+.notable-group { min-width: 0; }
+.notable-head { display: flex; align-items: center; justify-content: space-between; gap: 4px 12px; }
 .notable-group h3 { font-size: 13.5px; margin: 0 0 2px; }
 .notable-group h3 .num { font-size: 13px; }
 .notable-group > .note { margin: 0 0 6px; }
-.notable-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 5px 0; border-top: 1px solid var(--border); }
-.notable-row .notable-text { flex: 1 1 260px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.notable-row { display: grid; grid-template-columns: 158px minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; padding: 5px 0; border-top: 1px solid var(--border); }
+.notable-row .notable-text { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.notable-more { margin: 2px 0 0; }
+@media (max-width: 760px) {
+  .notable-row { grid-template-columns: minmax(0, 1fr) auto; padding: 4px 0 6px; }
+  .notable-row .notable-text { grid-row: 2; grid-column: 1 / -1; font-size: 12.5px; }
+}
 /* 对手 × 钟点: 行头是对手的名字(比日期长) */
 .peer-hours .hourmap { margin-top: 8px; }
 .peer-hours .hourmap .hm-row { grid-template-columns: 128px repeat(24, minmax(0, 1fr)) 64px; }

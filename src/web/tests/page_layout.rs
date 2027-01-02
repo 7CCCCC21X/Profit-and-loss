@@ -106,3 +106,43 @@ fn all_six_research_tabs_are_visible_on_a_phone() {
         assert!(page.contains(&format!("label: '{label}'")), "少了页签: {label}");
     }
 }
+
+/// 实时监控在手机上: 走势 → 钱往哪边走 → 观察的地址 → 订单簿 → 成交动态。订单簿最高(以前两边各 10 档、排在第二, 后面的要翻三屏),
+/// 现在两边各先列 5 档、排到后面, 顶上有一排跳转; 净持仓写在地址下面, "若 Up 赢 / 若 Down 赢"不用横着滑就看得到。
+#[test]
+fn the_live_page_on_a_phone_puts_the_tall_order_book_later() {
+    expect(
+        "js/live.js",
+        &[
+            "  function fewLevels() { return ui.narrowScreen() ? 5 : 10; }",
+            "    var few = fewLevels(), count = book.rows > 10 ? book.rows : few,",
+            "{ label: '钱往哪边走', target: flowsCard }, { label: '观察的地址', target: who }, { label: '订单簿', target: bookBox }, { label: '成交', target: fillsCard }",
+            "        return h('span', { class: 'live-addr' }, ui.address(p.address), h('small', null, holding(p), groupChip(p)));",
+            "    if (!narrow) list = list.concat(traded);",
+        ],
+    );
+    let page = embedded("js/live.js");
+    let columns = &page[page.find("  function positionColumns(").expect("持仓表的列")..page.find("  function drawPositions(").expect("画持仓表")];
+    let (up, late) = (columns.find("title: '若 Up 赢'").unwrap(), columns.find("    if (narrow) list = list.concat(traded);").unwrap());
+    assert!(up < late, "手机上买入、卖出排在若 Up 赢 / 若 Down 赢后面");
+    expect("app.css", &["  .jump-bar.phone-only { display: flex; }"]);
+}
+
+/// 对手方页"值得注意的往来": 每一组先列两三个, 点"看全部 N 个"在原来的地方展开(记着哪几组展开着, 数据更新重画时不收起来);
+/// 宽屏上两组一排, 手机上一个对手两行。
+#[test]
+fn notable_dealings_show_a_few_and_expand_in_place() {
+    expect(
+        "js/versus.js",
+        &[
+            "first = PB.narrow() ? 2 : 3;",
+            "var open = notableOpen.has(id), few = calc.firstFew(list, first), shown = open ? list.slice(0, NOTABLE_MOST) : few;",
+            "          if (open) notableOpen.delete(id); else notableOpen.add(id);",
+            "copyAddresses(list, '\"' + group.title + '\"里的对手');",
+        ],
+    );
+    expect(
+        "app.css",
+        &[".notable { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(540px, 100%), 1fr));", "  .notable-row .notable-text { grid-row: 2; grid-column: 1 / -1; font-size: 12.5px; }"],
+    );
+}

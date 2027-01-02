@@ -36,7 +36,7 @@ fn page_glue_for_live_layout_and_copying_is_in_place() {
     );
     expect("js/util.js", &["    var done = function (ok) { PB.toast(ok ? note || '已复制' : '复制失败, 请手动选中复制', ok ? '' : 'bad'); return ok; };"]);
     let style = embedded("app.css");
-    for line in [".live-status {", ".flow-row {", ".live-cols > .stack { display: contents; }", ".live-chart { order: 1; } .live-book { order: 2; }", ".rank-pick-cb {", ".rank-row.is-picked {"] {
+    for line in [".live-status {", ".flow-row {", ".live-cols > .stack { display: contents; }", ".live-chart { order: 1; } .live-flows { order: 2; } .live-who { order: 3; } .live-book { order: 4; }", ".rank-pick-cb {", ".rank-row.is-picked {"] {
         assert!(style.contains(line), "app.css 里没有 {line}");
     }
 }

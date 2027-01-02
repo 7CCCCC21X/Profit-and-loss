@@ -816,44 +816,59 @@
   }
 
   // ---------- 值得注意的往来: 按几条规则从全部对手里挑出来的提示(规则见 data.js 的 calc.notablePeers) ----------
-  var NOTABLE_SHOWN = 5;        // 每一组列几个
+  // 每一组先列前几个, 点"看全部 N 个"在原来的地方展开(以前每组列 5 个、一组一组往下排, 手机上光这一张卡片就有四屏半)
+  var NOTABLE_MOST = 50, notableOpen = new Set();       // 展开了最多列几个; 展开着的组(地址 + 组名): 数据更新、重画时照样展开
   function notableCard(merged, current, range) {
     var rounds = merged.total.done, found = calc.notablePeers(merged.rows, rounds), rule = calc.NOTABLE;
+    var first = PB.narrow() ? 2 : 3;       // 每一组先列几个
     var groups = [
-      { key: 'regular', title: '几乎每轮都碰到', tip: '它参与的轮次里, ' + fmt.pct(rule.regularShare, 0) + ' 以上(至少 ' + rule.regularRounds + ' 轮)都和这个对手成交: 多半是它主要的对家, 比如常驻的做市商',
-        text: function (row) { return '和它成交了 ' + fmt.int(row.rounds) + ' 轮(占它 ' + fmt.int(rounds) + ' 轮的 ' + fmt.pct(row.rounds / rounds, 0) + ') · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } },
-      { key: 'beats', title: '它几乎总是赢的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮, 其中 ' + fmt.pct(rule.sidedShare, 0) + ' 以上是它赢, 而且赢的钱不少: 它从这个对手身上稳定地赚钱',
-        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮里它赢了 ' + fmt.int(row.won) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它一共赢了 '; } },
-      { key: 'beaten', title: '它几乎总是输给的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮, 其中 ' + fmt.pct(rule.sidedShare, 0) + ' 以上是它输, 而且输的钱不少: 这个对手稳定地从它身上赚钱',
-        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮里它输了 ' + fmt.int(row.lost) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它一共输了 '; } },
-      { key: 'wash', title: '来回对做、几乎不输不赢', tip: '和这个对手又买又卖(买、卖各占成交额的 ' + fmt.pct(rule.washSide, 0) + ' 以上), 输赢不到成交额的 ' + fmt.pct(rule.washEdge, 0) +
-        ': 可能是对倒刷量, 也可能只是两个做市程序互相成交, 要结合逐轮的往来看',
-        text: function (row) { return '它买 ' + fmt.compact(row.buy) + ' / 卖 ' + fmt.compact(row.sell) + ' · ' + fmt.int(row.rounds) + ' 轮 · 输赢只有 '; } },
-      { key: 'big', title: '成交额集中在一个对手身上', tip: '它和别人的成交额里, ' + fmt.pct(rule.bigShare, 0) + ' 以上是和这一个对手做的',
-        text: function (row) { return '占它和别人成交额的 ' + fmt.pct(found.total ? row.usd / found.total : null, 0) + ' · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } }
+      { key: 'regular', title: '几乎每轮都碰到', tip: '它参与的轮次里 ' + fmt.pct(rule.regularShare, 0) + ' 以上(至少 ' + rule.regularRounds + ' 轮)都和这个对手成交: 多半是它主要的对家, 比如常驻的做市商',
+        text: function (row) { return fmt.int(row.rounds) + ' 轮(占 ' + fmt.pct(row.rounds / rounds, 0) + ') · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } },
+      { key: 'beats', title: '它几乎总是赢的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮、' + fmt.pct(rule.sidedShare, 0) + ' 以上是它赢, 赢的钱也不少: 它从这些对手身上稳定地赚钱',
+        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮赢了 ' + fmt.int(row.won) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它赢了 '; } },
+      { key: 'beaten', title: '它几乎总是输给的', tip: '相遇至少 ' + rule.sidedRounds + ' 轮、' + fmt.pct(rule.sidedShare, 0) + ' 以上是它输, 输的钱也不少: 这些对手稳定地从它身上赚钱',
+        text: function (row) { return '相遇 ' + fmt.int(row.won + row.lost) + ' 轮输了 ' + fmt.int(row.lost) + ' 轮 · 成交额 ' + fmt.compact(row.usd) + ' · 它输了 '; } },
+      { key: 'wash', title: '来回对做、几乎不输不赢', tip: '又买又卖(买、卖各占 ' + fmt.pct(rule.washSide, 0) + ' 以上), 输赢不到成交额的 ' + fmt.pct(rule.washEdge, 0) + ': 可能是对倒刷量, 也可能只是两个做市程序互相成交, 要看逐轮的往来',
+        text: function (row) { return '买 ' + fmt.compact(row.buy) + ' / 卖 ' + fmt.compact(row.sell) + ' · ' + fmt.int(row.rounds) + ' 轮 · 它的输赢 '; } },
+      { key: 'big', title: '成交额集中在一个对手身上', tip: '它和别人的成交额里 ' + fmt.pct(rule.bigShare, 0) + ' 以上是和这一个对手做的',
+        text: function (row) { return '占 ' + fmt.pct(found.total ? row.usd / found.total : null, 0) + ' · 成交额 ' + fmt.compact(row.usd) + ' · 它的输赢 '; } }
     ];
     var body = h('div', { class: 'notable' }), any = false;
+    function line(group, row) {
+      var detail = h('button', { class: 'btn small', type: 'button', title: '它俩每一轮的成交' }, '逐轮往来');
+      detail.addEventListener('click', function () { openPeer(row, current, range); });
+      return h('div', { class: 'notable-row' }, ui.address(row.address, { star: false }), h('span', { class: 'notable-text' }, group.text(row), ui.pnl(row.edge)), detail);
+    }
+    function groupBox(group, list) {
+      var id = current.address.toLowerCase() + ' ' + group.key, rows = h('div');
+      function paint() {
+        var open = notableOpen.has(id), few = calc.firstFew(list, first), shown = open ? list.slice(0, NOTABLE_MOST) : few;
+        PB.data.wantNames(shown.map(function (row) { return row.address; }));
+        PB.clear(rows);
+        shown.forEach(function (row) { rows.appendChild(line(group, row)); });
+        if (few.length === list.length) return;
+        if (open && list.length > NOTABLE_MOST) rows.appendChild(h('p', { class: 'note' }, '只列前 ' + NOTABLE_MOST + ' 个, 其余的在下面的表里按相遇轮数、输赢排着看'));
+        var more = h('button', { class: 'link small', type: 'button', 'data-keep': 'more', 'aria-expanded': String(open) }, open ? '收起 ▴' : '看全部 ' + fmt.int(list.length) + ' 个 ▾');
+        more.addEventListener('click', function () {
+          if (open) notableOpen.delete(id); else notableOpen.add(id);
+          ui.keepFocus(rows, paint);
+        });
+        rows.appendChild(h('p', { class: 'notable-more' }, more));
+      }
+      paint();
+      // 这一组合起来它赢了还是输了多少; 整组的地址可以一下复制走(粘到观察列表、查 API 用户的窗口里都认)
+      var groupEdge = list.reduce(function (sum, row) { return sum + row.edge; }, 0);
+      var copy = h('button', { class: 'btn small', type: 'button', title: '把这一组全部 ' + fmt.int(list.length) + ' 个对手的地址复制下来(不只是列出来的), 一行一个' }, '复制地址');
+      copy.addEventListener('click', function () { copyAddresses(list, '"' + group.title + '"里的对手'); });
+      return h('div', { class: 'notable-group', 'data-group': group.key },
+        h('div', { class: 'notable-head' }, h('h3', null, group.title, h('span', { class: 'muted' }, ' · ' + fmt.int(list.length) + ' 个 · ', h('span', { class: 'wide-only' }, '它的输赢'), '合计 '), ui.pnl(groupEdge)), copy),
+        h('p', { class: 'note' }, group.tip), rows);
+    }
     groups.forEach(function (group) {
       var list = found[group.key];
       if (!list.length) return;
       any = true;
-      PB.data.wantNames(list.slice(0, NOTABLE_SHOWN).map(function (row) { return row.address; }));
-      // 这一组合起来它赢了还是输了多少; 整组的地址可以一下复制走(粘到观察列表、查 API 用户的窗口里都认)
-      var groupEdge = list.reduce(function (sum, row) { return sum + row.edge; }, 0);
-      var copy = h('button', { class: 'btn small', type: 'button', title: '把这一组全部 ' + fmt.int(list.length) + ' 个对手的地址复制下来(不只是列出来的), 一行一个' }, '复制这 ' + fmt.int(list.length) + ' 个地址');
-      copy.addEventListener('click', function () { copyAddresses(list, '"' + group.title + '"里的对手'); });
-      body.appendChild(h('div', { class: 'notable-group', 'data-group': group.key },
-        h('div', { class: 'notable-head' }, h('h3', { title: group.tip }, group.title, h('span', { class: 'muted' }, ' · ' + fmt.int(list.length) + ' 个 · 它的输赢合计 '), ui.pnl(groupEdge)), copy),
-        h('p', { class: 'note' }, group.tip),
-        list.slice(0, NOTABLE_SHOWN).map(function (row) {
-          var line = h('div', { class: 'notable-row' }, ui.address(row.address, { star: false }),
-            h('span', { class: 'notable-text' }, group.text(row), ui.pnl(row.edge)));
-          var detail = h('button', { class: 'btn small', type: 'button', title: '它俩每一轮的成交' }, '逐轮往来');
-          detail.addEventListener('click', function () { openPeer(row, current, range); });
-          line.appendChild(detail);
-          return line;
-        }),
-        list.length > NOTABLE_SHOWN ? h('p', { class: 'note' }, '还有 ' + fmt.int(list.length - NOTABLE_SHOWN) + ' 个, 在下面的表里按相遇轮数、输赢排着看') : null));
+      body.appendChild(groupBox(group, list));
     });
     if (found.self) {
       any = true;
@@ -866,7 +881,7 @@
     } else if (found.beats.length + found.beaten.length === 0 && merged.rows.some(function (row) { return !row.self && row.won == null; })) {
       body.appendChild(h('p', { class: 'note' }, '这个看板版本较早, 没有每个对手赢 / 输了几轮的数, "总是赢 / 总是输"这两条没法挑。'));
     }
-    return ui.card('值得注意的往来', '按几条规则从全部对手里挑出来的提示, 不是定论 · 点"逐轮往来"看它俩每一轮的成交', body);
+    return ui.card('值得注意的往来', h('span', null, '按几条规则挑出来的提示, 不是定论', h('span', { class: 'wide-only' }, ' · 点"逐轮往来"看它俩每一轮的成交')), body);
   }
 
   // ---------- 对手 × 钟点: 成交额最大的几个对手, 一天里每个钟点和它成交了多少、它赢还是输 ----------

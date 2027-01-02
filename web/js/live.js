@@ -148,15 +148,24 @@
 
   // which: 这张表是这一轮('now')还是上一轮('prev'): 每行后面的"对手方"看的是那一轮
   function positionColumns(win, which) {
+    var narrow = ui.narrowScreen();
     function bought(amount, shares) {
       return amount ? h('span', null, fmt.usd(amount), shares > 0 ? h('small', { class: 'muted' }, ' @' + fmt.price(amount / shares, 3)) : null) : h('span', { class: 'muted' }, '–');
     }
-    var list = [
+    function holding(p) {
+      var net = p.sharesA - p.sharesB;
+      return Math.abs(net) < PB.MICRO ? h('span', { class: 'muted' }, '两边持平') : ui.side(net > 0 ? 0 : 1, (net > 0 ? 'Up ' : 'Down ') + fmt.usd(Math.abs(net), 0) + ' 份');
+    }
+    // 手机上: 标签和净持仓写在地址下面那一行, 若 Up 赢 / 若 Down 赢紧跟在后面, 买入、卖出排到最后; 不用横着滑就看得到要紧的
+    var list = narrow ? [
+      { key: 'address', title: '地址 / 净持仓', align: 'left', cls: 'left', sticky: true, cell: function (p) {
+        return h('span', { class: 'live-addr' }, ui.address(p.address), h('small', null, holding(p), groupChip(p)));
+      } }
+    ] : [
       { key: 'address', title: '地址', align: 'left', cls: 'left', sticky: true, cell: function (p) { return h('span', { class: 'addr-row' }, ui.address(p.address), groupChip(p)); } },
-      { key: 'net', title: '净持仓', align: 'left', cls: 'left', tip: '手里 Up 和 Down 的份额相抵以后', cell: function (p) {
-        var net = p.sharesA - p.sharesB;
-        return Math.abs(net) < PB.MICRO ? h('span', { class: 'muted' }, '两边持平') : ui.side(net > 0 ? 0 : 1, (net > 0 ? 'Up ' : 'Down ') + fmt.usd(Math.abs(net), 0) + ' 份');
-      } },
+      { key: 'net', title: '净持仓', align: 'left', cls: 'left', tip: '手里 Up 和 Down 的份额相抵以后', cell: holding }
+    ];
+    var traded = [
       { key: 'buy', title: '买入', tip: '各买了多少(金额 @ 平均价格)', cell: function (p) {
         var lines = [];
         if (p.buyA) lines.push(h('div', null, 'Up ', bought(p.buyA, p.buySharesA)));
@@ -165,6 +174,7 @@
       } },
       { key: 'sell', title: '卖出', cell: function (p) { return p.sellA + p.sellB ? fmt.usd(p.sellA + p.sellB) : h('span', { class: 'muted' }, '–'); } }
     ];
+    if (!narrow) list = list.concat(traded);
     if (win == null) {
       list.push({ key: 'ifUp', title: '若 Up 赢', tip: '按现在的持仓, 如果这一轮收涨, 这一轮的盈亏', cell: function (p) { return ui.pnl(p.cash + p.sharesA); } });
       list.push({ key: 'ifDown', title: '若 Down 赢', tip: '按现在的持仓, 如果这一轮收跌, 这一轮的盈亏', cell: function (p) { return ui.pnl(p.cash + p.sharesB); } });
@@ -173,6 +183,7 @@
         return ui.pnl(p.cash + (win === 0 ? p.sharesA : win === 1 ? p.sharesB : (p.sharesA + p.sharesB) / 2));
       } });
     }
+    if (narrow) list = list.concat(traded);
     list.push({ key: 'last', title: '最近一笔', tip: '最后一笔成交在开盘后多久; 一共几笔写在提示里', cell: function (p) { return h('span', { title: fmt.int(p.fills) + ' 笔' }, moment(p.last)); } });
     list.push({ key: 'peers', title: '', align: 'right', cell: function (p) {
       var button = h('button', { class: 'btn small', type: 'button', title: '它' + (which === 'prev' ? '上一轮' : '这一轮') + '和谁成交了、和每个对手各做了多少、谁赢谁输' }, '对手方');
@@ -503,6 +514,7 @@
   }
 
   // ---------- 订单簿 ----------
+  function fewLevels() { return ui.narrowScreen() ? 5 : 10; }      // 没点"显示 20 档"时两边各列几档: 手机上 5 档(各 10 档的话, 这一张卡片就有一屏半高)
   var BOOK_PRESETS = [100, 500, 1000, 5000];
   function syncBookPresets() {
     if (!parts || !parts.bookPresets) return;
@@ -649,7 +661,7 @@
     syncBookPresets();
 
     // 档位: 卖盘在上(离成交价最近的在最下面), 买盘在下; 实际挂单不足 count 档时不塞空行, 免得上方留一大片空白把买盘挤出首屏
-    var count = book.rows, shown = function (levels) { return PB.sum(levels.slice(0, count), function (level) { return level[1]; }); };
+    var few = fewLevels(), count = book.rows > 10 ? book.rows : few, shown = function (levels) { return PB.sum(levels.slice(0, count), function (level) { return level[1]; }); };
     var top = Math.max(shown(bids), shown(asks));
     var askRows = Math.min(count, Math.max(asks.length, 1)), bidRows = Math.min(count, Math.max(bids.length, 1));
     var ladder = h('div', { class: 'ladder' },
@@ -661,7 +673,7 @@
         h('span', null, '市场给 ' + sideName + ' 的概率 ≈ ', h('b', { class: 'num' }, mid == null ? '–' : fmt.pct(mid, 0)))),
       ladderRows(bids, 'bid', bidRows, top, digits));
     box.appendChild(ladder);
-    var more = h('button', { class: 'link', type: 'button' }, count > 10 ? '只显示 10 档' : '显示 20 档');
+    var more = h('button', { class: 'link', type: 'button' }, count > 10 ? '只显示 ' + few + ' 档' : '显示 20 档');
     more.addEventListener('click', function () { book.rows = count > 10 ? 10 : 20; saveBook(); drawBook(true); });
     box.appendChild(h('div', { class: 'pager', style: { padding: '6px 0 0', 'border-top': '0' } },
       ui.legend([{ cls: 'bg-loss', label: '卖盘: 想卖 ' + sideName + ' 的挂单' }, { cls: 'bg-gain', label: '买盘: 想买 ' + sideName + ' 的挂单' }]),
@@ -839,14 +851,16 @@
     function sync() {
       WHO_TABS.forEach(function (tab) {
         panes[tab.value].classList.toggle('hidden', tab.value !== state.who);
-        if (tab.value === state.who) sub.textContent = tab.sub;
+        if (tab.value !== state.who) return;
+        sub.textContent = tab.sub;
+        sub.classList.toggle('wide-only', tab.value !== 'smart');      // 手机上不摆怎么点的说明; "最近赚得多不代表之后"这句提醒照写
       });
     }
     tabs.appendChild(ui.seg(WHO_TABS.map(function (tab) { return { value: tab.value, label: tab.label }; }), state.who, function (value) { state.who = value; sync(); }, '看哪一块'));
     sync();
     var find = h('button', { class: 'btn small', type: 'button', title: '粘贴任意一个地址, 看它这一轮和谁成交了' }, '查对手方…');
     find.addEventListener('click', function () { openPeers('', state.who === 'prev' ? 'prev' : 'now'); });
-    return h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, '观察的地址和聪明钱'), h('div', { class: 'addr-row' }, tabs, find)), sub, parts.positions, parts.prev, parts.smart);
+    return h('section', { class: 'card' }, h('div', { class: 'card-head who-head' }, h('h2', null, '观察的地址和聪明钱'), h('div', { class: 'addr-row' }, tabs, find)), sub, parts.positions, parts.prev, parts.smart);
   }
 
   PB.views.live = {
@@ -875,9 +889,9 @@
       };
       parts.chip.appendChild(h('span', { class: 'pulse' }));
       parts.chip.appendChild(parts.stamp);
-      root.appendChild(h('div', { class: 'page-head' },
+      root.appendChild(h('div', { class: 'page-head live-title' },
         h('div', null, h('h1', null, '实时监控'),
-          h('div', { class: 'sub' }, '盯着正在进行的这一轮: 成交每几秒更新一次, 订单簿每秒更新一次 · 观察列表里的地址和聪明钱会单独列出来')),
+          h('div', { class: 'sub wide-only' }, '盯着正在进行的这一轮: 成交每几秒更新一次, 订单簿每秒更新一次 · 观察列表里的地址和聪明钱会单独列出来')),
         h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, parts.chip, PB.alertButton())));
       root.appendChild(parts.box);
       // 顶上一行是现在的情况; 下面左边宽的一栏是价格、钱往哪边走、观察的地址, 右边窄的一栏是盘口和逐笔成交
@@ -885,14 +899,18 @@
       var tabs = h('div');
       tabs.appendChild(ui.seg([{ value: 'all', label: '全部' }, { value: 'watch', label: '观察' }, { value: 'smart', label: '聪明钱' }, { value: 'big', label: '大单' }],
         state.fills, function (value) { state.fills = value; if (latest && latest.round) drawFills(latest.round, true); }, '筛选成交'));
-      // 两栏各自往下排(不互相撑高); 手机上合成一栏, 按 走势 → 订单簿 → 钱往哪边走 → 观察的地址 → 成交动态 排(见 .live-cols)
+      // 两栏各自往下排(不互相撑高); 手机上合成一栏, 按 走势 → 钱往哪边走 → 观察的地址 → 订单簿 → 成交动态 排(见 .live-cols):
+      // 订单簿最高, 以前排在第二, 后面的要翻三屏才看得到; 要直接看它, 点顶上那一排跳过去
       var chartInterval = (data && data.interval) || PB.meta.interval || 300;
       var chartSub = chartInterval >= 3600 ? '按时间段统计的成交均价; 可以当成"市场认为收涨的概率"' : '每 5 秒一个点, 是这段时间里的成交均价; 可以当成"市场认为收涨的概率"';
-      var chartCard = ui.card('Up 的价格走势', chartSub, parts.chart);
+      var chartCard = ui.card('Up 的价格走势', h('span', { class: 'wide-only' }, chartSub), parts.chart);
       var flowsCard = ui.card('钱往哪边走', '这一轮到现在为止(USDT)', parts.flows);
       var who = whoCard(), bookBox = bookCard();
       var fillsCard = h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', { title: '每一笔下面写着它是和谁成交的' }, '成交动态'), tabs), parts.fills);
       [[chartCard, 'live-chart'], [flowsCard, 'live-flows'], [who, 'live-who'], [bookBox, 'live-book'], [fillsCard, 'live-fills']].forEach(function (pair) { pair[0].classList.add(pair[1]); });
+      parts.box.appendChild(ui.jumpBar('跳到这一页的', [
+        { label: '钱往哪边走', target: flowsCard }, { label: '观察的地址', target: who }, { label: '订单簿', target: bookBox }, { label: '成交', target: fillsCard }
+      ], { class: 'jump-bar live-jumps phone-only' }));
       parts.box.appendChild(h('div', { class: 'cols-main live-cols' },
         h('div', { class: 'stack' }, chartCard, flowsCard, who),
         h('div', { class: 'stack' }, bookBox, fillsCard)));
