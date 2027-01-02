@@ -533,7 +533,7 @@
   }
   function kindRank(kind) { var at = calc.STYLE_KINDS.indexOf(kind); return at < 0 ? null : at; }
   function listRows(merged) {
-    var query = state.query.trim().toLowerCase(), total = merged.sums.usd;
+    var match = PB.find.filter(state.query), total = merged.sums.usd;
     var rows = merged.rows.filter(function (item) {
       if (state.filter === 'api' && PB.flagOf(item.address) !== 1) return false;
       if (state.filter === 'human' && PB.flagOf(item.address) !== 0) return false;
@@ -541,8 +541,7 @@
       if (state.filter === 'won' && !(item.edge > 0)) return false;
       if (state.filter === 'lost' && !(item.edge < 0)) return false;
       if (state.kind !== 'all' && item.kind !== state.kind) return false;
-      if (!query) return true;
-      return item.address.toLowerCase().indexOf(query) >= 0 || PB.nameText(item.address).indexOf(query) >= 0;
+      return !match || match(item.address, PB.nameText(item.address));
     });
     function value(item) {
       if (state.sort === 'share') return item.usd;

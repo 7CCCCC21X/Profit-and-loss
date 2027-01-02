@@ -39,6 +39,7 @@ mod page_overall;
 mod page_patterns;
 mod page_pnl_hours;
 mod page_runs;
+mod page_search;
 mod page_analysis;
 mod page_smooth;
 mod page_state;

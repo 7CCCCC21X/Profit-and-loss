@@ -309,7 +309,7 @@ fn page_glue_for_names_and_the_address_card_is_in_place() {
             "name || nick ? h('b', null, name || nick) : null,",
         ],
     );
-    expect("js/app.js", &["ui.hideCard();", "ui.address(item.address, { star: false, link: false, card: false })", "PB.remarks.each(function (name, key) {"]);
+    expect("js/app.js", &["ui.hideCard();", "ui.address(item.address, { star: false, link: false, card: false })", "PB.data.searchAddresses(text, {"]);
     expect(
         "js/address.js",
         // 页头: 备注名和观察备注一个"备注…"按钮、一个对话框

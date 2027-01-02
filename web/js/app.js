@@ -642,12 +642,6 @@
       }
       choose(item);
     }
-    var MARKET_ALIASES = {
-      '黄金': ['gold', 'xau'], '白银': ['silver', 'xag'], '原油': ['oil', 'wti', 'crude'],
-      '比特币': ['btc'], '大饼': ['btc'], '以太坊': ['eth'], '二饼': ['eth'], '币安': ['bnb'],
-      '英伟达': ['nvda'], '特斯拉': ['tsla'], '苹果': ['aapl'], '微软': ['msft'], '谷歌': ['goog', 'googl'],
-      '亚马逊': ['amzn'], '美股': ['us'], '港股': ['hk'], '日股': ['jp'], '亚洲': ['asia']
-    };
     var PAGE_ALIASES = {
       board: ['board', '排行榜', '榜单', '排行'],
       all: ['all', '全部市场', '全站', '汇总'],
@@ -659,73 +653,40 @@
       strategy: ['strategy', '策略', '回测'],
       anomalies: ['anomalies', '异动', '异常', '异常盈利']
     };
-    function matchMarketScore(m, rawLower, compactQ) {
-      var label = String(m.label || '').toLowerCase();
-      var series = String(m.series || '').toLowerCase();
-      var sym = String(m.symbol || '').toLowerCase();
-      var grp = String(m.group || '').toLowerCase();
-      var compactLbl = label.replace(/[\s·\-_/]/g, '');
-      var compactSer = series.replace(/[\s·\-_/]/g, '');
-      var spanTok = m.interval === 300 ? '5m' : m.interval === 900 ? '15m' : m.interval === 3600 ? '1h' : m.interval === 86400 ? '1d' : '';
-      var spanShort = m.interval === 300 ? '5' : m.interval === 900 ? '15' : m.interval === 3600 ? '1h' : '';
-      if (series === rawLower || label === rawLower || compactLbl === compactQ) return 100;
-      if (sym && spanTok && (compactQ === sym + spanTok || compactQ === sym + spanShort)) return 95;
-      if (label.indexOf(rawLower) >= 0 || series.indexOf(rawLower) >= 0 || compactLbl.indexOf(compactQ) >= 0 || compactSer.indexOf(compactQ) >= 0) return 75;
-      // 支持拆词匹配，如 "eth 15"、"btc 5m"、"黄金 1h"
-      var tokens = rawLower.split(/[\s\-_/]+/).filter(Boolean);
-      var expanded = tokens.map(function (tok) { return MARKET_ALIASES[tok] || [tok]; });
-      if (expanded.length) {
-        var hay = label + ' ' + series + ' ' + sym + ' ' + grp + ' ' + spanTok + ' ' + spanShort;
-        var allOk = expanded.every(function (alts) {
-          return alts.some(function (a) { return hay.indexOf(a) >= 0; });
-        });
-        if (allOk) return 65;
-      }
-      // 无空格简写，如 "黄金15m" / "以太坊5"
-      var aliasKeys = Object.keys(MARKET_ALIASES);
-      for (var i = 0; i < aliasKeys.length; i++) {
-        var ak = aliasKeys[i];
-        if (compactQ.indexOf(ak) >= 0) {
-          var rest = compactQ.replace(ak, '');
-          var hitBase = MARKET_ALIASES[ak].some(function (a) { return series.indexOf(a) >= 0 || sym.indexOf(a) >= 0 || grp.indexOf(a) >= 0; });
-          if (hitBase && (!rest || spanTok.indexOf(rest) >= 0 || spanShort === rest || label.indexOf(rest) >= 0)) return 70;
-        }
-      }
-      return 0;
-    }
-    function parseTimeRound(text) {
-      var tsMatch = text.match(/^1[6-9]\d{8}$/);
-      if (tsMatch) {
-        var rawTs = parseInt(text, 10), iv0 = (PB.meta && PB.meta.interval) || 300;
-        var aligned0 = alignStart(rawTs, iv0);
-        return { start: aligned0, iv: iv0, offset: PB.offsetAt(aligned0, (PB.meta && PB.meta.utcOffset) || 0) };
-      }
-      var m = text.match(/^(?:(\d{4}-\d{2}-\d{2})[\sT]+)?(\d{1,2})[:：](\d{2})$/);
-      if (!m) return null;
-      var hh = parseInt(m[2], 10), mm = parseInt(m[3], 10);
-      if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
-      var dateStr = m[1] || endDate();
-      var ymd = dateStr.split('-');
-      if (ymd.length !== 3) return null;
-      var offset = (PB.meta && PB.meta.utcOffset) || 0;
-      var utcSec = Math.floor(Date.UTC(+ymd[0], +ymd[1] - 1, +ymd[2], hh, mm, 0) / 1000) - offset;
-      var exactOffset = PB.offsetAt(utcSec, offset);
-      if (exactOffset !== offset) utcSec = Math.floor(Date.UTC(+ymd[0], +ymd[1] - 1, +ymd[2], hh, mm, 0) / 1000) - exactOffset;
-      var iv = (PB.meta && PB.meta.interval) || 300;
-      var start = alignStart(utcSec, iv);
-      return { start: start, iv: iv, offset: exactOffset, dateStr: dateStr };
-    }
     // 某个时刻所在那一轮的开始时间: 轮次是从 roundOffset 起每 iv 秒一轮(日涨跌、整点半开始的小时盘 offset 不是 0;
     // 以前没算 offset, 跳过去的是一个不存在的轮次)
     function alignStart(seconds, iv) {
       var off = (PB.meta && PB.meta.roundOffset) || 0;
       return Math.floor((seconds - off) / iv) * iv + off;
     }
-    function renderPicks(label, headNode, footText) {
+    // 看板时区的某一天、第几分钟 -> Unix 秒(换了夏令时的那天也对)
+    function utcSeconds(date, minutes) {
+      var ymd = date.split('-'), local = Date.UTC(+ymd[0], +ymd[1] - 1, +ymd[2], 0, minutes) / 1000, offset = PB.meta.utcOffset || 0;
+      return local - PB.offsetAt(local - PB.offsetAt(local - offset, offset), offset);
+    }
+    function roundText(start, interval) {
+      var offset = PB.offsetAt(start, PB.meta.utcOffset || 0), end = start + interval;
+      return interval < 86400 ? fmt.dateTime(start, offset) + '–' + fmt.clock(end, offset) : fmt.dateTime(start, offset) + ' 至 ' + fmt.dateTime(end, offset);
+    }
+    // 打开某个市场的某一轮: 就是正在看的市场直接去; 别的市场要换过去(整页重开)
+    function openRound(series, start) {
+      if (series === PB.meta.series) { PB.go('/round/' + start); return; }
+      var first = PB.meta.markets[0].series;
+      window.location.assign(window.location.pathname + (series === first ? '' : '?market=' + encodeURIComponent(series)) + '#/round/' + start);
+    }
+    // 手机上键盘弹出来会盖住下半屏: 候选框最高只到看得见的那一段底下, 多的在框里滚
+    function fitList() {
+      if (!list) return;
+      var seen = window.visualViewport, bottom = seen ? seen.offsetTop + seen.height : window.innerHeight;
+      var room = Math.max(140, bottom - list.getBoundingClientRect().top - 8);
+      list.style.setProperty('max-height', Math.round(PB.narrow() ? room : Math.min(room, window.innerHeight * 0.6)) + 'px');
+    }
+    function renderPicks(label, headNode, footText, nothing) {
       list = h('div', { class: 'search-results', role: 'listbox', id: LIST_ID, 'aria-label': label });
       if (headNode) list.appendChild(headNode);
       if (!picks.length) {
-        list.appendChild(h('div', { class: 'empty', role: 'status' }, fetching ? '正在取全部地址, 稍等一下…' : PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(支持地址、市场名、时间如 14:35 或 >页面)' : '没找到。可输入 0x 地址、市场(如 eth15 / 黄金)、时间(14:35) 或 >页面名。'));
+        list.appendChild(h('div', { class: 'empty', role: 'status' }, fetching ? '正在取全部地址, 稍等一下…' : nothing || (PB.data.namesLoading() ? '正在读昵称, 稍等一下再搜…(支持地址、市场名、时间如 14:35 或 >页面)' :
+          '没找到。可以搜: 地址(整个的、主页链接、0x12ab…89ef 这样的短写、开头或最后几位)、备注名和昵称、市场(eth15 / 黄金)、时间(14:35、昨天 14:35、12-31)、Predict 的场次链接、>页面名。')));
       }
       active = 0;
       picks.forEach(function (item, index) {
@@ -755,6 +716,7 @@
       list.style.setProperty('left', Math.round(left - box.left) + 'px');
       nodes.search.setAttribute('aria-expanded', 'true');
       nodes.search.setAttribute('aria-controls', LIST_ID);
+      fitList();
       mark();
     }
     function suggest() {
@@ -810,37 +772,58 @@
         var actions = h('span', { class: 'search-actions' }, allRemarksBtn, clearBtn);
         var head = h('div', { class: 'search-head', role: 'presentation' },
           h('span', null, label), actions);
-        renderPicks('快速打开地址', head, '还支持输市场(eth15/黄金)、时间(14:35)、贴两地址对比、>页面');
+        renderPicks('快速打开地址', head, '还能搜: 市场(eth15、黄金)、时间和日期(14:35、12-31)、Predict 的场次和主页链接、贴两个地址对比、>页面');
         return;
       }
 
-      // 1) 粘贴 2 个不同钱包地址 → 直达双钱包集群对比
-      var addrsFound = text.match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || [];
-      var uniqAddrs = [];
-      addrsFound.forEach(function (a) {
-        if (!uniqAddrs.some(function (u) { return u.toLowerCase() === a.toLowerCase(); })) uniqAddrs.push(a);
-      });
-      if (uniqAddrs.length >= 2 && !PB.meta.snapshot) {
-        var addrA = uniqAddrs[0], addrB = uniqAddrs[1];
-        pushCmd('pair:' + addrA.toLowerCase() + ':' + addrB.toLowerCase(), '集群对比',
-          (PB.nameOf(addrA) || fmt.short(addrA)) + ' ↔ ' + (PB.nameOf(addrB) || fmt.short(addrB)),
-          '逐轮比对时间与相似度',
-          function () { PB.go('/versus?mode=pair&a=' + addrA + '&b=' + addrB); });
-        push(addrA, '打开钱包 A');
-        push(addrB, '打开钱包 B');
+      var markets = !PB.meta.snapshot ? (PB.meta.markets || []).filter(function (m) { return m && m.series && m.label; }) : [];
+      var foot = [], nothing = '';
+
+      // 1) 贴进来整个的地址(可以是主页链接、夹在一段话里): 一个直接打开; 两个以上先给逐轮对比
+      var whole = PB.find.address(text).full;
+      if (whole.length) {
+        if (whole.length >= 2 && !PB.meta.snapshot) {
+          pushCmd('pair:' + whole[0] + ':' + whole[1], '集群对比', whole.slice(0, 2).map(function (a) { return PB.nameOf(a) || fmt.short(a); }).join(' ↔ '),
+            '逐轮比对时间与相似度', function () { PB.go('/versus?mode=pair&a=' + whole[0] + '&b=' + whole[1]); });
+        }
+        whole.forEach(function (address, index) { push(address, whole.length > 1 && index < 2 ? '打开钱包 ' + 'AB'.charAt(index) : '打开这个地址'); });
+        if (whole.length > picks.length) foot.push('贴了 ' + whole.length + ' 个地址, 只列前几个');
+        renderPicks('打开地址', null, foot.join(' · '));
+        return;
       }
 
-      // 2) 时间点 / 时间戳 → 直达对应轮次复盘
-      var roundJump = parseTimeRound(text);
-      if (roundJump) {
-        var rSpan = fmt.clock(roundJump.start, roundJump.offset) + '–' + fmt.clock(roundJump.start + roundJump.iv, roundJump.offset);
-        pushCmd('round:' + roundJump.start, '轮次',
-          (roundJump.dateStr ? roundJump.dateStr + ' ' : '') + rSpan,
-          PB.marketLabel() + ' 单轮复盘',
-          function () { PB.go('/round/' + roundJump.start); });
+      // 2) 场次的编号、Predict 上这一轮的链接 → 那个市场的那一轮
+      var round = PB.find.round(text);
+      if (round) {
+        var home = round.series === PB.meta.series ? { series: PB.meta.series, label: PB.marketLabel(), interval: PB.meta.interval }
+          : markets.filter(function (m) { return m.series === round.series; })[0];
+        if (home) {
+          var at = round.series === PB.meta.series ? alignStart(round.start, PB.meta.interval) : round.start;
+          pushCmd('round:' + at, '轮次', home.label + ' ' + roundText(at, home.interval), home.series === PB.meta.series ? '单轮复盘' : '换到这个市场', function () { openRound(home.series, at); });
+        }
+        renderPicks('打开这一轮', null, '', '这是 ' + round.series + ' 的场次, 这个看板没有这个市场');
+        return;
       }
 
-      // 3) >页面指令 或直接输入页面关键词
+      // 3) 时间点、Unix 时间 → 那一轮; 只写了日期 → 看那一天
+      var when = PB.find.when(text, { today: PB.today(), day: endDate(), now: PB.now(), utc: utcSeconds });
+      if (when && when.at != null) {
+        var start = alignStart(when.at, PB.meta.interval || 300);
+        pushCmd('round:' + start, '轮次', roundText(start, PB.meta.interval || 300), start > PB.now() ? '还没开始' : PB.marketLabel() + ' 单轮复盘', function () { PB.go('/round/' + start); });
+      } else if (when) {
+        var dayText = when.date + ' ' + PB.dates.weekday(when.date), ahead = when.date > PB.today();
+        if (ahead) nothing = dayText + ' 还没到';
+        else {
+          var here = PB.views[route.view], toDay = { end: when.date === PB.today() ? null : when.date, days: 1 };
+          var note = PB.dayInfo(when.date) ? '' : ' · 还没拉过';
+          if (here && here.usesRange) pushCmd('day:here', '日期', dayText, '这一页看这天' + note, function () { PB.setSpan(toDay); });
+          [['board', '排行榜'], ['rounds', '轮次复盘']].forEach(function (page) {
+            if (page[0] !== route.view) pushCmd('day:' + page[0], '日期', dayText, '看这天的' + page[1] + note, function () { PB.go('/' + page[0], toDay); });
+          });
+        }
+      }
+
+      // 4) >页面指令 或直接输入页面关键词
       var navForce = text[0] === '>' || text[0] === '＞';
       var navQ = (navForce ? text.slice(1) : text).trim().toLowerCase();
       var navList = visibleNav().concat([{ view: 'watch?tab=remarks', label: '全部备注', aliases: ['remarks', '备注', '全部备注'] }]);
@@ -857,28 +840,20 @@
         });
       }
 
-      // 4) 市场快捷切换（覆盖全部已配置市场，支持 eth15 / btc5 / 黄金 / nvda 等简写）
-      var markets = !PB.meta.snapshot ? ((PB.meta && PB.meta.markets) || []).filter(function (m) { return m && m.series && m.label; }) : [];
-      var compactQ = lower.replace(/[\s·\-_/]/g, '');
-      if (markets.length > 1 && !navForce && !/^0x[0-9a-f]{4,}$/.test(lower) && compactQ.length >= 2) {
-        var matchedMarkets = markets.map(function (m) { return { m: m, score: matchMarketScore(m, lower, compactQ) }; })
-          .filter(function (x) { return x.score > 0; })
-          .sort(function (a, b) { return b.score - a.score || (a.m.series === PB.meta.series ? 1 : -1); })
-          .slice(0, 4);
-        matchedMarkets.forEach(function (x) {
-          var m = x.m, isCur = m.series === PB.meta.series;
+      // 5) 市场(eth15 / btc 5m / 黄金 / nvda 等): 写了一轮多长就只列一样长的
+      if (markets.length > 1 && !navForce && !/^0x/.test(lower) && (lower.length >= 2 || /[\u4e00-\u9fa5]/.test(lower))) {
+        var found = PB.find.markets(markets, text, PB.meta.series, 6);
+        found.list.forEach(function (m) {
+          var isCur = m.series === PB.meta.series;
           pushCmd('mkt:' + m.series, '市场', m.label, isCur ? '当前市场' : '切换市场', function () {
             if (!isCur) window.location.assign(marketUrl(m.series, markets[0].series));
           });
         });
+        if (found.more) foot.push('还有 ' + found.more + ' 个市场');
       }
 
-      // 5) 地址、观察列表、备注名、昵称（原有逻辑完整保留）
-      if (!navForce) {
-        if (PB.isAddress(text)) push(text, '打开这个地址');
-        PB.watch.items.forEach(function (item) {
-          if (item.address.toLowerCase().indexOf(lower) >= 0 || PB.remarkOf(item.address).toLowerCase().indexOf(lower) >= 0 || (item.note || '').toLowerCase().indexOf(lower) >= 0) push(item.address, '观察列表');
-        });
+      // 6) 地址(短写、开头、最后、中间几位)、观察列表、备注名、昵称
+      if (!navForce && !when) {
         // 这一页看着的那几天(策略、实时监控这些不看日期的页面上没有: 别拿上一个页面留下的)
         var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;
         // 手上只有前几百名(见 data.spanBrief): 去取整份, 到了照框里的字再找一遍; 没到之前不说"不在这一页的日期里"
@@ -892,41 +867,24 @@
           }, function () {
             // 没取到: 找得到的先就是这些, 接着打字会再取
             fetching = false;
-            var note = pickedFor === text && list && list.querySelector('.empty');
-            if (note) note.textContent = '没取到全部地址, 只在前 ' + partial.rows.length + ' 名里找过: 没找到';
+            var note = pickedFor === text && list && list.querySelector('.empty, .search-foot');
+            if (note) note.textContent = '没取到全部地址, 只在前 ' + partial.rows.length + ' 名里找过' + (note.className === 'empty' ? ': 没找到' : '');
           });
         }
-        // 起了备注名的(不一定在观察列表里): 按名字找; 榜上有的用榜上的写法
-        PB.remarks.each(function (name, key) {
-          if (picks.length < MAX_PICKS && name.toLowerCase().indexOf(lower) >= 0) push(range && range.index.has(key) ? range.index.get(key)[0] : key, '备注名');
-        });
-        var hex = /^0x[0-9a-f]{3,}$/.test(lower) || /^[0-9a-f]{4,}$/.test(lower);
-        if (range && picks.length < MAX_PICKS) {
-          if (lower.length >= 2) {
-            PB.names.forEach(function (name, key) {
-              if (picks.length < MAX_PICKS && name && name.toLowerCase().indexOf(lower) >= 0 && range.index.has(key)) push(range.index.get(key)[0], '昵称');
-            });
-          }
-          if (hex) {
-            for (var i = 0; i < range.rows.length && picks.length < MAX_PICKS; i++) {
-              if (range.rows[i][0].toLowerCase().indexOf(lower) >= 0) push(range.rows[i][0], '第 ' + (i + 1) + ' 名');
-            }
-          }
-        }
-        // 这一页的日期里没有的(看别的日子时出现过、或者在策略、实时监控这些不看日期的页面上): 从看板认得的全部昵称和地址里接着找,
-        // 在哪个页面上搜都一样找得到(以前只认这一页榜单上的, 别的页面上直接"没找到")
-        if (picks.length < MAX_PICKS && (lower.length >= 2 || hex)) {
-          var outside = range && !partial ? '昵称 · 不在这一页的日期里' : '昵称';
-          PB.names.forEach(function (name, key) {
-            if (picks.length >= MAX_PICKS || (range && range.index.has(key))) return;
-            if ((lower.length >= 2 && name && name.toLowerCase().indexOf(lower) >= 0) || (hex && key.indexOf(lower) >= 0)) push(key, name ? outside : (range && !partial ? '不在这一页的日期里' : '地址'));
-          });
-        }
+        var known = PB.data.searchAddresses(text, { range: range, partial: !!partial, limit: MAX_PICKS - picks.length });
+        known.list.forEach(function (hit) { push(hit.address, hit.why); });
+        if (fetching && picks.length) foot.push('正在取全部地址, 到了再找一遍');
+        else if (known.more) foot.push('还有 ' + fmt.int(known.more) + ' 个地址对得上, 多打几个字');
+        var digits = PB.find.wrongLength(text);
+        if (digits === 64) nothing = '这是一笔交易的哈希(64 位), 不是钱包地址(40 位)';
+        else if (digits > 40) nothing = '地址是 0x 后面 40 位, 这里有 ' + digits + ' 位';
+        else if (digits >= 4) nothing = '看板认得的地址里没有 ' + lower + ' 开头的; 要看别的地址, 贴完整的(0x 后面 40 位)';
       }
-      renderPicks('搜索与快速跳转结果', null);
+      renderPicks('搜索与快速跳转结果', null, foot.join(' · '), nothing);
     }
     nodes.search.addEventListener('input', PB.debounce(suggest, 120));
     nodes.search.addEventListener('focus', suggest);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', fitList);
     nodes.search.addEventListener('blur', function () { setTimeout(close, 120); });
     nodes.search.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') {

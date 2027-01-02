@@ -47,7 +47,7 @@ pub(super) fn run_node(script: &str, payload: &Value) -> Option<Value> {
 /// 只加载页面的工具函数和数据层, 再执行 `body`(用 input 取输入, 用 output(...) 交结果)。
 pub(super) fn page(body: &str) -> String {
     let mut script = String::from("global.window = global;");
-    for name in ["util.js", "data.js"] {
+    for name in ["util.js", "find.js", "data.js"] {
         script.push_str(&format!("require({});", script_file(name)));
     }
     script.push_str("const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));");

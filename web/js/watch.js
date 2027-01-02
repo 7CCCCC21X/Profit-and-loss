@@ -986,16 +986,12 @@
       var col = cols.filter(function (item) { return item.key === state.remarkSort; })[0];
       if (!col || !col.value) { state.remarkSort = 'pnl'; col = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
       var sign = state.remarkDir === 'asc' ? 1 : -1;
-      var q = state.remarkQuery.trim().toLowerCase();
+      var match = PB.find.filter(state.remarkQuery);
       shown = rows.filter(function (entry) {
         if (state.remarkScope === 'unwatched' && entry.watched) return false;
         if (state.remarkScope === 'watched' && !entry.watched) return false;
         if (state.remarkScope === 'active' && !entry.row) return false;
-        if (!q) return true;
-        return entry.key.indexOf(q) >= 0 ||
-          (entry.remark || '').toLowerCase().indexOf(q) >= 0 ||
-          (entry.note || '').toLowerCase().indexOf(q) >= 0 ||
-          (PB.names.get(entry.key) || '').toLowerCase().indexOf(q) >= 0;
+        return !match || match(entry.key, [entry.remark, entry.note, PB.names.get(entry.key)].join('\n'));
       });
       shown.sort(function (a, b) {
         var x = col.value(a), y = col.value(b);
@@ -1023,7 +1019,7 @@
           drawTable();
         },
         onRow: function (entry) { PB.go('/address/' + entry.address); }
-      }) : ui.empty('没有符合条件的已备注地址', q || state.remarkScope !== 'all' ? '换个搜索词，或切回「全部」查看所有已备注地址。' : ''));
+      }) : ui.empty('没有符合条件的已备注地址', match || state.remarkScope !== 'all' ? '换个搜索词，或切回「全部」查看所有已备注地址。' : ''));
       if (shown.length > state.remarkPager.size) holder.appendChild(ui.pager(shown.length, state.remarkPager, drawTable));
     }
 
@@ -1696,15 +1692,14 @@
       function drawTable() {
         var column = cols.filter(function (item) { return item.key === state.sort; })[0];
         if (!column || !column.value) { state.sort = 'pnl'; column = cols.filter(function (item) { return item.key === 'pnl'; })[0]; }
-        var sign = state.dir === 'asc' ? 1 : -1, query = state.query.trim().toLowerCase();
+        var sign = state.dir === 'asc' ? 1 : -1, match = PB.find.filter(state.query);
         shown = rows.filter(function (entry) {
           if (state.tag === '__none__') {
             if (entry.tags.length) return false;
           } else if (state.tag) {
             if (!entry.tags.some(function (t) { return t.key === state.tag; })) return false;
           }
-          if (!query) return true;
-          return entry.key.indexOf(query) >= 0 || PB.nameText(entry.item.address).indexOf(query) >= 0 || (entry.item.note || '').toLowerCase().indexOf(query) >= 0;
+          return !match || match(entry.key, PB.nameText(entry.item.address) + '\n' + (entry.item.note || ''));
         });
         shown.sort(function (a, b) {
           var x = column.value(a), y = column.value(b);

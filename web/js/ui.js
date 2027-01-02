@@ -235,23 +235,13 @@
     var list = h('datalist', { id: id });
     var input = h('input', Object.assign({ class: 'input', type: 'text', autocomplete: 'off', spellcheck: 'false', list: id }, attrs || {}));
     function fill() {
-      var lower = input.value.trim().toLowerCase(), found = [], seen = {};
-      function add(address, name) {
-        var key = address.toLowerCase();
-        if (seen[key] || found.length >= 20) return;
-        seen[key] = true;
-        found.push({ address: key, name: name || '' });
-      }
-      if (lower && !PB.isAddress(lower)) {
-        PB.watch.items.forEach(function (item) {
-          var name = PB.nameOf(item.address);
-          if ((name && name.toLowerCase().indexOf(lower) >= 0) || item.address.toLowerCase().indexOf(lower) >= 0) add(item.address, name);
-        });
-        PB.remarks.each(function (name, key) { if (name.toLowerCase().indexOf(lower) >= 0) add(key, name); });
-        if (lower.length >= 2) PB.names.forEach(function (name, key) { if (name && name.toLowerCase().indexOf(lower) >= 0) add(key, PB.nameOf(key) || name); });
-      }
+      var text = input.value.trim(), range = PB.currentRange && (PB.currentRange.whole || PB.currentRange);
+      var found = text && !PB.find.address(text).full.length ? PB.data.searchAddresses(text, { range: range, limit: 20 }).list : [];
       PB.clear(list);
-      found.forEach(function (item) { list.appendChild(h('option', { value: item.address, label: (item.name ? item.name + ' · ' : '') + fmt.short(item.address) })); });
+      found.forEach(function (item) {
+        var name = PB.nameOf(item.address);
+        list.appendChild(h('option', { value: item.address.toLowerCase(), label: (name ? name + ' · ' : '') + fmt.short(item.address) }));
+      });
     }
     input.addEventListener('input', PB.debounce(fill, 120));
     return { input: input, list: list, resolve: function () { return PB.data.findAddress(input.value); } };

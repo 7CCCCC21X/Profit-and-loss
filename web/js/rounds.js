@@ -1359,13 +1359,13 @@
       );
 
       function paintTable() {
-        var q = viewState.query.trim().toLowerCase();
+        var match = PB.find.filter(viewState.query);
         shown = allWallets.filter(function (w) {
           if (w.played < viewState.minPlayed) return false;
           if (viewState.filter === 'multi' && w.wins < 2) return false;
           if (viewState.filter === 'perfect' && !(w.played >= Math.min(2, okCount) && w.wins === w.played)) return false;
           if (viewState.filter === 'reversal' && !w.reversal) return false;
-          if (q && w.key.indexOf(q) < 0 && PB.nameText(w.address).indexOf(q) < 0) return false;
+          if (match && !match(w.key, PB.nameText(w.address))) return false;
           return true;
         });
         var col = cols.filter(function (c) { return c.key === viewState.sort; })[0]
@@ -2361,7 +2361,7 @@
   }
 
   function pickEntries(entries, columns) {
-    var state = roundState, query = state.query.trim().toLowerCase();
+    var state = roundState, match = PB.find.filter(state.query);
     columns = columns || entryColumns();
     var rows = entries.filter(function (item) {
       if (state.quick === 'watch' && !PB.watch.has(item.address)) return false;
@@ -2369,7 +2369,7 @@
       if (state.quick === 'lose' && !(item.pnl < 0)) return false;
       if (state.quick === 'up' && item.side !== 0) return false;
       if (state.quick === 'down' && item.side !== 1) return false;
-      if (query && item.address.toLowerCase().indexOf(query) < 0 && PB.nameText(item.address).indexOf(query) < 0) return false;
+      if (match && !match(item.address, PB.nameText(item.address))) return false;
       return true;
     });
     var column = columns.filter(function (item) { return item.key === state.sort; })[0]

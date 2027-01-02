@@ -283,7 +283,7 @@
       state.minAvgBuy != null || state.maxAvgBuy != null || state.minMaker != null || state.maxMaker != null;
     if (advOn) key += '~adv:' + [state.maxVolume, state.minPnl, state.maxPnl, state.minAvgBuy, state.maxAvgBuy, state.minMaker, state.maxMaker].join(',');
     if (listCache.key === key) return listCache.rows;
-    var R = PB.R, rows = range.rows, query = state.query.trim().toLowerCase();
+    var R = PB.R, rows = range.rows, match = PB.find.filter(state.query);
     var minVolume = state.minVolume * PB.MICRO, maxVolume = state.maxVolume * PB.MICRO;
     var minPnlMicro = state.minPnl != null ? Math.round(state.minPnl * PB.MICRO) : null;
     var maxPnlMicro = state.maxPnl != null ? Math.round(state.maxPnl * PB.MICRO) : null;
@@ -320,11 +320,7 @@
         }
         if (state.role !== 'all' && calc.roleOf(row) !== state.role) return false;     // 和"谁在赚钱"按成交方式分的组一样
         if (state.sure && !calc.clearEdge(row)) return false;
-        if (query) {
-          var lower = row[0].toLowerCase();
-          if (lower.indexOf(query) < 0 && PB.nameText(row[0]).indexOf(query) < 0) return false;
-        }
-        return true;
+        return !match || match(row[0], PB.nameText(row[0]));
       });
     }
     var column = cols.filter(function (item) { return item.key === state.sort; })[0];

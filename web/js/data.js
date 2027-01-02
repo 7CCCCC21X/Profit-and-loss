@@ -670,12 +670,49 @@
   var namesLoaded = true, flagsLoaded = true, namesLater = [];
   // 启动时的昵称还在读(顶栏搜索这时候搜不到昵称, 说"正在读"而不是"没找到")
   data.namesLoading = function () { return !namesLoaded; };
-  // 按备注名、昵称找地址(填地址的输入框用, 回车时框里写的可能是名字): 完整地址直接用; 名字一模一样(不分大小写)的
-  // 只有一个就是它; 没有一模一样的, 就看名字里带着这几个字的是不是只有一个。返回 { address } 或 { error: 给人看的一句 }
+  // 从看板认得的地址里找: 观察列表、备注名、昵称、榜单上的(range; 没有就不给)。写法见 find.js; 名字里带着这几个字的也算。
+  // 次序: 短写头尾都对上 > 观察列表 > 备注名 > 昵称 > 开头或最后对上(名次高的在前) > 夹在中间的(至少填了 4 位才算)。
+  // 返回 { list: [{ address, why: 为什么列它, sure: 地址的开头、最后对得上 }], more: 没列出来的还有几个 }
+  data.searchAddresses = function (text, options) {
+    var lower = String(text || '').trim().toLowerCase(), shape = PB.find.address(lower), range = options.range || null, best = new Map(), order = 0;
+    var least = /^0x/.test(lower) ? 1 : 3;          // 不带 0x 的至少填 3 位才按地址找, 不然"ad""bed"这样的词会翻出一堆
+    function put(level, address, why, sure) {
+      var key = address.toLowerCase(), known = best.get(key);
+      if (!known || level < known.level) best.set(key, { level: level, order: order++, address: address, why: why, sure: !!sure });
+    }
+    function byAddress(address, why) {
+      if (!shape.digits) return;
+      var at = shape.at(address.toLowerCase());
+      if (at === 3) put(0, address, why, true);
+      else if (at === 2 && shape.digits >= least) put(4, address, why, true);
+      else if (at === 1 && shape.digits >= 4) put(5, address, why);
+    }
+    function spell(key) { return range && range.index.has(key) ? range.index.get(key)[0] : key; }       // 榜上有的用榜上的写法
+    PB.watch.items.forEach(function (item) {
+      var at = shape.digits ? shape.at(item.address.toLowerCase()) : 0;
+      if (at === 3) put(0, item.address, '观察列表', true);
+      else if (at === 2 || (at && shape.digits >= 3) || (PB.remarkOf(item.address) + '\n' + (item.note || '')).toLowerCase().indexOf(lower) >= 0) put(1, item.address, '观察列表', at === 2);
+    });
+    PB.remarks.each(function (name, key) { if (name.toLowerCase().indexOf(lower) >= 0) put(2, spell(key), '备注名'); });
+    if (range) range.rows.forEach(function (row, index) { byAddress(row[0], '第 ' + (index + 1) + ' 名'); });
+    // 榜单上没有的(看别的日子时出现过、或者在不看日期的页面上): 看板认得的昵称和地址里接着找, 在哪个页面上搜都一样找得到
+    PB.names.forEach(function (name, key) {
+      var listed = range && range.index.has(key), away = range && !listed && !options.partial;
+      if (name && lower.length >= 2 && name.toLowerCase().indexOf(lower) >= 0) put(3, spell(key), away ? '昵称 · 不在这一页的日期里' : '昵称');
+      if (!listed) byAddress(key, away ? '不在这一页的日期里' : name ? '昵称' : '地址');
+    });
+    var hits = Array.from(best.values()).sort(function (a, b) { return a.level - b.level || a.order - b.order; });
+    return { list: hits.slice(0, options.limit).map(function (hit) { return { address: hit.address, why: hit.why, sure: hit.sure }; }), more: Math.max(0, hits.length - options.limit) };
+  };
+  // 填地址的输入框用, 回车时框里写的可能是链接、短写、名字: 里面有一个完整地址就是它; 名字一模一样(不分大小写)的
+  // 只有一个就是它; 没有一模一样的, 就看名字里带着这几个字的是不是只有一个; 短写、只记得开头或最后几位的, 看板认得的地址里
+  // 只有一个对得上就是它。返回 { address } 或 { error: 给人看的一句 }
   data.findAddress = function (text) {
     text = String(text || '').trim();
     if (PB.isAddress(text)) return { address: text };
     if (!text) return { error: '先填一个地址, 或者备注名、昵称' };
+    var shape = PB.find.address(text);
+    if (shape.full.length) return shape.full.length === 1 ? { address: shape.full[0] } : { error: '这里有 ' + shape.full.length + ' 个地址, 一次填一个' };
     var lower = text.toLowerCase(), exact = [], partial = [];
     function consider(name, key) {
       if (!name) return;
@@ -689,6 +726,11 @@
     var hits = exact.length ? exact : partial;
     if (hits.length === 1) return { address: hits[0] };
     if (hits.length) return { error: '有 ' + hits.length + ' 个地址的名字里有"' + text + '", 从下拉里选一个' };
+    if (shape.digits >= 4) {
+      var known = data.searchAddresses(text, { range: PB.currentRange && (PB.currentRange.whole || PB.currentRange), limit: 1000 }).list.filter(function (hit) { return hit.sure; });
+      if (known.length === 1) return { address: known[0].address };
+      if (known.length) return { error: '有 ' + known.length + ' 个地址对得上"' + text + '", 多填几位, 或者从下拉里选一个' };
+    }
     // 看着是想填地址、只是位数不对(少粘了几位、多了一位): 说地址的格式, 别说"没找到叫 0x12 的"
     if (/^0x[0-9a-f]*$/i.test(text)) return { error: '地址应当是 0x 开头、后面 40 位十六进制字符(这里是 ' + (text.length - 2) + ' 位); 也可以填备注名、昵称' };
     return { error: '没找到叫"' + text + '"的地址; 也可以粘贴完整的 0x 地址' };

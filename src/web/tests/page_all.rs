@@ -733,8 +733,6 @@ fn eight_ux_upgrades_glue_and_safety() {
 
     let app = embedded("js/app.js");
     for needle in [
-        "function matchMarketScore(",
-        "function parseTimeRound(text)",
         "search-cmd-row",
         "(event.metaKey || event.ctrlKey)",
         "event.key === 'k' || event.key === 'K'",

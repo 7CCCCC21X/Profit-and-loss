@@ -159,8 +159,9 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
     expect("js/live.js", &["      h('div', { class: 'addr-row peer-find' }, input, picker.list, find, tabs, modes),", "      var got = picker.resolve();"]);
     expect(
         "js/app.js",
-        &["      var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;", "          var outside = range && !partial ? '昵称 · 不在这一页的日期里' : '昵称';"],
+        &["        var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;"],
     );
+    expect("js/data.js", &["away = range && !listed && !options.partial;", "away ? '昵称 · 不在这一页的日期里' : '昵称'"]);
     expect("js/watch.js", &["sort: { key: state.sort, dir: state.dir }, stickyHead: true,"]);
     expect("js/address.js", &["sort: { key: state.sort, dir: state.dir }, stickyHead: true,"]);
     let css = embedded("app.css");

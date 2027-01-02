@@ -703,7 +703,7 @@
     search.addEventListener('focus', soon);
     [scope, only, roundsPick.node].forEach(function (node) { node.addEventListener('pointerdown', soon); });
     function filtered() {
-      var text = state.query.toLowerCase(), market = state.market === '' ? null : +state.market;
+      var match = PB.find.filter(state.query), market = state.market === '' ? null : +state.market;
       return rows.filter(function (row) {
         if (state.scope === 'multi' && row.markets.length < 2) return false;
         if (state.scope === 'watch' && !PB.watch.has(row.address)) return false;
@@ -712,10 +712,8 @@
         if (state.minRounds && row.rounds < state.minRounds) return false;
         if (state.maxRounds && row.rounds > state.maxRounds) return false;
         if (market != null && !row.markets.some(function (item) { return item.index === market; })) return false;
-        if (!text) return true;
         // 备注名和平台昵称都参与搜索, 不因起了备注名就搜不到原昵称
-        var names = PB.nameText ? PB.nameText(row.address) : (PB.nameOf(row.address) || '');
-        return row.address.toLowerCase().indexOf(text) >= 0 || names.toLowerCase().indexOf(text) >= 0;
+        return !match || match(row.address, PB.nameText(row.address));
       });
     }
     // 现在的条件挑得出几个; 整份还没到、数不出来时是 null
