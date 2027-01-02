@@ -48,7 +48,7 @@
   }
 
   function buildScopeSelect(currentValue, onChange) {
-    var sel = h('select', { class: 'select topn-scope', 'aria-label': '选择提取的市场范围' });
+    var sel = h('select', { class: 'input topn-scope', 'aria-label': '选择提取的市场范围' });
     var markets = (PB.meta && PB.meta.markets && PB.meta.markets.length)
       ? PB.meta.markets
       : (PB.meta && PB.meta.market ? [PB.meta.market] : []);
@@ -315,7 +315,7 @@
       cfg.top = PB.clamp(parseInt(topInput.value, 10) || 10, 1, 200);
       topInput.value = cfg.top;
     });
-    topInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') runQuery(); });
+    topInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') runQuery(true); });
 
     var topQuick = h('span', { class: 'topn-mini-pills' }, [5, 10, 20, 50].map(function (n) {
       var b = h('button', { class: 'btn small ghost', type: 'button', 'data-top': n }, String(n));
@@ -398,8 +398,8 @@
     }
     minRoundsIn.addEventListener('change', syncRoundsFromInputs);
     maxRoundsIn.addEventListener('change', syncRoundsFromInputs);
-    minRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(); } });
-    maxRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(); } });
+    minRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(true); } });
+    maxRoundsIn.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { syncRoundsFromInputs(); runQuery(true); } });
     var roundsBox = h('span', { class: 'topn-rounds-box' },
       h('span', { class: 'topn-lbl' }, '轮数'), minRoundsIn, h('span', { class: 'muted' }, '–'), maxRoundsIn);
 
@@ -418,7 +418,7 @@
     var onlyProfitLbl = h('label', { class: 'topn-check' }, onlyProfitBox, onlyProfitTxt);
 
     var fetchBtn = h('button', { class: 'btn primary', type: 'button' }, '提取预览');
-    fetchBtn.addEventListener('click', runQuery);
+    fetchBtn.addEventListener('click', function () { runQuery(true); });
 
     // 预设按钮
     function addPreset(label, tip, applyFn) {
@@ -426,7 +426,7 @@
       btn.addEventListener('click', function () {
         applyFn();
         syncInputsFromState();
-        runQuery();
+        runQuery(true);
       });
       presetRow.appendChild(btn);
     }
@@ -489,6 +489,8 @@
     }
 
     // 状态与预览区域
+    var busy = false, ranKey = '';          // 正在提取; 表里的结果是按哪些条件提取的
+    var staleNote = h('p', { class: 'note topn-stale hidden', role: 'status' }, '条件改过了, 下面还是改之前的结果: 点"提取预览"更新');
     var statusSlot = h('div', { class: 'topn-status' });
     var tabSlot = h('div', { class: 'topn-subbar' });
     var tableSlot = h('div', { class: 'topn-table-slot' });
@@ -507,21 +509,52 @@
       h('div', { class: 'topn-ctrl-row' },
         h('span', { class: 'topn-lbl' }, '市场'), scopeSel,
         modeSeg,
-        h('span', { class: 'topn-lbl' }, '指标'), metricSel,
-        h('span', { class: 'topn-lbl' }, '前 N 名'), topInput, topQuick
+        h('span', { class: 'topn-pair' }, h('span', { class: 'topn-lbl' }, '指标'), metricSel),
+        h('span', { class: 'topn-pair' }, h('span', { class: 'topn-lbl' }, '前 N 名'), topInput, topQuick)
       ),
       h('div', { class: 'topn-ctrl-row' },
-        h('span', { class: 'topn-lbl' }, '日期'), startIn, h('span', { class: 'muted' }, '至'), endIn, dayCountLbl, dayQuick,
-        h('span', { class: 'spacer' }), fetchBtn
+        h('span', { class: 'topn-lbl' }, '日期'), startIn, h('span', { class: 'muted' }, '至'), endIn, dayCountLbl, dayQuick
       ),
       h('div', { class: 'topn-ctrl-row topn-ctrl-sub' },
-        apiSel, roleSel, roundsBox, volSel, onlyProfitLbl
+        apiSel, roleSel, roundsBox, volSel, onlyProfitLbl, h('span', { class: 'spacer' }), fetchBtn
       )
     );
 
+    // 手机上条件先收成一行(打开时已经按它提取好了, 先看结果), 点"改条件"再展开; 电脑上一直开着
+    var condText = h('span', { class: 'topn-cond-text' });
+    var condBtn = h('button', { class: 'btn small', type: 'button' });
+    condBtn.addEventListener('click', function () { foldConditions(!controls.classList.contains('folded')); });
+    var condLine = h('div', { class: 'topn-cond phone-only' }, condText, condBtn);
+    function foldConditions(folded) {
+      controls.classList.toggle('folded', folded);
+      condBtn.textContent = folded ? '改条件 ▾' : '收起 ▴';
+      condBtn.setAttribute('aria-expanded', String(!folded));
+      paintConditions();
+    }
+    function conditionWords() {
+      var scope = scopeSel.options[scopeSel.selectedIndex], rounds = [cfg.minRounds > 0 ? '≥ ' + cfg.minRounds : null, cfg.maxRounds > 0 ? '≤ ' + cfg.maxRounds : null].filter(Boolean).join('、');
+      var chosen = function (select, none) { return select.value === none ? null : select.options[select.selectedIndex].textContent; };
+      return [
+        scope ? scope.textContent : null,
+        cfg.start === cfg.end ? cfg.start.slice(5) + ' 一天' : cfg.start.slice(5) + ' 至 ' + cfg.end.slice(5),
+        (cfg.mode === 'daily' && cfg.start !== cfg.end ? '每天' : '') + metricSel.options[metricSel.selectedIndex].textContent.replace(/ ?N.*$/, ' ') + cfg.top + ' 名',
+        chosen(apiSel, 'all'), chosen(roleSel, 'all'), rounds ? '轮数 ' + rounds : null, chosen(volSel, '0'), cfg.onlyProfit ? null : '盈亏不限'
+      ].filter(Boolean).join(' · ');
+    }
+    // 改了条件还没提取: 表里还是上一次的结果, 写明白(以前看不出来)
+    function conditionKey() { return [cfg.scope, cfg.start, cfg.end, cfg.mode, cfg.metric, cfg.top, cfg.api, cfg.role, cfg.minRounds, cfg.maxRounds, cfg.minVolume, cfg.onlyProfit].join('|'); }
+    function paintConditions() {
+      var changed = !!(ranKey && !busy && ranKey !== conditionKey());
+      condText.textContent = conditionWords() + (busy ? ' · 提取中…' : '');
+      staleNote.classList.toggle('hidden', !changed);
+    }
+    controls.addEventListener('change', paintConditions);       // 各个框自己先记下改了什么, 冒泡到这里再比
+
     var body = h('div', { class: 'topn-modal-body' },
-      h('div', { class: 'topn-preset-wrap' }, h('span', { class: 'muted topn-lbl' }, '快捷模板'), presetRow),
+      h('div', { class: 'topn-preset-wrap' }, h('span', { class: 'muted topn-lbl wide-only' }, '快捷模板'), presetRow),
+      condLine,
       controls,
+      staleNote,
       statusSlot,
       tabSlot,
       tableSlot,
@@ -630,26 +663,26 @@
     }
 
     function updateActionButtons() {
-      var hasData = !!(latest && latest.meta);
+      var hasData = !busy && !!(latest && latest.meta), lead = PB.narrow() ? '' : '导出';
       var sumList = visibleSummary();
       var dailyList = (latest && latest.daily) || [];
       var picked = selectedRows();
       var newCount = picked.filter(function (r) { return !PB.watch.has(r.address); }).length;
       var overLimit = !PB.watch.pending && !PB.watch.failed && (PB.watch.items.length + newCount > WATCH_LIMIT);
 
-      copyBtn.disabled = !picked.length;
+      copyBtn.disabled = busy || !picked.length;
       copyBtn.textContent = picked.length ? '复制地址 (' + picked.length + ')' : '复制地址';
       exportSumBtn.disabled = !hasData || !sumList.length;
-      exportSumBtn.textContent = sumList.length ? '导出汇总 CSV (' + sumList.length + ')' : '导出汇总 CSV';
+      exportSumBtn.textContent = lead + (sumList.length ? '汇总 CSV (' + sumList.length + ')' : '汇总 CSV');
       exportDailyBtn.disabled = !hasData || !dailyList.length;
-      exportDailyBtn.textContent = dailyList.length ? '导出逐日 CSV (' + dailyList.length + '条)' : '导出逐日 CSV';
+      exportDailyBtn.textContent = lead + (dailyList.length ? '逐日 CSV (' + dailyList.length + '条)' : '逐日 CSV');
 
-      importBtn.disabled = !picked.length || PB.watch.pending || !!PB.watch.failed || overLimit;
+      importBtn.disabled = busy || !picked.length || PB.watch.pending || !!PB.watch.failed || overLimit;
       importBtn.textContent = !picked.length
         ? '导入观察列表'
         : (newCount ? '导入观察列表 (+' + newCount + '新/' + picked.length + '选)' : '更新已选备注 (' + picked.length + ')');
 
-      var canCompare = picked.length >= 2 && picked.length <= 4 && !PB.watch.pending && !PB.watch.failed && !overLimit && !!PB.watchCompare;
+      var canCompare = !busy && picked.length >= 2 && picked.length <= 4 && !PB.watch.pending && !PB.watch.failed && !overLimit && !!PB.watchCompare;
       compareBtn.disabled = !canCompare;
       compareBtn.classList.toggle('hidden', !(picked.length >= 2 && picked.length <= 4));
     }
@@ -699,17 +732,20 @@
         quotaNode = h('span', { class: 'note loss' },
           '新增 ' + newCount + ' 个将超过观察列表上限(300)，当前剩余 ' + leftSlots + ' 个名额 · ', trimBtn);
       } else {
-        quotaNode = h('span', { class: 'note' },
+        quotaNode = h('span', { class: 'note' }, PB.narrow() ? '已勾选 ' + picked.length + ' 个(新增 ' + newCount + ') · 列表 ' + PB.watch.items.length + '/' + WATCH_LIMIT :
           '已勾选 ' + picked.length + ' 个（新增 ' + newCount + ' 个' + (existCount ? '，已在列表 ' + existCount + ' 个' : '') +
           ' · 列表配额 ' + PB.watch.items.length + '/' + WATCH_LIMIT + '）');
       }
 
+      var notesBtn = h('button', { class: 'link small phone-only', type: 'button', 'aria-expanded': String(!!view.notesOpen) }, view.notesOpen ? '备注选项 ▴' : '备注选项 ▾');
+      notesBtn.addEventListener('click', function () { view.notesOpen = !view.notesOpen; paintImportBar(); });
+      importBar.classList.toggle('notes-open', !!view.notesOpen);
       importBar.appendChild(h('div', { class: 'topn-import-row' },
         h('span', { class: 'topn-lbl' }, '导入备注'), tagIn,
         h('label', { class: 'topn-check' }, statBox, '附加统计(上榜天数/盈亏)'),
         h('label', { class: 'topn-check' }, keepBox, '保留已有地址原备注')
       ));
-      importBar.appendChild(h('div', { class: 'topn-quota-row' }, quotaNode));
+      importBar.appendChild(h('div', { class: 'topn-quota-row' }, quotaNode, notesBtn));
     }
 
     function paintStatus() {
@@ -720,11 +756,11 @@
       var watchedIn = (latest.summary || []).filter(function (r) { return PB.watch.has(r.address); }).length;
 
       var chips = h('div', { class: 'topn-chips' },
-        h('span', { class: 'chip ok' }, (m.scopeLabel || m.scope) + ' · ' + m.start + ' ~ ' + m.end + ' (' + m.days + '天)'),
+        h('span', { class: 'chip ok wide-only' }, (m.scopeLabel || m.scope) + ' · ' + m.start + ' ~ ' + m.end + ' (' + m.days + '天)'),
         h('span', { class: 'chip' }, '有效天数 ' + m.countedDays + ' / ' + m.days),
-        h('span', { class: 'chip' }, '逐日记录 ' + fmt.int(m.dailyRowCount) + ' 条'),
+        h('span', { class: 'chip wide-only' }, '逐日记录 ' + fmt.int(m.dailyRowCount) + ' 条'),       // 手机上不摆: 下面的页签、"已勾选"那一行里有
         h('span', { class: 'chip' }, '去重地址 ' + fmt.int(m.uniqueCount) + ' 个' + (m.days > 1 && m.mode === 'daily' ? ' · 多次上榜 ' + fmt.int(multiAppear) + ' 个' : '')),
-        watchedIn ? h('span', { class: 'chip' }, '已在观察 ' + fmt.int(watchedIn) + ' 个') : null
+        watchedIn ? h('span', { class: 'chip wide-only' }, '已在观察 ' + fmt.int(watchedIn) + ' 个') : null
       );
       statusSlot.appendChild(chips);
 
@@ -771,14 +807,17 @@
       var dailyList = visibleDaily();
       var offset = m.utcOffset || 0;
 
+      var narrow = PB.narrow();       // 手机上名字短一点, 和"上榜天数"摆在一行里
       var tabSeg = ui.seg([
-        { value: 'summary', label: (m.mode === 'daily' && m.days > 1 ? '去重高频榜' : '提取结果') + ' (' + fmt.int(sumList.length) + ')' },
-        { value: 'daily', label: '逐日明细 (' + fmt.int((latest.daily || []).length) + '条)' }
+        { value: 'summary', label: (m.mode === 'daily' && m.days > 1 ? (narrow ? '去重榜' : '去重高频榜') : (narrow ? '结果' : '提取结果')) + ' (' + fmt.int(sumList.length) + ')' },
+        { value: 'daily', label: (narrow ? '逐日 (' : '逐日明细 (') + fmt.int((latest.daily || []).length) + '条)' }
       ], view.tab, function (v) { view.tab = v; paintResults(); }, '结果视图');
 
-      tabSlot.appendChild(tabSeg);
+      var views = h('span', { class: 'topn-views' }, tabSeg), checks = h('span', { class: 'topn-checks' });
+      tabSlot.appendChild(views);
 
       if (view.tab === 'summary') {
+        tabSlot.appendChild(checks);
         if (m.mode === 'daily' && m.days > 1) {
           var appearOpts = [1, 2, 3, 5].filter(function (k) { return k <= Math.max(2, m.countedDays); }).map(function (k) {
             return { value: k, label: k === 1 ? '上榜天数不限' : '上榜 ≥ ' + k + ' 天' };
@@ -788,25 +827,25 @@
             view.minAppear = +v;
             paintResults();
           }, '最少上榜天数');
-          tabSlot.appendChild(appearSel);
+          views.appendChild(appearSel);
 
           var posBox = h('input', { type: 'checkbox' });
           posBox.checked = view.onlyPosRange;
           posBox.addEventListener('change', function () { view.onlyPosRange = posBox.checked; paintResults(); });
-          tabSlot.appendChild(h('label', { class: 'topn-check', title: '排除单日偶然暴利但整个区间总盈亏为负的钱包' }, posBox, '仅区间总盈利 > 0'));
+          checks.appendChild(h('label', { class: 'topn-check', title: '排除单日偶然暴利但整个区间总盈亏为负的钱包' }, posBox, '仅区间总盈利 > 0'));
         }
 
         if (hasExTop3()) {
           var ex3Box = h('input', { type: 'checkbox' });
           ex3Box.checked = view.onlyPosExTop3;
           ex3Box.addEventListener('change', function () { view.onlyPosExTop3 = ex3Box.checked; paintResults(); });
-          tabSlot.appendChild(h('label', { class: 'topn-check', title: '剔除该区间最赚钱的 3 轮后，剩余总盈亏仍为正(排除纯靠 1~3 轮大额碰运气的账号)' }, ex3Box, '剔除最赚3轮仍盈利'));
+          checks.appendChild(h('label', { class: 'topn-check', title: '剔除该区间最赚钱的 3 轮后，剩余总盈亏仍为正(排除纯靠 1~3 轮大额碰运气的账号)' }, ex3Box, '剔除最赚3轮仍盈利'));
         }
 
         var hideBox = h('input', { type: 'checkbox' });
         hideBox.checked = view.hideWatched;
         hideBox.addEventListener('change', function () { view.hideWatched = hideBox.checked; paintResults(); });
-        tabSlot.appendChild(h('label', { class: 'topn-check' }, hideBox, '隐藏已观察'));
+        checks.appendChild(h('label', { class: 'topn-check' }, hideBox, '隐藏已观察'));
 
         var selAll = h('button', { class: 'btn small ghost', type: 'button' }, '全选');
         selAll.addEventListener('click', function () {
@@ -861,7 +900,7 @@
               return cb;
             } },
             { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (r, i) { return String(i + 1); } },
-            { key: 'address', title: '钱包地址', align: 'left', cls: 'left', cell: function (r) {
+            { key: 'address', title: '钱包地址', align: 'left', cls: 'left', sticky: true, cell: function (r) {
               var watched = PB.watch.has(r.address);
               var name = PB.nameOf(r.address) || r.name || '';
               var addrNode = ui.address(r.address, { star: false, name: name || undefined });
@@ -914,6 +953,11 @@
                 ds.length > 2 ? h('span', { class: 'muted' }, '+' + (ds.length - 2)) : null);
             } } : null
           ].filter(Boolean);
+          if (narrow) {
+            var total = cols.filter(function (c) { return c.key === 'totalRangePnl'; })[0];
+            cols.splice(cols.indexOf(total), 1);
+            cols.splice(3, 0, total);       // 勾选、名次、地址之后
+          }
 
           var tbl = ui.table({
             columns: cols,
@@ -944,7 +988,7 @@
         );
         if (view.dayFilter && !seenD[view.dayFilter]) view.dayFilter = '';
         var daySel = ui.select(dayOpts, view.dayFilter, function (v) { view.dayFilter = v; paintResults(); }, '筛选某一天');
-        tabSlot.appendChild(daySel);
+        views.appendChild(daySel);
         tabSlot.appendChild(h('span', { class: 'note' }, '导出逐日 CSV 会包含全部 ' + fmt.int((latest.daily || []).length) + ' 条记录'));
 
         if (!dailyList.length) {
@@ -952,10 +996,10 @@
         } else {
           var dCols = [
             { key: 'date', title: '日期', align: 'left', cls: 'nowrap', cell: function (r) {
-              return r.date + ' ' + PB.dates.weekday(r.date);
+              return (narrow ? r.date.slice(5) : r.date) + ' ' + PB.dates.weekday(r.date);
             } },
-            { key: 'rank', title: '当日名次', align: 'center', cls: 'center rank', cell: function (r) { return '#' + r.rank; } },
-            { key: 'address', title: '钱包地址', align: 'left', cls: 'left', cell: function (r) {
+            { key: 'rank', title: narrow ? '名次' : '当日名次', align: 'center', cls: 'center rank', cell: function (r) { return '#' + r.rank; } },
+            { key: 'address', title: '钱包地址', align: 'left', cls: 'left', sticky: true, cell: function (r) {
               var name = PB.nameOf(r.address) || r.name || '';
               var node = ui.address(r.address, { star: false, name: name || undefined });
               node.addEventListener('click', function () { ui.closeModal(); });
@@ -986,7 +1030,8 @@
       updateActionButtons();
     }
 
-    function runQuery() {
+    // fold: 提取好以后手机上把条件收起来(点"提取预览"、快捷模板、在框里按回车); 点"7天""前 20"这些不收, 多半还要接着改别的
+    function runQuery(fold) {
       cfg.start = startIn.value;
       cfg.end = endIn.value;
       cfg.top = PB.clamp(parseInt(topInput.value, 10) || 10, 1, 200);
@@ -1000,11 +1045,17 @@
         PB.toast('开始日期不能晚于结束日期', 'bad');
         return;
       }
-      var token = ++reqSeq;
+      var token = ++reqSeq, key = conditionKey();
+      busy = true;
       fetchBtn.disabled = true;
       fetchBtn.textContent = '提取中…';
-      PB.clear(tableSlot);
-      tableSlot.appendChild(h('p', { class: 'note topn-loading', role: 'status' }, '正在从本地缓存提取榜单数据…'));
+      if (latest) tableSlot.classList.add('is-loading');       // 上一次的表先留着、变淡, 弹窗不会一缩一伸; 这会儿底下的按钮都点不了
+      else {
+        PB.clear(tableSlot);
+        tableSlot.appendChild(h('p', { class: 'note topn-loading', role: 'status' }, '正在从本地缓存提取榜单数据…'));
+      }
+      updateActionButtons();
+      paintConditions();
 
       PB.source.dailyTop({
         scope: cfg.scope,
@@ -1021,9 +1072,9 @@
         role: cfg.role
       }).then(function (data) {
         if (token !== reqSeq || (dialog && !dialog.isConnected)) return;
-        fetchBtn.disabled = false;
-        fetchBtn.textContent = '提取预览';
+        doneLoading();
         latest = data;
+        ranKey = key;
         // 顺手把新拿到的平台昵称并入前端缓存
         (data.summary || []).forEach(function (r) {
           if (r.name && PB.names && !PB.names.has(r.address.toLowerCase())) {
@@ -1040,11 +1091,14 @@
         var autoCap = Math.min(vis.length, cfg.top <= 20 ? vis.length : 20);
         for (var i = 0; i < autoCap; i++) view.selected.add(vis[i].address.toLowerCase());
         paintResults();
+        tableSlot.scrollTop = 0;
+        if (fold && vis.length) { foldConditions(true); body.scrollTop = 0; } else paintConditions();
       }, function (err) {
         if (token !== reqSeq || (dialog && !dialog.isConnected)) return;
-        fetchBtn.disabled = false;
-        fetchBtn.textContent = '提取预览';
+        doneLoading();
         latest = null;
+        ranKey = '';
+        foldConditions(false);
         PB.clear(statusSlot);
         PB.clear(tabSlot);
         PB.clear(importBar);
@@ -1052,6 +1106,13 @@
         tableSlot.appendChild(ui.empty('提取失败', (err && err.message) || String(err)));
         updateActionButtons();
       });
+    }
+
+    function doneLoading() {
+      busy = false;
+      fetchBtn.disabled = false;
+      fetchBtn.textContent = '提取预览';
+      tableSlot.classList.remove('is-loading');
     }
 
     copyBtn.addEventListener('click', function () {
@@ -1076,6 +1137,10 @@
 
     dialog = ui.modal('榜单 Top N 批量提取 · 导入与按日导出', body,
       [copyBtn, exportSumBtn, exportDailyBtn, compareBtn, closeBtn, importBtn], 'table');
+    // 标题和底下的按钮一直看得见, 只有中间的表滚(手机上这个弹窗占满整屏, 中间一起滚); 以前弹窗比屏幕高, 按钮要先往下滑才看得到
+    dialog.classList.add('topn-modal');
+    dialog.parentNode.classList.add('topn-back');
+    foldConditions(true);
 
     activeWatchRefresh = function () {
       if (!dialog || !dialog.isConnected) { activeWatchRefresh = null; return; }

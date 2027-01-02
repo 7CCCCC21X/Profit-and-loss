@@ -1981,7 +1981,16 @@ html.flow-max .back-top { display: none; }
 }
 
 /* ---------- 榜单 Top N 批量提取 / 导入与按日导出弹窗 ---------- */
-.topn-modal-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+/* 标题和按钮钉住, 表占剩下的高度、自己滚; 屏幕矮到放不下时中间整块滚 */
+.topn-back { padding: 3vh 16px; }
+.topn-modal { display: flex; flex-direction: column; min-height: min(94vh, 760px); max-height: 94vh; }
+.topn-modal > h2, .topn-modal > .actions { flex: none; }
+.topn-modal > .actions { flex-wrap: wrap; margin-top: 10px; }
+.topn-modal-body { flex: 1 1 auto; min-height: 0; margin: 0 -18px; padding: 0 18px; overflow: auto; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.topn-modal-body > * { flex: none; }
+.topn-stale { margin: 0; color: var(--down); }
+.topn-views, .topn-checks, .topn-pair { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.topn-checks:empty { display: none; }
 .topn-preset-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .topn-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1 1 auto; min-width: 0; }
 .topn-preset-btn { border-style: dashed; }
@@ -2015,22 +2024,25 @@ html.flow-max .back-top { display: none; }
 
 .topn-subbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .topn-sel-ops { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
-.topn-table-slot {
-  max-height: 44vh; min-height: 120px; overflow: auto;
+.topn-modal-body > .topn-table-slot {
+  flex: 1 1 auto; min-height: 220px; overflow: auto;
   border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
 }
-.topn-table-slot .table-wrap { border: 0; border-radius: 0; }
+.topn-table-slot.is-loading { opacity: 0.45; pointer-events: none; }
+.topn-table-slot .table-wrap { border: 0; border-radius: 0; overflow: visible; }      /* 滚的是外面这一层, 表头才钉得住 */
 .topn-table-slot .tbl thead th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); }
+.topn-table-slot .tbl thead th.sticky { z-index: 3; }
 .topn-table-slot .tbl th[data-key="pick"] { width: 34px; text-align: center; }
 .topn-table-slot .tbl th, .topn-table-slot .tbl td { padding: 6px 8px; font-size: 12.5px; }
+.topn-table-slot .tbl td { padding: 2px 8px; }      /* 地址那一格自己有 30px 高 */
 .topn-loading { padding: 24px 12px; text-align: center; }
 .topn-watched-tag { font-size: 10.5px; padding: 1px 5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .topn-trace { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; white-space: nowrap; }
 .topn-trace-chip { font-size: 11px; padding: 1px 6px; font-variant-numeric: tabular-nums; }
 
 .topn-import-bar {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
   background: color-mix(in srgb, var(--surface-2) 40%, var(--surface));
 }
 .topn-import-bar:empty { display: none; }
@@ -2039,12 +2051,38 @@ html.flow-max .back-top { display: none; }
 .topn-quota-row { font-size: 12px; }
 .topn-quota-row .note { margin: 0; }
 
-@media (max-width: 640px) {
+@media (max-width: 760px) {
+  /* 占满整屏: 快捷模板一行横着滑, 条件收成一行, 结果和"已勾选几个"在前, 按钮钉在最下面 */
+  .topn-back { padding: 0; }
+  .topn-back .topn-modal { width: 100%; height: 100vh; height: 100dvh; min-height: 0; max-height: none; border-radius: 0; padding: 12px 12px max(10px, env(safe-area-inset-bottom)); }
+  .topn-modal > h2 { font-size: 15px; margin-bottom: 8px; }
+  .topn-modal > .actions { gap: 6px; margin-top: 8px; }
+  .topn-modal > .actions .btn { flex: 1 1 auto; justify-content: center; padding: 0 8px; font-size: 13px; }
+  .topn-modal-body { margin: 0 -12px; padding: 0 12px; gap: 8px; }
+  .topn-presets { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-right: -12px; padding-right: 12px; }
+  .topn-presets::-webkit-scrollbar { display: none; }
+  .topn-presets .btn { flex: none; }
+  .topn-cond.phone-only { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .topn-cond-text { min-width: 0; font-size: 13px; font-weight: 550; line-height: 1.4; }
+  .topn-cond .btn { flex: none; }
   .topn-controls { padding: 8px; }
-  .topn-scope { max-width: 100%; width: 100%; }
-  .topn-date { width: 142px; font-size: 12.5px; }
-  .topn-tag-in { width: 100%; }
-  .topn-table-slot { max-height: 40vh; }
+  .topn-controls.folded { display: none; }
+  .topn-controls .topn-scope { max-width: 100%; flex: 1 1 200px; }
+  .topn-ctrl-sub > .btn.primary { flex: 1 1 100%; justify-content: center; }
+  .topn-chips { gap: 0 12px; }
+  .topn-chips .chip { padding: 0; background: none; border: 0; }
+  .topn-warn { padding: 5px 8px; }
+  .topn-views, .topn-checks { width: 100%; gap: 6px 12px; }
+  .topn-views { flex-wrap: nowrap; }
+  .topn-views .input { flex: 1 1 0; }
+  .topn-import-bar { order: 1; padding: 0; border: 0; background: none; }
+  .topn-import-bar:not(.notes-open) .topn-import-row { display: none; }
+  .topn-import-row { order: 1; }
+  .topn-tag-in { flex: 1 1 200px; }
+  .topn-quota-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; width: 100%; }
+  .topn-quota-row .link { flex: none; }
+  .topn-modal-body > .topn-table-slot { order: 2; flex: none; min-height: 120px; overflow-y: hidden; }
+  .topn-table-slot .tbl td { padding: 5px 8px; }
 }
 
 /* ---------- 钱包研究统一中心 (阶段 2–4) ---------- */

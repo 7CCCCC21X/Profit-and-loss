@@ -146,3 +146,34 @@ fn notable_dealings_show_a_few_and_expand_in_place() {
         &[".notable { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(540px, 100%), 1fr));", "  .notable-row .notable-text { grid-row: 2; grid-column: 1 / -1; font-size: 12.5px; }"],
     );
 }
+
+/// "按日 Top N 提取"的弹窗: 标题和底下的按钮一直看得见, 中间的表自己滚(以前弹窗比屏幕高, 导入、导出要先往下滑才看得到);
+/// 手机上占满整屏, 条件先收成一行, 打开就先看到结果; 改了条件还没提取、正在提取时写明白, 提取的时候底下的按钮点不了。
+#[test]
+fn the_top_n_window_keeps_its_buttons_in_sight_and_shows_results_first_on_a_phone() {
+    expect(
+        "js/topn.js",
+        &[
+            "    dialog.classList.add('topn-modal');",
+            "    dialog.parentNode.classList.add('topn-back');",
+            "    foldConditions(true);",
+            "    fetchBtn.addEventListener('click', function () { runQuery(true); });",
+            "        if (fold && vis.length) { foldConditions(true); body.scrollTop = 0; } else paintConditions();",
+            "      var changed = !!(ranKey && !busy && ranKey !== conditionKey());",
+            "      copyBtn.disabled = busy || !picked.length;",
+            "      importBtn.disabled = busy || !picked.length || PB.watch.pending || !!PB.watch.failed || overLimit;",
+            "            cols.splice(3, 0, total);       // 勾选、名次、地址之后",
+            "h('select', { class: 'input topn-scope',",
+        ],
+    );
+    expect(
+        "app.css",
+        &[
+            ".topn-modal { display: flex; flex-direction: column; min-height: min(94vh, 760px); max-height: 94vh; }",
+            ".topn-modal > h2, .topn-modal > .actions { flex: none; }",
+            ".topn-table-slot .table-wrap { border: 0; border-radius: 0; overflow: visible; }",
+            "  .topn-controls.folded { display: none; }",
+            "height: 100vh; height: 100dvh;",
+        ],
+    );
+}
