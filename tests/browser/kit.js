@@ -47,13 +47,15 @@ const stopAll = () => running.forEach((child) => child.kill());
 process.on('exit', stopAll);
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(130));
 
-// 开一个离线的看板, 等它能应答。folder 里要有 lab.py 编的缓存; 观察列表、日志也都落在那里面。
+// 开一个看板, 等它能应答。平常是离线的, folder 里要有 lab.py 编的缓存; 观察列表、日志也都落在那里面。
+// 给了 api(假接口的端口, 见 fake.js)就连着它, 缓存从空的开始; 别的接口一概不问。
 // 环境变量只带这几个: 真的 API Key、Telegram 设置不该进到检查用的看板里
-kit.board = async (program, folder, port, extra) => {
-  const env = {};
+kit.board = async (program, folder, port, extra, api) => {
+  const env = { PREDICT_BINANCE_KLINE: '0' };
   for (const name of ['PATH', 'HOME', 'LANG']) if (process.env[name]) env[name] = process.env[name];
   const log = fs.openSync(path.join(folder, 'board.log'), 'a');
-  const args = ['web', '--offline', '--no-api-check', '--port', String(port), '--cache-dir', folder, '--series', kit.lab('series')].concat(extra || []);
+  const from = api ? ['--base-url', 'http://127.0.0.1:' + api, '--series', 'btc-updown-5m'] : ['--offline', '--series', kit.lab('series')];
+  const args = ['web', '--no-api-check', '--port', String(port), '--cache-dir', folder].concat(from, extra || []);
   const child = spawn(program, args, { cwd: folder, env, stdio: ['ignore', log, log] });
   const gone = new Promise((resolve) => child.once('exit', resolve));
   running.add(child);
@@ -127,12 +129,27 @@ kit.taken = (one) => {
 
 kit.size = (bytes) => bytes >= 1e6 ? (bytes / 1e6).toFixed(2) + ' MB' : (bytes / 1000).toFixed(1) + ' KB';
 
-// 两份字从哪一行开始不一样(一样就是 null)
+// 两份字哪里不一样(一样就是 null)。一处一处都列出来(最多 6 处): 有意改了一处时, 看得出别处是不是也跟着变了
 kit.differ = (old, now) => {
-  for (let at = 0; at < Math.max(old.length, now.length); at++) {
-    if (old[at] !== now[at]) return `第 ${at + 1} 行\n      旧 ${old.slice(at, at + 3).join(' ¦ ').slice(0, 260)}\n      新 ${now.slice(at, at + 3).join(' ¦ ').slice(0, 260)}`;
+  let head = 0, tail = 0;
+  while (head < old.length && head < now.length && old[head] === now[head]) head++;
+  if (head === old.length && head === now.length) return null;
+  while (tail < Math.min(old.length, now.length) - head && old[old.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+  const a = old.slice(head, old.length - tail), b = now.slice(head, now.length - tail), places = [];
+  if (a.length * b.length > 4e6) places.push([head, a, b]);             // 导出的整份有一万多行: 只说从哪到哪
+  else {
+    // same[i][j]: a 从 i 起、b 从 j 起, 最多有几行一样(按先后)
+    const same = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1)), equal = (i, j) => i < a.length && j < b.length && a[i] === b[j];
+    for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) same[i][j] = a[i] === b[j] ? same[i + 1][j + 1] + 1 : Math.max(same[i + 1][j], same[i][j + 1]);
+    for (let i = 0, j = 0; i < a.length || j < b.length;) {
+      if (equal(i, j)) { i++; j++; continue; }
+      const from = [i, j];
+      while (!equal(i, j) && (i < a.length || j < b.length)) if (j >= b.length || (i < a.length && same[i + 1][j] >= same[i][j + 1])) i++; else j++;
+      places.push([head + from[1], a.slice(from[0], i), b.slice(from[1], j)]);
+    }
   }
-  return null;
+  const show = (lines) => lines.length ? `(${lines.length} 行) ` + lines.slice(0, 3).join(' ¦ ').slice(0, 200) + (lines.length > 3 ? ' …' : '') : '(没有)';
+  return `${places.length} 处不一样` + places.slice(0, 6).map(([at, was, is]) => `\n      第 ${at + 1} 行\n        旧 ${show(was)}\n        新 ${show(is)}`).join('') + (places.length > 6 ? `\n      还有 ${places.length - 6} 处` : '');
 };
 
 // ---------- 记结果 ----------
@@ -144,7 +161,7 @@ kit.checker = (title) => {
     check: (name, ok, more) => {
       done++;
       if (!ok) bad++;
-      const text = ok || more === undefined || more === null ? '' : '\n      ' + (typeof more === 'string' ? more : JSON.stringify(more)).slice(0, 700);
+      const text = ok || more === undefined || more === null ? '' : '\n      ' + (typeof more === 'string' ? more : JSON.stringify(more)).slice(0, 2400);
       console.log((ok ? '✓ ' : '✗ ') + name + text);
       return ok;
     },

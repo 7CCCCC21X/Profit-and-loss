@@ -1903,6 +1903,12 @@ html.flow-max .back-top { display: none; }
 .anom-addr-cell { display: inline-flex; align-items: center; gap: 5px; }
 /* 主要盈利来源: 一行写得下几个写几个, 屏幕越宽写得越多 */
 .tbl td.anom-src { width: 99%; min-width: 168px; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 笔记本的宽度: 每列挤一点, 最右边的按钮不被切掉 */
+@media (min-width: 1101px) and (max-width: 1500px) { .anom-list .tbl th, .anom-list .tbl td { padding-left: 6px; padding-right: 6px; } }
+@media (min-width: 1101px) and (max-width: 1400px) {
+  .anom-list .tbl th, .anom-list .tbl td { padding-left: 5px; padding-right: 5px; }
+  .tbl td.anom-src { min-width: 130px; }
+}
 /* 列表上面那一行: 有多少在预警、盯着多少 */
 .anom-sum { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 20px; padding: 9px 15px; }
 .anom-sum b { font-variant-numeric: tabular-nums; }

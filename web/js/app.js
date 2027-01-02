@@ -852,14 +852,14 @@
         if (found.more) foot.push('还有 ' + found.more + ' 个市场');
       }
 
-      // 6) 地址(短写、开头、最后、中间几位)、观察列表、备注名、昵称
-      if (!navForce && !when) {
+      // 6) 地址(短写、开头、最后、中间几位)、观察列表、备注名、昵称; 写的是时间、日期也找一遍名字(备注里会写"12-31 加的")
+      if (!navForce) {
         // 这一页看着的那几天(策略、实时监控这些不看日期的页面上没有: 别拿上一个页面留下的)
         var view = PB.views[route.view], range = view && view.usesRange ? PB.currentRange : null;
         // 手上只有前几百名(见 data.spanBrief): 去取整份, 到了照框里的字再找一遍; 没到之前不说"不在这一页的日期里"
         var partial = range && range.brief && !range.whole ? range : null;
         if (range && range.whole) range = range.whole;
-        if (partial && lower.length >= 2) {
+        if (partial && lower.length >= 2 && !when) {
           fetching = true;
           PB.data.wholeOf(partial).then(function () {
             // 已经用方向键往下选了的不打断

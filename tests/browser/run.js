@@ -1,19 +1,20 @@
 // 浏览器检查, 一条命令全跑: 编一份数据, 旧版、新版各开看板, 用真的浏览器(电脑 + 模拟手机)点一遍, 完了把看板关掉。
 //   node tests/browser/run.js                  现在的代码, 和已经推送的那一版比, 全部跑一遍
 //   node tests/browser/run.js --old=2d0b799    和指定的提交比(也可以给编译好的程序)
-//   node tests/browser/run.js api all          只跑这几组: api all pages settling restart edge
-//   node tests/browser/run.js --only=搜索 all   只做名字对得上的(正则; api all pages edge 认)
+//   node tests/browser/run.js api all          只跑这几组: api all pages settling restart edge layout
+//   node tests/browser/run.js --only=搜索 all   只做名字对得上的(正则; api all pages edge layout 认)
 //   node tests/browser/run.js --stay           不检查, 只把两个看板开着自己点, 按 Ctrl+C 关掉
 // 每组查什么、要装什么, 见 tests/browser/README.md。东西都放在 target/browser/ 里, 不进 git。
 'use strict';
 const { execFileSync, spawn } = require('child_process');
-const fs = require('fs'), path = require('path'), kit = require('./kit.js');
+const fs = require('fs'), path = require('path'), kit = require('./kit.js'), fake = require('./fake.js');
 
 const ROOT = path.resolve(__dirname, '../..'), WORK = path.join(ROOT, 'target', 'browser');
 const at = (...names) => path.join(WORK, ...names);
-const GROUPS = ['api', 'all', 'pages', 'settling', 'restart', 'edge'];
+const GROUPS = ['api', 'all', 'pages', 'settling', 'restart', 'edge', 'layout'];
 const HOLD = 80;                   // 扣住最近这么多分钟的轮次, 检查的时候一批一批放; 要够各组用的
 const BATCHES = 8;                 // "开着等结算"放几批
+const HISTORY = 8;                 // 假接口有几个小时的历史
 
 const { flags, rest } = kit.args();
 const unknown = rest.filter((name) => !GROUPS.includes(name)).concat(Object.keys(flags).filter((name) => !['old', 'new', 'only', 'stay'].includes(name)));
@@ -119,8 +120,18 @@ kit.run(async () => {
     await script('edge_' + kind, 'edge.js', kind, board.port, at('shots'), board.folder);
     await board.stop();
   }));
+  if (wanted('layout')) {
+    // "实时监控""对手方"要连着接口才有内容: 另开一个连着假接口的, 缓存从空的开始拉
+    const api = await fake.start(0, HISTORY), folder = place('online');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, 'watchlist.json'), JSON.stringify({ [fake.people.hero]: { note: '', added: 1 } }));
+    const boards = await Promise.all([open('layout', program), kit.board(program, folder, await kit.freePort(), ['--watchlist', path.join(folder, 'watchlist.json')], api.port)]);
+    await Promise.all(['pc', 'phone'].map((kind) => script('layout_' + kind, 'layout.js', kind, ...boards.map((board) => board.port), at('shots'))));
+    await Promise.all(boards.map((board) => board.stop()));
+    await api.stop();
+  }
 
   const bad = results.filter((one) => !one.ok).map((one) => one.label);
-  console.log(`\n${bad.length ? '没过的: ' + bad.join('、') : '全部通过'}; 用了 ${Math.round((Date.now() - began) / 1000)} 秒。每一项的记录在 ${at('logs')}${wanted('edge') ? ', 截图在 ' + at('shots') : ''}`);
+  console.log(`\n${bad.length ? '没过的: ' + bad.join('、') : '全部通过'}; 用了 ${Math.round((Date.now() - began) / 1000)} 秒。每一项的记录在 ${at('logs')}${wanted('edge') || wanted('layout') ? ', 截图在 ' + at('shots') : ''}`);
   process.exit(bad.length || !results.length ? 1 : 0);
 });
