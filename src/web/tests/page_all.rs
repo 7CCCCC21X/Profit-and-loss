@@ -722,8 +722,7 @@ fn eight_ux_upgrades_glue_and_safety() {
     assert!(live.contains("PB.alertButton()") && !live.contains("new Notification") && !live.contains("AudioContext"), "实时监控页只放一个按钮, 不再自己提醒");
 
     let address = embedded("js/address.js");
-    assert!(address.contains("markets-strip"), "address.js 缺少跨市场活跃速览胶囊条");
-    assert!(address.contains("market-pill is-cur"), "address.js 缺少当前市场胶囊态");
+    assert!(!address.contains("markets-strip"), "各市场盈亏只列一张表, 不再另外排一排一样的胶囊");
     for banned in ["一级预警", "二级预警", "三级预警"] {
         assert!(!address.contains(banned) || address.contains("ruleAlias"), "address.js 不应直接展示 {banned} 标题");
     }

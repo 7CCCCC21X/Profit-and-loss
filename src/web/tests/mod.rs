@@ -27,6 +27,7 @@ mod page_fetch;
 mod page_flow;
 mod page_health;
 mod page_hours;
+mod page_layout;
 mod page_live;
 mod page_all;
 mod page_markets;

@@ -4448,6 +4448,25 @@
       return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
     });
   };
+  // ---------- 两个市场是不是一起涨跌(策略页"同周期市场联动") ----------
+  // rate: 同一时刻的两轮结果一样的比例, rounds: 一共比了几轮。两个市场互不相干时大约是 50%, 离 50% 不到 1.96 个标准误的当碰巧
+  // (even); 再远的才说同向 / 反向, 差 10 个百分点以上的写"经常"。不到 30 轮的不下结论, 算不出来的是 null。
+  // 这不是赚亏, 页面上不用红绿
+  calc.sameWay = function (rate, rounds) {
+    if (rate == null || !(rounds > 0)) return null;
+    var error = 1.96 * Math.sqrt(0.25 / rounds);
+    if (rounds < 30) return { even: true, error: error, text: '轮数太少, 看不出来' };
+    if (Math.abs(rate - 0.5) <= error) return { even: true, error: error, text: '和抛硬币差不多' };
+    return { even: false, error: error, text: (rate >= 0.6 || rate <= 0.4 ? '经常' : '略偏') + (rate > 0.5 ? '同向' : '反向') };
+  };
+
+  // 一张长表先列前 limit 行: 后面的收起来, 点"展开全部"再列。keep(row) 为真的(比如正在看的市场)排在后面也列出来;
+  // 只差一两行就全列了的直接全列, 不值得点一下
+  calc.firstFew = function (list, limit, keep) {
+    if (list.length <= limit + 2) return list;
+    return list.filter(function (row, index) { return index < limit || !!(keep && keep(row)); });
+  };
+
   // ---------- 值得注意的往来(对手方页): 从每个对手的合计里按几条规则挑出来; 只是提示, 不是定论 ----------
   // rows: 对手方页合起来的每个对手 { address, rounds 相遇轮数, usd 成交额, buy 它买入, sell 它卖出, edge 它的输赢, won / lost 它赢 / 输了几轮(旧看板没有是 null), self 是不是它自己 }
   // rounds: 它这些天参与、并且拉到了对手方的轮数(算"常驻"的比例用)。金额都是百万分之一 USDT。

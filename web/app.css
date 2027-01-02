@@ -1392,6 +1392,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .hour-more { margin-top: 8px; }
   /* "谁在赚钱": 格子左右各留 6px, 5 列加上排序的箭头也放得下(比没有排序时还窄一点) */
   .who-table th, .who-table td { padding-left: 6px; padding-right: 6px; }
+  /* 各市场盈亏: 手机上不画小横条, 盈亏旁边的 ROI、成交额才露得出来 */
+  .markets-card .mini { display: none; }
 }
 @media print {
   .topbar, .rangebar, .toolbar, .pager, .toasts { display: none !important; }
@@ -2922,37 +2924,6 @@ html.flow-max .back-top { display: none; }
 .cut-inner .btn:hover { background: rgba(255, 255, 255, 0.16); }
 .live-cut .live-data, .live-cut .live-price, .live-cut .live-facts, .is-stale { opacity: 0.5; }
 @media (min-width: 1760px) { .cut-inner { max-width: 1740px; } }
-
-/* ---------- 地址画像：跨市场活跃速览胶囊条 ---------- */
-.markets-strip {
-  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-  margin: 8px 0 10px;
-}
-.market-pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 10px; border-radius: 8px; font-size: 12.5px;
-  border: 1px solid var(--border-strong); border-left-width: 3px;
-  background: var(--surface-2); color: var(--text); text-decoration: none;
-  white-space: nowrap;
-}
-.market-pill.gain { border-left-color: var(--green); }
-.market-pill.loss { border-left-color: var(--red); }
-.market-pill.muted { border-left-color: var(--border-strong); }
-a.market-pill:hover {
-  border-color: var(--accent); border-left-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-}
-.market-pill.is-cur {
-  border-color: var(--accent); border-left-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
-}
-.mp-name { font-weight: 600; }
-.mp-pnl { font-weight: 700; }
-.mp-meta { font-size: 11.5px; }
-.mp-cur {
-  font-size: 10.5px; font-weight: 700; padding: 0 5px; border-radius: 999px;
-  background: var(--accent); color: #ffffff; line-height: 1.5;
-}
 
 /* ---------- 顶栏全局搜索：快速跳转指令行 ---------- */
 .search-cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

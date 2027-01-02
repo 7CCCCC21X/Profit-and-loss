@@ -60,7 +60,8 @@ kit.run(async () => {
   await visit('轮次复盘 昨天', '/rounds?end=' + yesterday);
   await visit('对手方', '/versus/' + address);
   await visit('策略', '/strategy');
-  await visit('策略 近 24H', '/strategy?span=24h');
+  // 策略页的范围不在网址里, 要点按钮
+  await compare('策略 近 24H', ({ page }) => page.locator('#view button', { hasText: '近 24H' }).first().click({ timeout: 4000 }));
   await visit('钱包研究', '/research');
   // 排行榜上点几下: 轮数范围的小框、搜索
   await visit('排行榜 点之前', '/board?span=24h');

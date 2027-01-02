@@ -1082,7 +1082,7 @@
   // ---------- 各市场盈亏 ----------
   // 看板管着几个市场时: 这个地址所选日期(或者近 24 小时)在各个市场各赚亏多少(看板合起来算, 一个请求); 点市场名换到那个市场看它。
   // 在正在看的市场里没有成交时也放: 一眼看出它在别的市场有没有成交
-  var MARKET_TRIES = 60;
+  var MARKET_TRIES = 60, MARKETS_SHOWN = 8;
   var marketReqCache = new Map();
   function severalMarkets() { return !PB.meta.snapshot && (PB.meta.markets || []).length > 1; }
   function fetchAddressOverall(address, end, days, hours) {
@@ -1114,7 +1114,7 @@
     var body = h('div', { class: 'markets-body' }, h('p', { class: 'note', role: 'status' }, '正在看它在别的市场…'));
     var card = ui.card('各市场盈亏', subText, body);
     card.classList.add('markets-card');
-    var tries = 0;
+    var tries = 0, all = false;             // all: 点了"展开全部"
     function query() {
       if (hours) return '?span=' + hours + 'h';
       var parts = [];
@@ -1150,48 +1150,34 @@
         ' · 在 ' + person.markets.length + ' 个市场有成交 · 成交额 ' + fmt.usd(person.volume, 0) +
         (reply.rank ? ' · 全部 ' + fmt.int(reply.count) + ' 个地址里总盈亏排第 ' + fmt.int(reply.rank) + (reply.volumeRank ? '、成交额排第 ' + fmt.int(reply.volumeRank) : '') : '') +
         (waiting ? ' · 还有 ' + waiting + ' 个市场在整理…' : '') + ' ', more));
-      // 跨市场活跃速览胶囊条: 1 秒看清它在哪些市场赚亏，点任意市场直接切换过去看该市场画像
-      var strip = h('div', { class: 'markets-strip', role: 'list', 'aria-label': '各市场盈亏快捷切换' });
-      person.markets.forEach(function (item) {
-        var cur = item.series === PB.meta.series;
-        var tone = item.pnl > 0 ? 'gain' : item.pnl < 0 ? 'loss' : 'muted';
-        var pillContent = [
-          h('span', { class: 'mp-name' }, item.label),
-          h('span', { class: 'mp-pnl num ' + tone }, fmt.compact(item.pnl, true)),
-          h('span', { class: 'mp-meta muted num' }, fmt.int(item.rounds) + '轮')
-        ];
-        if (cur) {
-          pillContent.push(h('span', { class: 'mp-cur' }, '当前'));
-          strip.appendChild(h('span', {
-            class: 'market-pill is-cur ' + tone, role: 'listitem',
-            title: item.label + '（正在查看）· 净盈亏 ' + fmt.signed(item.pnl) + ' USDT · ' + fmt.int(item.rounds) + ' 轮'
-          }, pillContent));
-        } else {
-          strip.appendChild(h('a', {
-            class: 'market-pill ' + tone, role: 'listitem',
-            href: PB.marketHref(item.series, '/address/' + address + query()),
-            title: '切换到 ' + item.label + ' 查看该地址明细 · 净盈亏 ' + fmt.signed(item.pnl) + ' USDT · ' + fmt.int(item.rounds) + ' 轮'
-          }, pillContent));
-        }
-      });
-      body.appendChild(strip);
-      var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1]));
-      body.appendChild(ui.table({
-        columns: [
-          { key: 'market', title: '市场', align: 'left', cls: 'left', cell: function (item) {
-            if (item.series === PB.meta.series) return h('span', null, item.label, ' ', h('span', { class: 'chip ok' }, '正在看'));
-            return h('a', { class: 'link', href: PB.marketHref(item.series, '/address/' + address + query()), title: '换到' + item.label + '看它' }, item.label);
-          } },
-          { key: 'pnl', title: '盈亏', cell: function (item) {
-            return h('span', { class: 'nowrap' }, ui.mini(Math.abs(item.pnl) / top, item.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(item.pnl));
-          } },
-          { key: 'roi', title: 'ROI', tip: '这个市场的净盈亏 ÷ 投入(买入花掉的钱)', cell: function (item) { return ui.roi(item.pnl, { invested: item.invested }); } },
-          { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume, 0); } },
-          { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
-          { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(item.rounds ? item.wins / item.rounds : null, 0); } }
-        ],
-        rows: person.markets
-      }));
+      // 一个市场一行, 赚亏大的在前, 点市场名换过去看它; 玩的市场多时先列前几个, 正在看的那个一定在
+      var top = Math.max.apply(null, person.markets.map(function (item) { return Math.abs(item.pnl); }).concat([1])), tableBox = h('div');
+      body.appendChild(tableBox);
+      paintTable();
+      function paintTable() {
+        var few = calc.firstFew(person.markets, MARKETS_SHOWN, function (item) { return item.series === PB.meta.series; });
+        PB.clear(tableBox);
+        tableBox.appendChild(ui.table({
+          columns: [
+            { key: 'market', title: '市场', align: 'left', cls: 'left', cell: function (item) {
+              if (item.series === PB.meta.series) return h('span', null, item.label, ' ', h('span', { class: 'chip ok' }, '正在看'));
+              return h('a', { class: 'link', href: PB.marketHref(item.series, '/address/' + address + query()), title: '换到' + item.label + '看它' }, item.label);
+            } },
+            { key: 'pnl', title: '盈亏', cell: function (item) {
+              return h('span', { class: 'nowrap' }, ui.mini(Math.abs(item.pnl) / top, item.pnl >= 0 ? 'bg-gain' : 'bg-loss'), ' ', ui.pnl(item.pnl));
+            } },
+            { key: 'roi', title: 'ROI', tip: '这个市场的净盈亏 ÷ 投入(买入花掉的钱)', cell: function (item) { return ui.roi(item.pnl, { invested: item.invested }); } },
+            { key: 'volume', title: '成交额', cell: function (item) { return fmt.usd(item.volume, 0); } },
+            { key: 'rounds', title: '轮数', cell: function (item) { return fmt.int(item.rounds); } },
+            { key: 'rate', title: '胜率', tip: '赚钱的轮次占它参与的轮次', cell: function (item) { return fmt.pct(item.rounds ? item.wins / item.rounds : null, 0); } }
+          ],
+          rows: all ? person.markets : few
+        }));
+        if (few.length === person.markets.length) return;
+        var toggle = h('button', { class: 'btn small', type: 'button', 'aria-expanded': all ? 'true' : 'false' }, all ? '只看前 ' + MARKETS_SHOWN + ' 个' : '展开全部 ' + person.markets.length + ' 个市场');
+        toggle.addEventListener('click', function () { all = !all; ui.keepFocus(tableBox, paintTable); });
+        tableBox.appendChild(h('p', { class: 'note' }, toggle));
+      }
     }
     ask();
     return card;

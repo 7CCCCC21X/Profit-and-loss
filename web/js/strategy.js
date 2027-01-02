@@ -1084,21 +1084,25 @@
           { title: '对照市场', align: 'left', cls: 'left nowrap', cell: function (row) {
             return h('a', { class: 'link', href: PB.marketHref(row.series, '/strategy'), title: '切到 ' + row.label + ' 的策略页' }, row.label);
           } },
-          { title: '重合有效轮', align: 'num', tip: '两个市场在同一开盘时刻均已结算且均分出涨跌的轮数', cell: function (row) { return fmt.int(row.overlap); } },
-          { title: '同向率', align: 'num', tip: '同一轮两个市场同时收涨或同时收跌的比例', cell: function (row) {
-            var r = row.sameRate;
-            if (r == null) return h('span', { class: 'muted' }, '–');
-            var cls = r >= 0.68 ? 'gain' : r <= 0.35 ? 'loss' : '';
-            return h('span', { class: 'nowrap' }, ui.mini(r, r >= 0.5 ? 'bg-gain' : 'bg-loss'), ' ', h('b', { class: 'num ' + cls }, fmt.pct(r, 1)));
+          // 绿和红在看板里是赚和亏: 同向率用中性的颜色, 是不是真的同向用字写
+          { title: '同向率', align: 'num', tip: '同一轮两个市场同时收涨或同时收跌的比例; 两个市场互不相干时大约是 50%', cell: function (row) {
+            var look = calc.sameWay(row.sameRate, row.overlap);
+            if (!look) return h('span', { class: 'muted' }, '–');
+            return h('span', { class: 'nowrap' }, ui.mini(row.sameRate, look.even ? 'bg-neutral' : 'bg-accent'), ' ', h(look.even ? 'span' : 'b', { class: 'num' }, fmt.pct(row.sameRate, 1)));
           } },
+          { title: '怎么看', align: 'left', cls: 'left nowrap', cell: function (row) {
+            var look = calc.sameWay(row.sameRate, row.overlap);
+            return look && h('span', { class: look.even ? 'muted' : '', title: '比了 ' + fmt.int(row.overlap) + ' 轮: 离 50% 不到 ' + fmt.pct(look.error, 1) + ' 的都可能只是碰巧' }, look.text);
+          } },
+          { title: '比了几轮', align: 'num', tip: '两个市场在同一开盘时刻均已结算且均分出涨跌的轮数', cell: function (row) { return fmt.int(row.overlap); } },
           { title: '本盘涨时同涨', align: 'num', tip: PB.marketLabel() + ' 收涨时，对照市场也收涨的比例', cell: function (row) { return fmt.pct(row.upSync, 1); } },
           { title: '本盘跌时同跌', align: 'num', tip: PB.marketLabel() + ' 收跌时，对照市场也收跌的比例', cell: function (row) { return fmt.pct(row.downSync, 1); } },
-          { title: '同时平局', align: 'num', tip: '同一时刻两个市场均判平局的轮数(多市场同时平局常提示价格源异常)', cell: function (row) { return row.bothTie ? h('b', { class: 'loss' }, fmt.int(row.bothTie)) : h('span', { class: 'muted' }, '0'); } }
+          { title: '同时平局', align: 'num', tip: '同一时刻两个市场均判平局的轮数(多市场同时平局常提示价格源异常)', cell: function (row) { return row.bothTie ? h('b', { class: 'tie-num' }, fmt.int(row.bothTie)) : h('span', { class: 'muted' }, '0'); } }
         ]
       });
       var card = ui.card('同周期市场联动', PB.marketLabel() + ' 与同为 ' + PB.spanText(PB.meta.interval) + ' 周期市场的收盘方向一致性 · ' + rangeText(key),
         table,
-        h('p', { class: 'note card-body' }, '按完全相同的开盘时间戳对齐。同向率高说明标的高度共振，多市场同时同向押注会放大同侧风险，而短时背离可用于观察补涨/对冲机会。'));
+        h('p', { class: 'note card-body' }, '开盘时间一样的两轮放在一起比。互不相干的两个市场, 同向率大约是 50%; 明显高于 50% 的经常一起涨跌, 两边押同一个方向等于加倍押注。'));
       card.classList.add('correlate-card');
       box.appendChild(card);
     }
