@@ -134,7 +134,7 @@ fn page_glue_for_the_second_ux_batch_is_in_place() {
     expect(
         "js/board.js",
         &[
-            "  var overviewOpen = phoneScreen() ? overviewPhone : overviewWide;",
+            "  var overviewOpen = ui.phoneScreen() ? overviewPhone : overviewWide;",
             "      parts: phone ? [head, kpis, box] : [kpis, head, box], ask: ask,",
             "      kpis.classList.toggle('hidden', phone && !overviewOpen);",
             "    var jump = h('button', { class: 'btn small jump-list', type: 'button', title: '跳过上面的图, 直接看榜单' }, '跳到榜单 ↓');",

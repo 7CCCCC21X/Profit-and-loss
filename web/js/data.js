@@ -85,6 +85,13 @@
       if (options.since) return '&since=' + encodeURIComponent(options.since);
       return (options.top ? '&top=' + options.top : '') + (options.top && options.address ? '&address=' + options.address : '');
     }
+    // 汇总页不要整份时: { top, sort, dir, least, interval, group } 先只要前几名和全体的合计(回答里带 brief);
+    // { since } 手上已经有整份了, 只要从那一份(它的 version)以后变了的, 说不清变了什么时照样给整份。没给的都不写
+    function overallPart(part) {
+      return ['since', 'top', 'sort', 'dir', 'least', 'interval', 'group'].map(function (name) {
+        return part && part[name] ? '&' + name + '=' + encodeURIComponent(part[name]) : '';
+      }).join('');
+    }
     // 近 24 小时(range.rollingWindow): 只算这一段时间里开始的轮次, [first, end)。看整几天的没有这一段
     function windowOf(win) { return win && win.first > 0 && win.end > win.first ? '&from=' + win.first + '&to=' + win.end : ''; }
     function request(path, options) {
@@ -142,8 +149,9 @@
       // 全部市场合起来(汇总页): 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址(和它排第几),
       // 给的是一个列表(最多 60 个)就只要这几个地址的。
       // 看板还没算完的市场带着 pending(过一会儿再要)。给了 hours 就不看 end 和 days, 算滚动近几个小时(每个市场和它自己的近 24H 榜是同一批轮次)
-      overall: function (end, days, address, hours) {
-        return request('/api/overall?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days) + (address ? '&address=' + encodeURIComponent(address) : ''));
+      // part: 不要整份, 见 overallPart(汇总页从 data.overallTop、data.overallWhole 来)
+      overall: function (end, days, address, hours, part) {
+        return request('/api/overall?' + (hours ? 'hours=' + hours : 'end=' + end + '&days=' + days) + (address ? '&address=' + encodeURIComponent(address) : '') + overallPart(part));
       },
       // 策略页: 到 end 为止 days 天里每一天各轮的概况(结果、BTC 起止价、成交额、价格走势), 从早到晚; 还没算完的日子带着 pending
       // hours: 滚动近几个小时的(不分天, 算哪几轮和近 24H 排行榜一样), 给了就不看 end / days; 下面的 ties、correlate 也是
@@ -1113,6 +1121,48 @@
   };
   data.spanRange = function (ctx) {
     return ctx && ctx.rolling ? data.recent(ctx.rolling) : data.range(ctx.end, ctx.days);
+  };
+
+  // ---------- 全部市场的汇总(汇总页) ----------
+  // 整份有一万多个地址、压缩后 2 MB 左右, 每结算一轮都要换新的: 先只要前几名(几十 KB), 用到整份才要(什么时候用到见 all.js),
+  // 要到了留着, 以后只要变了的(一百 KB 左右), 自己合进去。看板没给 version 的(比如有市场读不出来)不留, 下次还是要整份
+  var OVERALL_KEEP = 2, overallKept = new Map(), overallAsking = new Map();        // 哪一段 -> 手上的整份 / 正在要的
+  data.overallKey = function (ctx) { return ctx.rolling ? ctx.rolling + 'h' : ctx.end + '|' + ctx.days; };
+  // want: 要哪一小份 { top, sort, dir, least, interval, group, address }; 回答是一小份的记着是照什么要的
+  function askOverall(ctx, want, since) {
+    var part = Object.assign({}, want, since ? { since: since } : null);
+    return PB.source.overall(ctx.end, ctx.days, want.address || null, ctx.rolling, part).then(function (raw) {
+      if (raw.brief) raw.want = want;
+      return raw;
+    });
+  }
+  data.overallHeld = function (ctx) { return overallKept.get(data.overallKey(ctx)) || null; };
+  data.overallTop = function (ctx, want) { return askOverall(ctx, want); };
+  // 最新的整份; version: 刚拿到的前几名是哪一版, 手上的整份正好是那一版就不用再问。
+  // 还有市场没算完的时候看板只给前几名(照 want 给, 带着 brief 和 pending): 过一会儿再来要
+  data.overallWhole = function (ctx, want, version) {
+    var key = data.overallKey(ctx), asking = overallAsking.get(key), held = data.overallHeld(ctx);
+    if (held && version && held.version === version) return Promise.resolve(held);
+    if (asking) return asking;
+    function newer(held) {
+      return askOverall(ctx, want, held ? held.version : '0').then(function (raw) {
+        if (raw.since == null) return raw;
+        if (!held) throw new Error('看板给的不是整份');
+        return (raw.since === held.version && PB.calc.mergeOverall(held, raw)) || newer(null);       // 合不起来: 整份重新要
+      });
+    }
+    asking = newer(held).then(function (raw) {
+      if (raw.version && !raw.brief) {
+        overallKept.delete(key);
+        overallKept.set(key, raw);
+        if (overallKept.size > OVERALL_KEEP) overallKept.delete(overallKept.keys().next().value);
+      }
+      return raw;
+    });
+    function done() { overallAsking.delete(key); }
+    asking.then(done, done);
+    overallAsking.set(key, asking);
+    return asking;
   };
 
   // ---------- 每天全体地址的合计(平台每天净收的手续费) ----------
@@ -3950,6 +4000,58 @@
       });
       return row;
     });
+  };
+  // 手上的整份汇总(old)合上看板给的"那以后变了的"(delta: /api/overall 的 since): 和重新要来的整份一模一样, 先后也一样。
+  // delta.rows 每行是 [地址, [动了的那几个市场各一格, 列同 marketFields], [不在榜上了的市场是第几个]], 最后一格是 null 的整行换掉;
+  // delta.gone 是走了的地址; 合计、最后交易、先后在这里算。合完对一遍账: 一共几个地址, 每个市场有几个地址、盈亏、成交额,
+  // 都要和 delta 里各市场的概况一样, 对不上的返回 null(整份重新要)。old 不动, 别处可能还在用
+  calc.mergeOverall = function (old, delta) {
+    var at = {}, own = {}, rows = new Map();
+    delta.fields.forEach(function (name, index) { at[name] = index; });
+    delta.marketFields.forEach(function (name, index) { own[name] = index; });
+    var sums = OVERALL_SUMS.concat('invested').map(function (name) { return [at[name], own[name]]; });
+    function line(address, cells) {
+      var row = delta.fields.map(function () { return 0; });
+      cells.sort(function (a, b) { return Math.abs(b[own.pnl]) - Math.abs(a[own.pnl]) || a[own.market] - b[own.market]; });
+      cells.forEach(function (cell) {
+        sums.forEach(function (pair) { row[pair[0]] += cell[pair[1]]; });
+        row[at.last] = Math.max(row[at.last], cell[own.last]);
+      });
+      row[at.address] = address;
+      row[at.markets] = cells;
+      return row;
+    }
+    old.rows.forEach(function (row) { rows.set(row[at.address].toLowerCase(), row); });
+    delta.gone.forEach(function (address) { rows.delete(address); });
+    var known = delta.rows.every(function (change) {
+      var key = change[0].toLowerCase(), was = change[2] && rows.get(key), cells = new Map();
+      if (change[2] && !was) return false;
+      if (was) was[at.markets].forEach(function (cell) { cells.set(cell[own.market], cell); });
+      (change[2] || []).forEach(function (market) { cells.delete(market); });
+      change[1].forEach(function (cell) { cells.set(cell[own.market], cell); });
+      rows.set(key, line(change[0], Array.from(cells.values())));
+      return true;
+    });
+    if (!known || rows.size !== delta.count) return null;
+    var tally = delta.markets.map(function () { return [0, 0, 0]; });
+    rows.forEach(function (row) {
+      row[at.markets].forEach(function (cell) {
+        var sum = tally[cell[own.market]];
+        sum[0] += 1;
+        sum[1] += cell[own.pnl];
+        sum[2] += cell[own.volume];
+      });
+    });
+    var agree = delta.markets.every(function (market, index) {
+      return tally[index][0] === market.addresses && tally[index][1] === market.pnl && tally[index][2] === market.volume;
+    });
+    if (!agree) return null;
+    var whole = Object.assign({}, delta, { rows: Array.from(rows.values()).sort(function (a, b) {
+      return b[at.pnl] - a[at.pnl] || b[at.volume] - a[at.volume] || (a[at.address] < b[at.address] ? -1 : 1);
+    }) });
+    delete whole.since;
+    delete whole.gone;
+    return whole;
   };
   // 投入(算 ROI 用)是后来加的一格: 回答里没有这一列(更早的看板)就是 null, ROI 写"–"
   function picked(cells, at) { return at == null || cells[at] == null ? null : cells[at]; }

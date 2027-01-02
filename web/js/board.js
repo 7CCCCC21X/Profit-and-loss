@@ -28,9 +28,8 @@
   var activeViewName = '';
   // "市场概况"展开着没有, 记在本机。默认收起: 打开就先看到榜单(展开着的时候榜单在三张图下面, 电脑上要往下滚一屏多)。两种屏幕各记各的。
   // 以前宽屏默认展开, 而且没点过也会记成"展开着"(saved.overview), 分不清是不是自己点的: 不认它, 从收起重新记
-  function phoneScreen() { return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches); }
   var overviewWide = saved.overviewWide === true, overviewPhone = saved.overviewPhone === true;
-  var overviewOpen = phoneScreen() ? overviewPhone : overviewWide;
+  var overviewOpen = ui.phoneScreen() ? overviewPhone : overviewWide;
   var trendMetric = calc.TREND_METRICS.indexOf(saved.trend) >= 0 ? saved.trend : 'net';     // 30 天走势看哪一项(记在本机)
   // "谁在赚钱"那张表按哪一列排(点表头选的, 记在本机; 没选过就是本来的顺序)
   var whoSort = saved.whoSort && calc.GROUP_SORTS.indexOf(saved.whoSort.key) >= 0 && (saved.whoSort.dir === 'asc' || saved.whoSort.dir === 'desc')
@@ -456,7 +455,7 @@
   // 收起时里面的图都不画(也不去要 30 天的合计), 展开时才画。手机上那一排指标卡也收在里面(收起时打开排行榜第一屏就是榜单),
   // 宽一点的屏幕上指标卡一直在最上面。盈亏分布、谁在赚钱要数全部地址: 手上只有前几百名时等整份到了再画(filled)
   function overviewBox(range, sum, kpis) {
-    var phone = phoneScreen();
+    var phone = ui.phoneScreen();
     var box = h('div', { class: 'stack', id: 'board-overview' });
     var toggle = h('button', { class: 'btn small', type: 'button', 'aria-controls': 'board-overview' });
     var note = h('span', { class: 'sub' });
@@ -495,7 +494,7 @@
     }
     toggle.addEventListener('click', function () {
       overviewOpen = !overviewOpen;
-      if (phoneScreen()) overviewPhone = overviewOpen;
+      if (ui.phoneScreen()) overviewPhone = overviewOpen;
       else overviewWide = overviewOpen;
       persist();
       show();
@@ -1631,7 +1630,7 @@
       search.addEventListener('focus', soon);
       filters.addEventListener('pointerdown', soon);
       filters.addEventListener('focusin', soon);
-      if (!phoneScreen()) setTimeout(soon, 0);          // 等这一页放上去、画出来以后
+      if (!ui.phoneScreen()) setTimeout(soon, 0);          // 等这一页放上去、画出来以后
 
       root.appendChild(h('div', { style: { 'margin-top': '14px' } }, ui.help('这些指标是怎么算的', [
         ['净盈亏', '每一轮: 卖出所得(扣手续费) + 返佣 − 买入花费 + 结算时手里份额的兑付。期间买了又卖的也都算进去。'],

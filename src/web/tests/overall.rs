@@ -65,7 +65,7 @@ fn deal(board: &Board, series: &str, interval: i64, start: i64, salt: i64) {
 }
 
 /// 三个市场从前天夜里到中午各结算了一些轮次。
-fn busy_board(name: &str) -> Board {
+pub(super) fn busy_board(name: &str) -> Board {
     let board = three_markets(name);
     for salt in 0..52 {
         deal(&board, SERIES, 300, NOON - 26 * 3600 + salt * 1800, salt);
@@ -216,7 +216,7 @@ fn merged(held: &Value, delta: &Value) -> Value {
 }
 
 /// 带着版本的整份(手上什么都没有的时候页面就这样要)。
-fn fresh(board: &Board, span: &str) -> Value {
+pub(super) fn fresh(board: &Board, span: &str) -> Value {
     let whole = board.get_json(&format!("/api/overall?{span}&since=0"));
     assert!(whole["version"].is_string() && whole.get("since").is_none() && whole.get("brief").is_none(), "{span}");
     whole
@@ -224,7 +224,7 @@ fn fresh(board: &Board, span: &str) -> Value {
 
 /// 一步一步往前走: 又结算了一轮、只挪了窗口、重新核对过的一轮换了结果、删掉了一轮(有的地址就此不在榜上, 后来又回来)。
 /// 每走一步把 `seen` 叫一遍。
-fn walk(board: &Board, mut seen: impl FnMut(&str)) {
+pub(super) fn walk(board: &Board, mut seen: impl FnMut(&str)) {
     let clock = &board.bench.clock;
     seen("开头");
     clock.advance(300.0);

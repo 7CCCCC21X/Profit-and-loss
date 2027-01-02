@@ -18,6 +18,7 @@
   function roiOf(item) { return calc.roiOf(item.pnl, item.invested); }
   function roiCell(item, digits) { return ui.roi(item.pnl, { invested: item.invested }, digits); }
   var POLL_MS = 1000, POLL_TRIES = 90;        // 看板还在整理的市场: 每秒再要一次, 最多一分半
+  var HOLD_TRIES = 10;                        // 手上有上一份齐的: 先画着它等新的, 最多等十次
   var SPAN_SHORT = { 300: '5m', 900: '15m', 3600: '1h', 86400: '日' };
   var INTERVAL_OPTS = [
     { value: '', label: '全部周期' }, { value: '300', label: '5m' }, { value: '900', label: '15m' },
@@ -45,7 +46,7 @@
     var hit = GROUP_OPTS.filter(function (o) { return o.value === val; })[0];
     return hit ? hit.label : val;
   }
-  // 按周期/资产大类在内存里重算市场列表和每个地址的跨市场汇总(零额外接口请求)
+  // 按周期/资产大类重算市场列表和每个地址的跨市场汇总。手上只有前几名的时候, 是哪几个地址、先后、全体的合计看板已经照这个范围给了
   function applyMarketScope(rawReply, rawRows) {
     var allMarkets = rawReply.markets || [];
     if (!marketFilter.interval && !marketFilter.group) return { reply: rawReply, rows: rawRows, active: false };
@@ -86,6 +87,12 @@
     nextRows.sort(function (a, b) { return b.pnl - a.pnl || b.volume - a.volume || (a.address < b.address ? -1 : 1); });
     return { reply: Object.assign({}, rawReply, { markets: keptMarkets }), rows: nextRows, active: true };
   }
+  // 换了周期 / 大类: 手上是整份的当场重算; 只有前几名的, 照新的范围重新要一小份
+  function rescope(reply, ctx) {
+    state.market = '';
+    state.pager.page = 1;
+    if (reply.brief) ctx.reload(); else ctx.redraw();
+  }
   function scopeFilterBar(rawReply, ctx) {
     var allMarkets = rawReply.markets || [];
     var hasIv = Object.create(null), hasGrp = Object.create(null);
@@ -103,20 +110,20 @@
       parts.push(h('div', { class: 'all-filter-group' },
         h('span', { class: 'muted' }, '周期'),
         ui.seg(ivOpts, marketFilter.interval, function (val) {
-          marketFilter.interval = val; state.market = ''; state.pager.page = 1; ctx.redraw();
+          marketFilter.interval = val; rescope(rawReply, ctx);
         }, '按市场周期筛选')));
     }
     if (grpOpts.length > 2) {
       parts.push(h('div', { class: 'all-filter-group' },
         h('span', { class: 'muted' }, '大类'),
         ui.seg(grpOpts, marketFilter.group, function (val) {
-          marketFilter.group = val; state.market = ''; state.pager.page = 1; ctx.redraw();
+          marketFilter.group = val; rescope(rawReply, ctx);
         }, '按资产大类筛选')));
     }
     if (marketFilter.interval || marketFilter.group) {
       var reset = h('button', { class: 'btn small ghost', type: 'button' }, '重置范围');
       reset.addEventListener('click', function () {
-        marketFilter.interval = ''; marketFilter.group = ''; state.market = ''; state.pager.page = 1; ctx.redraw();
+        marketFilter.interval = ''; marketFilter.group = ''; rescope(rawReply, ctx);
       });
       parts.push(reset);
     }
@@ -128,8 +135,95 @@
     return item.name + ' ' + (SPAN_SHORT[item.interval] || (item.interval ? Math.round(item.interval / 60) + 'm' : ''));
   }
   function winRate(item) { return item.rounds ? item.wins / item.rounds : null; }
-  // 现在看的这一段的汇总(给了 address 只要这一个地址的)
+  // 现在看的这一段的汇总, 只要这一个地址的(带着每一天的)
   function ask(ctx, address) { return PB.source.overall(ctx.end, ctx.days, address || null, ctx.rolling); }
+
+  // ---------- 先只要前几名 ----------
+  // 整份有一万多个地址、压缩后 2 MB 左右, 每结算一轮都要换新的; 而打开先看到的只是榜单的头一页。所以先要前 TOP_ROWS 名和全体的合计
+  // (回答里带着 brief), 几十 KB 就能画。选周期 / 大类、换那三种排法、加成交额门槛、往后翻几页, 看板都能直接给;
+  // 搜索、只看哪一类地址、只看某个市场、轮数范围、按别的列排、导出, 要从全部地址里挑, 才取整份。
+  // 电脑上画完就在后台取好(点了不用等), 以后只要变了的; 手机上用到才取, 省流量
+  var TOP_ROWS = 100, TOP_MOST = 800, TOP_SORTS = ['pnl', 'volume', 'roi'];
+  // 现在这样看要哪一小份(见 data.overallTop); enough: 前几名就够画, 不用整份
+  function wanted(ctx) {
+    var need = state.pager.page * state.pager.size, top = TOP_ROWS;
+    var enough = !state.query && state.scope === 'all' && state.market === '' && !state.minRounds && !state.maxRounds &&
+      TOP_SORTS.indexOf(state.sort.key) >= 0 && need <= TOP_MOST;
+    while (enough && top < need) top *= 2;
+    return {
+      enough: enough, top: top, sort: enough ? state.sort.key : 'pnl', dir: enough ? state.sort.dir : 'desc', least: enough ? state.minVolume : 0,
+      interval: marketFilter.interval, group: marketFilter.group, address: PB.isAddress(ctx.arg) ? ctx.arg.toLowerCase() : ''
+    };
+  }
+  // 手上的这一份够不够画: 整份都够; 一小份的(want 是当时照什么要的)要对得上现在的选择
+  function covers(reply, want) {
+    var has = reply.want;
+    if (!reply.brief) return true;
+    return want.enough && (has.top >= want.top || reply.rows.length >= reply.brief.ranked) &&
+      ['sort', 'dir', 'least', 'interval', 'group', 'address'].every(function (name) { return has[name] === want[name]; });
+  }
+  // 要最新的: 手上有整份的只要变了的(手机上前几名就够画的时候, 要前几名更省), 没有整份的先要前几名
+  function latest(ctx) {
+    var want = wanted(ctx), lean = want.enough && ui.phoneScreen();
+    return PB.data.overallHeld(ctx) && !lean ? PB.data.overallWhole(ctx, want) : PB.data.overallTop(ctx, want);
+  }
+  // 正显示着的这一页手上只有前几名、对不上现在的选择(换了范围或排法, 新的还没到): 先不整页重画, 新的到了一起换
+  var drawn = null;
+  function stale() { return !!drawn && drawn.node.isConnected && !covers(drawn.data.reply, wanted(drawn.ctx)); }
+  // 榜单最上面写一句(正在取、没取到), 原来的行淡着留在下面(高度不跳); 不写 content 就是把上次写的拿掉
+  function waitNote(box, content) {
+    var before = box.querySelector('.list-wait'), note = content ? h('p', { class: 'note list-wait', role: 'status' }, content) : null;
+    if (before) before.remove();
+    if (note) box.insertBefore(note, box.firstChild);
+    box.classList.add('is-waiting');
+    return note;
+  }
+  // 没取到: 写明原因, 给一个重试
+  function failNote(box, text, again) {
+    var retry = h('button', { class: 'btn small', type: 'button' }, '重试');
+    retry.addEventListener('click', again);
+    waitNote(box, [h('span', { class: 'loss' }, text + ' '), retry]);
+  }
+  function pendingMarkets(reply) { return (reply.markets || []).filter(function (item) { return item.pending > 0; }).length; }
+  // 一共几个地址、几个赚几个亏、几个玩了不止一个市场: 手上只有前几名的用看板给的(brief), 整份的自己数
+  function tallyOf(rows, brief) {
+    if (brief) return { accounts: brief.accounts, won: brief.winners, lost: brief.losers, several: brief.several };
+    function count(test) { return rows.filter(test).length; }
+    return {
+      accounts: rows.length, won: count(function (row) { return row.pnl > 0; }), lost: count(function (row) { return row.pnl < 0; }),
+      several: count(function (row) { return row.markets.length > 1; })
+    };
+  }
+  // 一个地址的一行, 在全部地址里按总盈亏、按成交额各排第几(只算选中的市场; rows 是挑好市场、按总盈亏排好的)。
+  // 手上只有前几名的时候, 它不一定在里面: 看板另外给了(brief.asked)
+  function standing(address, rawReply, rows) {
+    var asked = rawReply.brief ? rawReply.brief.asked || {} : null, key = address.toLowerCase(), found = { person: null, place: 0, volumePlace: 0 };
+    if (asked) {
+      if (asked.row) found.person = applyMarketScope(rawReply, calc.overallRows(Object.assign({}, rawReply, { rows: [asked.row] }))).rows[0] || null;
+      if (found.person) { found.place = asked.rank; found.volumePlace = asked.volumeRank; }
+      return found;
+    }
+    rows.some(function (row, index) {
+      if (row.address.toLowerCase() !== key) return false;
+      found.person = row; found.place = index + 1;
+      return true;
+    });
+    var me = found.person;
+    if (me) {
+      found.volumePlace = 1 + rows.filter(function (other) {
+        return other.volume > me.volume || (other.volume === me.volume && (other.pnl > me.pnl || (other.pnl === me.pnl && other.address < me.address)));
+      }).length;
+    }
+    return found;
+  }
+  // 上一次画的、算全了的那一份 { span, reply, at }: 刚收盘的几轮看板还没算完的时候先用着它(页面上写明是几点的),
+  // 不然合计先少掉几个市场, 过一两秒又涨回来。太久以前的(隔了 LATELY_MS 才回来看)就不用了
+  var shown = null, LATELY_MS = 1800000;
+  function remember(ctx, data) { if (!pendingMarkets(data.reply)) shown = { span: PB.data.overallKey(ctx), reply: data.reply, at: data.at }; }
+  function lately(ctx) {
+    return shown && shown.span === PB.data.overallKey(ctx) && Date.now() - shown.at < LATELY_MS && covers(shown.reply, wanted(ctx)) ? shown : null;
+  }
+
   // 日期参数: 看的是今天就不写(跨过零点跟着走), 别的日子写上; 不止一天写几天; 近 24 小时带着走
   function spanQuery(ctx) {
     if (ctx.rolling) return '?span=' + ctx.rolling + 'h';
@@ -476,7 +570,7 @@
       paintTable();
     } else if ((marketFilter.interval || marketFilter.group) && !(reply.markets || []).length) {
       var resetBtn = h('button', { class: 'btn small', type: 'button' }, '重置范围');
-      resetBtn.addEventListener('click', function () { marketFilter.interval = ''; marketFilter.group = ''; state.market = ''; state.pager.page = 1; ctx.redraw(); });
+      resetBtn.addEventListener('click', function () { marketFilter.interval = ''; marketFilter.group = ''; rescope(reply, ctx); });
       body.appendChild(ui.empty('当前筛选条件下没有匹配的市场', '该周期与资产大类组合下没有配置的市场。', resetBtn));
     } else {
       body.appendChild(ui.empty(when(reply) + '还没有成交', '看板刚加上的市场要先在后台把轮次拉下来(常用的三个优先), 过一会儿再看。'));
@@ -499,8 +593,9 @@
   }
 
   // ---------- 全部市场的榜单 ----------
-  function boardCard(rows, reply, ctx) {
-    var markets = reply.markets || [];
+  // data: 这一页的数据(load 给的那个); tally: 全体的合计。返回的卡片上挂着 takeWhole(在后台把整份取好)
+  function boardCard(rows, reply, ctx, data, tally) {
+    var markets = reply.markets || [], partial = data.reply.brief ? data.reply : null;         // partial: 手上只有前几名
     var search = h('input', { class: 'input', type: 'search', placeholder: '搜地址、备注名、昵称', value: state.query, 'aria-label': '在榜单里搜地址、备注名、昵称' });
     var scopeOpts = [{ value: 'all', label: '全部地址' }, { value: 'multi', label: '玩了 2 个市场以上' }, { value: 'watch', label: '观察列表' }, { value: 'remark', label: '已备注', title: '只看起过备注名或写过观察备注的地址' }];
     if (!PB.meta.snapshot) scopeOpts.push({ value: 'anomaly', label: '异动', title: '只看全站异常盈利监控已触发或永久关注的钱包' });
@@ -525,7 +620,10 @@
     }), state.minVolume, function (value) { state.minVolume = +value; state.autoVolume = false; state.pager.page = 1; paint(); }, '成交额至少多少才排进来');
     var roundsPick = ui.roundsFilter({
       min: state.minRounds, max: state.maxRounds, label: '轮数范围筛选',
-      countText: function () { return '符合 ' + fmt.int(lastList.length) + ' / ' + fmt.int(rows.length) + ' 个地址'; },
+      countText: function () {
+        var count = matches();
+        return count == null ? '正在取全部 ' + fmt.int(tally.accounts) + ' 个地址…' : '符合 ' + fmt.int(count) + ' / ' + fmt.int(tally.accounts) + ' 个地址';
+      },
       onChange: function (min, max) { state.minRounds = min; state.maxRounds = max; state.pager.page = 1; paint(); }
     });
     // 换排法: 从别的排法换成按 ROI 排、而且门槛不到 1,000 的, 自动加上门槛(右边的下拉框跟着变); 再换成别的排法就撤掉自动加的。
@@ -549,6 +647,7 @@
       return parts.length ? parts.join(' · ') : '全部市场';
     }
     function exportAllCsv() {
+      arrange(chosen());
       if (!lastList.length) return;
       var usd = function (value) { return value == null ? '' : (value / PB.MICRO).toFixed(6); };
       var ratio = function (value) { return value == null || !isFinite(value) ? '' : value.toFixed(6); };
@@ -574,7 +673,7 @@
         ['统计范围', scopeSuffix() + ' · ' + (hours ? '滚动近 ' + hours + ' 小时(每个市场各算到最近收盘的一轮, 和它自己的近 24H 榜一样)' : rangeText(reply))],
         ['时区', PB.meta.timezone || ''],
         ['导出时间', fmt.dateTime(PB.now(), PB.meta.utcOffset || 0)],
-        ['排序', boardTitle() + ' · ' + (state.sort.dir === 'asc' ? '从小到大' : '从大到小')],
+        ['排序', boardTitle(state.sort) + ' · ' + (state.sort.dir === 'asc' ? '从小到大' : '从大到小')],
         filters.length ? ['筛选条件', filters.join('; ')] : null,
         ['地址数', lastList.length + ' 个' + (lastList.length < rows.length ? '(全部 ' + rows.length + ' 个里符合条件的)' : '')],
         pending || failed ? ['说明', (pending ? pending + ' 个市场还在整理中' : '') + (pending && failed ? '; ' : '') + (failed ? failed + ' 个市场读不出来' : '')] : null,
@@ -590,8 +689,19 @@
       var tag = hours ? PB.today() + '-' + hours + 'h' : dates.length ? dates[0] + (dates.length > 1 ? '_' + dates[dates.length - 1] : '') : PB.today();
       PB.csv(PB.partialName('predict-all-' + tag + '.csv', pending > 0 || failed > 0), header, body, notes);
     }
-    exportBtn.addEventListener('click', exportAllCsv);
+    exportBtn.addEventListener('click', function () {
+      if (!partial) { exportAllCsv(); return; }
+      PB.toast('正在取全部地址, 到了就下载…');
+      exportBtn.disabled = true;
+      takeWhole(true).then(exportAllCsv).catch(function (error) {
+        PB.toast('没导出成: ' + ((error && error.message) || String(error)), 'bad');
+      }).then(function () { exportBtn.disabled = !matches(); });
+    });
     search.addEventListener('input', PB.debounce(function () { state.query = search.value.trim(); state.pager.page = 1; paint(); }, 200));
+    // 碰到这几样多半就要从全部地址里挑了: 先取着, 真点下去少等一会儿(没取到的不用说, 用到的时候会再取)
+    function soon() { if (partial && box.isConnected) takeWhole().catch(function () {}); }
+    search.addEventListener('focus', soon);
+    [scope, only, roundsPick.node].forEach(function (node) { node.addEventListener('pointerdown', soon); });
     function filtered() {
       var text = state.query.toLowerCase(), market = state.market === '' ? null : +state.market;
       return rows.filter(function (row) {
@@ -608,41 +718,97 @@
         return row.address.toLowerCase().indexOf(text) >= 0 || names.toLowerCase().indexOf(text) >= 0;
       });
     }
+    // 现在的条件挑得出几个; 整份还没到、数不出来时是 null
+    function matches() { return !partial ? lastList.length : wanted(ctx).enough ? partial.brief.ranked : null; }
+    // 取整份, 到了就换上。还有市场没算完的时候看板只给前几名, 过一会儿再要(最多一分半)。
+    // anyway: 这张卡片已经不在页面上了也取到底(导出等着要; 等的时候页面可能正好重画了一遍)
+    function takeWhole(anyway) {
+      var tries = 0;
+      function next() {
+        return PB.data.overallWhole(ctx, wanted(ctx), partial && partial.version).then(function (whole) {
+          if (!whole.brief) return whole;
+          if (!(anyway || box.isConnected) || ++tries >= POLL_TRIES) throw new Error('还有 ' + pendingMarkets(whole) + ' 个市场没整理好');
+          return new Promise(function (resolve) { setTimeout(resolve, POLL_MS); }).then(next);
+        });
+      }
+      return next().then(useWhole);
+    }
+    function useWhole(whole) {
+      if (!partial) return;
+      var placed = box.isConnected, before = partial.version, kept = calc.overallRows(whole), scoped = applyMarketScope(whole, kept);
+      if (placed) { data.reply = whole; data.rows = kept; data.at = Date.now(); data.behind = 0; remember(ctx, data); }
+      partial = null;
+      reply = scoped.reply;
+      markets = reply.markets || [];
+      rows = scoped.rows;
+      tally = tallyOf(rows, null);
+      if (!placed) return;
+      // 取的这一会儿又结算了一轮: 上面的合计、市场表也要跟着换。正在打字、开着小框或弹窗的先只换榜单, 别把它们关了
+      if (whole.version !== before && !ui.typingIn(card) && !document.querySelector('.popover, .modal-back')) { ctx.redraw(); return; }
+      if (box.classList.contains('is-waiting')) paint();          // 没在等的话, 眼前这几行整份里也是一样的, 不重画
+      roundsPick.recount();
+    }
+    function waitWhole() {
+      var note = waitNote(box, '正在取全部 ' + fmt.int(tally.accounts) + ' 个地址, 到了就按现在的条件排…');
+      takeWhole().catch(function (error) {
+        if (note.isConnected) failNote(box, '没取到全部地址: ' + ((error && error.message) || String(error)), waitWhole);
+      });
+    }
     var sortCache = { source: null, floor: null, key: null, dir: null, ranked: null, ranks: null };
-    function paint() {
-      // 名次照现在的排法、在全部地址(成交额够门槛的)里排第几; 搜索、筛选只是挑出几行, 名次不变
-      var floor = state.minVolume * PB.MICRO;
-      if (sortCache.source !== rows || sortCache.floor !== floor || sortCache.key !== state.sort.key || sortCache.dir !== state.sort.dir) {
+    // 照什么画: 现在选的排法、门槛、第几页
+    function chosen() { return { sort: state.sort, least: state.minVolume, pager: state.pager, held: false }; }
+    // 手上这几名来的时候的样子: 新的还没到, 先这样画着
+    function asBefore() {
+      var has = partial.want, pages = Math.max(1, Math.ceil(rows.length / state.pager.size));
+      return { sort: { key: has.sort, dir: has.dir }, least: has.least, pager: { page: Math.min(state.pager.page, pages), size: state.pager.size }, held: true };
+    }
+    // 照 how 的排法排好、照现在的条件挑好(手上只有前几名的, 排的就是这几名): lastList 是挑出来的, lastRanks 是名次
+    function arrange(how) {
+      // 名次照这个排法、在全部地址(成交额够门槛的)里排第几; 搜索、筛选只是挑出几行, 名次不变
+      var floor = how.least * PB.MICRO;
+      if (sortCache.source !== rows || sortCache.floor !== floor || sortCache.key !== how.sort.key || sortCache.dir !== how.sort.dir) {
         var pool = floor ? rows.filter(function (row) { return row.volume >= floor; }) : rows;
         sortCache.source = rows;
         sortCache.floor = floor;
-        sortCache.key = state.sort.key;
-        sortCache.dir = state.sort.dir;
-        sortCache.ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir);
+        sortCache.key = how.sort.key;
+        sortCache.dir = how.sort.dir;
+        sortCache.ranked = calc.sortOverall(pool, how.sort.key, how.sort.dir);
         var nextRanks = Object.create(null);
         sortCache.ranked.forEach(function (row, index) { nextRanks[row.address.toLowerCase()] = index + 1; });
         sortCache.ranks = nextRanks;
       }
-      var ranked = sortCache.ranked, ranks = sortCache.ranks, keep = filtered(), wanted = new Set(keep);
-      var list = ranked.filter(function (row) { return wanted.has(row); });
-      lastList = list;
-      lastRanks = ranks;
-      exportBtn.disabled = !list.length;
-      exportBtn.textContent = list.length < rows.length ? '导出筛选结果(' + fmt.int(list.length) + ')' : '导出 CSV';
-      Array.prototype.forEach.call(order.querySelectorAll('button'), function (button) {
-        button.setAttribute('aria-pressed', button.getAttribute('data-value') === state.sort.key ? 'true' : 'false');
-      });
-      if (card) card.querySelector('.card-head h2').textContent = boardTitle();
-      var pages = Math.max(1, Math.ceil(list.length / state.pager.size));
-      if (state.pager.page > pages) state.pager.page = pages;
-      var page = list.slice((state.pager.page - 1) * state.pager.size, state.pager.page * state.pager.size);
+      var keep = new Set(how.held ? rows : filtered());
+      lastList = sortCache.ranked.filter(function (row) { return keep.has(row); });
+      lastRanks = sortCache.ranks;
+    }
+    function paint() {
+      var want = wanted(ctx);
+      ui.segSet(order, state.sort.key);
+      if (!partial || covers(partial, want)) { fill(chosen()); return; }
+      // 看板能直接给的(换了排法、翻到了后面)重新要一小份, 整页换; 要从全部地址里挑的取整份。没到之前原来的行淡着, 标题也还是原来的
+      if (!box.firstChild) fill(asBefore());
+      if (!want.enough) { waitWhole(); return; }
+      waitNote(box);
+      setTimeout(function () { if (box.isConnected) ctx.reload(); }, 0);
+    }
+    function fill(how) {
+      var pager = how.pager;
+      card.querySelector('.card-head h2').textContent = boardTitle(how.sort);
+      arrange(how);
+      var list = lastList, ranks = lastRanks, floor = how.least * PB.MICRO, count = how.held ? partial.brief.ranked : matches();
+      box.classList.remove('is-waiting');
+      exportBtn.disabled = !count;
+      exportBtn.textContent = count < tally.accounts ? '导出筛选结果(' + fmt.int(count) + ')' : '导出 CSV';
+      var pages = Math.max(1, Math.ceil(count / pager.size));
+      if (pager.page > pages) pager.page = pages;
+      var page = list.slice((pager.page - 1) * pager.size, pager.page * pager.size);
       PB.data.wantNames(page.map(function (row) { return row.address; }));
       PB.clear(box);
       if (!list.length) {
         var noMarketMatch = (marketFilter.interval || marketFilter.group) && !markets.length;
         box.appendChild(ui.empty(
-          noMarketMatch ? '当前周期 / 大类筛选下没有匹配的市场' : (rows.length ? '没有对得上的地址' : when(reply) + '还没有成交'),
-          noMarketMatch ? '点上方的"重置范围"恢复查看全部市场。' : (rows.length ? '换个搜索词, 或者把上面的筛选' + (floor || state.minRounds || state.maxRounds ? '、轮数或成交额门槛' : '') + '放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。')));
+          noMarketMatch ? '当前周期 / 大类筛选下没有匹配的市场' : (tally.accounts ? '没有对得上的地址' : when(reply) + '还没有成交'),
+          noMarketMatch ? '点上方的"重置范围"恢复查看全部市场。' : (tally.accounts ? '换个搜索词, 或者把上面的筛选' + (floor || state.minRounds || state.maxRounds ? '、轮数或成交额门槛' : '') + '放宽。' : '看板还在拉各个市场的轮次, 过一会儿再看。')));
         return;
       }
       var top = Math.max.apply(null, page.map(function (row) { return Math.abs(row.pnl); }).concat([1]));
@@ -679,15 +845,15 @@
           } }
         ].filter(Boolean),
         rows: page,
-        sort: state.sort,
+        sort: how.sort,
         onSort: function (key) { setSort(key, state.sort.key === key && state.sort.dir === 'desc' ? 'asc' : 'desc'); },
         onRow: function (row) { PB.go('/all/' + row.address + spanQuery(ctx)); }
       }));
-      if (list.length > state.pager.size || state.pager.page > 1) box.appendChild(ui.pager(list.length, state.pager, paint));
+      if (count > pager.size || pager.page > 1) box.appendChild(ui.pager(count, pager, paint));
     }
     // 标题跟着排法: 按总盈亏是"谁在赚钱"(倒过来是"谁亏得最多"), 按成交额是"谁的成交额最大"
-    function boardTitle() {
-      var key = state.sort.key, up = state.sort.dir === 'asc', tag = '(' + scopeSuffix() + ')';
+    function boardTitle(sort) {
+      var key = sort.key, up = sort.dir === 'asc', tag = '(' + scopeSuffix() + ')';
       if (key === 'pnl') return (up ? '谁亏得最多' : '谁在赚钱') + tag;
       if (key === 'volume') return (up ? '成交额最小的' : '谁的成交额最大') + tag;
       if (key === 'roi') return (up ? 'ROI 最低的' : '谁的 ROI 最高') + tag;
@@ -709,17 +875,16 @@
       PB.openTopExtractor({ scope: pickedScope, end: end, days: days, minRounds: state.minRounds, maxRounds: state.maxRounds });
     });
     exportBtn.classList.add('small');
-    var multi = rows.filter(function (row) { return row.markets.length > 1; }).length;
-    card = ui.card(boardTitle(), fmt.int(rows.length) + ' 个地址 · ' + fmt.int(multi) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
+    card = ui.card(boardTitle(state.sort), fmt.int(tally.accounts) + ' 个地址 · ' + fmt.int(tally.several) + ' 个玩了不止一个市场 · 点一行看它在各个市场的盈亏',
       h('div', { class: 'toolbar all-board-bar' }, order, search, scope, only, roundsPick.node, least), box);
     card.querySelector('.card-head').appendChild(h('div', { class: 'map-tools' }, topNBtn, exportBtn));
+    card.takeWhole = soon;
     paint();
     return card;
   }
 
   // 整页
-  function summary(rows, reply) {
-    var won = rows.filter(function (row) { return row.pnl > 0; }).length, lost = rows.filter(function (row) { return row.pnl < 0; }).length;
+  function summary(tally, reply) {
     var markets = reply.markets || [];
     var volume = PB.sum(markets, marketVolume), net = PB.sum(markets, marketNet);
     var active = markets.filter(function (item) { return item.addresses > 0; }).length;
@@ -729,7 +894,7 @@
     var preShareAll = preBase > 0 ? pre / preBase : null, busy = active + ' / ' + markets.length + ' 个市场有成交';
     var withResults = markets.some(hasResults);
     return h('div', { class: 'kpis' + (withResults ? ' kpis-all' : '') },
-      ui.kpi('有成交的地址', fmt.int(rows.length), won + ' 个赚 · ' + lost + ' 个亏'),
+      ui.kpi('有成交的地址', fmt.int(tally.accounts), tally.won + ' 个赚 · ' + tally.lost + ' 个亏'),
       // 下面一行写其中开盘前成交的(和排行榜的"市场成交额"一样); 几个市场有成交挪到鼠标停上去看(下面各个市场的表里也有)
       ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {
         title: '所有市场的市场成交额加起来: 每笔成交只算一次(吃单一侧), 和排行榜的"市场成交额"一样; ' + busy +
@@ -738,7 +903,7 @@
       ui.kpi('平台净收(USDT)', fmt.usd(net), volume > 0 ? '约占总成交额 ' + fmt.pct(net / volume, 2) + ' · 所有市场合计' : '全体净盈亏取负, 所有市场合计', {
         title: '所有市场全体地址净盈亏加起来再取负(按结算价值计, 已扣返佣), 与排行榜的"平台净收手续费"同口径'
       }),
-      ui.kpi('玩了不止一个市场', fmt.int(rows.filter(function (row) { return row.markets.length > 1; }).length) + ' 个地址', '在下面的榜单里可以只看它们'),
+      ui.kpi('玩了不止一个市场', fmt.int(tally.several) + ' 个地址', '在下面的榜单里可以只看它们'),
       withResults ? resultsKpi(markets, reply) : null);
   }
   // 所有市场(跟着上面选的周期 / 大类)已结算的各轮: 涨、跌、平各几轮, 各占多少。平局的能点开看是哪几轮:
@@ -765,15 +930,29 @@
     usesRange: true,
     usesRolling: true,
     allMarkets: true,          // 日期条右边不放"已结算几轮"(那是正在看的一个市场的), 各市场的进度在页面里
+    // { reply 要画的这一份, rows 换成对象的各行(画的时候算), at 什么时候要到的, tries 又问过几次,
+    //   behind 看板还在算新的, 先画着上一份: 还有几个市场没算完 }
     load: function (ctx) {
-      return ask(ctx).then(function (reply) { return { reply: reply, tries: 0 }; });
+      return latest(ctx).then(function (reply) {
+        var late = pendingMarkets(reply), old = late ? lately(ctx) : null;
+        return old ? { reply: old.reply, at: old.at, tries: 0, behind: late } : { reply: reply, at: Date.now(), tries: 0, behind: 0 };
+      }, function (error) {
+        if (!stale()) throw error;
+        // 页面最上面会出来一条横幅; 换排法、翻页的人正看着榜单(手机上看不到横幅), 榜单上也写一句
+        var text = '刚选的范围或排法没取到(' + ((error && error.message) || String(error)) + '), 先留着换之前的', box = drawn.node.querySelector('.all-board.is-waiting');
+        if (box && wanted(ctx).enough) failNote(box, text, function () { waitNote(box); ctx.reload(); });
+        throw new Error(text);
+      });
     },
+    // 名字、标记到了: 正等着换成刚选的范围、排法就不用重画(手上还是换之前的几名), 新的到了带着名字一起画
+    repaint: function () { return stale(); },
     draw: function (root, data, ctx) {
-      var rawReply = data.reply, rawRows = data.rows || (data.rows = calc.overallRows(rawReply));
+      var rawReply = data.reply, rawRows = data.rows || (data.rows = calc.overallRows(rawReply)), brief = rawReply.brief || null;
       var filterBar = scopeFilterBar(rawReply, ctx);
-      var scoped = applyMarketScope(rawReply, rawRows), reply = scoped.reply, rows = scoped.rows;
+      var scoped = applyMarketScope(rawReply, rawRows), reply = scoped.reply, rows = scoped.rows, tally = tallyOf(rows, brief);
       var address = PB.isAddress(ctx.arg) ? ctx.arg : null;
-      var waiting = (rawReply.markets || []).filter(function (item) { return item.pending > 0; }).length;
+      var waiting = data.behind || pendingMarkets(rawReply);
+      remember(ctx, data);
       var scopeNote = scoped.active
         ? '已筛选: ' + [marketFilter.interval ? intervalLabel(marketFilter.interval) : '', marketFilter.group ? groupLabel(marketFilter.group) : ''].filter(Boolean).join(' · ') +
           '(' + (reply.markets || []).length + ' / ' + (rawReply.markets || []).length + ' 个市场) · '
@@ -783,34 +962,23 @@
         h('div', { class: 'sub' }, scopeNote + rangeText(rawReply) + (rawReply.hours ? '里收盘的轮次' + (daily ? '(日盘算最近收盘的一轮)' : '') + ',' : '') + ' 每个地址赚了多少、玩过哪几个市场'))));
       var stack = h('div', { class: 'stack' });
       root.appendChild(stack);
+      drawn = { data: data, ctx: ctx, node: stack };
       var topRow = h('div', { class: 'all-top-row' }, filterBar, finder(ctx, address));
       stack.appendChild(h('div', { class: 'card all-top-card' }, topRow,
-        waiting ? h('p', { class: 'note', role: 'status' }, '还有 ' + waiting + ' 个市场的数据看板正在整理, 好了自动补上…') : null));
+        waiting ? h('p', { class: 'note', role: 'status' }, data.behind
+          ? '刚收盘的几轮看板正在整理(还有 ' + waiting + ' 个市场), 好了自动换上; 下面先是 ' + calc.keptAt(data.at, PB.meta.utcOffset || 0, PB.now()) + ' 的数…'
+          : '还有 ' + waiting + ' 个市场的数据看板正在整理, 好了自动补上…') : null));
       if (address) {
-        var place = 0, person = null;
-        rows.some(function (row, index) {
-          if (row.address.toLowerCase() !== address.toLowerCase()) return false;
-          person = row; place = index + 1;
-          return true;
-        });
         PB.data.wantNames([address]);
-        var volumePlace = 0;
-        if (person) {
-          volumePlace = 1;
-          for (var vi = 0; vi < rows.length; vi++) {
-            var other = rows[vi];
-            if (other === person) continue;
-            if (other.volume > person.volume || (other.volume === person.volume && (other.pnl > person.pnl || (other.pnl === person.pnl && other.address < person.address)))) {
-              volumePlace++;
-            }
-          }
-        }
-        stack.appendChild(personCard(person, address, place, rows.length, reply, ctx, volumePlace));
+        var own = standing(address, rawReply, rows);
+        stack.appendChild(personCard(own.person, address, own.place, tally.accounts, reply, ctx, own.volumePlace));
       }
-      stack.appendChild(summary(rows, reply));
+      stack.appendChild(summary(tally, reply));
       // 各个市场的成交额放在地址榜单上面: 一眼看出今天哪个市场最热
       stack.appendChild(marketsCard(reply, ctx));
-      stack.appendChild(boardCard(rows, reply, ctx));
+      var board = boardCard(rows, reply, ctx, data, tally);
+      stack.appendChild(board);
+      if (brief && !waiting && !ui.phoneScreen()) setTimeout(board.takeWhole, 0);        // 等这一页放上去、画出来以后
       // 还在整理的市场: 过一会儿再要, 有了就整页重画(正在打字的话等一等, 不打断)。看 stack 在不在页面上:
       // root 只是个临时的盒子, 画好以后里面的东西才挪进页面, 它自己一直不在页面上
       if (waiting && data.tries < POLL_TRIES) {
@@ -818,9 +986,13 @@
           if (!stack.isConnected) return;
           var focused = document.activeElement;
           if (focused && stack.contains(focused) && /^(INPUT|SELECT|TEXTAREA)$/.test(focused.tagName)) { setTimeout(again, POLL_MS); return; }
-          ask(ctx).then(function (next) {
+          latest(ctx).then(function (next) {
             if (!stack.isConnected) return;
-            data.reply = next; data.rows = null; data.tries++;
+            data.tries++;
+            if (!covers(next, wanted(ctx))) { setTimeout(again, POLL_MS); return; }        // 等的时候换了排法: 这一份对不上了, 照新选的再要
+            // 先画着上一份的, 等齐了再换; 等了 HOLD_TRIES 次还不齐, 就先用没齐的
+            if (data.behind && pendingMarkets(next) && data.tries < HOLD_TRIES) { setTimeout(again, POLL_MS); return; }
+            data.reply = next; data.rows = null; data.at = Date.now(); data.behind = 0;
             ctx.redraw();
           }, function () { if (stack.isConnected) { data.tries++; setTimeout(again, POLL_MS * 3); } });
         };

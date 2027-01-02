@@ -34,6 +34,7 @@ mod page_edge;
 mod page_roi;
 mod page_names;
 mod page_net;
+mod page_overall;
 mod page_patterns;
 mod page_pnl_hours;
 mod page_runs;

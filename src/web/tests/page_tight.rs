@@ -133,6 +133,7 @@ fn every_label_follows_the_chosen_unit() {
     assert_eq!(app.matches("PB.tightRounds.label(").count(), 3);
     assert!(!app.contains("Cfg.limit") && !app.contains("next.limit"), "设置里的文字要照选的算法写");
     // 刚点了"百分比"(焦点在按钮上)时正好有一轮结算: 小框不能自己关掉, 攒下的刷新收起来再补
-    assert!(app.contains("if (element && element.closest && element.closest('.tight-pop')) return true;"));
+    assert!(app.contains("  function typing() { return ui.typingIn(nodes.view); }"));
+    assert!(embedded("js/ui.js").contains("if (element && element.closest && element.closest('.tight-pop')) return true;"));
     assert!(app.contains("if (pendingRefresh) setTimeout(function () { if (pendingRefresh && !typing()) render({}); }, 300);   //"));
 }

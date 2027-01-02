@@ -112,7 +112,6 @@ fn page_glue_for_all_markets_is_in_place() {
     let all = embedded("js/all.js");
     for line in [
         "  function ask(ctx, address) { return PB.source.overall(ctx.end, ctx.days, address || null, ctx.rolling); }",
-        "      return ask(ctx).then(function (reply) { return { reply: reply, tries: 0 }; });",
         "    usesRange: true,\n    usesRolling: true,\n    allMarkets: true, ",
         "    allMarkets: true,          // 日期条右边不放\"已结算几轮\"(那是正在看的一个市场的), 各市场的进度在页面里",
         "        onRow: function (row) { PB.go('/all/' + row.address + spanQuery(ctx)); }",
@@ -354,10 +353,9 @@ fn page_glue_for_volume_ranking_is_in_place() {
         "          compact ? null : { key: 'share', title: '占比', tip: '占所有市场成交额的多少', cell: shareText }",
         "      ui.kpi('总成交额(USDT)', fmt.usd(volume, 0), withPre.length ? '盘前 ' + fmt.compact(pre) + ' · 占 ' + fmt.pct(preShareAll, 1) : busy, {",
         "    var order = ui.seg([{ value: 'pnl', label: '按总盈亏' }, { value: 'volume', label: '按成交额' },",
-        "        sortCache.ranked = calc.sortOverall(pool, state.sort.key, state.sort.dir);",
-        "      stack.appendChild(marketsCard(reply, ctx));\n      stack.appendChild(boardCard(rows, reply, ctx));",
-        "          for (var vi = 0; vi < rows.length; vi++) {",
-        "        stack.appendChild(personCard(person, address, place, rows.length, reply, ctx, volumePlace));",
+        "        sortCache.ranked = calc.sortOverall(pool, how.sort.key, how.sort.dir);",
+        "      stack.appendChild(marketsCard(reply, ctx));\n      var board = boardCard(rows, reply, ctx, data, tally);\n      stack.appendChild(board);",
+        "        stack.appendChild(personCard(own.person, address, own.place, tally.accounts, reply, ctx, own.volumePlace));",
     ] {
         assert!(all.contains(line), "all.js 里没有这一句: {line}");
     }

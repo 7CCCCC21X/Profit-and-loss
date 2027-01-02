@@ -500,6 +500,7 @@
       button.classList.toggle('is-active', !!(curMin || curMax));
     }
 
+    var recount = null;
     var anchor = ui.popover(button, function (panel, close) {
       panel.classList.add('rounds-pop');
       var dirty = false;
@@ -616,6 +617,7 @@
         panel.appendChild(comboRow);
       }
       panel.appendChild(h('div', { class: 'rounds-foot' }, countSpan, h('span', { class: 'spacer' }), resetBtn, doneBtn));
+      recount = function () { if (countSpan.isConnected && typeof config.countText === 'function') countSpan.textContent = config.countText() || ''; };
       refreshPanel();
     }, 'left');
 
@@ -623,6 +625,8 @@
     return {
       node: anchor,
       button: button,
+      // 小框开着的时候数据换了: "符合几个"跟着换
+      recount: function () { if (recount) recount(); },
       sync: function (min, max) {
         curMin = parseBound(min);
         curMax = parseBound(max);
@@ -648,6 +652,17 @@
     }));
   };
 
+  // 正在输入: 焦点在 root 里的输入框上, 或者在页面弹出来的小框(轮数 / 数值区间、微差门槛……)里 —— 这些小框挂在页面最外层,
+  // 不在 root 里; 这时候整块重画, 正填了一半的数就没了
+  ui.typingIn = function (root) {
+    var element = document.activeElement;
+    // 正在微差的小框里挑阈值(刚点了"百分比", 焦点在按钮上): 也先不动, 不然正好有一轮结算, 小框就自己关了
+    if (element && element.closest && element.closest('.tight-pop')) return true;
+    if (!element || !/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return false;
+    return root.contains(element) || !!(element.closest && element.closest('.popover'));
+  };
+  // 手机、窄窗口: 大份的数据用到才取(省流量), 占地方的块默认收起
+  ui.phoneScreen = function () { return !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches); };
   // 手机这么窄的屏幕(热力图一格只有十来个像素宽, 手指点不准): "逐小时明细"默认展开, 一行一个钟点, 点一行就是选那个小时
   ui.narrowScreen = function () { return !!(window.matchMedia && window.matchMedia('(max-width: 480px)').matches); };
   ui.hourSpan = function (hour) { return PB.pad(hour) + ':00–' + PB.pad((hour + 1) % 24) + ':00'; };

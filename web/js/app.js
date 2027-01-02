@@ -1529,15 +1529,7 @@
     if (current.view.repaint && current.view.repaint()) return;
     redraw();
   }
-  // 正在输入: 焦点在页面里的输入框上, 或者在页面弹出来的小框(轮数 / 数值区间、微差门槛……)里 —— 这些小框挂在页面最外层,
-  // 不在 #view 里, 以前没算进来: 一轮结算后页面自动刷新, 正填了一半的数就没了
-  function typing() {
-    var element = document.activeElement;
-    // 正在微差的小框里挑阈值(刚点了"百分比", 焦点在按钮上): 也先不动, 不然正好有一轮结算, 小框就自己关了
-    if (element && element.closest && element.closest('.tight-pop')) return true;
-    if (!element || !/^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return false;
-    return nodes.view.contains(element) || !!(element.closest && element.closest('.popover'));
-  }
+  function typing() { return ui.typingIn(nodes.view); }
   // 数据更新后静悄悄地重画; 用户正在输入时先不动
   function softRefresh() {
     if (typing()) { pendingRefresh = true; return; }
