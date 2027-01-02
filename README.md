@@ -1599,6 +1599,15 @@ cargo audit                    # 对照 RustSec 通告库查依赖有没有已�
 `src/testdata/` 里是用原先的 Python 版生成的对照数据(小数运算、账户盈亏、排行榜的输入和应有的输出), 测试会逐条核对,
 保证算出来的数字和输出的格式(修约、JSON、CSV)与原来逐位一致(有意改了的几处见下面"从 Python 版升级", 比如 CSV 的防公式)。
 
+页面改完以后, 可以再用真的浏览器把新版和旧版比一遍(编造的数据, 不联网, 也不影响部署):
+
+```bash
+node tests/browser/run.js                 # 和已经推送的那一版比: 接口、各个页面、点一遍、页面开着等结算、网慢和断网、重启和退回旧版
+node tests/browser/run.js --stay          # 不检查, 只开着旧版、新版两个看板, 自己去点
+```
+
+哪一步、哪一行字不一样都会列出来。要另外装 Playwright 和 numpy, 怎么装、每组查什么见 [`tests/browser/README.md`](tests/browser/README.md)。
+
 源码在 `src/`:
 
 | 文件 | 内容 |
