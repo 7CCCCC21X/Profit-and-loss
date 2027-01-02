@@ -47,3 +47,5 @@ node tests/browser/run.js --stay            # 不检查, 只把旧版、新版�
 - 写的时候不用每次从头来: 一边 `run.js --stay` 开着(新版的页面直接从 `web/` 读, 改完刷新就行),
   一边单独跑 `node tests/browser/all.js pc <旧版端口> <新版端口> --only=正则`。
 - 共用的(开看板、开页面、数下载了多少、等页面静下来)在 `kit.js`, 编数据在 `lab.py`。
+- "实时监控"、"对手方"要连着接口才有内容: `fake.js` 是一个只开在本机的假接口(轮次、地址、成交、盘口都是编的, 按真的时间结算),
+  `node tests/browser/fake.js 端口` 开着, 看板换一个空的 `--cache-dir`, 加 `--base-url http://127.0.0.1:端口` 指过去就行, 不用 API Key。
