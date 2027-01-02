@@ -1002,7 +1002,6 @@ fn research_assets_embedded_and_safe() {
     assert!(js.contains("ownsRefresh: true"), "PB.views.research 应声明 ownsRefresh 防止后台刷新关闭证据抽屉或覆盖筛选");
     assert!(js.contains("seed: 'auto'"), "钱包集群榜默认应使用智能扩展 auto(含亏损配合号)");
     assert!(js.contains("资金关联成员"), "纯资金关联成员应显示中性角色标签");
-    assert!(js.contains("nav.scrollLeft"), "手机端横向滚动子导航应自动将激活 Tab 居中");
     let anom_js = assets.read("js/anomalies.js").expect("js/anomalies.js 应当嵌入静态资源");
     assert!(anom_js.contains("ownsRefresh: true"), "PB.views.anomalies 应声明 ownsRefresh");
     assert!(anom_js.contains("summary.active"), "异常盈利榜 KPI 应使用后端去重后的 summary.active");

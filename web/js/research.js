@@ -134,7 +134,6 @@
     ];
     var review = { key: 'postalert', label: '效果复盘', desc: '检验报警后 +1h / +6h / +24h / +7d 延续收益与规则复核转化', href: '/research?tab=postalert' };
     var activeDesc = '';
-    var activeNode = null;
 
     function makeTab(t, extraCls) {
       var active = t.key === activeKey;
@@ -146,7 +145,6 @@
         'aria-selected': active ? 'true' : 'false',
         title: t.desc
       }, h('span', { class: 'res-tab-dot is-' + t.key, 'aria-hidden': 'true' }), t.label);
-      if (active) activeNode = node;
       return node;
     }
 
@@ -174,16 +172,7 @@
         : null
     );
 
-    var bar = h('div', { class: 'res-tabs', 'data-active': activeKey }, nav, rightOps);
-    // 手机窄屏横向滚动子导航时，自动把当前激活 Tab 滚入可视区居中（仅水平滚动 nav，不跳动页面纵向位置）
-    if (activeNode && typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(function () {
-        if (!nav.isConnected || nav.scrollWidth <= nav.clientWidth + 2) return;
-        var targetLeft = activeNode.offsetLeft - Math.max(0, (nav.clientWidth - activeNode.offsetWidth) / 2);
-        nav.scrollLeft = Math.max(0, Math.min(nav.scrollWidth - nav.clientWidth, Math.round(targetLeft)));
-      });
-    }
-    return bar;
+    return h('div', { class: 'res-tabs', 'data-active': activeKey }, nav, rightOps);
   };
 
   var knownNameMap = {};

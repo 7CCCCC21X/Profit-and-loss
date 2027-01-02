@@ -49,17 +49,18 @@
     dir: 'desc',
     detailWin: '24h'
   };
+  var filtersOpen = false;      // 手机上"筛选"那一行展开着没有(换窗口、换排序重画时记着)
 
   function tzOffset() { return (PB.meta && PB.meta.utcOffset) || 0; }
 
-  function levelTag(level, status) {
+  // 等级写成几个字(手机上和策略写在一行里)
+  function levelWord(level, status) {
     var lvl = level || 0;
-    if (lvl >= 3) return h('span', { class: 'anom-pill lvl-3' }, '🔴 三级');
-    if (lvl === 2) return h('span', { class: 'anom-pill lvl-2' }, '🟠 二级');
-    if (lvl === 1) return h('span', { class: 'anom-pill lvl-1' }, '🟡 一级');
-    if (status === 'pinned') return h('span', { class: 'anom-pill lvl-pin' }, '★ 关注');
-    if (status === 'ignored') return h('span', { class: 'anom-pill lvl-dim' }, '已忽略');
-    return h('span', { class: 'anom-pill lvl-none' }, '正常');
+    return lvl >= 3 ? '🔴 三级' : lvl === 2 ? '🟠 二级' : lvl === 1 ? '🟡 一级' : status === 'pinned' ? '★ 关注' : status === 'ignored' ? '已忽略' : '正常';
+  }
+  function levelTag(level, status) {
+    var lvl = Math.min(3, level || 0);
+    return h('span', { class: 'anom-pill ' + (lvl ? 'lvl-' + lvl : status === 'pinned' ? 'lvl-pin' : status === 'ignored' ? 'lvl-dim' : 'lvl-none') }, levelWord(level, status));
   }
 
   function ageText(hours) {
@@ -322,6 +323,25 @@
     };
   }
 
+  // 列表上面那一行: 有多少在预警(各级几个)、盯着多少、存了多少次。以前是四个大格子, 手机上光它们就占了小半屏
+  function summaryLine(summary, cfgWrap, alerts) {
+    var tierSum = (summary.tier3 || 0) + (summary.tier2 || 0) + (summary.tier1 || 0);
+    var activeSum = summary.active != null ? summary.active : Math.max(tierSum, summary.special || 0);
+    var off = !!(cfgWrap.settings && cfgWrap.settings.enabled === false);
+    function count(n) { return h('b', null, fmt.int(n || 0)); }
+    function more(text) { return h('span', { class: 'wide-only' }, text); }      // 手机上不摆的那半句
+    return h('section', { class: 'card anom-sum', 'aria-label': '现在的预警情况' },
+      h('div', { class: 'anom-sum-now' }, count(activeSum), ' 个在预警 ',
+        h('span', { class: 'anom-sum-tiers', title: '三级(24 小时)、二级(6 小时)、一级(1 小时)、命中特殊规则的各有几个。一个钱包可以同时命中几条; 只命中特殊规则的, 名单里标成一级' },
+          '🔴 ', more('三级 '), count(summary.tier3), ' · 🟠 ', more('二级 '), count(summary.tier2), ' · 🟡 ', more('一级 '), count(summary.tier1), ' · 特殊规则 ', count(summary.special))),
+      h('div', { class: 'anom-sum-rest' },
+        h('span', null, '盯着 ', count(summary.totalWallets), ' 个钱包', more('(近 8 天 ' + fmt.int(summary.indexedRounds || 0) + ' 轮)')),
+        h('span', null, '重点追踪 ', count(summary.tracked), summary.pinned || summary.ignored ? more('(永久关注 ' + fmt.int(summary.pinned || 0) + ', 已忽略 ' + fmt.int(summary.ignored || 0) + ')') : null),
+        off ? h('span', { class: 'loss' }, '检测已暂停')
+          : h('span', { title: '报警只存在看板里(见下面的"最近异常报警快照"), 不发 Telegram 私信' }, '存了 ', count(cfgWrap.alertsSent || alerts.length), ' 次预警',
+            more('(不发 Telegram)' + (cfgWrap.lastAlertAt ? ', 最近 ' + fmt.dateTime(cfgWrap.lastAlertAt, tzOffset()) : '')))));
+  }
+
   // ---------- 列表视图 (#/anomalies) ----------
   function drawList(root, reply, ctx) {
     var assets = reply.assets || [];
@@ -332,6 +352,7 @@
     var watchTopBtn = h('button', { class: 'btn', type: 'button', disabled: true, title: '将当前排名前 10 个异常/高盈利地址批量加入观察列表' }, '前 10 加观察');
     var refreshBtn = h('button', { class: 'btn', type: 'button', title: '重新扫描最新已结算轮次并刷新排行' }, '刷新');
     var settingsBtn = h('button', { class: 'btn primary', type: 'button', title: '调整三级预警与 6 条特殊策略阈值、冷却和 Telegram 报警开关' }, '报警阈值配置…');
+    var foldBtn = h('button', { class: 'btn filters-toggle', type: 'button', 'aria-controls': 'anom-filters' });
 
     exportBtn.addEventListener('click', function () {
       if (!latestRows.length) return;
@@ -389,20 +410,21 @@
     });
 
     if (PB.researchTabs) root.appendChild(PB.researchTabs('anomalies'));
-    root.appendChild(h('div', { class: 'page-head' },
+    root.appendChild(h('div', { class: 'page-head anom-head' },
       h('div', null,
         h('h1', null, '全站异常盈利监控'),
-        h('div', { class: 'sub' }, '跨全站短周期涨跌市场实时滚动扫描 · 按完整地址去重归一 · 3 级预警 + 6 条特殊策略 + 15 维因果诊断')),
-      h('div', { class: 'addr-row', style: { 'flex-wrap': 'wrap' } }, watchTopBtn, exportBtn, settingsBtn, refreshBtn)));
+        h('div', { class: 'sub wide-only' }, '跨全站短周期涨跌市场实时滚动扫描 · 按完整地址去重归一 · 3 级预警 + 6 条特殊策略 + 15 维因果诊断')),
+      h('div', { class: 'addr-row' }, watchTopBtn, exportBtn, settingsBtn, refreshBtn)));
 
     var stack = h('div', { class: 'stack' });
     root.appendChild(stack);
 
-    var kpiSlot = h('div');
-    stack.appendChild(kpiSlot);
+    var sumSlot = h('div');
+    stack.appendChild(sumSlot);
 
     var cardTitle = h('h2', null, '异常盈利钱包排行 (' + state.window + ')');
     var cardMeta = h('span', { class: 'muted' }, '');
+    var phoneMeta = h('span', { class: 'muted phone-only anom-count' }, '');      // 手机上标题那一行不摆, 个数写在排序旁边
     var tableHolder = h('div');
     var alertSlot = h('div');
 
@@ -415,25 +437,12 @@
       var cfgWrap = (rep && rep.config) || {};
       PB.meta.anomaly = cfgWrap;
 
-      var tierSum = (summary.tier3 || 0) + (summary.tier2 || 0) + (summary.tier1 || 0);
-      var activeSum = summary.active != null ? summary.active : Math.max(tierSum, summary.special || 0);
-      PB.clear(kpiSlot).appendChild(h('div', { class: 'kpis' },
-        ui.kpi('活跃预警钱包',
-          fmt.int(activeSum) + ' 个',
-          '🔴 ' + fmt.int(summary.tier3 || 0) + ' · 🟠 ' + fmt.int(summary.tier2 || 0) + ' · 🟡 ' + fmt.int(summary.tier1 || 0) + ' · 特殊 ' + fmt.int(summary.special || 0)),
-        ui.kpi('监控钱包 / 已索引轮次',
-          fmt.int(summary.totalWallets || 0) + ' 个',
-          '近 8 天跨市场 ' + fmt.int(summary.indexedRounds || 0) + ' 轮已结算'),
-        ui.kpi('重点追踪 / 永久关注',
-          fmt.int(summary.tracked || 0) + ' 个',
-          '永久关注 ' + fmt.int(summary.pinned || 0) + ' · 已忽略 ' + fmt.int(summary.ignored || 0)),
-        ui.kpi('预警存档状态',
-          (cfgWrap.settings && cfgWrap.settings.enabled === false) ? '检测已暂停' : '仅看板存档',
-          '累计记录 ' + fmt.int(cfgWrap.alertsSent || alerts.length || 0) + ' 次 · 不发 TG 私信' + (cfgWrap.lastAlertAt ? ' · 最近 ' + fmt.dateTime(cfgWrap.lastAlertAt, tzOffset()) : ''))
-      ));
+      PB.clear(sumSlot).appendChild(summaryLine(summary, cfgWrap, alerts));
 
       cardTitle.textContent = '异常盈利钱包排行 (' + state.window + ')';
-      cardMeta.textContent = '匹配 ' + fmt.int((rep && rep.total) || rows.length) + ' 个钱包 · 点击任意行进入 15 维策略分析';
+      var total = (rep && rep.total) || rows.length;
+      cardMeta.textContent = '匹配 ' + fmt.int(total) + ' 个钱包' + (total > rows.length ? ', 列出前 ' + fmt.int(rows.length) + ' 个' : '') + ' · 点一行看它的 15 维策略分析';
+      phoneMeta.textContent = fmt.int(total) + ' 个钱包';
 
       PB.clear(tableHolder);
       if (!rows.length) {
@@ -441,28 +450,34 @@
           '放宽窗口、标的、最低盈利或追踪状态筛选再看；后台会在各市场轮次结算后自动增量刷新。'));
       } else {
         var narrow = ui.narrowScreen();
+        // 手机上一格写两行: 地址下面是等级和策略, 净利润下面是 ROI, 胜率下面是赢了几场; 不用横着滑就看得到
+        function two(top, under) { return narrow ? h('span', { class: 'anom-two' }, top, h('small', { class: 'muted' }, under)) : top; }
+        function address(r) { return ui.address(r.address, { link: false, anomaly: false, name: PB.nameOf(r.address) || r.name || undefined }); }
+        function why(r) { return (r.rules || []).map(function (x) { return x.label + (x.detail ? ' (' + x.detail + ')' : ''); }).join('\n'); }
         var cols = [
           { key: 'rank', title: '#', align: 'center', cls: 'center rank', cell: function (r, i) { return String(i + 1); } },
-          { key: 'score', title: '预警 / 策略', align: 'left', cls: 'left', sort: true, cell: function (r) {
-            var ruleTip = (r.rules || []).map(function (x) { return x.label + (x.detail ? ' (' + x.detail + ')' : ''); }).join('\n');
-            return h('div', { class: 'anom-cell-stack', title: ruleTip || r.strategy },
-              h('div', { class: 'anom-cell-row' }, levelTag(r.level, r.status), r.status && STATUS_LABEL[r.status] ? h('span', { class: 'muted anom-mini-tag' }, STATUS_LABEL[r.status]) : null),
-              h('small', { class: 'muted anom-strat-sub' }, r.strategy || '–'));
+          narrow ? null : { key: 'score', title: '预警 / 策略', align: 'left', cls: 'left', sort: true, cell: function (r) {
+            // 在预警的都在自动追踪名单里, 不用每行写一遍; 没在预警、还留在名单里的才写
+            var tag = r.level && r.status === 'auto' ? '' : r.level || r.status === 'auto' ? STATUS_LABEL[r.status] : '';
+            return h('span', { class: 'anom-cell-row', title: why(r) || r.strategy }, levelTag(r.level, r.status), h('small', { class: 'muted' }, r.strategy || '–', tag ? ' · ' + tag : ''));
           } },
-          { key: 'address', title: '钱包地址', align: 'left', cls: 'left', sticky: !narrow, cell: function (r) {
+          { key: 'address', title: narrow ? '钱包' : '钱包地址', align: 'left', cls: 'left', sticky: true, cell: function (r) {
+            var open = { class: 'link small', title: '看这个钱包的 15 维策略分析' };
             // 点整行看它的分析只有鼠标能用: 旁边放一个链接, 用键盘(Tab + 回车)也打得开
-            return h('span', { class: 'anom-addr-cell' }, ui.address(r.address, { link: false, anomaly: false, name: PB.nameOf(r.address) || r.name || undefined }), ' ',
-              PB.link('/anomalies/' + r.address, { class: 'link small', title: '看这个钱包的 15 维策略分析' }, '诊断 →'));
+            if (!narrow) return h('span', { class: 'anom-addr-cell' }, address(r), ' ', PB.link('/anomalies/' + r.address, open, '诊断 →'));
+            return h('span', { class: 'anom-who' }, address(r),
+              h('small', { title: why(r) || null }, levelWord(r.level, r.status), ' · ', PB.link('/anomalies/' + r.address, open, r.strategy || '诊断 →')));
           } },
           { key: 'pnl', title: '净利润', sort: true, tip: '所选滚动窗口内已结算净盈亏(含手续费与返佣)；悬停看剔除最高开盘时间组后的剩余净利', cell: function (r) {
             var exTip = '剔除最高开盘时间组后净利: ' + usdMicro(r.exTopOpenPnl, true) + ' U · 投入: ' + usdMicro(r.invested, false) + ' U';
-            return h('span', { class: 'num ' + ui.tone(r.pnl), title: exTip }, usdMicro(r.pnl, true));
+            return two(h('span', { class: 'num ' + ui.tone(r.pnl), title: exTip }, usdMicro(r.pnl, true)), 'ROI ' + signedPctOpt(r.roi, 1));
           } },
-          { key: 'roi', title: 'ROI', sort: true, tip: '实际净利润 ÷ 已结算交易实际投入金额', cell: function (r) {
+          narrow ? null : { key: 'roi', title: 'ROI', sort: true, tip: '实际净利润 ÷ 已结算交易实际投入金额', cell: function (r) {
             return h('span', { class: 'num ' + (r.roi != null ? ui.tone(r.roi) : '') }, signedPctOpt(r.roi, 2));
           } },
           { key: 'winRate', title: '胜率', sort: true, tip: '盈利场次 ÷ 已结算场次', cell: function (r) {
-            return h('span', { class: 'nowrap num' }, pctOpt(r.winRate, 1), h('small', { class: 'muted' }, ' ' + fmt.int(r.wins) + '/' + fmt.int(r.rounds)));
+            var share = fmt.int(r.wins) + '/' + fmt.int(r.rounds);
+            return narrow ? two(pctOpt(r.winRate, 1), share) : h('span', { class: 'nowrap num' }, pctOpt(r.winRate, 1), h('small', { class: 'muted' }, ' ' + share));
           } },
           narrow ? null : { key: 'openTimes', title: '开盘组', tip: '独立开盘时间数量(剔除同开盘多标的同时下单的重复计数)', cell: function (r) { return fmt.int(r.openTimes); } },
           { key: 'maxStreak', title: '连胜', sort: true, tip: '窗口内最长连续盈利场次(括号为同标的同周期最长连胜)', cell: function (r) {
@@ -475,11 +490,12 @@
             var info = fmt.lastTrade(r.lastTrade, tzOffset(), true);
             return h('span', { class: 'nowrap num' + (r.lastTrade > 0 ? '' : ' muted'), title: info.title || null }, info.text);
           } },
-          narrow ? null : { key: 'markets', title: '主要盈利来源', align: 'left', cls: 'left', cell: function (r) {
+          // 一行写得下几个写几个(放不下的用 … 截掉, 停上去看全), 不再一个市场占一行
+          narrow ? null : { key: 'markets', title: '主要盈利来源', align: 'left', cls: 'left anom-src', cell: function (r) {
             var list = r.topMarkets || [];
             if (!list.length) return '–';
-            return h('span', { class: 'chips' }, list.map(function (m) {
-              return h('span', { class: 'chip market-chip' }, m.label + ' ', h('b', { class: ui.tone(m.pnl) }, fmt.signed(m.pnl)));
+            return h('span', { title: '赚得最多的几个市场:\n' + list.map(function (m) { return m.label + ' ' + fmt.signed(m.pnl); }).join('\n') }, list.map(function (m, i) {
+              return [i ? h('span', { class: 'muted' }, ' · ') : null, m.label + ' ', h('span', { class: ui.tone(m.pnl) }, fmt.signed(m.pnl))];
             }));
           } },
           { key: 'ops', title: '追踪操作', align: 'right', cell: function (r) {
@@ -528,6 +544,7 @@
 
     function refreshInPlace() {
       var token = ++reqSeq;
+      paintFold();
       tableHolder.classList.add('is-loading');
       PB.source.anomalies(listParams()).then(function (fresh) {
         if (token !== reqSeq || !tableHolder.isConnected) return;
@@ -576,14 +593,24 @@
       ctx.reload();
     });
 
-    var filterBar1 = h('div', { class: 'toolbar anom-bar' }, h('span', { class: 'muted' }, '窗口'), winSeg, h('span', { class: 'spacer' }), sortSel);
-    var filterBar2 = h('div', { class: 'toolbar filters anom-bar' }, statusSeg, assetSel, ivSel, roleSel, ageSel, minPnlIn, resetBtn);
+    winSeg.classList.add('anom-win');
+    var filterBar1 = h('div', { class: 'toolbar anom-bar' }, h('span', { class: 'muted wide-only' }, '窗口'), winSeg, phoneMeta, h('span', { class: 'spacer' }), sortSel, foldBtn);
+    var filterBar2 = h('div', { class: 'toolbar filters anom-bar', id: 'anom-filters', role: 'group', 'aria-label': '筛选条件' }, statusSeg, assetSel, ivSel, roleSel, ageSel, minPnlIn, resetBtn);
+    // 手机上这一排条件收在"筛选"后面, 按钮上写着几个在生效; 宽屏上一直摆着, 没有这个按钮
+    function paintFold() {
+      var count = [state.status !== 'all', state.asset, state.interval, state.role !== 'all', state.age !== 'all', state.minPnl].filter(Boolean).length;
+      foldBtn.textContent = '筛选' + (count ? ' ' + count : '') + (filtersOpen ? ' ▴' : ' ▾');
+      foldBtn.setAttribute('aria-expanded', String(filtersOpen));
+      filterBar2.classList.toggle('folded', !filtersOpen);
+    }
+    foldBtn.addEventListener('click', function () { filtersOpen = !filtersOpen; paintFold(); });
 
-    stack.appendChild(h('section', { class: 'card flush' },
+    stack.appendChild(h('section', { class: 'card flush anom-list' },
       h('div', { class: 'card-head' }, cardTitle, cardMeta),
       filterBar1, filterBar2, tableHolder));
     stack.appendChild(alertSlot);
 
+    paintFold();
     paintData(reply);
 
     stack.appendChild(ui.help('异常盈利检测规则与口径说明', [

@@ -74,3 +74,35 @@ fn long_lists_show_the_first_few_and_the_one_being_looked_at() {
     );
 }
 
+
+/// 异常盈利榜: 打开就看得到名单。上面四个大格子并成一行, 一个钱包只占一行(以前"主要盈利来源"一个市场一行, 一屏只有 4 个钱包);
+/// 手机上解释的话不摆、筛选收起来, 等级、ROI、赢了几场写在地址、净利润、胜率的下面, 不用横着滑。
+#[test]
+fn the_abnormal_list_shows_wallets_on_the_first_screen() {
+    expect(
+        "js/anomalies.js",
+        &[
+            "PB.clear(sumSlot).appendChild(summaryLine(summary, cfgWrap, alerts));",
+            "return two(h('span', { class: 'num ' + ui.tone(r.pnl), title: exTip }, usdMicro(r.pnl, true)), 'ROI ' + signedPctOpt(r.roi, 1));",
+            "return narrow ? two(pctOpt(r.winRate, 1), share) :",
+            "h('small', { title: why(r) || null }, levelWord(r.level, r.status), ' · ', PB.link('/anomalies/' + r.address, open, r.strategy || '诊断 →'))",
+            "filterBar2.classList.toggle('folded', !filtersOpen);",
+        ],
+    );
+    let page = embedded("js/anomalies.js");
+    let list = &page[page.find("  function drawList(").expect("名单那一页")..page.find("  function drawDetail(").expect("诊断那一页")];
+    assert!(!list.contains("ui.kpi("), "名单上面不再摆大格子");
+    assert!(!list.contains("market-chip"), "一个市场不再占一行");
+    expect("app.css", &[".tbl td.anom-src { width: 99%; min-width: 168px; max-width: 0; overflow: hidden; text-overflow: ellipsis; }", "  .wide-only { display: none !important; }"]);
+}
+
+/// 钱包研究的六个页签在手机上排成两排, 都看得见(以前一排横着滑, 只露出三个)。
+#[test]
+fn all_six_research_tabs_are_visible_on_a_phone() {
+    expect("app.css", &["  .res-tabs-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); flex: 1 1 auto; min-width: 0; gap: 3px; }"]);
+    let page = embedded("js/research.js");
+    assert!(!page.contains("nav.scrollLeft"), "都看得见了, 不用再把选中的那个滑到中间");
+    for label in ["疑似操控发现", "钱包集群榜", "我的亏损对手", "聪明钱榜", "异常盈利榜", "效果复盘"] {
+        assert!(page.contains(&format!("label: '{label}'")), "少了页签: {label}");
+    }
+}

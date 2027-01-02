@@ -381,8 +381,9 @@ button.tag.ask:hover { text-decoration: underline; }
 .toolbar-search { width: 230px; }
 .toolbar .bits { display: contents; }          /* 一组会整组重画的东西: 里面的照样是工具栏上的一项项 */
 .toolbar.filters { padding-top: 0; }
-/* 手机上筛选条件收在"筛选"后面(board.js); 宽屏上一直摆着, 没有这个按钮 */
+/* 手机上筛选条件收在"筛选"后面(排行榜、异常盈利榜); 宽屏上一直摆着, 没有这个按钮 */
 .filters-toggle { display: none; }
+.phone-only { display: none; }
 /* 生效中的筛选条件: 一个个小标签, 点 × 去掉 */
 .filter-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 0 15px 10px; font-size: 13px; color: var(--text-2); }
 .filter-chips .filter-count b { color: var(--text); font-variant-numeric: tabular-nums; }
@@ -1303,6 +1304,8 @@ details.exec > .form-grid { margin: 10px 0 0; }
   .input, textarea.input, select.input, .inline-edit { font-size: 16px; }
   .filters-toggle { display: inline-flex; }
   .toolbar.filters.folded { display: none; }
+  .wide-only { display: none !important; }      /* 解释的话、多余的标签: 手机上不摆, 让数据早点出来 */
+  .phone-only { display: inline; }
   /* 排行榜"市场概况"那一行: 标题和展开按钮在一行, 说明另起一行(不然按钮掉到第二行, 多占一行) */
   .board-head .sub { order: 3; flex-basis: 100%; }
 }
@@ -1870,11 +1873,24 @@ html.flow-max .back-top { display: none; }
 
 .anom-bar { gap: 8px; flex-wrap: wrap; }
 .anom-minpnl { width: 112px; }
-.anom-cell-stack { display: flex; flex-direction: column; gap: 2px; min-width: 110px; }
-.anom-cell-row { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.anom-mini-tag { font-size: 11px; }
-.anom-strat-sub { font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
-.anom-actions { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+.anom-cell-row { display: inline-flex; align-items: center; gap: 6px; }
+.anom-actions { display: inline-flex; align-items: center; gap: 2px; flex-wrap: nowrap; }
+.anom-list .anom-actions .btn { padding: 0 7px; }
+.anom-list .tbl th, .anom-list .tbl td { padding-left: 8px; padding-right: 8px; }
+.anom-addr-cell { display: inline-flex; align-items: center; gap: 5px; }
+/* 主要盈利来源: 一行写得下几个写几个, 屏幕越宽写得越多 */
+.tbl td.anom-src { width: 99%; min-width: 168px; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 列表上面那一行: 有多少在预警、盯着多少 */
+.anom-sum { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 20px; padding: 9px 15px; }
+.anom-sum b { font-variant-numeric: tabular-nums; }
+.anom-sum-now > b { font-size: 17px; }
+.anom-sum-tiers { margin-left: 12px; color: var(--text-2); }
+.anom-sum-rest { display: flex; flex-wrap: wrap; gap: 0 16px; color: var(--text-2); }
+.anom-sum-tiers b, .anom-sum-rest b { color: var(--text); }
+/* 手机上一格两行字 */
+.anom-two { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.35; }
+.anom-who { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.35; }
+.anom-who small { padding-left: 3px; color: var(--text-2); }
 .tbl tbody tr.anom-row-l3 td:first-child { box-shadow: inset 3px 0 0 var(--red); }
 .tbl tbody tr.anom-row-l2 td:first-child { box-shadow: inset 3px 0 0 var(--down); }
 
@@ -1924,6 +1940,21 @@ html.flow-max .back-top { display: none; }
   .anom-bar-row { grid-template-columns: 58px minmax(0, 1fr) 78px; }
   .anom-minpnl { width: 96px; }
   .page-head .addr.plain .hex { overflow-wrap: anywhere; word-break: break-all; }
+}
+@media (max-width: 760px) {
+  /* 异常盈利榜: 手机上第一屏就看得到名单 */
+  .anom-head { gap: 6px; margin-bottom: 8px; }
+  .anom-head > .addr-row { width: 100%; gap: 5px; flex-wrap: nowrap; }
+  .anom-head > .addr-row .btn { flex: 1 1 auto; justify-content: center; padding: 0 6px; font-size: 13px; }
+  .anom-sum { padding: 7px 12px; }
+  .anom-sum-tiers { margin-left: 8px; }
+  .anom-sum-rest { gap: 0 12px; font-size: 12px; }
+  .anom-list .card-head { display: none; }
+  .anom-list .toolbar { padding: 8px 10px; }
+  .anom-list .toolbar.filters { padding-top: 0; }
+  .anom-list .anom-minpnl { flex: 1 1 130px; }
+  .toolbar .anom-win { width: 100%; flex-wrap: nowrap; }
+  .toolbar .anom-win button { flex: 1 1 0; min-width: 0; padding: 0; font-size: 12px; }
 }
 
 /* ---------- 榜单 Top N 批量提取 / 导入与按日导出弹窗 ---------- */
@@ -2665,17 +2696,15 @@ html.flow-max .back-top { display: none; }
   .res-mk-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .res-tabs { padding: 4px 6px; margin-bottom: 6px; flex-wrap: nowrap; overflow: hidden; gap: 6px; }
-  .res-tabs-list {
-    display: flex; flex-wrap: nowrap; flex: 1 1 auto; min-width: 0;
-    overflow-x: auto; scrollbar-width: none; scroll-behavior: smooth;
-    -webkit-overflow-scrolling: touch; padding-right: 6px;
-  }
-  .res-tabs-list::-webkit-scrollbar { display: none; }
+  /* 六个页签排成两排, 都看得见(以前是一排横着滑, 只露出三个, 看不出后面还有) */
+  .res-tabs { padding: 4px; margin-bottom: 6px; flex-wrap: nowrap; gap: 4px; }
+  .res-tabs-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); flex: 1 1 auto; min-width: 0; gap: 3px; }
   .res-tabs-right { flex-wrap: nowrap; flex: none; padding-left: 4px; border-left: 1px solid var(--border); }
+  .res-tabs-right:empty { display: none; }
   .res-tabs-sep, .res-tabs-group-lbl, .res-tabs-desc, .res-triage-guard, .res-adv-cfg-lbl { display: none; }
   .res-adv-cfg-btn { padding: 4px 8px; min-width: 30px; justify-content: center; }
-  .res-tab { padding: 4px 9px; font-size: 12px; white-space: nowrap; flex: none; }
+  .res-tab { padding: 0 2px; height: 30px; justify-content: center; font-size: 12px; white-space: nowrap; min-width: 0; }
+  .res-tab-dot { display: none; }
   .res-triage-ctrl { padding: 7px 9px; gap: 6px; margin-bottom: 6px; }
   .res-triage-queues { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
   .res-queue-tab { padding: 5px 4px; font-size: 12.5px; gap: 4px; }
