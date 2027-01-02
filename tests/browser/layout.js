@@ -77,6 +77,20 @@ const groups = {
     await page.setViewportSize({ width: page.viewportSize().width, height: 340 });
     const fitted = await until(() => page.evaluate(() => { const list = document.querySelector('.search-results'), box = list.getBoundingClientRect(); return { bottom: Math.round(box.bottom), hidden: list.scrollHeight - list.clientHeight }; }), (seen) => seen.bottom <= 340);
     check('屏幕矮了(键盘弹出来): 候选框还在看得见的地方, 多的在框里滚', fitted.bottom <= 340 && fitted.hidden > 20, fitted);
+    // 框里的提示字: 各种宽度都写得下, 不露半截
+    const cut = [];
+    for (const width of phone ? [320, 360, 390, 430] : [820, 1100, 1280, 1366, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.reload();
+      await box.waitFor();
+      const hint = await box.evaluate((node) => {
+        const style = getComputedStyle(node), pen = document.createElement('canvas').getContext('2d');
+        pen.font = style.font;
+        return { text: node.placeholder, need: Math.ceil(pen.measureText(node.placeholder).width), room: Math.floor(node.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)) };
+      });
+      if (hint.need > hint.room) cut.push([width, hint]);
+    }
+    check('框里的提示字每种宽度都写得下', !cut.length, cut);
     return one;
   },
 

@@ -246,6 +246,7 @@ fn every_search_box_uses_the_same_rules() {
         "PB.data.searchAddresses(text, { range: range, partial: !!partial, limit: MAX_PICKS - picks.length });",
         "if (window.visualViewport) window.visualViewport.addEventListener('resize', fitList);",
         "if (partial && lower.length >= 2 && !when) {",          // 写的是时间、日期: 名字照样找, 不去取全部地址
+        "[[340, '搜索'], [380, '搜地址'], [480, '搜地址/市场'], [1439, '搜地址/市场/时间']]",   // 提示字按框有多宽写, 不露半截
     ] {
         assert!(app.contains(needle), "{needle}");
     }

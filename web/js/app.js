@@ -297,10 +297,15 @@
   function buildShell() {
     var app = PB.clear(document.getElementById('app'));
     nodes.nav = h('nav', { class: 'nav', 'aria-label': '主导航' });
-    var narrow = !!(window.matchMedia && window.matchMedia('(max-width: 760px)').matches);      // 手机上框窄, 提示写短些
-    var compact = !!(window.matchMedia && window.matchMedia('(max-width: 480px)').matches);
+    // 搜索框里的提示按框有多宽写: 写不下就少写几样, 不露半截字
+    var hint = '搜地址/市场/时间 (Ctrl+K)';
+    [[340, '搜索'], [380, '搜地址'], [480, '搜地址/市场'], [1439, '搜地址/市场/时间']].some(function (one) {
+      var fits = !!(window.matchMedia && window.matchMedia('(max-width: ' + one[0] + 'px)').matches);
+      if (fits) hint = one[1];
+      return fits;
+    });
     // 组合框(读屏软件按标准的"输入框 + 候选列表"念): 候选列表开着时 aria-expanded, 方向键选到的那一个用 aria-activedescendant 指着
-    nodes.search = h('input', { class: 'input', type: 'search', placeholder: compact ? '搜地址/市场' : narrow ? '搜地址/市场/时间' : '搜地址/市场/时间 (Ctrl+K)', 'aria-label': '全站搜索与快速跳转',
+    nodes.search = h('input', { class: 'input', type: 'search', placeholder: hint, 'aria-label': '全站搜索与快速跳转',
       title: '粘贴 1 个地址打开画像、2 个地址直达集群对比；输 eth15/黄金 切市场；输 14:35 跳轮次；输 > 切页面；按 / 或 Ctrl+K 聚焦', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false' });
     nodes.searchBox = h('div', { class: 'search' }, nodes.search);
     wireSearch();
