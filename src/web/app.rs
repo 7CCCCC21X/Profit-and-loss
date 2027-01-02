@@ -23,6 +23,7 @@ use super::health::{self, Health};
 use super::lab::{Lab, BOOK_MAX_DAYS, BOOK_MAX_GRID};
 use super::live::LiveTracker;
 use super::orderbook::BookTracker;
+use super::overall::{Edition, Top, Trail};
 use super::sync::{Settings, Syncer};
 use super::telegram::{TelegramConfig, TelegramNotifier};
 use super::ties::{TieSource, TieSpan, Ties};
@@ -452,24 +453,27 @@ impl Market {
     }
 }
 
-type OverallSums = [i64; 9];
-type MarketEntry = (usize, OverallSums, i64);
+/// 盈亏、成交额、轮数、胜、负、手续费、返佣、笔数、投入
+pub(super) type OverallSums = [i64; 9];
+/// 一个地址在一个市场的: (第几个市场, 九格, 最后交易)
+pub(super) type MarketEntry = (usize, OverallSums, i64);
 type OverallDaySums = (OverallSums, Vec<MarketEntry>);
-type CachedOverallHit = (Arc<OverallIndex>, Option<Arc<Vec<u8>>>);
 
-struct OverallPerson {
-    address: String,
-    total: OverallSums,
+pub(super) struct OverallPerson {
+    pub(super) address: String,
+    pub(super) total: OverallSums,
     last: i64,
     /// 已按 |pnl| 降序、市场下标升序排好
-    markets: Vec<MarketEntry>,
+    pub(super) markets: Vec<MarketEntry>,
     rank: usize,
     volume_rank: usize,
+    /// 这一行是哪几步动过的(见 [`OverallIndex::follow`])
+    pub(super) trail: Trail,
 }
 
 impl OverallPerson {
     /// 回答里的一行(各列见 OVERALL_FIELDS)。
-    fn line(&self) -> Value {
+    pub(super) fn line(&self) -> Value {
         overall_line_cells(self.address.clone(), &self.total, &self.markets, Some(self.last))
     }
 }
@@ -529,22 +533,35 @@ impl OverallSpan {
     }
 }
 
-struct OverallIndex {
+pub(super) struct OverallIndex {
     span: OverallSpan,
-    summaries: Vec<Value>,
+    pub(super) summaries: Vec<Value>,
     count_all: usize,
     /// 按总盈亏降序、成交额降序、地址升序排好的小写键列表
-    order: Vec<String>,
-    by_key: std::collections::HashMap<String, OverallPerson>,
+    pub(super) order: Vec<String>,
+    pub(super) by_key: HashMap<String, OverallPerson>,
+    /// 第几版; 没算全的(不记着)没有
+    pub(super) edition: Option<Edition>,
+    /// 这一串里上过榜、现在不在了的地址(小写): 哪一步走的
+    pub(super) gone: HashMap<String, u32>,
 }
 
 struct CachedOverall {
     sigs: Arc<Vec<Vec<String>>>,
     index: Arc<OverallIndex>,
-    packed: Option<Arc<Vec<u8>>>,
+    /// 写好、压好的整份: 不带版本的, 带版本的(见 [`App::overall_packed`])
+    packed: [Option<Arc<Vec<u8>>>; 2],
 }
 
-fn overall_market_cells(markets: &[(usize, OverallSums, i64)]) -> Value {
+/// 汇总页只要一部分时的回答(见 [`App::overall_part`])。
+pub enum OverallPart {
+    /// 压缩好的整份(带着版本)
+    Whole(Arc<Vec<u8>>),
+    /// 前几名, 或者变了的
+    Piece(Value),
+}
+
+pub(super) fn overall_market_cells(markets: &[(usize, OverallSums, i64)]) -> Value {
     Value::from(
         markets
             .iter()
@@ -771,25 +788,25 @@ impl App {
     /// 现算的时候给了 `wanted`, 顺便要这个地址每一天的。
     fn overall_index(&self, span: &OverallSpan, wanted: Option<&str>, wait: f64) -> Out<(Arc<OverallIndex>, usize, Option<Vec<OverallDaySums>>)> {
         let key = span.key();
-        if let Some((index, _)) = self.cached_overall(&key, span) {
+        if let Some(index) = self.cached_overall(&key, span) {
             return Ok((index, 0, None));
         }
         let lock = self.overall_lock(&key);
         let _flight = locked(&lock);
-        if let Some((index, _)) = self.cached_overall(&key, span) {
+        if let Some(index) = self.cached_overall(&key, span) {
             return Ok((index, 0, None));
         }
         let sigs_before = self.overall_sigs(span);
-        let (index, pending, complete, daily) = self.compute_overall(span, wanted, wait)?;
+        let (mut index, pending, complete, daily) = self.compute_overall(span, wanted, wait)?;
+        // 算全了、算的这一会儿各市场的数据也没变, 才记着, 接在上一份后面
+        let sigs = sigs_before.filter(|before| complete && before.len() == self.markets.len() && self.overall_sigs(span).as_ref() == Some(before));
+        let Some(sigs) = sigs else {
+            return Ok((Arc::new(index), pending, daily));
+        };
+        let before = locked(&self.overall_cache).get(&key).map(|entry| entry.index.clone());
+        index.follow(before.as_deref());
         let index = Arc::new(index);
-        if complete {
-            let sigs_after = self.overall_sigs(span);
-            if let (Some(before), Some(after)) = (sigs_before, sigs_after) {
-                if before == after && after.len() == self.markets.len() {
-                    self.put_overall_cache(key, CachedOverall { sigs: Arc::new(after), index: index.clone(), packed: None });
-                }
-            }
-        }
+        self.put_overall_cache(key, CachedOverall { sigs: Arc::new(sigs), index: index.clone(), packed: [None, None] });
         Ok((index, pending, daily))
     }
 
@@ -983,7 +1000,7 @@ impl App {
         for (pos, &idx) in vol_idx.iter().enumerate() {
             vol_ranks[idx] = pos + 1;
         }
-        let mut by_key = std::collections::HashMap::with_capacity(entries.len());
+        let mut by_key = HashMap::with_capacity(entries.len());
         for (idx, (key, mut raw)) in entries.into_iter().enumerate() {
             raw.markets.sort_by(|a, b| b.1[0].abs().cmp(&a.1[0].abs()).then(a.0.cmp(&b.0)));
             by_key.insert(
@@ -995,12 +1012,13 @@ impl App {
                     markets: raw.markets,
                     rank: ranks[idx],
                     volume_rank: vol_ranks[idx],
+                    trail: Trail::default(),
                 },
             );
         }
         let complete = pending == 0 && !any_failed;
         Ok((
-            OverallIndex { span: span.clone(), summaries, count_all, order, by_key },
+            OverallIndex { span: span.clone(), summaries, count_all, order, by_key, edition: None, gone: HashMap::new() },
             pending,
             complete,
             daily,
@@ -1107,21 +1125,19 @@ impl App {
         cache.insert(key, entry);
     }
 
-    fn cached_overall(&self, key: &str, span: &OverallSpan) -> Option<CachedOverallHit> {
-        let entry = {
+    fn cached_overall(&self, key: &str, span: &OverallSpan) -> Option<Arc<OverallIndex>> {
+        let (sigs, index) = {
             let mut cache = locked(&self.overall_cache);
             let found = cache.shift_remove(key)?;
-            let sigs = found.sigs.clone();
-            let index = found.index.clone();
-            let packed = found.packed.clone();
+            let entry = (found.sigs.clone(), found.index.clone());
             cache.insert(key.to_string(), found);
-            (sigs, index, packed)
+            entry
         };
-        if entry.0.len() != self.markets.len() {
+        if sigs.len() != self.markets.len() {
             return None;
         }
-        let still_valid = self.markets.iter().zip(entry.0.iter()).all(|(market, expected)| span.signatures(&market.engine).is_ok_and(|now| now == *expected));
-        still_valid.then_some((entry.1, entry.2))
+        let still_valid = self.markets.iter().zip(sigs.iter()).all(|(market, expected)| span.signatures(&market.engine).is_ok_and(|now| now == *expected));
+        still_valid.then_some(index)
     }
 
     fn overall_sigs(&self, span: &OverallSpan) -> Option<Vec<Vec<String>>> {
@@ -1143,38 +1159,55 @@ impl App {
 
     /// 汇总页整份响应(无单一地址过滤): 用各市场日期签名校验缓存, 并单飞压缩成 gzip 字节流。
     pub fn overall_gzip(&self, span: &OverallSpan, wait: f64) -> Out<Arc<Vec<u8>>> {
-        let key = span.key();
-        if let Some((_, Some(packed))) = self.cached_overall(&key, span) {
-            return Ok(packed);
-        }
+        let (index, pending, _) = self.overall_index(span, None, wait)?;
+        Ok(self.overall_packed(&index, pending, false))
+    }
+
+    /// 算好的一份整个写出来、压好。记着的那一份只压一次; `stamped`: 带上版本(页面以后凭它只要变了的)。
+    fn overall_packed(&self, index: &Arc<OverallIndex>, pending: usize, stamped: bool) -> Arc<Vec<u8>> {
+        let (key, slot) = (index.span.key(), usize::from(stamped));
         let lock = self.overall_lock(&key);
         let _flight = locked(&lock);
-        if let Some((index, packed)) = self.cached_overall(&key, span) {
-            if let Some(packed) = packed {
-                return Ok(packed);
-            }
-            let data = Self::overall_all_from_index(&index, 0);
-            let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
-            let mut cache = locked(&self.overall_cache);
-            if let Some(entry) = cache.get_mut(&key) {
-                entry.packed = Some(packed.clone());
-            }
-            return Ok(packed);
+        let kept = locked(&self.overall_cache).get(&key).filter(|entry| Arc::ptr_eq(&entry.index, index)).and_then(|entry| entry.packed[slot].clone());
+        if let Some(packed) = kept {
+            return packed;
         }
-        let sigs_before = self.overall_sigs(span);
-        let (index, pending, complete, _) = self.compute_overall(span, None, wait)?;
-        let index = Arc::new(index);
-        let data = Self::overall_all_from_index(&index, pending);
+        let mut data = Self::overall_all_from_index(index, pending);
+        if let Some(edition) = index.edition.filter(|_| stamped) {
+            data["version"] = json!(edition.to_string());
+        }
         let packed = Arc::new(super::gzip(dumps(&data, Json::COMPACT).as_bytes(), 5));
-        if complete {
-            let sigs_after = self.overall_sigs(span);
-            if let (Some(before), Some(after)) = (sigs_before, sigs_after) {
-                if before == after && after.len() == self.markets.len() {
-                    self.put_overall_cache(key, CachedOverall { sigs: Arc::new(after), index, packed: Some(packed.clone()) });
-                }
-            }
+        if let Some(entry) = locked(&self.overall_cache).get_mut(&key).filter(|entry| Arc::ptr_eq(&entry.index, index)) {
+            entry.packed[slot] = Some(packed.clone());
         }
-        Ok(packed)
+        packed
+    }
+
+    /// 汇总页不要整份的时候(整份有一万多个地址, 压缩以后还有 2 MB 左右)。回答里除了 rows 别的都和整份一样, 另外多几项:
+    /// - 没给 `since`: 照 `want` 只给前几名, 合计和顺便要的那个地址在 `"brief"` 里(见 [`OverallIndex::brief`])。
+    /// - 给了 `since`(页面手上那一份整份的 version): 只给从那以后变了的(见 [`OverallIndex::changes`]; 多 `"since"`、`"gone"`);
+    ///   说不清变了哪些就给整份。还有市场没算完(pending)的时候先照 `want` 给前几名, 过一会儿再来要。
+    ///
+    /// 带着 `"version"` 的才能拿来当下一次的 `since`; 有市场还没算完、读不出来的没有。
+    pub fn overall_part(&self, span: &OverallSpan, want: &Top, since: Option<&str>, wait: f64) -> Out<OverallPart> {
+        let (index, pending, _) = self.overall_index(span, None, wait)?;
+        let mut reply = Self::overall_head(&index, pending);
+        if let Some(edition) = index.edition {
+            reply["version"] = json!(edition.to_string());
+        }
+        let Some(since) = since.filter(|_| pending == 0) else {
+            let (brief, rows) = index.brief(want);
+            reply["brief"] = brief;
+            reply["rows"] = Value::from(rows);
+            return Ok(OverallPart::Piece(reply));
+        };
+        let Some((rows, gone)) = index.changes(since) else {
+            return Ok(OverallPart::Whole(self.overall_packed(&index, 0, true)));
+        };
+        reply["since"] = json!(since);
+        reply["rows"] = Value::from(rows);
+        reply["gone"] = json!(gone);
+        Ok(OverallPart::Piece(reply))
     }
 
     /// 页面要看的市场: `series` 是系列名, 空的是第一个(默认的)市场; 看板没管这个市场的不认。

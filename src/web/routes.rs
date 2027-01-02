@@ -8,10 +8,11 @@ use serde_json::{json, Map, Value};
 use crate::clock::shift_date;
 use crate::py::{self, dumps, Json};
 
-use super::app::OverallSpan;
+use super::app::{OverallPart, OverallSpan};
 use super::assets::{self, content_type, HTML_TYPE, JSON_TYPE};
 use super::http::{expired_cookie, split_target, unquote, Body, Exchange, Login, Reply, Request, Site, LOGIN_CSP, MAX_LOGIN_BODY};
 use super::lab::{book_request, BOOK_TIMEOUT};
+use super::overall::{Sort, Top};
 use super::ties::{TieSpan, MAX_TIE_DAYS, TIE_DAYS};
 use super::watch::Saved;
 use super::{
@@ -244,6 +245,35 @@ fn brief_ask(query: &Params) -> Out<Option<(usize, Option<&str>)>> {
         return Err(Fail::bad(WRONG_ADDRESS));
     }
     Ok(Some((top as usize, Some(address).filter(|address| !address.is_empty()))))
+}
+
+/// 汇总页是不是只要一部分: 给了 top(前几名)或者 since(手上那一份的版本)时, 前几名照什么排、算哪些市场; 都没给的给整份。
+fn overall_ask(query: &Params) -> Out<Option<Top>> {
+    if given(query, "top").is_empty() && given(query, "since").is_empty() {
+        return Ok(None);
+    }
+    let brief = brief_ask(query)?;
+    let whole = |key: &str| match given(query, key) {
+        "" => Ok(None),
+        text => py::parse_int(text).filter(|number| *number >= 0).map(Some).ok_or_else(|| Fail::bad(format!("{key} 应当是不小于 0 的整数"))),
+    };
+    let usual = Top::default();
+    Ok(Some(Top {
+        rows: brief.map_or(usual.rows, |(top, _)| top),
+        sort: match given(query, "sort") {
+            "" => usual.sort,
+            text => Sort::parse(text).ok_or_else(|| Fail::bad("sort 应当是 pnl、volume 或者 roi"))?,
+        },
+        ascending: match given(query, "dir") {
+            "" | "desc" => false,
+            "asc" => true,
+            _ => return Err(Fail::bad("dir 应当是 desc 或者 asc")),
+        },
+        least: whole("least")?.unwrap_or(0),
+        interval: whole("interval")?,
+        group: Some(given(query, "group").to_string()).filter(|group| !group.is_empty()),
+        asked: brief.and_then(|(_, address)| address.map(str::to_string)),
+    }))
 }
 
 /// 页面可以要的最晚的一天: 明天(时区不同, 页面那边可能已经是明天了)。
@@ -498,7 +528,8 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
             market()?.totals(end, count as usize, TOTALS_WAIT)?
         }
         // 汇总页: 全部市场合起来, 到 end 为止 days 天每个地址的盈亏、玩过哪几个市场; 给了 address 只要这一个地址,
-        // 给了几个(逗号隔开, 观察列表用)只要这几个。给 hours 的是滚动近几个小时(近 24H), 不用给 end 和 days
+        // 给了几个(逗号隔开, 观察列表用)只要这几个。给 hours 的是滚动近几个小时(近 24H), 不用给 end 和 days。
+        // 给 top 的只要前几名和全体的合计, 给 since 的只要那一版以后变了的(见 App::overall_part)
         "overall" => {
             let span = if let Some(hours) = parse_hours(query)? {
                 OverallSpan::Recent(hours)
@@ -512,13 +543,16 @@ fn api_get(site: &Site, name: &str, query: &Params) -> Out<Reply> {
                     .ok_or_else(|| Fail::bad(format!("days 应当是 1 ~ {MAX_OVERALL_DAYS} 天")))?;
                 OverallSpan::days(end, count as usize)
             };
+            if let Some(want) = overall_ask(query)? {
+                let since = Some(given(query, "since")).filter(|since| !since.is_empty());
+                return Ok(match app.overall_part(&span, &want, since, TOTALS_WAIT)? {
+                    OverallPart::Whole(payload) => packed(payload),
+                    OverallPart::Piece(data) => json_reply(&data),
+                });
+            }
             let asked = given(query, "address");
             if asked.is_empty() {
-                return Ok(Reply {
-                    body: Body::Shared(app.overall_gzip(&span, TOTALS_WAIT)?),
-                    gzipped: true,
-                    ..Reply::new(200, Vec::new(), JSON_TYPE)
-                });
+                return Ok(packed(app.overall_gzip(&span, TOTALS_WAIT)?));
             }
             let listed = Value::Array(asked.split(',').map(Value::from).collect());
             match clean_addresses(&listed, MAX_ADDRESSES)?.as_slice() {

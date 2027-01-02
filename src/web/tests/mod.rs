@@ -19,6 +19,7 @@ mod lab;
 mod live;
 mod markets;
 mod online;
+mod overall;
 mod page;
 mod page_activity;
 mod page_alerts;
